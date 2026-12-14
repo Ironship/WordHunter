@@ -77,7 +77,7 @@ Targets for the 1.2.x line (desktop release build, 1,000 records):
 | Theme switch | < 100 ms | 65–74 ms | Pass |
 | Save round-trip with 1,000 records | < 1,000 ms | 0.73–1.85 s (debug) | Needs release-build verification and backend optimization |
 | Graph aggregation (1,000–5,000 records) | < 5 ms per chart | 0.04–3.2 ms in Node (5,000 records) | Pass |
-| State normalization (1,000 / 5,000 records) | < 10 / < 30 ms | 2.4 / 14.7 ms | Pass |
+| State normalization (1,000 / 5,000 records) | < 10 / < 30 ms | 2.6 / 12.5 ms | Pass |
 
 Raw observations and ideas:
 
