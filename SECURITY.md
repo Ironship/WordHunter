@@ -4,9 +4,8 @@
 
 Please do not open a public issue for security problems. Report them privately
 via GitHub Security Advisories on
-[Ironship/WordHunter](https://github.com/Ironship/WordHunter/security/advisories/new)
-or by contacting the maintainer listed in `README.md`. Include the affected
-version, platform, reproduction steps and impact. Please allow a reasonable
+[Ironship/WordHunter](https://github.com/Ironship/WordHunter/security/advisories/new).
+Include the affected version, platform, reproduction steps and impact. Please allow a reasonable
 window for a fix before public disclosure.
 
 ## Security model (what to know)
