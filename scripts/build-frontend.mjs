@@ -31,15 +31,24 @@ if (compile.status !== 0) {
   process.exit(compile.status ?? 1);
 }
 
-// boot.ts has no imports and must run synchronously before the first paint.
-// TypeScript emits this marker because moduleDetection is forced for the rest
-// of the frontend; remove only that marker so boot.js can be a classic script.
+// boot.ts must run synchronously before the first paint as a classic script.
+// It imports the shared theme resolver from js/theme.ts (single source of
+// truth with applyTheme) and esbuild bundles both into one classic IIFE.
+// No minification keeps the contract-tested identifiers and storage keys intact.
 const bootOutput = join(temporaryDir, "boot.js");
-const bootSource = await readFile(bootOutput, "utf8");
-if (!/\r?\nexport \{\};\s*$/.test(bootSource)) {
-  throw new Error("Unexpected boot.js module output");
-}
-await writeFile(bootOutput, bootSource.replace(/\r?\nexport \{\};\s*$/, "\n"));
+const bootBundle = join(temporaryDir, ".boot.bundle.js");
+await build({
+  entryPoints: [bootOutput],
+  outfile: bootBundle,
+  bundle: true,
+  format: "iife",
+  platform: "browser",
+  target: "es2022",
+  minify: false,
+  legalComments: "none",
+  logLevel: "warning"
+});
+await rename(bootBundle, bootOutput);
 
 async function copyAssets(directory) {
   const entries = await readdir(directory, { withFileTypes: true });

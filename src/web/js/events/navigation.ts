@@ -65,7 +65,7 @@ export function bindNavigationEvents() {
   document.getElementById("app-reload")?.addEventListener("click", () => window.location.reload());
 
   els.themeToggle.addEventListener("click", () => {
-    const next = nextTheme(state.preferences.theme);
+    const next = nextTheme(state.preferences.theme, true);
     updatePreferenceValue("theme", next);
     showToast(t("toast.themeChanged", { name: themeLabel(next) }));
   });

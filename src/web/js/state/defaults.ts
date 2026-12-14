@@ -19,15 +19,17 @@ export function normalizeAnkiExportStatuses(value: unknown): WhVocabStatus[] {
 }
 
 export function getDefaultDictionaryUrl(lang: string): string {
+  // Language-appropriate dictionaries instead of Polish diki.pl links for
+  // every profile (D8). Wiktionary targets the learning language directly.
   const urls: Record<string, string> = {
-    en: "https://www.diki.pl/slownik-angielskiego?q={{word}}",
-    de: "https://www.diki.pl/slownik-niemieckiego?q={{word}}",
-    es: "https://www.diki.pl/slownik-hiszpanskiego?q={{word}}",
-    it: "https://www.diki.pl/slownik-wloskiego?q={{word}}",
-    fr: "https://www.diki.pl/slownik-francuskiego?q={{word}}",
-    pl: "https://sjp.pwn.pl/szukaj/{{word}}.html",
-    uk: "https://translate.google.com/?sl=uk&tl=pl&text={{word}}&op=translate",
-    ru: "https://translate.google.com/?sl=ru&tl=pl&text={{word}}&op=translate",
+    en: "https://en.wiktionary.org/wiki/{{word}}",
+    de: "https://de.wiktionary.org/wiki/{{word}}",
+    es: "https://es.wiktionary.org/wiki/{{word}}",
+    it: "https://it.wiktionary.org/wiki/{{word}}",
+    fr: "https://fr.wiktionary.org/wiki/{{word}}",
+    pl: "https://pl.wiktionary.org/wiki/{{word}}",
+    uk: "https://uk.wiktionary.org/wiki/{{word}}",
+    ru: "https://ru.wiktionary.org/wiki/{{word}}",
     ja: "https://jisho.org/search/{{word}}",
     zh: "https://www.mdbg.net/chinese/dictionary?page=worddict&wdrst=0&wdqb={{word}}",
     la: "https://logeion.uchicago.edu/{{word}}",
@@ -47,6 +49,8 @@ export function createDefaultPreferences(): WhPreferences {
       readerLineHeight: "normal",
       highlightTokens: true,
       hideKnownIgnored: true,
+      // D5: "new" tokens stay unmarked until the reader opts in.
+      highlightNewTokens: false,
       inTextReview: true,
       inTextReviewCompletedGuesses: 0,
       dynamicLearningColors: true,
@@ -101,6 +105,9 @@ export function createDefaultPreferences(): WhPreferences {
       lastReadTextIds: {},
       skippedVersion: "",
       disableUpdateCheck: false,
+      // D4: explicit first-run network choice (privacy banner) gates startup
+      // egress until the user decides offline-only or online features.
+      privacyChoiceMade: false,
       wordsPerPage: 1000,
       argosAsDict: false,
       offlineTranslator: false,
@@ -153,7 +160,7 @@ export function createDefaultState(): WhAppState {
       librarySortReverse: false,
       libraryArchive: "active",
       vocabQuery: "",
-      vocabStatuses: ["learning", "known"],
+      vocabStatuses: ["new", "learning", "known", "ignored"],
       vocabTextId: "all"
     },
     discover: { query: "", source: "gutenberg", sort: "popular", level: "", page: 1 },

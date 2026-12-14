@@ -32,6 +32,7 @@ const ICONS = {
   themeClassicAuto: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="8"></circle><path d="M12 4a8 8 0 0 0 0 16Z" fill="currentColor" stroke="none" opacity=".32"></path><path d="M4 12h16"></path></svg>`,
   themeClassicLight: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4" fill="currentColor" opacity=".25"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.66 6.34l1.41-1.41"></path></svg>`,
   themeClassicDark: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 15.2A8.5 8.5 0 0 1 8.8 4a8.5 8.5 0 1 0 11.2 11.2Z" fill="currentColor" opacity=".28"></path></svg>`,
+  themePixel: `<svg viewBox="0 0 24 24" fill="currentColor" shape-rendering="crispEdges"><path d="M7 5h10v2h2v2h2v6h-2v2h-2v2H7v-2H5v-2H3V9h2V7h2V5Zm0 4H5v6h2v2h2v2h6v-2h2v-2h2v-6h-2V9h-2V7H9v2H7Zm2 1h2v4H9V10Zm4 0h2v4h-2v-4Z"></path></svg>`,
 } as const;
 
 export type IconName = keyof typeof ICONS;
@@ -49,7 +50,8 @@ const THEME_ICONS: Readonly<Record<string, IconName>> = Object.freeze({
   "alternative-familiar": "themeAlternativeFamiliar",
   "classic-auto": "themeClassicAuto",
   "classic-light": "themeClassicLight",
-  "classic-dark": "themeClassicDark"
+  "classic-dark": "themeClassicDark",
+  pixel: "themePixel"
 });
 
 export function themeIcon(theme: string, size = 18) {

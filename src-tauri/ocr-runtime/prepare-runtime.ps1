@@ -89,7 +89,17 @@ function Expand-PackageFresh([string]$PackagePath) {
     Ensure-Directory $temp
     $name = (Split-Path -Leaf $PackagePath).ToLowerInvariant()
     if ($name.EndsWith(".zip")) {
-        Expand-Archive -LiteralPath $PackagePath -DestinationPath $temp -Force
+        # Windows PowerShell 5.1 on .NET Framework can reject Expand-Archive's
+        # overwrite overload; bsdtar ships with Windows and extracts ZIPs too.
+        if (Get-Command tar.exe -ErrorAction SilentlyContinue) {
+            & tar.exe -xf $PackagePath -C $temp
+            if ($LASTEXITCODE -ne 0) {
+                throw "tar.exe failed with exit code $LASTEXITCODE while extracting $PackagePath"
+            }
+        } else {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($PackagePath, $temp)
+        }
     } elseif ($name.EndsWith(".tgz") -or $name.EndsWith(".tar.gz")) {
         if (-not (Get-Command tar.exe -ErrorAction SilentlyContinue)) {
             throw "tar.exe was not found; it is required to extract $PackagePath"

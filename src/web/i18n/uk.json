@@ -17,7 +17,7 @@
     "reader": "Читалка",
     "translator": "Перекладач",
     "discover": "Пошук",
-    "vocabulary": "База слів",
+    "vocabulary": "Список слів",
     "flashcards": "Картки",
     "graphs": "Графіки",
     "export": "Експорт",
@@ -42,9 +42,19 @@
     "new": "☆ {n}",
     "total": "{n} у базі слів",
     "themeToggle": "Перемкнути тему",
+    "sectionHelp": "Документація",
+    "sectionSettings": "Налаштування",
+    "sectionExport": "Перенесення даних",
+    "sectionGraphs": "Прогрес",
+    "sectionFlashcards": "Повторення",
+    "sectionVocabulary": "Словник",
+    "sectionDiscover": "Пошук книг",
+    "sectionTranslator": "Переклад",
+    "sectionReader": "Читання",
+    "sectionLibrary": "Каталог",
     "knownTooltip": "Вивчені слова",
     "learningTooltip": "Слова, які я вивчаю",
-    "newTooltip": "Слова, додані в поточному сеансі",
+    "newTooltip": "Слова, додані з моменту запуску застосунку (а не статус «Нове»)",
     "totalTooltip": "Усі слова в базі"
   },
   "onboarding": {
@@ -170,7 +180,9 @@
     "imageOcrBlurb": "Імпортовано із зображення за допомогою OCR {engine}.",
     "level": "Рівень (необов’язково)",
     "pdfPageRenderProgress": "Рендеринг сторінок PDF: {processed} з {total}",
-    "pdfPageRenderStatus": "Рендеринг зображень сторінок… минуло {elapsed}"
+    "pdfPageRenderStatus": "Рендеринг зображень сторінок… минуло {elapsed}",
+    "ocrCoverageCovered": "Вбудовані моделі OCR підтримують китайську, англійську та японську для сканованих PDF і зображень.",
+    "ocrCoverageWarning": "{lang} не охоплено вбудованими моделями OCR (китайська, англійська, японська). У сканованих PDF і зображеннях можуть губитися літери; додайте відповідну модель PaddleOCR (див. src-tauri/ocr-runtime/README.md) або використайте PDF із текстовим шаром."
   },
   "reader": {
     "title": "Читалка",
@@ -339,6 +351,10 @@
     "reviewHeading": "Картка",
     "reviewEmptyHeading": "Немає слів для повторення",
     "reviewEmptyHint": "Додайте слова в читалці або змініть статус наявних записів.",
+    "practiceAheadHint": "Оцінки оновлюють звичайний розклад; картки не стають доступними раніше.",
+    "practiceAhead": "Потренуватися зараз",
+    "reviewScheduledLater": "Заплановано на {date}: {n}",
+    "reviewScheduledTomorrow": "Заплановано на завтра: {n}",
     "reviewNoTranslation": "Без перекладу",
     "addTranslationPlaceholder": "Додати переклад",
     "addTranslationAria": "Додати переклад слова «{word}»",
@@ -461,6 +477,7 @@
     "themeHint": "Тема спільна для всіх мов навчання. Теми Familiar завжди темні на комп’ютері, а у Word Hunter Pocket відповідають режиму системи.",
     "themeFamiliar": "Familiar (холодний синій)",
     "themeAlternativeFamiliar": "Alternative familiar (баклажановий і помаранчевий)",
+    "themePixel": "Піксель ретро",
     "themeClassicAuto": "Word Hunter Classic (системна)",
     "themeClassicLight": "Word Hunter Classic (світла)",
     "themeClassicDark": "Word Hunter Classic (темна)",
@@ -582,7 +599,7 @@
     "srsAlgorithm": "Алгоритм карток",
     "srsAlgorithmHint": "SM-2 планує повторення за останньою оцінкою та коефіцієнтом легкості. FSRS оцінює стабільність і складність за історією повторень, тому дати можуть змінюватися істотніше.",
     "srsAlgorithmSm2": "SM-2 (класичний)",
-    "srsAlgorithmFsrs": "FSRS (необов’язковий)",
+    "srsAlgorithmFsrs": "FSRS (за замовчуванням)",
     "exportAnkiTsv": "Експортувати до Anki (TSV)",
     "importAnkiTsv": "Імпортувати з Anki (TSV)",
     "ankiTitle": "Обмін словами з Anki",
@@ -662,7 +679,12 @@
     "aiEffortHigh": "Високий",
     "aiEffortMax": "Максимальний",
     "aiAutoTrigger": "Пояснювати нові слова автоматично",
-    "aiAutoTriggerHint": "Під час відкриття слова без пояснення ШІ пояснення завантажується автоматично та додається до нотатки слова."
+    "aiAutoTriggerHint": "Під час відкриття слова без пояснення ШІ пояснення завантажується автоматично та додається до нотатки слова.",
+    "highlightNewTokens": "Підкреслювати нові слова",
+    "highlightNewTokensHint": "Нові слова за замовчуванням не позначаються, щоб текст був спокійнішим. Увімкніть, щоб підкреслювати їх у читачі.",
+    "privacyHeading": "Приватність і мережа",
+    "privacyDisclosure": "<strong>Мережева активність:</strong> автопереклад надсилає вибрані слова до обраного рушія (Google Translate використовує неофіційну публічну адресу); Edge Neural TTS надсилає текст до Microsoft; кнопки словника та YouGlish відкривають зовнішні сайти; перевірка оновлень звертається до GitHub лише після дозволу онлайн-функцій. Пояснення ШІ звертаються лише до налаштованої адреси.",
+    "privacyOfflinePreset": "Увімкнути офлайн-профіль приватності"
   },
   "translator": {
     "sizeMb": "≈{size} МБ",
@@ -736,8 +758,8 @@
     "contactIssues": "<strong>Звіти про помилки та пропозиції нових функцій:</strong> https://github.com/Ironship/WordHunter/issues",
     "contactAuthor": "<strong>Контакт:</strong> https://x.com/AryoSomeGumul",
     "contactLicense": "<strong>Ліцензія:</strong> AGPL-3.0-or-later. Для комерційного використання похідного коду із закритим вихідним кодом потрібна окрема письмова ліцензія. Докладніше: https://github.com/Ironship/WordHunter/blob/main/LICENSE",
-    "whatsNew": "1.1.6 зберігає поточну картку після опівночі: натискання «Показати» після 00:00 тепер відкриває відповідь саме для показаного слова, а не перемикає на іншу картку.",
-    "version": "1.1.6",
+    "whatsNew": "1.2.0-rc.1 beta додає необов’язкову тему Pixel Art, режим «Потренуватися зараз» для першого дня, вибір приватності під час першого запуску, спокійніші підкреслення в читачі, адаптивні списки слів і розкладку Pocket, виправлення графіків і доступності та оновлену документацію.",
+    "version": "1.2.0-rc.1",
     "focusHint1": "Натисніть <kbd>Ctrl</kbd>+<kbd>Enter</kbd>, щоб увійти в текст або повернутися до нього",
     "focusHint2": "<kbd>←</kbd> <kbd>→</kbd> для навігації словами",
     "focusHint3": "<kbd>Ctrl</kbd>+<kbd>Пробіл</kbd> озвучити речення",
@@ -801,7 +823,7 @@
     "flashcardsKeys": {
       "flip": "<kbd>Enter</kbd> — показати / сховати відповідь",
       "prevNext": "<kbd>←</kbd> / <kbd>→</kbd> — попередня / наступна картка",
-      "score": "<kbd>0</kbd>–<kbd>5</kbd> — оцінити, наскільки добре ви знаєте слово, після показу відповіді",
+      "score": "<kbd>1</kbd> – <kbd>5</kbd> - Оцініть, наскільки пригадали слово, після показу відповіді",
       "ttsWord": "<kbd>Пробіл</kbd> — озвучити слово (TTS)",
       "ttsSentence": "<kbd>Ctrl</kbd> + <kbd>Пробіл</kbd> — озвучити речення (TTS)",
       "dict": "<kbd>M</kbd> — відкрити словник",
@@ -818,14 +840,22 @@
     "sm2Body1": "За замовчуванням картки використовують FSRS і відстежують стабільність та складність кожного слова. У розділі «Налаштування» можна перейти на класичний SM-2.",
     "sm2Body2": "Оцінки працюють так:",
     "sm2BodyFsrs": "<strong>FSRS:</strong> оцінки оновлюють стабільність і складність картки, тому дати повторень можуть сильніше підлаштовуватися під вашу історію, ніж у SM-2.",
-    "sm2Grade02": "<strong>0–2 (Не пригадано):</strong> інтервал скидається до 1 дня, і слово з’являтиметься частіше.",
-    "sm2Grade3": "<strong>3 (Важко):</strong> правильно, але інтервал зростає повільно.",
-    "sm2Grade4": "<strong>4 (Добре):</strong> правильно, інтервал зростає звичайними темпами.",
-    "sm2Grade5": "<strong>5 (Легко):</strong> пригадано бездоганно, тому інтервал зростає набагато швидше.",
+    "sm2Grade02": "<strong>1–2 (Знову):</strong> Інтервал скидається до 1 дня, і слово повертається швидше.",
+    "sm2Grade3": "<strong>3 (Важко):</strong> Правильно, але інтервал зростає повільно.",
+    "sm2Grade4": "<strong>4 (Добре):</strong> Правильно, інтервал зростає як зазвичай.",
+    "sm2Grade5": "<strong>5 (Легко):</strong> Ідеальне пригадування, інтервал зростає швидше.",
     "creditOfflineTranslator": "<strong>Переклад, PDF та OCR</strong> — настільна версія використовує CTranslate2 (MIT), SentencePiece (Apache-2.0), paddle-ocr-rs/PaddleOCR (Apache-2.0), ONNX Runtime (MIT) і PDFium (BSD-3-Clause та повідомлення компонентів). OCR Windows може використовувати DirectML за умовами розповсюдження Microsoft.",
     "creditNotices": "<strong>Повні ліцензійні відомості</strong> — LICENSE, THIRD-PARTY-NOTICES.md і згенеровані звіти про ліцензії залежностей Rust входять до кожного пакета випуску.",
     "pocketTransferTitle": "Експорт та імпорт пакетів",
-    "pocketTransferBody": "ZIP містить окремий YAML для кожного слова й книги, а також усі зображення сторінок PDF. Імпорт зберігає інші дані. Якщо запис є на обох пристроях, використовується новіший updatedAt із YAML."
+    "pocketTransferBody": "ZIP містить окремий YAML для кожного слова й книги, а також усі зображення сторінок PDF. Імпорт зберігає інші дані. Якщо запис є на обох пристроях, використовується новіший updatedAt із YAML.",
+    "supportEyebrow": "Сумісність",
+    "supportTitle": "Підтримувані платформи та обмеження",
+    "supportIntro": "Word Hunter працює на перелічених нижче платформах. Функції, що потребують зовнішніх інструментів, позначені явно.",
+    "supportWindows": "<strong>Windows:</strong> повноцінний настільний застосунок (інсталятор і портативний ZIP) із вбудованим OCR, локальним перекладачем і Edge Neural TTS.",
+    "supportMac": "<strong>macOS:</strong> лише DMG для Apple Silicon (ad-hoc підпис, без нотаризації); Intel Mac і iOS не підтримуються.",
+    "supportLinux": "<strong>Linux:</strong> пакети Flatpak, AppImage і DEB для x86_64; потрібен WebKitGTK 4.1; ARM Linux не пакується.",
+    "supportAndroid": "<strong>Android:</strong> APK Word Hunter Pocket (arm64-v8a); F-Droid досі очікує; скановані PDF і зображення спершу потребують OCR на ПК.",
+    "supportExternal": "<strong>Зовнішні інструменти:</strong> yt-dlp (субтитри YouTube), Calibre (MOBI/AZW) і poppler-utils (рендеринг PDF у Linux) не входять до комплекту."
   },
   "transfer": {
     "eyebrow": "Ручне перенесення даних",
@@ -906,6 +936,7 @@
     "themeChanged": "Тема: {name}",
     "themeFamiliar": "Familiar (холодний синій)",
     "themeAlternativeFamiliar": "Alternative familiar (баклажановий і помаранчевий)",
+    "themePixel": "Тема Pixel Art",
     "themeClassicAuto": "Word Hunter Classic (системна)",
     "themeClassicLight": "Word Hunter Classic (світла)",
     "themeClassicDark": "Word Hunter Classic (темна)",
@@ -969,7 +1000,9 @@
     "autoTranslateUnavailable": "Автоматичний переклад тимчасово недоступний. Повторну спробу буде виконано автоматично.",
     "exportTimedOut": "Експорт перевищив час очікування. Операція тривала занадто довго.",
     "transferMissingFile": "Відповідь передачі не містила збереженого файлу.",
-    "androidExportUnavailable": "Міст експорту Android недоступний."
+    "androidExportUnavailable": "Міст експорту Android недоступний.",
+    "privacyOfflineApplied": "Офлайн-профіль приватності увімкнено: онлайн-переклад, Edge TTS, автоозвучення та перевірку оновлень вимкнено.",
+    "privacyOnlineConfirmed": "Онлайн-функції дозволено; їх можна будь-коли вимкнути в налаштуваннях."
   },
   "languages": {
     "pl": "Польська",
@@ -979,7 +1012,7 @@
     "fr": "Французька",
     "it": "Італійська",
     "uk": "Українська",
-    "ru": "Московська держава",
+    "ru": "Російська",
     "ja": "Японська",
     "zh": "Китайська (спрощена)",
     "la": "Латинська",
@@ -1078,7 +1111,11 @@
     "vocabProgress": "Прогрес словникового запасу (рівні CEFR)",
     "knownWords": "вивч. сл.",
     "currentLevel": "Поточний рівень: {level} ({lang})",
-    "toNextLevel": "до наступного рівня"
+    "toNextLevel": "до наступного рівня",
+    "tomorrow": "Завтра",
+    "dataTableSummary": "Показати таблицю даних",
+    "noEaseData": "Коефіцієнт легкості записується для карток SM-2. Поточні картки використовують FSRS, що відстежує стабільність і складність.",
+    "currentLevelEstimate": "Оцінка рівня CEFR: {level} ({lang})"
   },
   "bookActions": {
     "fullTextSuffix": "(повний текст)"
@@ -1106,5 +1143,12 @@
     "sessionSummaryCount": "Повторено карток: {n}",
     "sessionSummaryAccuracy": "Запам'ятовано: {pct}%",
     "sessionSummaryDone": "Готово"
+  },
+  "privacy": {
+    "bannerTitle": "Ваші дані — ваша мережа",
+    "bannerBody": "Word Hunter працює офлайн. Додаткові функції надсилають дані до зовнішніх сервісів: автопереклад (за замовчуванням публічна адреса Google Translate), онлайн Edge TTS, пошук у словниках/YouGlish і перевірка оновлень на GitHub. Виберіть лише офлайн-режим або залиште онлайн-функції; змінити це можна будь-коли в налаштуваннях.",
+    "offlineChoice": "Лише офлайн",
+    "onlineChoice": "Залишити онлайн-функції",
+    "reviewSettings": "Налаштування"
   }
 }

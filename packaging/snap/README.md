@@ -2,11 +2,11 @@
 
 Word Hunter's Snap recipe repackages the already validated Linux Debian
 artifact. It does not rebuild the application and it does not wrap the
-The pinned input for version 1.1.2 is:
+The pinned input for version 1.1.6 is:
 
-- URL: `https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.2/word-hunter_1.1.2_amd64.deb`
-- size: `56,023,962` bytes
-- SHA-256: `a5115cc6aaff0406323bb336900c68a5d554c21b7d3c525e2f7cccee630a4c0a`
+- URL: `https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.6/word-hunter_1.1.6_amd64.deb`
+- size: `56,335,508` bytes
+- SHA-256: `4d506878e412b5b87246f4358a699db6f296763b844a52bb3e43513836b7485a`
 
 Snapcraft's `dump` plugin supports a remote Debian package as `source-type:
 deb`, and `source-checksum` verifies it before unpacking. This keeps the Snap

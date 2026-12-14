@@ -30,28 +30,27 @@ data.
 ## Download and install
 
 The recommended version for new users is
-**[Word Hunter 1.1.2](https://github.com/Ironship/WordHunter/releases/tag/WordHunter1.1.2)**.
+**[Word Hunter 1.1.6](https://github.com/Ironship/WordHunter/releases/tag/WordHunter1.1.6)**.
 Choose your platform below. All direct downloads come from the official GitHub
 Release.
 
-Version 1.1.2 fixes Wikipedia articles in Discover, PDF, EPUB and YouTube
-imports, restoring the backup made before clearing data, and moving data
-between devices, and keeps French, Italian, Ukrainian and Ancient Greek words
-under one entry. It builds on 1.1.0, which imports German quest vocabulary from
-World of Warcraft together with its encounter history, lets you edit saved
-words, adds shuffled reviews and dyslexia-friendly reader fonts, and starts
-noticeably faster on large libraries.
+Version 1.1.6 keeps your current flashcard across midnight. The **1.2.0 beta
+prerelease** adds the optional Pixel Art theme, calmer reader underlines, an
+explicit first-run privacy choice, clearer Day-1 review messaging with
+“Practice ahead”, responsive vocabulary and Pocket layouts, chart and
+accessibility fixes, a language-coverage notice for OCR, refreshed
+documentation and screenshots, and new benchmarks.
 
 | Platform | Recommended download | Other supported option |
 | --- | --- | --- |
 | **Windows** | [Installer (`.exe`)](https://github.com/Ironship/WordHunter/releases/latest/download/Word.Hunter.Setup.exe) | [Portable ZIP](https://github.com/Ironship/WordHunter/releases/latest/download/Word.Hunter.portable.zip) |
 | **Android** | [Word Hunter Pocket APK](https://github.com/Ironship/WordHunter/releases/latest/download/Word.Hunter.Pocket.release.apk) | [F-Droid: packaging requested](https://gitlab.com/fdroid/rfp/-/work_items/4109) · Android may ask you to allow installation from your browser or file manager. |
-| **macOS** | [Apple Silicon DMG](https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.2/WordHunter-1.1.2-aarch64.dmg) | Intel Macs and iOS are not supported. |
-| **Linux** | [Flatpak bundle](https://github.com/Ironship/WordHunter/releases/latest/download/WordHunter.flatpak) | [AppImage](https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.2/WordHunter-1.1.2-x86_64.AppImage) · [DEB](https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.2/word-hunter_1.1.2_amd64.deb) · [Homebrew tap](https://github.com/Ironship/homebrew-wordhunter) |
+| **macOS** | [Apple Silicon DMG](https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.6/WordHunter-1.1.6-aarch64.dmg) | Intel Macs and iOS are not supported. |
+| **Linux** | [Flatpak bundle](https://github.com/Ironship/WordHunter/releases/latest/download/WordHunter.flatpak) | [AppImage](https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.6/WordHunter-1.1.6-x86_64.AppImage) · [DEB](https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.6/word-hunter_1.1.6_amd64.deb) · [Homebrew tap](https://github.com/Ironship/homebrew-wordhunter) |
 
 > [!TIP]
-> **Testing prereleases?** There is no release candidate newer than 1.1.2 right
-> now. When one exists it is published as a prerelease on the
+> **Testing prereleases?** Development and beta builds are published as
+> prereleases on the
 > [releases page](https://github.com/Ironship/WordHunter/releases), with notes
 > under `docs/releases/`.
 
@@ -83,11 +82,11 @@ brew install --cask Ironship/wordhunter/wordhunter
 flatpak install --user ./WordHunter.flatpak
 
 # Linux — run a downloaded AppImage
-chmod +x WordHunter-1.1.2-x86_64.AppImage
-./WordHunter-1.1.2-x86_64.AppImage
+chmod +x WordHunter-1.1.6-x86_64.AppImage
+./WordHunter-1.1.6-x86_64.AppImage
 
 # Debian/Ubuntu — install the downloaded DEB
-sudo apt install ./word-hunter_1.1.2_amd64.deb
+sudo apt install ./word-hunter_1.1.6_amd64.deb
 ```
 
 > **Linux system requirement:** WebKitGTK **4.1** (≥ 2.40) — e.g. Ubuntu 22.04+, Debian 12+, Fedora 38+. The DEB declares `libwebkit2gtk-4.1-0` as a dependency; on older distros the app cannot start. For PDF backgrounds and MOBI/AZW imports also install `poppler-utils` and (for MOBI/AZW) Calibre.
@@ -115,7 +114,7 @@ The DMG is signed ad hoc and is not notarized with an Apple Developer ID:
 3. Click or tap an unfamiliar word. Save its status, translation, note, or
    example sentence in the word panel.
 4. Continue reading. Your saved words remain highlighted in context.
-5. Open **Word Base** to manage vocabulary or **Flashcards** to review due words.
+5. Open **Vocabulary** to manage saved words or **Flashcards** to review due words.
 
 You can start locally and move data later with a ZIP transfer package from the
 **Export** view. No account, shared folder, or background service is required.
@@ -146,8 +145,8 @@ You can start locally and move data later with a ZIP transfer package from the
 
 ## Release status
 
-- **Stable:** [1.1.2](https://github.com/Ironship/WordHunter/releases/tag/WordHunter1.1.2)
-- **Prerelease:** none newer than the stable release
+- **Stable:** [1.1.6](https://github.com/Ironship/WordHunter/releases/tag/WordHunter1.1.6)
+- **Beta prerelease:** [Word Hunter 1.2.0 Beta 1 (1.2.0-rc.1)](https://github.com/Ironship/WordHunter/releases/tag/WordHunter1.2.0-rc.1) — optional Pixel Art theme, quality and privacy fixes; use the stable release for everyday work.
 
 <details>
 <summary><strong>Upgrading an older installation</strong></summary>
@@ -217,12 +216,16 @@ codes under Translator & Dictionary settings before using automatic translation.
 
 ### Themes
 
-Settings offers Familiar, Alternative familiar, and Word Hunter Classic themes.
-Familiar is the default and uses a cool blue palette. Alternative familiar uses
-aubergine and orange. Both follow the system light/dark preference; Classic
-preserves the previous Word Hunter appearance and also provides explicit light
-and dark variants. Existing theme preferences are migrated without changing
-books, vocabulary, or reading progress.
+Settings offers Familiar, Alternative familiar, Pixel Art, and Word Hunter
+Classic themes. Familiar is the default and uses a cool blue palette.
+Alternative familiar uses aubergine and orange. On desktop both Familiar themes
+stay dark; on Android Pocket they follow the system light/dark preference.
+Classic preserves the previous Word Hunter appearance and also provides
+explicit light and dark variants. Pixel Art is an optional always-dark retro
+theme with bundled Pixelify Sans typography, square pixel controls and
+hard-edged panels; it is available in Settings and in the top-bar theme cycle.
+Existing theme preferences are migrated without changing books, vocabulary, or
+reading progress.
 
 ### Library, Import, and OCR
 
@@ -230,10 +233,14 @@ The library collects imported texts, public-domain books, OCR/PDF entries, and
 reading progress in one place. Desktop keeps the full import workflow visible,
 including pasted text, ebooks, subtitles, and scanned PDF/OCR imports.
 Desktop packages use the bundled local OCR runtime and models; users do not need
-to install an OCR engine or language pack. Pocket uses Android's application and
-PDF capabilities locally. Documents are not sent to a new remote OCR service.
-OCR can be cancelled, and recognized page text can be corrected while reading
-without replacing the original PDF or page overlay.
+to install an OCR engine. The bundled default models cover Chinese, English and
+Japanese, and the import panel shows a coverage warning for other learning
+languages (for example German, Polish, Russian or Greek) so you can add the
+matching PaddleOCR model as described in `src-tauri/ocr-runtime/README.md`
+before scanning. Pocket uses Android's application and PDF capabilities
+locally. Documents are not sent to a new remote OCR service. OCR can be
+cancelled, and recognized page text can be corrected while reading without
+replacing the original PDF or page overlay.
 
 Encrypted, corrupt, unsupported, or empty PDFs can still be rejected. A damaged
 desktop package with a missing OCR runner or model reports that packaging/runtime
@@ -330,6 +337,23 @@ Pocket intentionally keeps heavy import work lighter than desktop. Larger
 conversion and OCR work is best done on desktop, then moved to Pocket with a
 full transfer package.
 
+## Privacy and network
+
+Word Hunter is local-first, keeps books, vocabulary and preferences on your
+device, and needs no account. On first launch a privacy banner lets you choose
+**Stay offline** (turns off automatic online translation, Edge Neural TTS,
+automatic speech and startup update checks) or **Keep online features**. The
+same offline preset is available in Settings → Translator & Dictionary →
+Privacy and network. Optional network features are: auto-fill translation
+(Google Translate public endpoint by default, DeepL or a local/remote
+OpenAI-compatible endpoint if configured), Edge Neural TTS, dictionary and
+YouGlish buttons, GitHub update checks, and AI explanations sent only to the
+endpoint you configure. Your API keys are stored in plain text in the local
+data directory; see `SECURITY.md` for the storage model.
+
+Startup update checks wait for the first-run privacy choice. You can review or
+change it at any time in Settings.
+
 ## Exports, imports, and backups
 
 Word Hunter does not require an account or a central server. The app stores data
@@ -352,7 +376,11 @@ locally and creates portable ZIP packages only when requested.
 ## For contributors
 
 End users do not need any of the tools below. This section is for contributors
-who want to validate or package the application from source.
+who want to validate or package the application from source. See
+[CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md),
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), `docs/support-matrix.md`,
+`docs/architecture.md` and `docs/performance.md` for contribution workflow,
+security reporting, platform coverage, module layout and benchmark results.
 
 ### Requirements
 

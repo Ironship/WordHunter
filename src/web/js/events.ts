@@ -8,6 +8,7 @@ import { bindVocabularyFilterEvents } from "./events/vocabulary-filters.js";
 import { bindMoveBookEvents } from "./events/move-book.js";
 import { bindWordEditorEvents } from "./events/word-editor.js";
 import { bindFlashcardEvents } from "./events/flashcards.js";
+import { bindPrivacyEvents } from "./events/privacy.js";
 
 export function bindEvents() {
   bindNavigationEvents();
@@ -18,6 +19,7 @@ export function bindEvents() {
   bindWordEditorEvents();
   bindFlashcardEvents();
   bindSettingsEvents();
+  bindPrivacyEvents();
   bindTranslatorEvents();
   window.requestAnimationFrame(() => setTimeout(refreshTranslatorAvailability, 0));
   bindDiscoverEvents();

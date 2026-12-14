@@ -208,7 +208,7 @@ function maybeAutoSpeakFocusedWord(word: string, spokenHeadword = word): void {
   const focusKey = `${word}|${active.dataset.wordIndex || ""}`;
   if (focusKey === lastAutoTtsFocusKey) return;
   lastAutoTtsFocusKey = focusKey;
-  speakWord(spokenHeadword);
+  speakWord(spokenHeadword, { silent: true });
 }
 
 function isVocabStatus(status: string): status is WhVocabStatus {

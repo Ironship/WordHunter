@@ -61,7 +61,9 @@ export function isNewer(latest: unknown, current: unknown): boolean {
 }
 
 export async function checkForUpdates({ manual = false }: UpdateCheckOptions = {}): Promise<void> {
-  if (!manual && state.preferences.disableUpdateCheck) return;
+  // Startup checks wait for the explicit first-run privacy choice (D4) and
+  // stay off after the offline preset; manual checks from Settings still work.
+  if (!manual && (state.preferences.disableUpdateCheck || state.preferences.privacyChoiceMade !== true)) return;
 
   try {
     const res = await fetch("/__update/check");

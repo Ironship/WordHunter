@@ -17,7 +17,7 @@
     "reader": "Lector",
     "translator": "Traductor",
     "discover": "Explorar",
-    "vocabulary": "base de datos de palabras",
+    "vocabulary": "Lista de vocabulario",
     "flashcards": "Tarjetas didácticas",
     "graphs": "Gráficos",
     "export": "Exportar",
@@ -42,9 +42,19 @@
     "new": "☆ {n}",
     "total": "{n} en la base de datos",
     "themeToggle": "Cambiar tema",
+    "sectionHelp": "Documentación",
+    "sectionSettings": "Preferencias",
+    "sectionExport": "Transferencia de datos",
+    "sectionGraphs": "Progreso",
+    "sectionFlashcards": "Repaso",
+    "sectionVocabulary": "Vocabulario",
+    "sectionDiscover": "Descubrimiento",
+    "sectionTranslator": "Traducción",
+    "sectionReader": "Lectura",
+    "sectionLibrary": "Catálogo",
     "knownTooltip": "palabras aprendidas",
     "learningTooltip": "palabras que estoy aprendiendo",
-    "newTooltip": "Palabras añadidas en una sesión determinada.",
+    "newTooltip": "Palabras añadidas desde que se abrió la aplicación (no es el estado Nuevo)",
     "totalTooltip": "Todas las palabras en la base de datos."
   },
   "onboarding": {
@@ -170,7 +180,9 @@
     "imageOcrBlurb": "Importado desde una imagen con OCR {engine}.",
     "level": "Nivel (opcional)",
     "pdfPageRenderProgress": "Renderizando páginas PDF: {processed} de {total}",
-    "pdfPageRenderStatus": "Renderizando imágenes de página… {elapsed} transcurridos"
+    "pdfPageRenderStatus": "Renderizando imágenes de página… {elapsed} transcurridos",
+    "ocrCoverageCovered": "Los modelos OCR incluidos cubren chino, inglés y japonés para PDF escaneados e imágenes.",
+    "ocrCoverageWarning": "{lang} no está cubierto por los modelos OCR incluidos (chino, inglés, japonés). Los PDF escaneados e imágenes pueden perder letras; añade un modelo PaddleOCR adecuado (consulta src-tauri/ocr-runtime/README.md) o usa un PDF con capa de texto."
   },
   "reader": {
     "title": "Lector",
@@ -339,6 +351,10 @@
     "reviewHeading": "Tarjeta didáctica",
     "reviewEmptyHeading": "No hay palabras para repetir",
     "reviewEmptyHint": "Agregue palabras en el lector o cambie el estado de las entradas existentes.",
+    "practiceAheadHint": "Las notas actualizan el horario normal; las tarjetas no vencen antes.",
+    "practiceAhead": "Practicar ahora",
+    "reviewScheduledLater": "Programadas para {date}: {n}",
+    "reviewScheduledTomorrow": "Programadas para mañana: {n}",
     "reviewNoTranslation": "Sin traducción",
     "addTranslationPlaceholder": "Añadir traducción",
     "addTranslationAria": "Añadir traducción para: {word}",
@@ -461,6 +477,7 @@
     "themeHint": "El tema se comparte entre todos los idiomas de aprendizaje. Los temas Familiar permanecen oscuros en el escritorio y siguen el modo del sistema en Pocket.",
     "themeFamiliar": "Familiar (azul frío)",
     "themeAlternativeFamiliar": "Alternative familiar (berenjena y naranja)",
+    "themePixel": "Píxel retro",
     "themeClassicAuto": "Word Hunter Classic (sistema)",
     "themeClassicLight": "Word Hunter Classic (claro)",
     "themeClassicDark": "Word Hunter Classic (oscuro)",
@@ -582,7 +599,7 @@
     "srsAlgorithm": "Algoritmo de tarjetas",
     "srsAlgorithmHint": "SM-2 programa con la última nota y facilidad. FSRS estima estabilidad y dificultad desde el historial de repasos.",
     "srsAlgorithmSm2": "SM-2 (clásico)",
-    "srsAlgorithmFsrs": "FSRS (opcional)",
+    "srsAlgorithmFsrs": "FSRS (predeterminado)",
     "exportAnkiTsv": "Exportar a Anki (TSV)",
     "importAnkiTsv": "Importar de Anki (TSV)",
     "ankiTitle": "Intercambio de vocabulario con Anki",
@@ -662,7 +679,12 @@
     "aiEffortHigh": "Alto",
     "aiEffortMax": "Máximo",
     "aiAutoTrigger": "Explicar palabras nuevas automáticamente",
-    "aiAutoTriggerHint": "Al abrir una palabra sin explicación de IA, la explicación se obtiene automáticamente y se añade a la nota de la palabra."
+    "aiAutoTriggerHint": "Al abrir una palabra sin explicación de IA, la explicación se obtiene automáticamente y se añade a la nota de la palabra.",
+    "highlightNewTokens": "Resaltar palabras nuevas",
+    "highlightNewTokensHint": "Las palabras nuevas no se marcan por defecto para mantener el texto tranquilo. Actívalo para subrayarlas en el lector.",
+    "privacyHeading": "Privacidad y red",
+    "privacyDisclosure": "<strong>Actividad de red:</strong> la traducción automática envía las palabras pulsadas al motor elegido (Google Translate usa un punto de acceso público no oficial); Edge Neural TTS envía texto a Microsoft; los botones de diccionario y YouGlish abren sitios externos; las actualizaciones contactan con GitHub solo tras permitir funciones en línea. Las explicaciones de IA solo contactan con el punto de acceso configurado.",
+    "privacyOfflinePreset": "Aplicar ajuste de privacidad sin conexión"
   },
   "help": {
     "eyebrow": "Ayuda",
@@ -704,8 +726,8 @@
     "contactIssues": "<strong>Errores e ideas:</strong> https://github.com/Ironship/WordHunter/issues",
     "contactAuthor": "<strong>Contacto:</strong> https://x.com/AryoSomeGumul",
     "contactLicense": "<strong>Licencia:</strong> AGPL-3.0-or-later. El uso comercial cerrado de código derivado requiere una licencia escrita separada. Detalles: https://github.com/Ironship/WordHunter/blob/main/LICENSE",
-    "whatsNew": "1.1.6 mantiene la tarjeta actual al pasar la medianoche: al pulsar Mostrar después de las 0:00 siempre se muestra la respuesta de la palabra que estabas viendo.",
-    "version": "1.1.6",
+    "whatsNew": "1.2.0-rc.1 beta añade el tema opcional Pixel Art, Practicar ahora para el primer día, una elección de privacidad inicial, subrayados del lector más discretos, diseños adaptables de vocabulario y Pocket, mejoras en gráficos y accesibilidad, y documentación actualizada.",
+    "version": "1.2.0-rc.1",
     "focusHint1": "Pulsa <kbd>Ctrl</kbd>+<kbd>Enter</kbd> para entrar o volver al texto",
     "focusHint2": "<kbd>←</kbd> <kbd>→</kbd> para navegar palabras",
     "focusHint3": "<kbd>Ctrl</kbd>+<kbd>Espacio</kbd> leer oración",
@@ -769,7 +791,7 @@
     "flashcardsKeys": {
       "flip": "<kbd>Intro</kbd> - Mostrar / ocultar respuesta",
       "prevNext": "<kbd>←</kbd> / <kbd>→</kbd> - Tarjeta anterior / siguiente",
-      "score": "<kbd>0</kbd> – <kbd>5</kbd> - Calificar la palabra después de mostrar la respuesta",
+      "score": "<kbd>1</kbd> – <kbd>5</kbd> - Valorar el recuerdo de la palabra tras mostrar la respuesta",
       "ttsWord": "<kbd>Espacio</kbd> - Pronunciación de la palabra (TTS)",
       "ttsSentence": "<kbd>Ctrl</kbd> + <kbd>Espacio</kbd> - Pronunciación de la frase (TTS)",
       "dict": "<kbd>M</kbd> - Abrir diccionario",
@@ -786,14 +808,22 @@
     "sm2Body1": "Las tarjetas usan FSRS de forma predeterminada y registran la estabilidad y dificultad de cada palabra. Puede cambiar al SM-2 clásico en Configuración.",
     "sm2Body2": "Las valoraciones funcionan así:",
     "sm2BodyFsrs": "<strong>FSRS:</strong> las valoraciones actualizan la estabilidad y dificultad de la tarjeta, por lo que las fechas pueden adaptarse más a su historial de repasos que en SM-2.",
-    "sm2Grade02": "<strong>0-2 (Olvidado):</strong> El intervalo se restablece a 1 día y la palabra aparecerá con más frecuencia.",
-    "sm2Grade3": "<strong>3 (Difícil):</strong> Correcto, pero el intervalo crece lentamente.",
-    "sm2Grade4": "<strong>4 (Bien):</strong> Correcto, el intervalo crece normalmente.",
-    "sm2Grade5": "<strong>5 (Fácil):</strong> Recuerdo perfecto, el intervalo crece mucho más rápido.",
+    "sm2Grade02": "<strong>1–2 (Otra vez):</strong> El intervalo vuelve a 1 día y la palabra reaparece antes.",
+    "sm2Grade3": "<strong>3 (Difícil):</strong> Correcto, pero el intervalo crece despacio.",
+    "sm2Grade4": "<strong>4 (Bien):</strong> Correcto, el intervalo crece con normalidad.",
+    "sm2Grade5": "<strong>5 (Fácil):</strong> Recuerdo perfecto, el intervalo crece más rápido.",
     "creditOfflineTranslator": "<strong>Traducción, PDF y OCR</strong> — escritorio usa CTranslate2 (MIT), SentencePiece (Apache-2.0), paddle-ocr-rs/PaddleOCR (Apache-2.0), ONNX Runtime (MIT) y PDFium (BSD-3-Clause y avisos de componentes). OCR en Windows puede usar DirectML bajo los términos de redistribución de Microsoft.",
     "creditNotices": "<strong>Avisos completos</strong> — LICENSE, THIRD-PARTY-NOTICES.md y los informes generados de licencias Rust se incluyen en cada paquete de lanzamiento.",
     "pocketTransferTitle": "Exportar e importar paquetes",
-    "pocketTransferBody": "El ZIP contiene un YAML separado para cada palabra y libro, además de todas las imágenes de páginas PDF. La importación conserva los demás datos. Si un registro existe en ambos dispositivos, se usa el updatedAt más reciente del YAML."
+    "pocketTransferBody": "El ZIP contiene un YAML separado para cada palabra y libro, además de todas las imágenes de páginas PDF. La importación conserva los demás datos. Si un registro existe en ambos dispositivos, se usa el updatedAt más reciente del YAML.",
+    "supportEyebrow": "Compatibilidad",
+    "supportTitle": "Plataformas compatibles y límites",
+    "supportIntro": "Word Hunter funciona en las plataformas siguientes. Las funciones que requieren herramientas externas se indican expresamente.",
+    "supportWindows": "<strong>Windows:</strong> aplicación de escritorio completa (instalador y ZIP portátil) con OCR incluido, traductor local y Edge Neural TTS.",
+    "supportMac": "<strong>macOS:</strong> solo DMG para Apple Silicon (firmado ad hoc, sin notarizar); los Mac con Intel e iOS no son compatibles.",
+    "supportLinux": "<strong>Linux:</strong> paquete Flatpak, AppImage y DEB para x86_64; se requiere WebKitGTK 4.1; Linux ARM no tiene paquete.",
+    "supportAndroid": "<strong>Android:</strong> APK de Word Hunter Pocket (arm64-v8a); F-Droid sigue pendiente; los PDF escaneados e imágenes necesitan OCR previo en un PC.",
+    "supportExternal": "<strong>Herramientas externas:</strong> yt-dlp (subtítulos de YouTube), Calibre (MOBI/AZW) y poppler-utils (renderizado de PDF en Linux) no están incluidos."
   },
   "transfer": {
     "eyebrow": "Transferencia manual de datos",
@@ -874,6 +904,7 @@
     "themeChanged": "Tema: {name}",
     "themeFamiliar": "Familiar (azul frío)",
     "themeAlternativeFamiliar": "Alternative familiar (berenjena y naranja)",
+    "themePixel": "Tema Pixel Art",
     "themeClassicAuto": "Word Hunter Classic (sistema)",
     "themeClassicLight": "Word Hunter Classic (claro)",
     "themeClassicDark": "Word Hunter Classic (oscuro)",
@@ -937,7 +968,9 @@
     "autoTranslateUnavailable": "La traducción automática no está disponible temporalmente. Se reintentará automáticamente.",
     "exportTimedOut": "Tiempo de exportación agotado. La operación tardó demasiado.",
     "transferMissingFile": "La respuesta de transferencia no incluía el archivo guardado.",
-    "androidExportUnavailable": "El puente de exportación de Android no está disponible."
+    "androidExportUnavailable": "El puente de exportación de Android no está disponible.",
+    "privacyOfflineApplied": "Ajuste de privacidad sin conexión aplicado: traducción en línea, Edge TTS, voz automática y actualizaciones desactivados.",
+    "privacyOnlineConfirmed": "Se permiten las funciones en línea; puedes desactivarlas en cualquier momento en Ajustes."
   },
   "languages": {
     "pl": "Polaco",
@@ -947,7 +980,7 @@
     "fr": "Francés",
     "it": "Italiano",
     "uk": "Ucraniano",
-    "ru": "Estado Moscovita",
+    "ru": "Ruso",
     "ja": "Japonés",
     "zh": "Chino simplificado",
     "la": "Latín",
@@ -1078,7 +1111,11 @@
     "vocabProgress": "Progreso de vocabulario (Niveles CEFR)",
     "knownWords": "palabras conocidas",
     "currentLevel": "Nivel actual: {level} ({lang})",
-    "toNextLevel": "al siguiente nivel"
+    "toNextLevel": "al siguiente nivel",
+    "tomorrow": "Mañana",
+    "dataTableSummary": "Mostrar tabla de datos",
+    "noEaseData": "El factor de facilidad se registra para tarjetas SM-2. Las tarjetas actuales usan FSRS, que mide estabilidad y dificultad.",
+    "currentLevelEstimate": "Nivel CEFR estimado: {level} ({lang})"
   },
   "bookActions": {
     "fullTextSuffix": "(texto completo)"
@@ -1106,5 +1143,12 @@
     "sessionSummaryCount": "Tarjetas repasadas: {n}",
     "sessionSummaryAccuracy": "Recordadas: {pct}%",
     "sessionSummaryDone": "Hecho"
+  },
+  "privacy": {
+    "bannerTitle": "Tus datos, tu red",
+    "bannerBody": "Word Hunter funciona sin conexión. Las funciones opcionales envían datos a servicios externos: traducción automática (punto de acceso público de Google Translate por defecto), Edge TTS en línea, consultas de diccionario/YouGlish y comprobaciones de actualización en GitHub. Elige solo sin conexión o mantén las funciones en línea; puedes cambiarlo en cualquier momento en Ajustes.",
+    "offlineChoice": "Seguir sin conexión",
+    "onlineChoice": "Mantener funciones en línea",
+    "reviewSettings": "Ajustes"
   }
 }

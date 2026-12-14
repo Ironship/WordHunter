@@ -315,6 +315,35 @@ export function drawChartBar(ctx: ChartContext, x: number, y: number, width: num
   ctx.restore?.();
 }
 
+/**
+ * Integer-friendly axis for small count charts (D7). Rounding quarter steps of
+ * a small maximum produced duplicate/incorrect labels such as 0,1,3,4,5 and
+ * 0,0,1,1,1; a nice step keeps every tick exact and evenly spaced.
+ */
+export function buildAxisTicks(maxValue: number, tickCount = 4): { max: number; ticks: number[] } {
+  const top = Math.max(0, Number(maxValue) || 0);
+  if (top <= tickCount) {
+    return {
+      max: tickCount,
+      ticks: Array.from({ length: tickCount + 1 }, (_, index) => index)
+    };
+  }
+  const rough = top / tickCount;
+  const magnitude = 10 ** Math.floor(Math.log10(rough));
+  let step = magnitude * 10;
+  for (const multiplier of [1, 2, 2.5, 3, 4, 5, 6, 8, 10]) {
+    if (multiplier * magnitude >= rough - 1e-9) {
+      step = multiplier * magnitude;
+      break;
+    }
+  }
+  if (Number.isInteger(top)) step = Math.max(1, Math.ceil(step));
+  return {
+    max: step * tickCount,
+    ticks: Array.from({ length: tickCount + 1 }, (_, index) => Number((index * step).toFixed(6)))
+  };
+}
+
 export function drawBarChart(
   ctx: ChartContext,
   bins: readonly ChartBin[],
@@ -327,6 +356,7 @@ export function drawBarChart(
   const pw = W - pad.left - pad.right;
   const ph = H - pad.top - pad.bottom;
   const barW = Math.max(3, pw / bins.length - (minimal ? 4 : (bins.length > 7 ? 4 : 6)));
+  const axis = buildAxisTicks(maxVal, 4);
 
   ctx.fillStyle = panelBg;
   ctx.fillRect(0, 0, W, H);
@@ -343,11 +373,11 @@ export function drawBarChart(
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
     for (let i = 0; i <= 4; i++) {
-      ctx.fillText(String(Math.round((i / 4) * maxVal)), pad.left - 6, pad.top + ph - (i / 4) * ph);
+      ctx.fillText(String(axis.ticks[i]), pad.left - 6, pad.top + ph - (i / 4) * ph);
     }
   }
   for (let i = 0; i < bins.length; i++) {
-    const h = (bins[i].val / maxVal) * ph;
+    const h = (bins[i].val / axis.max) * ph;
     const x = pad.left + i * (pw / bins.length) + (minimal ? 2 : 3);
     drawChartBar(ctx, x, pad.top + ph - h, barW, h, bins[i].color || color);
     ctx.fillStyle = minimal ? text : labelMuted;
@@ -446,7 +476,7 @@ export function renderHeatmap(_chartEntries?: readonly VocabEntry[], options: Ch
 export function renderStatsSummary(_chartEntries?: readonly VocabEntry[]): void {
   const el = document.getElementById("graphs-stats");
   if (!el) return;
-  let due = 0, overdue = 0, total = 0, newCount = 0, learning = 0, known = 0, matureCount = 0;
+  let due = 0, overdue = 0, tomorrow = 0, total = 0, newCount = 0, learning = 0, known = 0, matureCount = 0;
   const today = todayISO();
   for (const e of _chartEntries || Object.values(state.vocab) as VocabEntry[]) {
     if (e.status === "ignored") continue;
@@ -458,6 +488,7 @@ export function renderStatsSummary(_chartEntries?: readonly VocabEntry[]): void 
       const d = daysBetween(e.nextDate, today);
       if (d < 0) overdue++;
       else if (d === 0) due++;
+      else if (d === 1) tomorrow++;
     }
     if ((e.interval || 0) >= 21) matureCount++;
   }
@@ -472,6 +503,10 @@ export function renderStatsSummary(_chartEntries?: readonly VocabEntry[]): void 
       <div class="graph-stat-box highlight-red">
         <div class="graph-stat-value">${dueTotal}</div>
         <div class="graph-stat-label">${t("graphs.dueToday")}</div>
+      </div>
+      <div class="graph-stat-box highlight-blue">
+        <div class="graph-stat-value">${tomorrow}</div>
+        <div class="graph-stat-label">${t("graphs.tomorrow")}</div>
       </div>
       <div class="graph-stat-box highlight-green">
         <div class="graph-stat-value">${matureCount}</div>

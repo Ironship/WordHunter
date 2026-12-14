@@ -17,7 +17,7 @@
     "reader": "リーダー",
     "translator": "翻訳",
     "discover": "探す",
-    "vocabulary": "単語帳",
+    "vocabulary": "語彙リスト",
     "flashcards": "単語カード",
     "graphs": "グラフ",
     "export": "エクスポート",
@@ -42,9 +42,19 @@
     "new": "☆ {n}",
     "total": "{n} 語登録済み",
     "themeToggle": "テーマを切り替える",
+    "sectionHelp": "ドキュメント",
+    "sectionSettings": "設定",
+    "sectionExport": "データ移行",
+    "sectionGraphs": "進捗",
+    "sectionFlashcards": "復習",
+    "sectionVocabulary": "語彙",
+    "sectionDiscover": "発見",
+    "sectionTranslator": "翻訳",
+    "sectionReader": "読書",
+    "sectionLibrary": "カタログ",
     "knownTooltip": "習得済み",
     "learningTooltip": "学習中",
-    "newTooltip": "今回のセッションで追加",
+    "newTooltip": "アプリ起動後に追加した単語（「新規」ステータスではありません）",
     "totalTooltip": "データベース内の全単語"
   },
   "onboarding": {
@@ -170,7 +180,9 @@
     "imageOcrBlurb": "画像から{engine} OCRでインポートしました。",
     "level": "レベル（任意）",
     "pdfPageRenderProgress": "PDFページをレンダリング中: {processed} / {total}",
-    "pdfPageRenderStatus": "ページ画像をレンダリング中… {elapsed} 経過"
+    "pdfPageRenderStatus": "ページ画像をレンダリング中… {elapsed} 経過",
+    "ocrCoverageCovered": "同梱の OCR モデルは、スキャンした PDF と画像の中国語・英語・日本語に対応しています。",
+    "ocrCoverageWarning": "{lang} は同梱の OCR モデル（中国語・英語・日本語）の対象外です。スキャンした PDF や画像で文字が欠けることがあります。対応する PaddleOCR モデルを追加する（src-tauri/ocr-runtime/README.md 参照）か、テキストレイヤー付きの PDF を使用してください。"
   },
   "reader": {
     "title": "リーダー",
@@ -339,6 +351,10 @@
     "reviewHeading": "単語カード",
     "reviewEmptyHeading": "復習する単語がありません",
     "reviewEmptyHint": "リーダーから単語を追加するか、ステータスを変更してください。",
+    "practiceAheadHint": "評価は通常のスケジュールを更新します。カードが前倒しで期限切れになることはありません。",
+    "practiceAhead": "先に練習",
+    "reviewScheduledLater": "{date}の予定: {n}語",
+    "reviewScheduledTomorrow": "明日の予定: {n}語",
     "reviewNoTranslation": "訳なし",
     "addTranslationPlaceholder": "訳を追加",
     "addTranslationAria": "{word} の訳を追加",
@@ -461,6 +477,7 @@
     "themeHint": "テーマはすべての学習言語で共通です。Familiar テーマはデスクトップでは常にダークになり、Pocket ではシステム設定に従います。",
     "themeFamiliar": "Familiar（クールブルー）",
     "themeAlternativeFamiliar": "Alternative familiar（オーベルジーヌとオレンジ）",
+    "themePixel": "ピクセルレトロ",
     "themeClassicAuto": "Word Hunter Classic（システム）",
     "themeClassicLight": "Word Hunter Classic（ライト）",
     "themeClassicDark": "Word Hunter Classic（ダーク）",
@@ -635,7 +652,7 @@
     "srsAlgorithm": "単語カードアルゴリズム",
     "srsAlgorithmHint": "SM-2 は最後の評価と易しさで予定を決めます。FSRS は復習履歴から安定性と難度を推定します。",
     "srsAlgorithmSm2": "SM-2（クラシック）",
-    "srsAlgorithmFsrs": "FSRS（オプション）",
+    "srsAlgorithmFsrs": "FSRS（既定）",
     "exportAnkiTsv": "Ankiにエクスポート（TSV）",
     "importAnkiTsv": "Ankiからインポート（TSV）",
     "ankiTitle": "Ankiと語彙を交換",
@@ -662,7 +679,12 @@
     "aiEffortHigh": "高",
     "aiEffortMax": "最大",
     "aiAutoTrigger": "新しい単語を自動で説明する",
-    "aiAutoTriggerHint": "AI説明がない単語を開くと、説明が自動的に取得され、単語のノートに追記されます。"
+    "aiAutoTriggerHint": "AI説明がない単語を開くと、説明が自動的に取得され、単語のノートに追記されます。",
+    "highlightNewTokens": "新しい単語を強調表示",
+    "highlightNewTokensHint": "新しい単語は既定では無印のままです。オンにするとリーダーで下線が付きます。",
+    "privacyHeading": "プライバシーとネットワーク",
+    "privacyDisclosure": "<strong>ネットワーク通信：</strong>自動翻訳はクリックした単語を選択したエンジンに送信します（Google Translate は非公式の公開エンドポイントを使用）。Edge Neural TTS はテキストを Microsoft に送信します。辞書と YouGlish のボタンは外部サイトを開きます。更新確認はオンライン機能を許可した後にのみ GitHub に接続します。AI 解説は設定したエンドポイントにのみ接続します。",
+    "privacyOfflinePreset": "オフラインプライバシー設定を適用"
   },
   "translator": {
     "sizeMb": "~{size}MB",
@@ -792,7 +814,7 @@
     "flashcardsKeys": {
       "flip": "<kbd>Enter</kbd> - 答えを表示 / 隠す",
       "prevNext": "<kbd>←</kbd> / <kbd>→</kbd> - 前/次のカード",
-      "score": "<kbd>0</kbd> – <kbd>5</kbd> - 答えを表示した後に習熟度を評価",
+      "score": "<kbd>1</kbd> – <kbd>5</kbd> - 答えを表示した後に単語の想起度を評価",
       "ttsWord": "<kbd>Space</kbd> - 単語の発音 (TTS)",
       "ttsSentence": "<kbd>Ctrl</kbd> + <kbd>Space</kbd> - 文の発音 (TTS)",
       "dict": "<kbd>M</kbd> - 辞書を開く",
@@ -809,10 +831,10 @@
     "sm2Body1": "単語カードは標準でFSRSを使い、各単語の安定性と難易度を追跡します。設定で従来のSM-2に切り替えられます。",
     "sm2Body2": "評価の意味:",
     "sm2BodyFsrs": "<strong>FSRS:</strong> 評価によってカードの安定性と難易度が更新されるため、復習日はSM-2よりも学習履歴に合わせて変わります。",
-    "sm2Grade02": "<strong>0-2 (忘却):</strong> 間隔が1日にリセットされ、頻繁に表示されます。",
-    "sm2Grade3": "<strong>3 (難しい):</strong> 正解だが、間隔の伸びは緩やかです。",
-    "sm2Grade4": "<strong>4 (普通):</strong> 正解。標準的な間隔で伸びます。",
-    "sm2Grade5": "<strong>5 (易しい):</strong> 完璧。非常に速く間隔が伸びます。",
+    "sm2Grade02": "<strong>1–2（もう一度）：</strong>間隔が1日に戻り、単語が早めに再出題されます。",
+    "sm2Grade3": "<strong>3（難しい）：</strong>正解ですが、間隔の伸びは緩やかです。",
+    "sm2Grade4": "<strong>4（良い）：</strong>正解で、間隔は通常どおり伸びます。",
+    "sm2Grade5": "<strong>5（簡単）：</strong>完璧に思い出せ、間隔がより速く伸びます。",
     "contactEyebrow": "お問い合わせ＆アップデート",
     "contactTitle": "アプリについて",
     "contactGithub": "<strong>ソースコードとアップデート:</strong> https://github.com/Ironship/WordHunter",
@@ -820,12 +842,20 @@
     "contactIssues": "<strong>バグとアイデア:</strong> https://github.com/Ironship/WordHunter/issues",
     "contactAuthor": "<strong>お問い合わせ:</strong> https://x.com/AryoSomeGumul",
     "contactLicense": "<strong>ライセンス:</strong> AGPL-3.0-or-later。派生コードをクローズドソースで商用利用するには、別途書面によるライセンスが必要です。詳細: https://github.com/Ironship/WordHunter/blob/main/LICENSE",
-    "whatsNew": "1.1.6 は、日付が変わる深夜0時をまたいでフラッシュカードを復習していても、表示中のカードの答えがそのまま開くようにしました。",
-    "version": "1.1.6",
+    "whatsNew": "1.2.0-rc.1 beta では、オプションの Pixel Art テーマ、初日の「先に練習」、初回起動時のプライバシー選択、読みやすい控えめな下線、語彙と Pocket のレスポンシブ表示、グラフとアクセシビリティの修正、ドキュメントの更新を追加しました。",
+    "version": "1.2.0-rc.1",
     "creditOfflineTranslator": "<strong>翻訳、PDF、OCR</strong> — デスクトップ版はCTranslate2（MIT）、SentencePiece（Apache-2.0）、paddle-ocr-rs/PaddleOCR（Apache-2.0）、ONNX Runtime（MIT）、PDFium（BSD-3-Clauseおよび構成要素の通知）を使用します。Windows OCRはMicrosoftの再配布条件に基づきDirectMLを使用できます。",
     "creditNotices": "<strong>完全な通知</strong> — LICENSE、THIRD-PARTY-NOTICES.md、生成されたRust依存関係ライセンス報告書をすべてのリリースパッケージに含めます。",
     "pocketTransferTitle": "パッケージのエクスポートとインポート",
-    "pocketTransferBody": "ZIPには単語と本ごとのYAML、およびすべてのPDFページ画像が含まれます。 インポートしても他のデータは消えません。同じレコードはYAML内の新しいupdatedAtが優先されます。"
+    "pocketTransferBody": "ZIPには単語と本ごとのYAML、およびすべてのPDFページ画像が含まれます。 インポートしても他のデータは消えません。同じレコードはYAML内の新しいupdatedAtが優先されます。",
+    "supportEyebrow": "対応環境",
+    "supportTitle": "対応プラットフォームと制限",
+    "supportIntro": "Word Hunter は以下のプラットフォームで動作します。外部ツールが必要な機能は明記されています。",
+    "supportWindows": "<strong>Windows：</strong>フル機能のデスクトップ版（インストーラーとポータブル ZIP）。OCR、ローカル翻訳、Edge Neural TTS を同梱。",
+    "supportMac": "<strong>macOS：</strong>Apple Silicon 用 DMG のみ（アドホック署名、公証なし）。Intel Mac と iOS は非対応です。",
+    "supportLinux": "<strong>Linux：</strong>x86_64 向け Flatpak バンドル、AppImage、DEB。WebKitGTK 4.1 が必要です。ARM Linux のパッケージはありません。",
+    "supportAndroid": "<strong>Android：</strong>Word Hunter Pocket APK（arm64-v8a）。F-Droid は保留中。スキャンした PDF と画像は先に PC で OCR が必要です。",
+    "supportExternal": "<strong>外部ツール：</strong>yt-dlp（YouTube 字幕）、Calibre（MOBI/AZW）、poppler-utils（Linux の PDF 描画）は同梱されていません。"
   },
   "transfer": {
     "eyebrow": "手動データ転送",
@@ -915,6 +945,7 @@
     "themeChanged": "テーマ: {name}",
     "themeFamiliar": "Familiar（クールブルー）",
     "themeAlternativeFamiliar": "Alternative familiar（オーベルジーヌとオレンジ）",
+    "themePixel": "Pixel Art テーマ",
     "themeClassicAuto": "Word Hunter Classic（システム）",
     "themeClassicLight": "Word Hunter Classic（ライト）",
     "themeClassicDark": "Word Hunter Classic（ダーク）",
@@ -969,7 +1000,9 @@
     "autoTranslateUnavailable": "自動翻訳は一時的に利用できません。自動的に再試行されます。",
     "exportTimedOut": "エクスポートがタイムアウトしました。操作に時間がかかりすぎました。",
     "transferMissingFile": "転送レスポンスに保存ファイルが含まれていませんでした。",
-    "androidExportUnavailable": "Android エクスポートブリッジを利用できません。"
+    "androidExportUnavailable": "Android エクスポートブリッジを利用できません。",
+    "privacyOfflineApplied": "オフラインプライバシー設定を適用しました：オンライン翻訳、Edge TTS、自動読み上げ、更新確認をオフにしました。",
+    "privacyOnlineConfirmed": "オンライン機能を許可しました。設定でいつでもオフにできます。"
   },
   "languages": {
     "pl": "ポーランド語",
@@ -979,7 +1012,7 @@
     "fr": "フランス語",
     "it": "イタリア語",
     "uk": "ウクライナ語",
-    "ru": "モスクワ国家",
+    "ru": "ロシア語",
     "ja": "日本語",
     "zh": "簡体字中国語",
     "la": "ラテン語",
@@ -1078,7 +1111,11 @@
     "vocabProgress": "語彙力の進捗（CEFRレベル）",
     "knownWords": "既知の単語",
     "currentLevel": "現在のレベル: {level} ({lang})",
-    "toNextLevel": "次のレベルまで"
+    "toNextLevel": "次のレベルまで",
+    "tomorrow": "明日",
+    "dataTableSummary": "データ表を表示",
+    "noEaseData": "難易度係数はSM-2カード用に記録されます。現在のカードは安定性と難易度を追跡するFSRSを使用しています。",
+    "currentLevelEstimate": "推定CEFRレベル: {level}（{lang}）"
   },
   "bookActions": {
     "fullTextSuffix": "（全文）"
@@ -1106,5 +1143,12 @@
     "sessionSummaryCount": "復習したカード: {n}",
     "sessionSummaryAccuracy": "覚えていた: {pct}%",
     "sessionSummaryDone": "完了"
+  },
+  "privacy": {
+    "bannerTitle": "あなたのデータとネットワーク",
+    "bannerBody": "Word Hunter はオフラインで動作します。オプション機能では外部サービスにデータが送信されます：自動翻訳（既定では Google Translate の公開エンドポイント）、オンライン Edge TTS、辞書/YouGlish 検索、GitHub での更新確認。オフライン専用にするかオンライン機能を残すかを選べます。設定でいつでも変更できます。",
+    "offlineChoice": "オフラインのみ",
+    "onlineChoice": "オンライン機能を残す",
+    "reviewSettings": "設定"
   }
 }

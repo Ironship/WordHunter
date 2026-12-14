@@ -1,3 +1,12 @@
+word-hunter (1.2.0-rc.1) unstable; urgency=medium
+
+  * Added the optional Pixel Art theme with bundled Pixelify Sans typography.
+  * Added Practice ahead for words scheduled on Day 1 and clearer review and graph counters.
+  * Added a first-run privacy choice with an offline preset and network disclosure.
+  * New words stay unmarked in the reader until enabled; chart, accessibility, Pocket and Vocabulary layout fixes.
+
+ -- Word Hunter maintainers <maintainers@wordhunter.app>  Mon, 14 Dec 2026 12:00:00 +0000
+
 word-hunter (1.1.6) unstable; urgency=medium
 
   * Keep the active flashcard across midnight so revealing the answer after 00:00 always matches the word on screen.

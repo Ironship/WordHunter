@@ -104,6 +104,10 @@ function handleReviewButton(reviewButton: HTMLElement): void {
     void import("../vocabulary/review-ai.js").then(({ runReviewCardAiExplain }) =>
       runReviewCardAiExplain(reviewButton as HTMLButtonElement, reviewButton.dataset.word || "")
     );
+  } else if (reviewButton.dataset.reviewAction === "practice-ahead") {
+    // Lazy import keeps the global-actions dependency surface unchanged for
+    // harnesses that mock views/vocabulary.js.
+    void import("../vocabulary/review-card.js").then(({ startPracticeAhead }) => startPracticeAhead());
   } else {
     handleReviewAction(reviewButton.dataset.reviewAction);
   }

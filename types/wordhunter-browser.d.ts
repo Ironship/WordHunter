@@ -96,6 +96,8 @@ declare global {
     readerFontSize: number;
     readerLineHeight: string;
     highlightTokens: boolean;
+    highlightNewTokens: boolean;
+    privacyChoiceMade: boolean;
     hideKnownIgnored: boolean;
     inTextReview: boolean;
     inTextReviewCompletedGuesses: number;
@@ -246,11 +248,12 @@ declare global {
   type WhThemeName =
     | "familiar"
     | "alternative-familiar"
+    | "pixel"
     | "classic-auto"
     | "classic-light"
     | "classic-dark";
 
-  type WhThemeFamily = "familiar" | "alternative-familiar" | "classic";
+  type WhThemeFamily = "familiar" | "alternative-familiar" | "pixel" | "classic";
   type WhThemeMode = "light" | "dark";
 
   interface WhBridgeSnapshot {
@@ -374,6 +377,7 @@ interface WhDomCache {
 
     overallCount?: HTMLElement | null;
     pageTitle?: HTMLElement | null;
+    pageEyebrow?: HTMLElement | null;
     pillKnown?: HTMLElement | null;
     pillLearning?: HTMLElement | null;
     pillNew?: HTMLElement | null;
@@ -393,6 +397,7 @@ interface WhDomCache {
     prefFontSize?: HTMLInputElement | null;
     prefFontSizeLabel?: HTMLElement | null;
     prefHideKnown?: HTMLInputElement | null;
+    prefHighlightNewTokens?: HTMLInputElement | null;
     prefHighlight?: HTMLInputElement | null;
     prefInTextReview?: HTMLInputElement | null;
     prefLineHeight?: HTMLSelectElement | null;

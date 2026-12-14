@@ -13,6 +13,8 @@
   <link rel="stylesheet" href="theme.css?v=20260714-desktop-dark">
   <link rel="stylesheet" href="styles.css?v=20260715-panel-controls">
   <link rel="stylesheet" href="platforms/android-pocket.css?v=20260715-panel-controls">
+  <link rel="stylesheet" href="pixel-theme.css">
+  <link rel="stylesheet" href="fixes.css">
 </head>
 <body>
   <a class="skip-link" href="#page-title" data-i18n="app.skipToContent">Skip to content</a>
@@ -35,7 +37,7 @@
                 <option value="fr" data-i18n="languages.fr">French</option>
                 <option value="it" data-i18n="languages.it">Italian</option>
                 <option value="uk" data-i18n="languages.uk">Українська</option>
-                <option value="ru" data-i18n="languages.ru">Muscovite State</option>
+                <option value="ru" data-i18n="languages.ru">Russian</option>
                 <option value="ja" data-i18n="languages.ja">Japanese</option>
                 <option value="zh" data-i18n="languages.zh">Chinese (Simplified)</option>
               </select>
@@ -53,7 +55,7 @@
                 <option value="fr" data-i18n="languages.fr">French</option>
                 <option value="pl" data-i18n="languages.pl">Polish</option>
                 <option value="uk" data-i18n="languages.uk">Українська</option>
-                <option value="ru" data-i18n="languages.ru">Muscovite State</option>
+                <option value="ru" data-i18n="languages.ru">Russian</option>
                 <option value="ja" data-i18n="languages.ja">Japanese</option>
                 <option value="zh" data-i18n="languages.zh">Chinese (Simplified)</option>
                 <option value="la" data-i18n="languages.la">Latin</option>
@@ -88,7 +90,7 @@
         </button>
         <button class="nav-item" type="button" data-view="vocabulary" data-i18n-attr="title=nav.vocabulary">
           <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h13"/><path d="M4 12h13"/><path d="M4 18h9"/><circle cx="20" cy="18" r="2"/></svg></span>
-          <span data-i18n="nav.vocabulary">Word base</span>
+          <span data-i18n="nav.vocabulary">Vocabulary</span>
           <span class="shortcut-badge" data-i18n="nav.shortcut.vocabulary">Alt+V</span>
         </button>
         <button class="nav-item" type="button" data-view="flashcards" data-i18n-attr="title=nav.flashcards">
@@ -124,7 +126,7 @@
     <main class="main-panel">
       <header class="topbar">
         <div>
-          <p class="eyebrow" data-i18n="app.section">Reading</p>
+          <p class="eyebrow" id="page-eyebrow">Reading</p>
           <h1 id="page-title" tabindex="-1" data-i18n="nav.library">Library</h1>
         </div>
         <div class="topbar-actions">
@@ -140,6 +142,18 @@
           </button>
         </div>
       </header>
+
+      <section class="privacy-banner" id="privacy-banner" data-privacy-banner aria-labelledby="privacy-banner-title" hidden>
+        <div class="privacy-banner-copy">
+          <strong id="privacy-banner-title" data-i18n="privacy.bannerTitle">Your data, your network</strong>
+          <p data-i18n="privacy.bannerBody">Word Hunter works offline. Optional features send data to external services: auto-translation (Google Translate public endpoint by default), online Edge TTS, dictionary/YouGlish lookups and GitHub update checks. Choose offline-only or keep online features on; you can change this at any time in Settings.</p>
+        </div>
+        <div class="privacy-banner-actions">
+          <button type="button" class="primary-button" data-privacy-action="offline" data-i18n="privacy.offlineChoice">Stay offline</button>
+          <button type="button" class="secondary-button" data-privacy-action="online" data-i18n="privacy.onlineChoice">Keep online features</button>
+          <button type="button" class="ghost-button" data-privacy-action="settings" data-i18n="privacy.reviewSettings">Settings</button>
+        </div>
+      </section>
 
       <section class="view active" id="library-view" data-title-key="nav.library">
         <div class="workspace-grid library-layout">
@@ -704,6 +718,23 @@
                   </ul>
                 </div>
               </div>
+            </div>
+          </section>
+
+          <section class="panel" aria-labelledby="help-support">
+            <div class="panel-header stacked">
+              <p class="eyebrow" data-i18n="help.supportEyebrow">Compatibility</p>
+              <h2 id="help-support" data-i18n="help.supportTitle">Supported platforms and limits</h2>
+            </div>
+            <div class="settings-body">
+              <p class="muted-copy" data-i18n="help.supportIntro"></p>
+              <ul class="support-matrix">
+                <li data-i18n="help.supportWindows"></li>
+                <li data-i18n="help.supportMac"></li>
+                <li data-i18n="help.supportLinux"></li>
+                <li data-i18n="help.supportAndroid"></li>
+                <li data-i18n="help.supportExternal"></li>
+              </ul>
             </div>
           </section>
 

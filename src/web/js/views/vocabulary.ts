@@ -78,5 +78,6 @@ export {
   renderReview,
   gradeReview,
   removeFromSrs,
-  resetReviewPresentation
+  resetReviewPresentation,
+  startPracticeAhead
 } from "../vocabulary/review-card.js";

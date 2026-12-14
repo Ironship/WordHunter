@@ -12,7 +12,8 @@ import { renderReviewChart, renderReviewUpcoming } from "./review-chart.js";
 import { setEntryStatus } from "./entry-state.js";
 import { playReviewGradeSound, playStatusSound } from "../status-sounds.js";
 import { formatHeadword } from "./article.js";
-import { resolveVocabularyKey, GERMAN_SEPARABLE_PREFIXES } from "../tokenizer_v2.js";
+import { maskHeadwordInSentence } from "./mask.js";
+import { resolveVocabularyKey } from "../tokenizer_v2.js";
 import { effectiveLearningLanguage } from "../translator-preferences.js";
 import { speakWord } from "../tts.js";
 
@@ -53,6 +54,9 @@ let summaryScheduled = false;
 // Per-session flashcard statistics (UI only, not persisted).
 let sessionStats = { total: 0, remembered: 0 };
 let lastReviewQueueEmpty = true;
+// Day-1 "Practice ahead" session: explicit cram of the next scheduled batch.
+// Keys leave the set as they are graded, so the session terminates cleanly.
+let practiceAheadKeys: Set<string> | null = null;
 
 function shuffle<T>(values: readonly T[]): T[] {
   const shuffled = [...values];
@@ -85,8 +89,14 @@ export function shuffleTodayReviewQueue(): void {
 
 function buildReviewQueue(entries: readonly ReviewQueueEntry[], today: string): ReviewQueueEntry[] {
   const profile = effectiveLearningLanguage(state.preferences);
-  const byKey = new Map(entries.filter((entry) => isDue(entry.nextDate, today)).map((entry) => [entry.key, entry]));
-  if (!reviewSession || reviewSession.profile !== profile) {
+  if (reviewSession && reviewSession.profile !== profile) {
+    practiceAheadKeys = null;
+    reviewSession = null;
+  }
+  const byKey = new Map(entries
+    .filter((entry) => isDue(entry.nextDate, today) || practiceAheadKeys?.has(entry.key) === true)
+    .map((entry) => [entry.key, entry]));
+  if (!reviewSession) {
     reviewSession = { id: ++reviewSessionSeq, profile, keys: shuffle([...byKey.keys()]) };
     state.reviewIndex = 0;
   } else {
@@ -135,8 +145,38 @@ function maybeAutoSpeakCard(card: ReviewQueueEntry, sessionId: number, isReverse
   if (presentation === lastAutoSpokenPresentation) return;
   lastAutoSpokenPresentation = presentation;
   queueMicrotask(() => {
-    if (state.currentView === "flashcards") speakWord(formatHeadword(card.word, card.article));
+    // Automatic speech stays silent on missing voices/offline failures; only
+    // an explicit speaker click reports a TTS error toast (D12).
+    if (state.currentView === "flashcards") speakWord(formatHeadword(card.word, card.article), { silent: true });
   });
+}
+
+/**
+ * Starts a flashcard session for the next scheduled batch even though it is
+ * not due yet (e.g. words first marked Learning today are scheduled for
+ * tomorrow). Grades still use the regular SRS scheduler; nothing is due
+ * earlier because of this button.
+ */
+export function startPracticeAhead(): void {
+  const today = todayISO();
+  const autoAddLearningOnly = state.preferences?.autoAddLearningOnly === true;
+  const upcoming = Object.entries(state.vocab)
+    .filter(([, entry]) => isInReviewQueue(entry, autoAddLearningOnly) && entry.nextDate && String(entry.nextDate) > today)
+    .sort(([, left], [, right]) => String(left.nextDate).localeCompare(String(right.nextDate)));
+  if (!upcoming.length) return;
+  const nextDate = String(upcoming[0][1].nextDate);
+  practiceAheadKeys = new Set(
+    upcoming
+      .filter(([, entry]) => String(entry.nextDate) === nextDate)
+      .map(([key]) => key)
+  );
+  reviewSession = null;
+  reviewQueueCache = null;
+  state.reviewIndex = 0;
+  lastReviewQueueEmpty = true;
+  hideReviewAnswer();
+  resetReviewPresentation();
+  renderReview();
 }
 
 export function resetReviewPresentation(): void {
@@ -200,7 +240,26 @@ export function renderReview(transition?: ReviewTransitionDirection): void {
     if (sessionStats.total > 0) {
       renderSessionSummary();
     } else {
-      els.reviewCard.innerHTML = `<div class="empty-state"><p class="eyebrow">${escapeHtml(t("vocab.reviewEyebrow"))}</p><h3>${escapeHtml(t("vocab.reviewEmptyHeading"))}</h3><p>${escapeHtml(t("vocab.reviewEmptyHint"))}</p><button type="button" class="secondary-button" data-open-view="reader">${escapeHtml(t("nav.reader"))}</button></div>`;
+      // Day 1 clarity (D1): words marked Learning today are scheduled for
+      // tomorrow, so say so instead of implying that nothing was saved.
+      const upcoming = srsEntries.filter((entry) => entry.nextDate > today);
+      const tomorrowDate = new Date(`${today}T00:00:00`);
+      tomorrowDate.setDate(tomorrowDate.getDate() + 1);
+      const tomorrow = todayISO(tomorrowDate);
+      const tomorrowCount = upcoming.filter((entry) => entry.nextDate === tomorrow).length;
+      const schedule = upcoming.length > 0
+        ? `<p class="review-empty-schedule">${escapeHtml(
+            tomorrowCount > 0
+              ? t("vocab.reviewScheduledTomorrow", { n: tomorrowCount })
+              : t("vocab.reviewScheduledLater", { n: upcoming.length, date: upcoming[0].nextDate })
+          )}</p>
+          <p class="muted-copy">${escapeHtml(t("vocab.practiceAheadHint"))}</p>
+          <div class="review-empty-actions">
+            <button type="button" class="primary-button" data-review-action="practice-ahead">${escapeHtml(t("vocab.practiceAhead"))}</button>
+            <button type="button" class="secondary-button" data-open-view="reader">${escapeHtml(t("nav.reader"))}</button>
+          </div>`
+        : `<p>${escapeHtml(t("vocab.reviewEmptyHint"))}</p><button type="button" class="secondary-button" data-open-view="reader">${escapeHtml(t("nav.reader"))}</button>`;
+      els.reviewCard.innerHTML = `<div class="empty-state"><p class="eyebrow">${escapeHtml(t("vocab.reviewEyebrow"))}</p><h3>${escapeHtml(t("vocab.reviewEmptyHeading"))}</h3>${schedule}</div>`;
     }
     return;
   }
@@ -363,6 +422,7 @@ export function renderReview(transition?: ReviewTransitionDirection): void {
     ${reviewAnswerVisible ? `
       <p class="muted-copy sm2-prompt">${escapeHtml(t("sm2.prompt"))}</p>
       <div class="sm2-grades">${ratingButtons}</div>
+      <ul class="sm2-grade-legend">${grades.map((q) => `<li><strong>${q}</strong> ${escapeHtml(t(`sm2.grade${q}`).replace(/^\d+\s*[—–-]\s*/, ""))}</li>`).join("")}</ul>
     ` : ""}
     <p class="ai-explanation review-ai-explanation" data-review-ai-explanation role="status" aria-live="polite" hidden></p>
     <p class="muted-copy">${reviewIndex + 1} / ${reviewWords.length} · ${escapeHtml(t("sm2.nextDue", { date: card.nextDate || today }))} · ${escapeHtml(scheduleMeta)}</p>
@@ -443,6 +503,10 @@ export async function gradeReview(word: string, quality: number): Promise<void> 
     if (quality >= 4) sessionStats.remembered += 1;
     playReviewGradeSound(quality);
     hideReviewAnswer();
+    if (practiceAheadKeys) {
+      practiceAheadKeys.delete(word);
+      if (practiceAheadKeys.size === 0) practiceAheadKeys = null;
+    }
     reviewQueueCache = null;
     renderReview();
     // A11y (Wave 1B): grading replaced the card via innerHTML, so focus was
@@ -516,63 +580,6 @@ export function formatSrsMeta(entry: SrsMetaEntry): string {
   }
   const efactor = Number.isFinite(entry.efactor) ? entry.efactor : 2.5;
   return t("vocab.sm2Meta", { efactor: efactor.toFixed(2) });
-}
-
-function maskWordInSentence(sentence: string, word: string): string {
-  if (!sentence || !word) return sentence;
-  const escapedWord = word
-    .replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&')
-    .replace(/['’]/g, "['’]");
-  try {
-    let regex: RegExp;
-    if (/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\uFAFF\uFF66-\uFF9F]/.test(word)) {
-      regex = new RegExp(escapedWord, 'gi');
-    } else {
-      regex = new RegExp(`(?<!\\p{L})${escapedWord}(?!\\p{L})`, 'gui');
-    }
-    return sentence.replace(regex, '_____');
-  } catch (e) {
-    return sentence.replace(new RegExp(escapedWord, 'gi'), '_____');
-  }
-}
-
-// German separable verbs ("anrufen" → "ruf … an") are stored as the clicked
-// two-part form ("rief an") while the example sentence contains both parts
-// separated by the rest of the clause. The contiguous mask never matches, so
-// the verb stayed visible on reverse cards (issue #278). Mask the whole
-// stem→prefix span instead; bounded gap keeps unrelated sentences untouched.
-function maskSeparableVerbInSentence(sentence: string, word: string): string {
-  if (!sentence || !word) return sentence;
-  const parts = word.trim().split(/\s+/);
-  if (parts.length !== 2) return sentence;
-  const [stem, prefix] = parts;
-  if (!GERMAN_SEPARABLE_PREFIXES.has(prefix.toLowerCase())) return sentence;
-  const escapePart = (value: string) => value
-    .replace(/[-\/\\^$*+?.()|[\]{}]/g, "\\$&")
-    .replace(/['’]/g, "['’]");
-  try {
-    const regex = new RegExp(
-      `(?<!\\p{L})${escapePart(stem)}[\\p{L}\\p{M}]*[\\s\\S]{0,80}?\\s${escapePart(prefix)}(?!\\p{L})`,
-      "giu"
-    );
-    // Blank only the two verb parts and keep the words between them visible.
-    return sentence.replace(regex, (match: string) => {
-      const stemRegex = new RegExp(`(?<!\\p{L})${escapePart(stem)}[\\p{L}\\p{M}]*`, "iu");
-      const prefixRegex = new RegExp(`\\s${escapePart(prefix)}(?!\\p{L})`, "iu");
-      return match.replace(stemRegex, "_____").replace(prefixRegex, " _____");
-    });
-  } catch (e) {
-    return sentence;
-  }
-}
-
-function maskHeadwordInSentence(sentence: string, word: string, article: unknown): string {
-  const maskedWord = maskWordInSentence(
-    maskWordInSentence(sentence, formatHeadword(word, article)),
-    word
-  );
-  const maskedArticle = maskWordInSentence(maskedWord, typeof article === "string" ? article.trim() : "");
-  return maskSeparableVerbInSentence(maskedArticle, typeof word === "string" ? word : "");
 }
 
 function renderReviewTranslationInput(card: ReviewTranslationCard): string {

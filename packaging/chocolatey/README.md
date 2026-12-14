@@ -8,11 +8,11 @@ NuGet package.
 ## Current package
 
 - Package ID: `wordhunter`
-- Application version: `1.1.2`
+- Application version: `1.1.6`
 - Installer: `Word.Hunter.Setup.exe`
 - Silent install and uninstall switch: `/S`
 - Installer SHA-256:
-  `d655b66fe8669158908b185f96a55c88074b32897136478b6fce1dc2237520e1`
+  `d18b1ba7dae7b4ec3afe1895d9531629154da424ad7e028af9b01cac5c0d775f`
 
 ## Updating for a release
 

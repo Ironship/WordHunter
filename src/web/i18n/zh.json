@@ -17,7 +17,7 @@
     "reader": "阅读器",
     "translator": "翻译器",
     "discover": "发现",
-    "vocabulary": "词库",
+    "vocabulary": "词汇列表",
     "flashcards": "闪卡",
     "graphs": "图表",
     "export": "导出",
@@ -42,9 +42,19 @@
     "new": "☆ {n}",
     "total": "词库共 {n}",
     "themeToggle": "切换主题",
+    "sectionHelp": "文档",
+    "sectionSettings": "偏好设置",
+    "sectionExport": "数据传输",
+    "sectionGraphs": "进度",
+    "sectionFlashcards": "复习",
+    "sectionVocabulary": "词汇",
+    "sectionDiscover": "发现",
+    "sectionTranslator": "翻译",
+    "sectionReader": "阅读",
+    "sectionLibrary": "目录",
     "knownTooltip": "已学会的单词",
     "learningTooltip": "正在学习的单词",
-    "newTooltip": "本次会话中添加的单词",
+    "newTooltip": "应用启动后新增的单词（并非“新词”状态）",
     "totalTooltip": "数据库中的全部单词"
   },
   "onboarding": {
@@ -170,7 +180,9 @@
     "pdfOcrBlurbTruncated": "使用 {engine} OCR 导入（已处理 {processed} / {total} 页）。",
     "imageOcrBlurb": "使用 {engine} OCR 从图像导入。",
     "pdfPageRenderProgress": "正在渲染 PDF 页面：{processed} / {total}",
-    "pdfPageRenderStatus": "正在渲染页面图像… 已用时 {elapsed}"
+    "pdfPageRenderStatus": "正在渲染页面图像… 已用时 {elapsed}",
+    "ocrCoverageCovered": "内置 OCR 模型支持扫描版 PDF 和图片中的中文、英文和日文。",
+    "ocrCoverageWarning": "{lang} 不在内置 OCR 模型（中文、英文、日文）的覆盖范围内。扫描版 PDF 和图片可能漏字；请添加对应的 PaddleOCR 模型（参见 src-tauri/ocr-runtime/README.md），或使用带文本层的 PDF。"
   },
   "reader": {
     "title": "阅读器",
@@ -339,6 +351,10 @@
     "reviewHeading": "闪卡",
     "reviewEmptyHeading": "没有待复习的单词",
     "reviewEmptyHint": "从阅读器中添加单词，或更改现有词条的状态。",
+    "practiceAheadHint": "评分会更新正常计划，卡片不会因此提前到期。",
+    "practiceAhead": "提前练习",
+    "reviewScheduledLater": "计划在 {date} 复习：{n}",
+    "reviewScheduledTomorrow": "计划在明天复习：{n}",
     "reviewNoTranslation": "无翻译",
     "addTranslationPlaceholder": "添加翻译",
     "addTranslationAria": "为 {word} 添加翻译",
@@ -461,6 +477,7 @@
     "themeHint": "主题对所有学习语言共享。熟悉主题在桌面上保持深色，在 Pocket 上跟随系统模式。",
     "themeFamiliar": "熟悉（冷蓝色）",
     "themeAlternativeFamiliar": "熟悉替代（茄紫与橙）",
+    "themePixel": "像素复古",
     "themeClassicAuto": "Word Hunter Classic（系统）",
     "themeClassicLight": "Word Hunter Classic（浅色）",
     "themeClassicDark": "Word Hunter Classic（深色）",
@@ -546,7 +563,7 @@
     "recoveryCorruptConflicts": "损坏的冲突文件：{n}。",
     "dataFolderChangeFailed": "无法更改数据文件夹。",
     "dictionaryUrl": "词典 URL（使用 {{word}}）",
-    "dictionaryUrlPlaceholder": "https://en.wiktionary.org/wiki/{{word}}",
+    "dictionaryUrlPlaceholder": "https://zh.wiktionary.org/wiki/{{word}}",
     "dictionaryMode": "词典打开方式",
     "dictModeInternal": "内部窗口",
     "dictModeExternal": "外部浏览器",
@@ -589,7 +606,7 @@
     "srsAlgorithm": "闪卡算法",
     "srsAlgorithmHint": "SM-2 根据上次评分和易度因子安排复习。FSRS 根据复习历史估算稳定性和难度，因此到期日期可能变化更明显。",
     "srsAlgorithmSm2": "SM-2（经典）",
-    "srsAlgorithmFsrs": "FSRS（可选）",
+    "srsAlgorithmFsrs": "FSRS（默认）",
     "exportAnkiTsv": "导出到 Anki（TSV）",
     "importAnkiTsv": "从 Anki 导入（TSV）",
     "ankiTitle": "与 Anki 交换词汇",
@@ -662,7 +679,12 @@
     "aiEffortHigh": "高",
     "aiEffortMax": "最高",
     "aiAutoTrigger": "自动解释新单词",
-    "aiAutoTriggerHint": "打开没有 AI 解释的单词时，会自动获取解释并追加到单词笔记中。"
+    "aiAutoTriggerHint": "打开没有 AI 解释的单词时，会自动获取解释并追加到单词笔记中。",
+    "highlightNewTokens": "高亮新单词",
+    "highlightNewTokensHint": "默认不给新单词加标记，让文本更清爽。开启后会在阅读器中加下划线。",
+    "privacyHeading": "隐私与网络",
+    "privacyDisclosure": "<strong>网络活动：</strong>自动翻译会把点击的单词发送到所选引擎（Google Translate 使用非官方公共接口）；Edge Neural TTS 会把文本发送给 Microsoft；词典和 YouGlish 按钮会打开外部网站；更新检查仅在允许在线功能后连接 GitHub。AI 解释只会连接你配置的接口。",
+    "privacyOfflinePreset": "应用离线隐私预设"
   },
   "translator": {
     "swap": "交换语言",
@@ -744,7 +766,11 @@
     "vocabProgress": "词汇进度（CEFR 级别）",
     "knownWords": "已学单词",
     "currentLevel": "当前级别：{level}（{lang}）",
-    "toNextLevel": "到下一级"
+    "toNextLevel": "到下一级",
+    "tomorrow": "明天",
+    "dataTableSummary": "显示数据表",
+    "noEaseData": "简易度因子仅针对 SM-2 卡片记录。当前卡片使用 FSRS，追踪稳定性和难度。",
+    "currentLevelEstimate": "预估 CEFR 等级：{level}（{lang}）"
   },
   "bookActions": {
     "fullTextSuffix": "（全文）"
@@ -788,8 +814,8 @@
     "contactIssues": "<strong>错误报告与功能请求：</strong> https://github.com/Ironship/WordHunter/issues",
     "contactAuthor": "<strong>联系：</strong> https://x.com/AryoSomeGumul",
     "contactLicense": "<strong>许可：</strong> AGPL-3.0-or-later。衍生代码的闭源商业使用需要单独的书面许可。详情：https://github.com/Ironship/WordHunter/blob/main/LICENSE",
-    "whatsNew": "1.1.6 修复了跨午夜复习闪卡的问题：在零点后点击“显示”时，现在会显示当前单词的答案，而不再切换到另一张卡片。",
-    "version": "1.1.6",
+    "whatsNew": "1.2.0-rc.1 beta 新增可选像素艺术主题、首日“提前练习”、首次启动隐私选择、更柔和的阅读器下划线、响应式词汇表与 Pocket 布局、图表与无障碍修复，并更新了文档。",
+    "version": "1.2.0-rc.1",
     "tipsEyebrow": "文档",
     "focusHint1": "按 <kbd>Ctrl</kbd>+<kbd>Enter</kbd> 进入或返回文本",
     "focusHint2": "<kbd>←</kbd> <kbd>→</kbd> 在单词间导航",
@@ -854,7 +880,7 @@
     "flashcardsKeys": {
       "flip": "<kbd>Enter</kbd> - 显示 / 隐藏答案",
       "prevNext": "<kbd>←</kbd> / <kbd>→</kbd> - 上一张 / 下一张闪卡",
-      "score": "<kbd>0</kbd> – <kbd>5</kbd> - 显示答案后对单词掌握程度评分",
+      "score": "<kbd>1</kbd> – <kbd>5</kbd> - 显示答案后评价单词记忆程度",
       "ttsWord": "<kbd>Space</kbd> - 单词发音（TTS）",
       "ttsSentence": "<kbd>Ctrl</kbd> + <kbd>Space</kbd> - 句子发音（TTS）",
       "dict": "<kbd>M</kbd> - 打开词典",
@@ -871,14 +897,22 @@
     "sm2Body1": "闪卡默认使用 FSRS，跟踪每个单词的稳定性和难度。你可以在设置中切换到经典 SM-2。",
     "sm2Body2": "评分规则如下：",
     "sm2BodyFsrs": "<strong>FSRS：</strong>评分更新卡片的稳定性和难度，因此到期日期会比 SM-2 更强烈地适应你的复习历史。",
-    "sm2Grade02": "<strong>0-2（忘记）：</strong>间隔重置为 1 天，该单词将更频繁地出现。",
-    "sm2Grade3": "<strong>3（困难）：</strong>正确，但间隔增长缓慢。",
-    "sm2Grade4": "<strong>4（良好）：</strong>正确，间隔正常增长。",
-    "sm2Grade5": "<strong>5（轻松）：</strong>完美回忆，间隔增长快得多。",
+    "sm2Grade02": "<strong>1–2（重来）：</strong>间隔重置为 1 天，单词会更早再次出现。",
+    "sm2Grade3": "<strong>3（困难）：</strong>回答正确，但间隔增长较慢。",
+    "sm2Grade4": "<strong>4（良好）：</strong>回答正确，间隔正常增长。",
+    "sm2Grade5": "<strong>5（简单）：</strong>完全记住，间隔增长更快。",
     "creditOfflineTranslator": "<strong>翻译、PDF 和 OCR</strong> — 桌面使用 CTranslate2（MIT）、SentencePiece（Apache-2.0）、paddle-ocr-rs/PaddleOCR（Apache-2.0）、ONNX Runtime（MIT）和 PDFium（BSD-3-Clause 及其组件声明）。Windows OCR 可依据 Microsoft 的再分发条款使用 DirectML。",
     "creditNotices": "<strong>完整声明</strong> — 每个发行包都包含 LICENSE、THIRD-PARTY-NOTICES.md 和生成的 Rust 依赖许可报告。",
     "pocketTransferTitle": "导出与导入包",
-    "pocketTransferBody": "ZIP 包为每个单词和书籍包含一个独立的 YAML 文件，以及所有 PDF 页面图像。可在桌面和 Android 之间安全传输。导入保留其他数据。如果两台设备上存在相同记录，Word Hunter 保留 YAML 中 updatedAt 更新的那一条。"
+    "pocketTransferBody": "ZIP 包为每个单词和书籍包含一个独立的 YAML 文件，以及所有 PDF 页面图像。可在桌面和 Android 之间安全传输。导入保留其他数据。如果两台设备上存在相同记录，Word Hunter 保留 YAML 中 updatedAt 更新的那一条。",
+    "supportEyebrow": "兼容性",
+    "supportTitle": "支持的平台与限制",
+    "supportIntro": "Word Hunter 可在以下平台运行；需要外部工具的功能已明确标注。",
+    "supportWindows": "<strong>Windows：</strong>完整桌面应用（安装程序和便携 ZIP），内置 OCR、本地翻译和 Edge Neural TTS。",
+    "supportMac": "<strong>macOS：</strong>仅提供 Apple Silicon DMG（临时签名，未公证）；不支持 Intel Mac 和 iOS。",
+    "supportLinux": "<strong>Linux：</strong>提供 x86_64 的 Flatpak 包、AppImage 和 DEB；需要 WebKitGTK 4.1；未打包 ARM Linux。",
+    "supportAndroid": "<strong>Android：</strong>Word Hunter Pocket APK（arm64-v8a）；F-Droid 仍在等待；扫描版 PDF 和图片需先在电脑上完成 OCR。",
+    "supportExternal": "<strong>外部工具：</strong>yt-dlp（YouTube 字幕）、Calibre（MOBI/AZW）和 poppler-utils（Linux PDF 渲染）未内置。"
   },
   "transfer": {
     "eyebrow": "手动数据传输",
@@ -970,6 +1004,7 @@
     "themeChanged": "主题：{name}",
     "themeFamiliar": "熟悉主题",
     "themeAlternativeFamiliar": "熟悉替代主题",
+    "themePixel": "像素艺术主题",
     "themeClassicAuto": "Word Hunter Classic（系统）",
     "themeClassicLight": "Word Hunter Classic（浅色）",
     "themeClassicDark": "Word Hunter Classic（深色）",
@@ -1022,7 +1057,9 @@
     "autoTranslateUnavailable": "自动翻译暂时不可用，将自动重试。",
     "exportTimedOut": "导出超时。操作耗时过长。",
     "transferMissingFile": "传输响应未包含已保存的文件。",
-    "androidExportUnavailable": "Android 导出桥不可用。"
+    "androidExportUnavailable": "Android 导出桥不可用。",
+    "privacyOfflineApplied": "已应用离线隐私预设：在线翻译、Edge TTS、自动朗读和更新检查均已关闭。",
+    "privacyOnlineConfirmed": "已允许在线功能；你可以随时在设置中关闭。"
   },
   "languages": {
     "pl": "波兰语",
@@ -1032,7 +1069,7 @@
     "fr": "法语",
     "it": "意大利语",
     "uk": "乌克兰语",
-    "ru": "莫斯科国",
+    "ru": "俄语",
     "ja": "日语",
     "zh": "中文（简体）",
     "la": "拉丁语",
@@ -1106,5 +1143,12 @@
     "sessionSummaryCount": "已复习卡片：{n}",
     "sessionSummaryAccuracy": "记住率：{pct}%",
     "sessionSummaryDone": "完成"
+  },
+  "privacy": {
+    "bannerTitle": "你的数据，你的网络",
+    "bannerBody": "Word Hunter 可离线运行。可选功能会向外部服务发送数据：自动翻译（默认使用 Google Translate 公共接口）、在线 Edge TTS、词典/YouGlish 查询以及 GitHub 更新检查。你可以选择仅离线，或保留在线功能；随时可在设置中更改。",
+    "offlineChoice": "仅离线",
+    "onlineChoice": "保留在线功能",
+    "reviewSettings": "设置"
   }
 }

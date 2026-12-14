@@ -411,6 +411,8 @@ export function normalizeState(nextState: WhRecord): WhAppState {
   nextState.preferences.readerFocusMode = nextState.preferences.readerFocusMode === true;
   nextState.preferences.readerWordPanelVisible = nextState.preferences.readerWordPanelVisible !== false;
   nextState.preferences.reviewUpcomingVisible = nextState.preferences.reviewUpcomingVisible === true;
+  nextState.preferences.highlightNewTokens = nextState.preferences.highlightNewTokens === true;
+  nextState.preferences.privacyChoiceMade = nextState.preferences.privacyChoiceMade === true;
   nextState.preferences.aiExplanationAutoTrigger = nextState.preferences.aiExplanationAutoTrigger === true;
   nextState.preferences.selectedWordPanelItems = normalizeSelectedWordPanelItems(rawPreferences.selectedWordPanelItems);
   nextState.preferences.touchControls = nextState.preferences.touchControls === true;

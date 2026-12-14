@@ -1,0 +1,333 @@
+/* Layout, accessibility and behaviour fixes that sit outside the pinned
+   styles.css / android-pocket.css size budgets. Loaded last so selectors here
+   win at equal specificity without inflating the legacy stylesheets. */
+
+/* D5: "new" words are saved but stay unmarked in the reader until the user
+   opts in from Settings (settings.highlightNewTokens). */
+:root:not(.show-new-token-highlight) .word-token.status-new {
+  box-shadow: none;
+}
+
+:root:not(.show-new-token-highlight) .word-token.pdf-ocr-word.status-new::after {
+  background: transparent;
+}
+
+/* D1: Day-1 empty flashcard state explains tomorrow's batch. */
+.review-empty-schedule {
+  margin: 0.35rem 0 0.15rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.review-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.6rem;
+  margin-top: 0.75rem;
+}
+
+/* D11: rating meanings are visible below the 1-5 grade buttons. */
+.sm2-grade-legend {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.35rem 0.5rem;
+  margin: 0.45rem auto 0.25rem;
+  padding: 0;
+  width: min(100%, 780px);
+  list-style: none;
+  font-size: 0.76rem;
+  line-height: 1.3;
+  color: var(--muted);
+}
+
+.sm2-grade-legend li {
+  text-align: center;
+}
+
+.sm2-grade-legend strong {
+  color: var(--ink);
+}
+
+.sm2-grade-legend.in-text {
+  grid-template-columns: 1fr;
+  width: 100%;
+  gap: 0.15rem;
+  font-size: 0.74rem;
+}
+
+.sm2-grade-legend.in-text li {
+  text-align: left;
+}
+
+/* D11: charts expose their data as a collapsible table below the canvas. */
+.chart-data-table {
+  margin: 0.35rem 0.15rem 0.25rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.chart-data-table summary {
+  cursor: pointer;
+  width: fit-content;
+  padding: 0.15rem 0.2rem;
+  color: var(--control-accent);
+  font-weight: 600;
+}
+
+.chart-data-table table {
+  width: 100%;
+  margin-top: 0.35rem;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-data-table caption {
+  text-align: left;
+  padding-bottom: 0.25rem;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.chart-data-table th,
+.chart-data-table td {
+  padding: 0.2rem 0.45rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+}
+
+.chart-data-table td:last-child,
+.chart-data-table th:last-child {
+  text-align: right;
+}
+
+/* D11: larger targets for the book card "?" menu and desktop checkboxes. */
+.book-card-menu-toggle {
+  min-width: 36px;
+  min-height: 36px;
+}
+
+.book-card-menu .book-menu-item {
+  min-height: 40px;
+}
+
+:root:not(.pocket-mode) .setting-row input[type="checkbox"],
+:root:not(.pocket-mode) .status-check input[type="checkbox"],
+:root:not(.pocket-mode) .word-panel-item-visibility input[type="checkbox"] {
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  min-height: 20px;
+}
+
+/* D6: vocabulary table fits its desktop container (was 1296px inside 1150px
+   at 1440x900), keeps the title on one line and wraps the 7 row actions into
+   a 4-column pixel-free grid instead of clipping the sticky Actions column. */
+@media (min-width: 1081px) {
+  :root:not(.pocket-mode) #vocabulary-view .panel-header {
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 0.5rem 0.75rem;
+  }
+
+  :root:not(.pocket-mode) #vocabulary-view .panel-header > div:first-child {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  :root:not(.pocket-mode) #vocabulary-view .panel-header .compact-filters {
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    row-gap: 0.5rem;
+  }
+
+  :root:not(.pocket-mode) .vocab-table {
+    min-width: 0;
+    table-layout: fixed;
+  }
+
+  :root:not(.pocket-mode) .vocab-table th:nth-child(1) { width: 19%; }
+  :root:not(.pocket-mode) .vocab-table th:nth-child(2) { width: 10%; }
+  :root:not(.pocket-mode) .vocab-table th:nth-child(3) { width: 17%; }
+  :root:not(.pocket-mode) .vocab-table th:nth-child(4) { width: auto; }
+
+  :root:not(.pocket-mode) .vocab-table th:last-child,
+  :root:not(.pocket-mode) .vocab-table td:last-child {
+    width: 208px;
+  }
+
+  :root:not(.pocket-mode) .vocab-table td:last-child .row-actions {
+    display: grid;
+    grid-template-columns: repeat(4, 40px);
+    justify-content: end;
+    gap: 0.35rem;
+  }
+
+  :root:not(.pocket-mode) .vocab-table td:last-child .row-actions .icon-button {
+    width: 40px;
+    min-width: 40px;
+    height: 40px;
+  }
+}
+
+/* D9: Pocket topbar actions wrap instead of clipping (416px in a 388px bar),
+   and the import tab becomes a compact bottom-right button that no longer
+   covers mid-screen cards/tables. */
+.pocket-mode .topbar-actions {
+  flex-wrap: wrap;
+  overflow-x: visible;
+  gap: 0.35rem;
+  padding-bottom: 0;
+}
+
+.pocket-mode .topbar-actions .metric-pill {
+  min-width: 0;
+  padding: 0.12rem 0.45rem;
+  font-size: 0.72rem;
+}
+
+.pocket-mode .topbar-actions .icon-button {
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+}
+
+.pocket-mode .pocket-import-toggle {
+  top: auto;
+  right: 0.75rem;
+  bottom: calc(4.8rem + var(--pocket-navbar-safe-bottom));
+  width: auto;
+  min-width: 44px;
+  height: 44px;
+  padding: 0.35rem 0.75rem;
+  border-radius: var(--radius);
+  writing-mode: horizontal-tb;
+  transform: none;
+  box-shadow: 3px 3px 0 rgba(0, 0, 0, 0.22);
+}
+
+.pocket-mode .pocket-import-toggle::before {
+  display: none;
+}
+
+.pocket-mode #library-view.active {
+  padding-bottom: 4.25rem;
+}
+
+/* D4: first-run privacy & network banner + Settings disclosure. */
+.privacy-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem 0.85rem;
+  margin: 0 0 0.85rem;
+  padding: 0.8rem 0.95rem;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--control-accent);
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--ink);
+}
+
+.privacy-banner-copy {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.privacy-banner-copy strong {
+  display: block;
+  margin-bottom: 0.15rem;
+}
+
+.privacy-banner-copy p {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.privacy-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.privacy-disclosure {
+  margin: 0.35rem 0 0.5rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel-strong);
+  font-size: 0.84rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.privacy-disclosure strong {
+  color: var(--ink);
+}
+
+.pocket-mode .privacy-banner {
+  margin-bottom: 0.5rem;
+}
+
+.pocket-mode .privacy-banner-actions .primary-button,
+.pocket-mode .privacy-banner-actions .secondary-button {
+  min-height: 44px;
+}
+
+/* D2: OCR language coverage note in the import panel. */
+.ocr-coverage-note {
+  margin: 0 0 0.65rem;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--blue);
+  border-radius: var(--radius);
+  background: var(--panel-strong);
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.ocr-coverage-note[data-coverage="warning"] {
+  border-left-color: var(--amber);
+}
+
+.ocr-coverage-note[hidden] {
+  display: none;
+}
+
+/* D14: platform support matrix in Help. */
+.support-matrix {
+  display: grid;
+  gap: 0.45rem;
+  margin: 0.5rem 0 0;
+  padding-left: 1.1rem;
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
+/* Charts stats row now carries five boxes (Due today + Tomorrow). */
+.graphs-stats-row {
+  flex-wrap: wrap;
+}
+
+.pocket-mode .graphs-stats-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.pocket-mode .graphs-stats-row .graph-stat-box {
+  min-width: 0;
+}
+
+.pocket-mode .graphs-stats-row .graph-stat-box:nth-child(5) {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 720px) {
+  .sm2-grade-legend {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
