@@ -111,7 +111,6 @@
   min-height: 40px;
 }
 
-:root:not(.pocket-mode) .setting-row input[type="checkbox"],
 :root:not(.pocket-mode) .status-check input[type="checkbox"],
 :root:not(.pocket-mode) .word-panel-item-visibility input[type="checkbox"] {
   width: 20px;
@@ -120,60 +119,137 @@
   min-height: 20px;
 }
 
-/* D6: vocabulary table fits its desktop container (was 1296px inside 1150px
-   at 1440x900), keeps the title on one line and wraps the 7 row actions into
-   a 4-column pixel-free grid instead of clipping the sticky Actions column. */
-@media (min-width: 1081px) {
-  :root:not(.pocket-mode) #vocabulary-view .panel-header {
-    flex-wrap: wrap;
-    align-items: flex-end;
-    gap: 0.5rem 0.75rem;
-  }
+/* Programmatic focus on the skip-link target must not paint a browser-default
+   ring around the page heading after every view switch. */
+#page-title:focus,
+#page-title:focus-visible {
+  outline: none;
+}
 
-  :root:not(.pocket-mode) #vocabulary-view .panel-header > div:first-child {
-    flex: 0 0 auto;
-    white-space: nowrap;
-  }
+/* D6: vocabulary table fits its desktop container at every desktop width.
+   The sticky Actions column wraps its 7 buttons into a 4x2 grid (208 px) and
+   the title stays on one line; below 1180 px the Example column yields and
+   below 1080 px the Translation column takes the remaining width. */
+:root:not(.pocket-mode) #vocabulary-view .panel-header {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0.5rem 0.75rem;
+}
 
-  :root:not(.pocket-mode) #vocabulary-view .panel-header .compact-filters {
-    flex: 1 1 auto;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    row-gap: 0.5rem;
-  }
+:root:not(.pocket-mode) #vocabulary-view .panel-header > div:first-child {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
 
-  :root:not(.pocket-mode) .vocab-table {
-    min-width: 0;
-    table-layout: fixed;
-  }
+:root:not(.pocket-mode) #vocabulary-view .panel-header .compact-filters {
+  flex: 1 1 520px;
+  min-width: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  row-gap: 0.5rem;
+}
 
-  :root:not(.pocket-mode) .vocab-table th:nth-child(1) { width: 19%; }
-  :root:not(.pocket-mode) .vocab-table th:nth-child(2) { width: 10%; }
-  :root:not(.pocket-mode) .vocab-table th:nth-child(3) { width: 17%; }
-  :root:not(.pocket-mode) .vocab-table th:nth-child(4) { width: auto; }
+:root:not(.pocket-mode) .vocab-table,
+:root:not(.pocket-mode) .table-wrap .vocab-table {
+  min-width: 0;
+  table-layout: fixed;
+}
 
-  :root:not(.pocket-mode) .vocab-table th:last-child,
-  :root:not(.pocket-mode) .vocab-table td:last-child {
-    width: 208px;
-  }
+:root:not(.pocket-mode) .vocab-table th:nth-child(1) { width: 21%; }
+:root:not(.pocket-mode) .vocab-table th:nth-child(2) { width: 100px; }
+:root:not(.pocket-mode) .vocab-table th:nth-child(3) { width: 18%; }
+:root:not(.pocket-mode) .vocab-table th:nth-child(4) { width: auto; }
 
-  :root:not(.pocket-mode) .vocab-table td:last-child .row-actions {
-    display: grid;
-    grid-template-columns: repeat(4, 40px);
-    justify-content: end;
-    gap: 0.35rem;
-  }
+:root:not(.pocket-mode) .vocab-table td:nth-child(1) strong {
+  overflow-wrap: anywhere;
+}
 
-  :root:not(.pocket-mode) .vocab-table td:last-child .row-actions .icon-button {
-    width: 40px;
-    min-width: 40px;
-    height: 40px;
+:root:not(.pocket-mode) .vocab-table th:last-child,
+:root:not(.pocket-mode) .vocab-table td:last-child {
+  width: 208px;
+}
+
+:root:not(.pocket-mode) .vocab-table td:last-child .row-actions {
+  display: grid;
+  grid-template-columns: repeat(4, 40px);
+  justify-content: end;
+  gap: 0.35rem;
+}
+
+:root:not(.pocket-mode) .vocab-table td:last-child .row-actions .icon-button {
+  width: 40px;
+  min-width: 40px;
+  height: 40px;
+}
+
+@media (max-width: 1180px) {
+  :root:not(.pocket-mode) .vocab-table th:nth-child(1) { width: 24%; }
+  :root:not(.pocket-mode) .vocab-table th:nth-child(3) { width: auto; }
+}
+
+@media (max-width: 1080px) {
+  :root:not(.pocket-mode) .vocab-table th:nth-child(4),
+  :root:not(.pocket-mode) .vocab-table td:nth-child(4) {
+    display: none;
   }
 }
 
+/* Library: 2-column catalog+import needs >=1400 px. Below that the panels
+   stack and the view scrolls as one column (the old locked 100%-height grid
+   clipped the catalog mid-card and left the sticky submit over the hint). */
+:root:not(.pocket-mode) .book-grid {
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+}
+
+@media (min-width: 781px) and (max-width: 1400px) {
+  :root:not(.pocket-mode) #library-view.active {
+    overflow: auto;
+  }
+
+  :root:not(.pocket-mode) #library-view.active > .library-layout {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+    min-height: 0;
+    align-items: start;
+  }
+
+  :root:not(.pocket-mode) #library-view .library-panel,
+  :root:not(.pocket-mode) #library-view .import-panel {
+    min-height: 0;
+    overflow: visible;
+  }
+
+  :root:not(.pocket-mode) #library-view .import-form {
+    padding-bottom: 1rem;
+  }
+
+  :root:not(.pocket-mode) #library-view .import-form > .primary-button[type="submit"] {
+    position: static;
+    width: 100%;
+    height: 42px;
+    min-height: 42px;
+    margin: 0.75rem 0 0;
+    border-radius: var(--radius-control);
+    border-left: 1px solid var(--control-accent);
+    border-right: 1px solid var(--control-accent);
+    box-shadow: none;
+  }
+}
+
+/* Heatmap overflows horizontally on narrow desktop panels: flex centering
+   used to clip both sides and start scrolled to the middle. */
+.graphs-heatmap,
+.review-heatmap {
+  justify-content: flex-start;
+}
+
+.heatmap-wrap {
+  margin-inline: auto;
+}
+
 /* D9: Pocket topbar actions wrap instead of clipping (416px in a 388px bar),
-   and the import tab becomes a compact bottom-right button that no longer
-   covers mid-screen cards/tables. */
+   and the Import action moves from a floating tab into the Library header so
+   it never covers book cards. */
 .pocket-mode .topbar-actions {
   flex-wrap: wrap;
   overflow-x: visible;
@@ -193,26 +269,49 @@
   min-height: 36px;
 }
 
-.pocket-mode .pocket-import-toggle {
+.pocket-mode .library-panel .panel-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.pocket-mode .library-panel .library-title-row {
+  grid-column: 1;
+  grid-row: 1;
+  min-width: 0;
+}
+
+.pocket-mode .library-panel .compact-filters {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+
+.pocket-mode .library-panel .pocket-import-toggle {
+  position: static;
+  z-index: auto;
   top: auto;
-  right: 0.75rem;
-  bottom: calc(4.8rem + var(--pocket-navbar-safe-bottom));
+  right: auto;
+  bottom: auto;
+  grid-column: 2;
+  grid-row: 1;
+  display: inline-flex;
   width: auto;
   min-width: 44px;
   height: 44px;
-  padding: 0.35rem 0.75rem;
+  padding: 0.35rem 0.7rem;
   border-radius: var(--radius);
   writing-mode: horizontal-tb;
   transform: none;
-  box-shadow: 3px 3px 0 rgba(0, 0, 0, 0.22);
+  box-shadow: none;
 }
 
-.pocket-mode .pocket-import-toggle::before {
+.pocket-mode .library-panel .pocket-import-toggle::before {
   display: none;
 }
 
-.pocket-mode #library-view.active {
-  padding-bottom: 4.25rem;
+.pocket-mode.pocket-import-open .library-panel .pocket-import-toggle {
+  visibility: hidden;
 }
 
 /* D4: first-run privacy & network banner + Settings disclosure. */

@@ -425,6 +425,50 @@
   color: var(--control-accent-ink);
 }
 
+/* Settings switches: square track with a clearly visible square knob that
+   moves to the right when on (off = dark track + cyan knob, on = gold track
+   + dark knob). The generic checkbox sizing fix in fixes.css keeps the
+   original 44x24 switch dimensions intact. */
+:root[data-color-theme="pixel"] .setting-row input[type="checkbox"] {
+  width: 44px;
+  height: 24px;
+  min-width: 44px;
+  border-radius: 0;
+  background: #081a2a;
+  border: 2px solid var(--line);
+  box-shadow: inset 0 0 0 1px #030a11;
+  appearance: none;
+  position: relative;
+}
+
+:root[data-color-theme="pixel"] .setting-row input[type="checkbox"]::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 0;
+  background: var(--blue);
+  box-shadow: none;
+  transition: none;
+}
+
+:root[data-color-theme="pixel"] .setting-row input[type="checkbox"]:checked {
+  background: var(--control-accent);
+  border-color: #ffe7a3;
+}
+
+:root[data-color-theme="pixel"] .setting-row input[type="checkbox"]:checked::after {
+  left: 23px;
+  background: var(--pixel-shadow);
+}
+
+:root[data-color-theme="pixel"] input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
 :root[data-color-theme="pixel"] input[type="range"] {
   accent-color: var(--control-accent);
 }

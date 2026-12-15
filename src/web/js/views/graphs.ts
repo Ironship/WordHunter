@@ -39,12 +39,20 @@ let graphsAiBound = false;
  * unchanged key skips the expensive redraw+reveal of every canvas. Any vocab
  * mutation, range toggle or window resize invalidates it (fresh render).
  */
-let lastGraphsRender: { range: "all" | "recent"; vocabRevision: number; viewport: GraphsViewportKey } | null = null;
+let lastGraphsRender: { range: "all" | "recent"; vocabRevision: number; viewport: GraphsViewportKey; theme: string } | null = null;
 
 function graphsViewportKey(): GraphsViewportKey {
   const width = typeof window !== "undefined" ? window.innerWidth : 0;
   const height = typeof window !== "undefined" ? window.innerHeight : 0;
   return `${width || 0}x${height || 0}`;
+}
+
+// Canvas charts bake the palette colours into pixels, so a theme switch must
+// invalidate the redraw memo even when range/vocab/viewport are unchanged.
+function graphsThemeKey(): string {
+  const root = typeof document !== "undefined" ? document.documentElement : null;
+  const dataset = root?.dataset;
+  return `${dataset?.colorTheme || ""}:${dataset?.theme || ""}`;
 }
 
 /**
@@ -132,15 +140,17 @@ export function renderGraphs() {
   const memoKey = {
     range: graphRange,
     vocabRevision: getVocabularyRevision(),
-    viewport: graphsViewportKey()
+    viewport: graphsViewportKey(),
+    theme: graphsThemeKey()
   };
 
-  // Same range + unchanged vocabulary + same viewport: the charts on these
-  // canvases are already correct — skip redraw + reveal entirely.
+  // Same range + vocabulary + viewport + theme: the charts on these canvases
+  // are already correct — skip redraw + reveal entirely.
   if (lastGraphsRender
     && lastGraphsRender.range === memoKey.range
     && lastGraphsRender.vocabRevision === memoKey.vocabRevision
     && lastGraphsRender.viewport === memoKey.viewport
+    && lastGraphsRender.theme === memoKey.theme
     && GRAPH_CONTAINERS.every((c) => document.getElementById(c.id))) {
     graphArea.dataset.graphRendered = "1";
     setGraphsLoading(false);
