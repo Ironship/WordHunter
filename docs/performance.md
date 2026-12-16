@@ -66,6 +66,21 @@ Asset sizes in `dist/web` (bytes, after cache-busting):
 | Theme switch familiar → Pixel Art (select + first paint) | 64.8 ms | 70.6 / 76.5 ms |
 | Save round-trip (toggle setting → `/__store/*` POST response) | 63.9 ms | 734.7 / 1846.5 ms |
 
+## Release-build measurements (optimized portable, 1,017 records)
+
+Measured 16.12.2026 on the optimized portable build from the 1.2.0 beta
+release (same Playwright method, synthetic 1,017-record profile):
+
+| Run | Launch -> port (ms) | App ready (ms) | Save round-trip (ms) |
+| --- | ---: | ---: | ---: |
+| 1 (cold caches) | 4103 | 2897 | 529 |
+| 2 (warm caches) | 3301 | 1443 | 222 |
+
+Raw data: `docs/performance-live-release.json`. The optimized build roughly
+halves cold start and cuts save latency below the 1 s target; remaining
+cold-start cost is dominated by WebView2/store load rather than frontend
+normalization (2.6 ms for 1,000 records in Node).
+
 ## Targets and findings
 
 Targets for the 1.2.x line (desktop release build, 1,000 records):
@@ -73,7 +88,7 @@ Targets for the 1.2.x line (desktop release build, 1,000 records):
 | Path | Target | Beta measurement | Status |
 | --- | --- | --- | --- |
 | App UI ready after navigation | < 500 ms for ordinary profile | 240 ms median (17 records, debug) | Pass for ordinary profile |
-| App UI ready with 1,000+ records | < 1,500 ms warm / < 3,000 ms cold | 1.2 s warm / 5.5 s cold (debug), 3.4 s median | Needs release-build verification; cold debug run exceeds target |
+| App UI ready with 1,000+ records | < 1,500 ms warm / < 3,000 ms cold | 1.44 s warm / 2.90 s cold (release portable, 1,017 records) | Pass on release build |
 | Theme switch | < 100 ms | 65–74 ms | Pass |
 | Save round-trip with 1,000 records | < 1,000 ms | 0.73–1.85 s (debug) | Needs release-build verification and backend optimization |
 | Graph aggregation (1,000–5,000 records) | < 5 ms per chart | 0.04–3.2 ms in Node (5,000 records) | Pass |

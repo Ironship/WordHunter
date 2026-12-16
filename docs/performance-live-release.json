@@ -1,0 +1,16 @@
+{
+ "runs": [
+  {
+   "launchToPortMs": 4103,
+   "appReadyMs": 2897,
+   "saveRoundTripMs": 529
+  },
+  {
+   "launchToPortMs": 3301,
+   "appReadyMs": 1443,
+   "saveRoundTripMs": 222
+  }
+ ],
+ "build": "release portable (optimized)",
+ "records": 1017
+}
