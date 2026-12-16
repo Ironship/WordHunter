@@ -181,8 +181,8 @@
     "level": "Nivel (opcional)",
     "pdfPageRenderProgress": "Renderizando páginas PDF: {processed} de {total}",
     "pdfPageRenderStatus": "Renderizando imágenes de página… {elapsed} transcurridos",
-    "ocrCoverageCovered": "Los modelos OCR incluidos cubren chino, inglés y japonés para PDF escaneados e imágenes.",
-    "ocrCoverageWarning": "{lang} no está cubierto por los modelos OCR incluidos (chino, inglés, japonés). Los PDF escaneados e imágenes pueden perder letras; añade un modelo PaddleOCR adecuado (consulta src-tauri/ocr-runtime/README.md) o usa un PDF con capa de texto."
+    "ocrCoverageCovered": "Los modelos OCR incluidos cubren este idioma (escrituras china, inglesa, japonesa, latina, eslava oriental y griega) para PDF escaneados e imágenes.",
+    "ocrCoverageWarning": "Es posible que {lang} no esté totalmente cubierto por los modelos OCR incluidos. Los PDF escaneados e imágenes pueden perder letras; añade un modelo PaddleOCR adecuado (consulta src-tauri/ocr-runtime/README.md) o usa un PDF con capa de texto."
   },
   "reader": {
     "title": "Lector",
@@ -443,6 +443,7 @@
   },
   "settings": {
     "appearanceEyebrow": "Apariencia",
+    "sectionNav": "Secciones de ajustes",
     "appearanceHeading": "Tema e interfaz",
     "groupLanguage": "Idioma e interfaz",
     "groupLearningDisplay": "Vista de aprendizaje",

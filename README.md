@@ -233,11 +233,12 @@ The library collects imported texts, public-domain books, OCR/PDF entries, and
 reading progress in one place. Desktop keeps the full import workflow visible,
 including pasted text, ebooks, subtitles, and scanned PDF/OCR imports.
 Desktop packages use the bundled local OCR runtime and models; users do not need
-to install an OCR engine. The bundled default models cover Chinese, English and
-Japanese, and the import panel shows a coverage warning for other learning
-languages (for example German, Polish, Russian or Greek) so you can add the
-matching PaddleOCR model as described in `src-tauri/ocr-runtime/README.md`
-before scanning. Pocket uses Android's application and PDF capabilities
+to install an OCR engine. The bundled models cover every learning language:
+Chinese/English/Japanese plus the Latin, East-Slavic (Russian/Ukrainian) and
+Greek recognizer families. The import panel still warns when a language
+outside the bundled families is selected, so you can add the matching
+PaddleOCR model as described in `src-tauri/ocr-runtime/README.md` before
+scanning. Pocket uses Android's application and PDF capabilities
 locally. Documents are not sent to a new remote OCR service. OCR can be
 cancelled, and recognized page text can be corrected while reading without
 replacing the original PDF or page overlay.

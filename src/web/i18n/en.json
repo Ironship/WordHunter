@@ -181,8 +181,8 @@
     "imageOcrBlurb": "Imported from an image with {engine} OCR.",
     "pdfPageRenderProgress": "Rendering PDF pages: {processed} of {total}",
     "pdfPageRenderStatus": "Rendering page images… {elapsed} elapsed.",
-    "ocrCoverageCovered": "Bundled OCR models cover Chinese, English and Japanese for scanned PDFs and images.",
-    "ocrCoverageWarning": "{lang} is not covered by the bundled OCR models (Chinese, English, Japanese). Scanned PDFs and images may miss letters; add a matching PaddleOCR model (see src-tauri/ocr-runtime/README.md) or use a PDF with a text layer."
+    "ocrCoverageCovered": "Bundled OCR models cover this language (Chinese, English, Japanese, Latin, East Slavic and Greek scripts) for scanned PDFs and images.",
+    "ocrCoverageWarning": "{lang} may not be fully covered by the bundled OCR models. Scanned PDFs and images may miss letters; add a matching PaddleOCR model (see src-tauri/ocr-runtime/README.md) or use a PDF with a text layer."
   },
   "reader": {
     "title": "Reader",
@@ -443,6 +443,7 @@
   },
   "settings": {
     "appearanceEyebrow": "Appearance",
+    "sectionNav": "Settings sections",
     "appearanceHeading": "Theme and interface",
     "groupLanguage": "Language and interface",
     "groupLearningDisplay": "Learning display",

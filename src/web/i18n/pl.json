@@ -181,8 +181,8 @@
     "imageOcrBlurb": "Zaimportowano z obrazu za pomocą OCR {engine}.",
     "pdfPageRenderProgress": "Renderowanie stron PDF: {processed} z {total}",
     "pdfPageRenderStatus": "Renderowanie obrazów stron… upłynęło {elapsed}",
-    "ocrCoverageCovered": "Dołączone modele OCR obsługują chiński, angielski i japoński dla skanowanych PDF-ów i obrazów.",
-    "ocrCoverageWarning": "{lang} nie jest objęty dołączonymi modelami OCR (chiński, angielski, japoński). Skanowane PDF-y i obrazy mogą gubić litery; dodaj pasujący model PaddleOCR (opis w src-tauri/ocr-runtime/README.md) lub użyj PDF-a z warstwą tekstową."
+    "ocrCoverageCovered": "Dołączone modele OCR obsługują ten język (pismo chińskie, angielskie, japońskie, łacińskie, wschodniosłowiańskie i greckie) dla skanowanych PDF-ów i obrazów.",
+    "ocrCoverageWarning": "{lang} może nie być w pełni obsługiwany przez dołączone modele OCR. Skanowane PDF-y i obrazy mogą gubić litery; dodaj pasujący model PaddleOCR (opis w src-tauri/ocr-runtime/README.md) lub użyj PDF-a z warstwą tekstową."
   },
   "reader": {
     "title": "Czytnik",
@@ -443,6 +443,7 @@
   },
   "settings": {
     "appearanceEyebrow": "Wygląd",
+    "sectionNav": "Sekcje ustawień",
     "appearanceHeading": "Motyw i interfejs",
     "groupLanguage": "Język i interfejs",
     "groupLearningDisplay": "Widok nauki",

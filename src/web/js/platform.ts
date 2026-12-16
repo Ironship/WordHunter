@@ -54,8 +54,9 @@ export function openAndroidUrl(url: string): boolean {
   }
 }
 
-// D2: scanned PDFs/images use PaddleOCR; the bundled defaults cover Chinese,
-// English and Japanese, so warn before importing in other learning languages.
+// D2: scanned PDFs/images use PaddleOCR; the bundled models cover every
+// learning language (zh/en/ja + latin/eslav/el families), so warn only for
+// languages outside the bundled families.
 function updateOcrCoverageNote(): void {
   if (typeof document.querySelector !== "function") return;
   const note = document.querySelector<HTMLElement>("[data-ocr-coverage]");
@@ -66,7 +67,7 @@ function updateOcrCoverageNote(): void {
   }
   const sidebarSelect = document.getElementById("pref-learning-language-sidebar") as HTMLSelectElement | null;
   const language = String(sidebarSelect?.value || "en").split("-")[0];
-  const covered = language === "en" || language === "zh" || language === "ja";
+  const covered = ["en", "de", "es", "fr", "it", "pl", "uk", "ru", "ja", "zh", "la", "grc"].includes(language);
   note.hidden = false;
   note.dataset.coverage = covered ? "covered" : "warning";
   note.textContent = t(covered ? "import.ocrCoverageCovered" : "import.ocrCoverageWarning", {

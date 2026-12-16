@@ -41,6 +41,7 @@ https://github.com/Ironship/WordHunter/tree/WordHunter1.2.0-rc.1
 | paddle-ocr-rs | 0.6.1, https://github.com/mg-chao/paddle-ocr-rs | Apache-2.0 |
 | PaddleOCR | Model architecture and upstream project, https://github.com/PaddlePaddle/PaddleOCR | Apache-2.0 |
 | PP-OCR ONNX model files | Pinned archive `Paddle.OCR.V5.zip` from the paddle-ocr-rs release page | Distributed with attribution to paddle-ocr-rs and PaddleOCR. The exact archive checksum is recorded in the build scripts and Flatpak manifest. |
+| PP-OCRv5 recognizer models (latin/eslav/el) | RapidAI/RapidOCR v3.6.0 on ModelScope (SHA256-pinned in the prepare scripts) | Apache-2.0; upstream model project https://github.com/RapidAI/RapidOCR |
 | ONNX Runtime | 1.22.0 | MIT; upstream third-party notices: https://github.com/microsoft/onnxruntime/blob/v1.22.0/ThirdPartyNotices.txt |
 | Dawn WebGPU runtime | bundled with ONNX Runtime 1.22.0 WebGPU | BSD-3-Clause; https://dawn.googlesource.com/dawn/+/refs/heads/main/LICENSE |
 | PDFium | Chromium build 7920 from pdfium-binaries | BSD-3-Clause for PDFium plus licenses of its bundled third-party components; source notice: https://pdfium.googlesource.com/pdfium/+/refs/heads/main/LICENSE |

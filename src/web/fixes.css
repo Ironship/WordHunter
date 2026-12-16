@@ -185,6 +185,29 @@
 @media (max-width: 1180px) {
   :root:not(.pocket-mode) .vocab-table th:nth-child(1) { width: 24%; }
   :root:not(.pocket-mode) .vocab-table th:nth-child(3) { width: auto; }
+
+  /* B2: below 1180px the Example column is too narrow to read (rows balloon),
+     so it yields earlier than the legacy 1080px breakpoint. */
+  :root:not(.pocket-mode) .vocab-table th:nth-child(4),
+  :root:not(.pocket-mode) .vocab-table td:nth-child(4) {
+    display: none;
+  }
+
+  /* B7: library filter fields wrap instead of crushing to abbreviations. */
+  :root:not(.pocket-mode) .library-panel .compact-filters {
+    flex-wrap: wrap;
+  }
+
+  :root:not(.pocket-mode) .library-panel .compact-filters > label {
+    flex: 1 1 170px;
+    min-width: 0;
+  }
+
+  :root:not(.pocket-mode) .library-panel .compact-filters select,
+  :root:not(.pocket-mode) .library-panel .compact-filters input {
+    width: 100%;
+    min-width: 0;
+  }
 }
 
 @media (max-width: 1080px) {
@@ -312,6 +335,74 @@
 
 .pocket-mode.pocket-import-open .library-panel .pocket-import-toggle {
   visibility: hidden;
+}
+
+/* B1: the navigation FAB moves from the bottom-left corner (where it covered
+   book-card statistics and flashcard grade buttons) to the top-left app-bar
+   position; the page title gains left padding so nothing overlaps. When the
+   drawer is open the toggle sits just right of the drawer edge. The reader
+   view keeps its own in-toolbar toggle and hides this one (android-pocket.css). */
+.pocket-mode .pocket-navigation-toggle {
+  top: calc(var(--pocket-statusbar-safe-top) + 0.5rem);
+  bottom: auto;
+  left: max(0.45rem, env(safe-area-inset-left, 0px));
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  transition: left 0.22s ease, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.pocket-mode.pocket-navigation-open .pocket-navigation-toggle {
+  left: min(calc(84vw + 0.45rem), calc(320px + 0.45rem));
+}
+
+.pocket-mode .topbar > div:first-child {
+  padding-left: 3.4rem;
+}
+
+/* B5: sticky section jump-nav at the top of the long Settings scroll. */
+.settings-section-nav {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-chrome);
+  display: flex;
+  gap: 0.4rem;
+  overflow-x: auto;
+  padding: 0.5rem 1rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.settings-section-nav a {
+  flex: 0 0 auto;
+  padding: 0.3rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--panel-strong);
+  color: var(--ink);
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.settings-section-nav a:hover {
+  border-color: var(--control-accent);
+}
+
+.settings-grid h2[id] {
+  scroll-margin-top: 3.4rem;
+}
+
+.pocket-mode .settings-section-nav {
+  position: static;
+}
+
+/* B6: let flashcard content scroll clear of the fixed toast. */
+@media (min-width: 781px) {
+  #flashcards-view .flashcards-layout {
+    margin-bottom: 4.5rem;
+  }
 }
 
 /* D4: first-run privacy & network banner + Settings disclosure. */

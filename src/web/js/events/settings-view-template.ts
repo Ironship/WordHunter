@@ -2,6 +2,14 @@
 // Kept in its own module so events/settings.ts stays focused on behaviour;
 // all localizable strings use data-i18n attributes applied at runtime by i18n.
 export const SETTINGS_VIEW_HTML = `
+        <nav class="settings-section-nav" aria-label="Settings sections" data-i18n-attr="aria-label=settings.sectionNav">
+          <a href="#appearance-heading" data-i18n="settings.appearanceEyebrow">Appearance</a>
+          <a href="#reader-prefs-heading" data-i18n="settings.readerEyebrow">Reader</a>
+          <a href="#flashcard-prefs-heading" data-i18n="settings.flashcardEyebrow">Flashcards</a>
+          <a href="#translator-prefs-heading" data-i18n="settings.translatorEyebrow">Translator &amp; Dictionary</a>
+          <a href="#ai-prefs-heading" data-i18n="settings.aiEyebrow">AI explanations</a>
+          <a href="#data-heading" data-i18n="settings.dataEyebrow">Local data</a>
+        </nav>
         <div class="settings-grid">
           <section class="panel" aria-labelledby="appearance-heading">
             <div class="panel-header stacked">

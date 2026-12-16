@@ -181,8 +181,8 @@
     "imageOcrBlurb": "使用 {engine} OCR 从图像导入。",
     "pdfPageRenderProgress": "正在渲染 PDF 页面：{processed} / {total}",
     "pdfPageRenderStatus": "正在渲染页面图像… 已用时 {elapsed}",
-    "ocrCoverageCovered": "内置 OCR 模型支持扫描版 PDF 和图片中的中文、英文和日文。",
-    "ocrCoverageWarning": "{lang} 不在内置 OCR 模型（中文、英文、日文）的覆盖范围内。扫描版 PDF 和图片可能漏字；请添加对应的 PaddleOCR 模型（参见 src-tauri/ocr-runtime/README.md），或使用带文本层的 PDF。"
+    "ocrCoverageCovered": "内置 OCR 模型支持此语言（中文、英文、日文、拉丁文、东斯拉夫文和希腊文），可用于扫描版 PDF 和图片。",
+    "ocrCoverageWarning": "{lang} 可能未被内置 OCR 模型完全覆盖。扫描版 PDF 和图片可能漏字；请添加对应的 PaddleOCR 模型（参见 src-tauri/ocr-runtime/README.md），或使用带文本层的 PDF。"
   },
   "reader": {
     "title": "阅读器",
@@ -443,6 +443,7 @@
   },
   "settings": {
     "appearanceEyebrow": "外观",
+    "sectionNav": "设置分区",
     "appearanceHeading": "主题与界面",
     "groupLanguage": "语言与界面",
     "groupLearningDisplay": "学习显示",

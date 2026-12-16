@@ -181,8 +181,8 @@
     "level": "レベル（任意）",
     "pdfPageRenderProgress": "PDFページをレンダリング中: {processed} / {total}",
     "pdfPageRenderStatus": "ページ画像をレンダリング中… {elapsed} 経過",
-    "ocrCoverageCovered": "同梱の OCR モデルは、スキャンした PDF と画像の中国語・英語・日本語に対応しています。",
-    "ocrCoverageWarning": "{lang} は同梱の OCR モデル（中国語・英語・日本語）の対象外です。スキャンした PDF や画像で文字が欠けることがあります。対応する PaddleOCR モデルを追加する（src-tauri/ocr-runtime/README.md 参照）か、テキストレイヤー付きの PDF を使用してください。"
+    "ocrCoverageCovered": "同梱の OCR モデルはこの言語に対応しています（中国語・英語・日本語・ラテン文字・東スラヴ語・ギリシャ文字）。スキャンした PDF と画像に使えます。",
+    "ocrCoverageWarning": "{lang} は同梱の OCR モデルで完全には対応していない可能性があります。スキャンした PDF や画像で文字が欠けることがあります。対応する PaddleOCR モデルを追加する（src-tauri/ocr-runtime/README.md 参照）か、テキストレイヤー付きの PDF を使用してください。"
   },
   "reader": {
     "title": "リーダー",
@@ -443,6 +443,7 @@
   },
   "settings": {
     "appearanceEyebrow": "外観",
+    "sectionNav": "設定セクション",
     "appearanceHeading": "テーマとインターフェース",
     "groupLanguage": "言語とインターフェース",
     "groupLearningDisplay": "学習表示",
