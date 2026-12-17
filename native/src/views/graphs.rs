@@ -7,7 +7,7 @@ use eframe::egui;
 use std::collections::BTreeMap;
 
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
-    ui.heading(app.t("nav.graphs"));
+    // Page title/eyebrow come from the app shell header.
 
     let today_days = days_since_epoch();
     let today = days_to_iso(today_days);

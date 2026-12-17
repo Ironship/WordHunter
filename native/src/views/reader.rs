@@ -235,6 +235,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     // Document body.
     let mut clicked: Option<ClickedWord> = None;
+    let theme_tokens = crate::app::tokens_for(&app.data.prefs.theme);
     let default_color = ui.visuals().text_color();
     let fallback_color = ui.visuals().text_color();
     egui::ScrollArea::vertical()
@@ -249,10 +250,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         " ",
                         0.0,
                         TextFormat {
-                            font_id: egui::FontId::proportional(font_size),
+                            font_id: egui::FontId::new(
+                                font_size,
+                                egui::FontFamily::Name("reader-serif".into()),
+                            ),
                             color: default_color,
                             background: egui::Color32::TRANSPARENT,
-                            line_height: Some(font_size * 1.35),
+                            line_height: Some(font_size * 1.45),
                             ..Default::default()
                         },
                     );
@@ -266,6 +270,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             highlight_new,
                             selected_key.as_deref(),
                             ui.visuals().selection.bg_fill,
+                            &theme_tokens,
                         );
                         job.append(&token.display, 0.0, format);
                     }
@@ -337,23 +342,26 @@ fn token_format(
     highlight_new: bool,
     selected_key: Option<&str>,
     selection_bg: egui::Color32,
+    tokens: &crate::app::ThemeTokens,
 ) -> TextFormat {
+    // Production styling: learning words carry a thick amber underline in
+    // the ink color (not colored text); the selected word gets a filled
+    // background plus a blue underline. Body font is the serif family.
     let mut color = default_color;
     let mut background = egui::Color32::TRANSPARENT;
+    let mut underline = egui::Stroke::NONE;
     if token.kind == TokenKind::Word {
         match token.status {
             Some(VocabStatus::Learning) => {
-                color = egui::Color32::from_rgb(0xff, 0x8c, 0x42);
+                underline = egui::Stroke::new(2.0, tokens.amber);
             }
-            Some(VocabStatus::Known) => {
-                color = egui::Color32::from_rgb(0x7f, 0xc8, 0x7f);
-            }
+            Some(VocabStatus::Known) => {}
             Some(VocabStatus::Ignored) => {
                 color = egui::Color32::from_gray(110);
             }
             Some(VocabStatus::New) => {
                 if highlight_new {
-                    color = egui::Color32::from_rgb(0xff, 0x6b, 0x6b);
+                    underline = egui::Stroke::new(2.0, tokens.red);
                 }
             }
             None => {}
@@ -371,14 +379,19 @@ fn token_format(
         if let (Some(key), Some(selected)) = (&token.key, selected_key) {
             if key == selected {
                 background = selection_bg;
+                underline = egui::Stroke::new(2.5, tokens.accent);
             }
         }
     }
     TextFormat {
-        font_id: egui::FontId::proportional(font_size),
+        font_id: egui::FontId::new(
+            font_size,
+            egui::FontFamily::Name("reader-serif".into()),
+        ),
         color,
         background,
-        line_height: Some(font_size * 1.35),
+        underline,
+        line_height: Some(font_size * 1.45),
         ..Default::default()
     }
 }

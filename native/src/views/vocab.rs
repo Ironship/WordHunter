@@ -89,7 +89,7 @@ struct VocabRow {
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut state = lock_state();
 
-    ui.heading(app.t("nav.vocabulary"));
+    // Page title/eyebrow come from the app shell header.
 
     // Per-status counts for the current profile.
     let (counts, total) = match app.data.profile() {

@@ -27,7 +27,7 @@ fn dictionary_url_draft() -> &'static Mutex<Option<String>> {
 }
 
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
-    ui.heading(app.t("nav.settings"));
+    // Page title/eyebrow come from the app shell header.
 
     // --- Appearance: theme + interface language ---------------------------
     egui::CollapsingHeader::new(app.t("settings.appearanceHeading"))

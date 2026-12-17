@@ -56,7 +56,7 @@ fn open_url(url: &str) -> bool {
 }
 
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
-    ui.heading(app.t("nav.translator"));
+    // Page title/eyebrow come from the app shell header.
     ui.label(
         "Online translation is out of scope for this experiment — \
          the buttons below open external sites in your browser.",

@@ -89,7 +89,7 @@ fn mask_headword(sentence: &str, word: &str) -> String {
 }
 
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
-    ui.heading(app.t("nav.flashcards"));
+    // Page title/eyebrow come from the app shell header.
 
     // Build the due queue snapshot: (next_date, key) sorted ascending.
     let auto_add_learning_only = app.data.prefs.auto_add_learning_only;
@@ -300,17 +300,53 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 if !entry.example.is_empty() {
                     ui.label(entry.example.clone());
                 }
+                // Grade buttons mirror the production rating scale colors:
+                // red for 1-2, amber for 3, green for 4-5 (dark panels).
+                let tokens = crate::app::tokens_for(&app.data.prefs.theme);
                 ui.horizontal(|ui| {
-                    if ui.button("Again · 1").clicked() {
+                    let grade_btn = |label: &str, fill: egui::Color32, fg: egui::Color32| {
+                        egui::Button::new(egui::RichText::new(label).strong().color(fg))
+                            .fill(fill)
+                            .min_size(egui::vec2(105.0, 34.0))
+                    };
+                    if ui
+                        .add(grade_btn(
+                            "Again · 1",
+                            egui::Color32::from_rgb(0x3a, 0x1f, 0x24),
+                            tokens.red,
+                        ))
+                        .clicked()
+                    {
                         pending_grade = Some(1);
                     }
-                    if ui.button("Hard · 3").clicked() {
+                    if ui
+                        .add(grade_btn(
+                            "Hard · 3",
+                            egui::Color32::from_rgb(0x38, 0x2d, 0x1a),
+                            tokens.amber,
+                        ))
+                        .clicked()
+                    {
                         pending_grade = Some(3);
                     }
-                    if ui.button("Good · 4").clicked() {
+                    if ui
+                        .add(grade_btn(
+                            "Good · 4",
+                            egui::Color32::from_rgb(0x14, 0x33, 0x26),
+                            tokens.green,
+                        ))
+                        .clicked()
+                    {
                         pending_grade = Some(4);
                     }
-                    if ui.button("Easy · 5").clicked() {
+                    if ui
+                        .add(grade_btn(
+                            "Easy · 5",
+                            egui::Color32::from_rgb(0x1d, 0x47, 0x33),
+                            tokens.green,
+                        ))
+                        .clicked()
+                    {
                         pending_grade = Some(5);
                     }
                 });

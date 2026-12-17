@@ -104,7 +104,7 @@ fn add_text(
 }
 
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
-    ui.heading(app.t("nav.library"));
+    // Page title/eyebrow come from the app shell header.
     ui.add_space(4.0);
 
     // --- Summary row -------------------------------------------------------
@@ -296,6 +296,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         })
         .collect();
 
+    let tokens = crate::app::tokens_for(&app.data.prefs.theme);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -308,9 +309,25 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let st = state_lock();
                     st.confirming_delete.as_deref() == Some(row.id.as_str())
                 };
-
+                let mut open_clicked = false;
+                let mut delete_clicked = false;
+                let mut confirm_clicked = false;
+                let mut cancel_clicked = false;
+                // Card frame mirroring the production book cards (panel fill,
+                // hairline border, rounded corners).
+                egui::Frame::new()
+                    .fill(tokens.panel)
+                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(row.title.clone()).strong());
+                    ui.label(
+                        egui::RichText::new(row.title.clone())
+                            .strong()
+                            .size(16.0)
+                            .color(tokens.ink),
+                    );
                     if !row.language.trim().is_empty() {
                         ui.label(egui::RichText::new(format!("[{}]", row.language)).small());
                     }
@@ -322,20 +339,28 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
 
-                let mut open_clicked = false;
-                let mut delete_clicked = false;
-                let mut confirm_clicked = false;
-                let mut cancel_clicked = false;
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::ProgressBar::new(row.progress_pct as f32 / 100.0)
-                            .desired_width(120.0),
+                            .desired_width(150.0)
+                            .fill(tokens.accent),
                     );
                     ui.label(format!(
                         "{}% · {} words · {} chars",
                         row.progress_pct, row.words, row.chars
                     ));
-                    if ui.button("Open").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Read")
+                                    .strong()
+                                    .color(tokens.accent_ink),
+                            )
+                            .fill(tokens.accent)
+                            .min_size(egui::vec2(110.0, 30.0)),
+                        )
+                        .clicked()
+                    {
                         open_clicked = true;
                     }
                     if armed {
@@ -359,7 +384,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         delete_clicked = true;
                     }
                 });
-                ui.separator();
+                    });
+                ui.add_space(10.0);
 
                 if open_clicked {
                     app.selected_text_id = Some(row.id.clone());
