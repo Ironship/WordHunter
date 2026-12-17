@@ -1,0 +1,392 @@
+//! Library view: summary, search, text list, paste-to-add form, file import.
+
+use crate::app::{View, WordHunterApp};
+use crate::model::{now_iso, TextDoc, VocabStatus};
+use eframe::egui;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// UI state that must survive frames. The views cannot add fields to
+/// `WordHunterApp`, so per-view state lives here (single-threaded GUI).
+#[derive(Default)]
+struct LibraryState {
+    search: String,
+    new_title: String,
+    new_author: String,
+    new_language: String,
+    lang_initialized: bool,
+    new_content: String,
+    confirming_delete: Option<String>,
+}
+
+static STATE: OnceLock<Mutex<LibraryState>> = OnceLock::new();
+
+fn state_lock() -> MutexGuard<'static, LibraryState> {
+    STATE
+        .get_or_init(|| Mutex::new(LibraryState::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// `app.t(key)` with a literal fallback when the key is missing.
+fn tr(app: &WordHunterApp, key: &str, fallback: &str) -> String {
+    let s = app.t(key);
+    if s == key {
+        fallback.to_string()
+    } else {
+        s
+    }
+}
+
+struct RowData {
+    id: String,
+    title: String,
+    author: String,
+    language: String,
+    kind: String,
+    words: usize,
+    chars: usize,
+    progress_pct: usize,
+}
+
+fn add_text(
+    app: &mut WordHunterApp,
+    title: &str,
+    author: &str,
+    language: &str,
+    content: &str,
+    kind: &str,
+) {
+    let lang = {
+        let lang = language.trim();
+        if lang.is_empty() {
+            app.current_lang()
+        } else {
+            lang.to_string()
+        }
+    };
+    let title = {
+        let title = title.trim();
+        if title.is_empty() {
+            tr(app, "library.untitled", "Untitled")
+        } else {
+            title.to_string()
+        }
+    };
+    let id = format!(
+        "t-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let now = now_iso();
+    app.data.ensure_profile(&lang, &lang);
+    app.data.texts.push(TextDoc {
+        id: id.clone(),
+        title: title.clone(),
+        author: author.trim().to_string(),
+        language: lang,
+        content: content.to_string(),
+        kind: kind.to_string(),
+        created_at: now.clone(),
+        updated_at: now,
+        position_chars: 0,
+    });
+    app.selected_text_id = Some(id);
+    app.save();
+    app.set_status(format!(
+        "{}: {}",
+        tr(app, "toast.textAdded", "Text added to library"),
+        title
+    ));
+    app.goto(View::Reader);
+}
+
+pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
+    ui.heading(app.t("nav.library"));
+    ui.add_space(4.0);
+
+    // --- Summary row -------------------------------------------------------
+    let today = crate::model::today_iso();
+    let (total_words, due_count) = match app.data.profile() {
+        Some(profile) => (
+            profile.vocab.len(),
+            profile
+                .vocab
+                .values()
+                .filter(|w| {
+                    w.status != VocabStatus::Known
+                        && w.status != VocabStatus::Ignored
+                        && w.next_date.as_str() <= today.as_str()
+                })
+                .count(),
+        ),
+        None => (0, 0),
+    };
+    let total_texts = app.data.texts.len();
+    let current_lang = app.current_lang();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("{} texts", total_texts));
+        ui.separator();
+        ui.label(format!("{} words ({})", total_words, current_lang));
+        ui.separator();
+        ui.label(format!("{} due", due_count));
+        if ui.button("Review due").clicked() {
+            app.goto(View::Flashcards);
+        }
+    });
+    ui.add_space(4.0);
+
+    // --- Search ------------------------------------------------------------
+    {
+        let mut st = state_lock();
+        ui.horizontal(|ui| {
+            ui.label(tr(app, "library.search", "Search"));
+            ui.add(
+                egui::TextEdit::singleline(&mut st.search)
+                    .hint_text(tr(
+                        app,
+                        "library.searchPlaceholder",
+                        "Search title, author, text…",
+                    ))
+                    .desired_width(ui.available_width()),
+            );
+        });
+    }
+    ui.add_space(4.0);
+
+    // --- Import file -------------------------------------------------------
+    if ui
+        .button(tr(app, "import.fileLabel", "Import file…"))
+        .clicked()
+    {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Text", &["txt", "md"])
+            .pick_file()
+        {
+            match std::fs::read_to_string(&path) {
+                Ok(content) if content.trim().is_empty() => {
+                    app.set_status("Imported file is empty.");
+                }
+                Ok(content) => {
+                    let title = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Untitled".to_string());
+                    let lang = app.current_lang();
+                    add_text(app, &title, "", &lang, &content, "file");
+                }
+                Err(e) => {
+                    app.set_status(format!("Could not import file: {e}"));
+                }
+            }
+        }
+    }
+    ui.add_space(4.0);
+
+    // --- Add text form (collapsible) ---------------------------------------
+    {
+        let mut st = state_lock();
+        if !st.lang_initialized {
+            if st.new_language.trim().is_empty() {
+                let lang = app.current_lang();
+                st.new_language = lang;
+            }
+            st.lang_initialized = true;
+        }
+    }
+
+    let mut add_request: Option<(String, String, String, String)> = None;
+    egui::CollapsingHeader::new(tr(app, "import.heading", "Add text"))
+        .default_open(false)
+        .show(ui, |ui| {
+            let mut st = state_lock();
+            ui.label(tr(app, "import.title", "Title"));
+            ui.add(
+                egui::TextEdit::singleline(&mut st.new_title)
+                    .hint_text(tr(app, "import.titlePlaceholder", "e.g. Lesson 1"))
+                    .desired_width(ui.available_width()),
+            );
+            ui.label(tr(app, "import.author", "Author (optional)"));
+            ui.add(
+                egui::TextEdit::singleline(&mut st.new_author)
+                    .hint_text(tr(app, "import.authorPlaceholder", "e.g. Heinrich Böll"))
+                    .desired_width(ui.available_width()),
+            );
+            ui.label("Language");
+            ui.add(
+                egui::TextEdit::singleline(&mut st.new_language)
+                    .hint_text("de, en, fr…")
+                    .desired_width(ui.available_width()),
+            );
+            ui.label(tr(app, "import.text", "Text"));
+            ui.add(
+                egui::TextEdit::multiline(&mut st.new_content)
+                    .hint_text(tr(
+                        app,
+                        "import.textPlaceholder",
+                        "Paste text or load a file above…",
+                    ))
+                    .desired_rows(6)
+                    .desired_width(ui.available_width()),
+            );
+            if ui
+                .button(tr(app, "import.submit", "Add to library"))
+                .clicked()
+            {
+                add_request = Some((
+                    st.new_title.clone(),
+                    st.new_author.clone(),
+                    st.new_language.clone(),
+                    st.new_content.clone(),
+                ));
+            }
+        });
+    if let Some((title, author, language, content)) = add_request {
+        if content.trim().is_empty() {
+            app.set_status(tr(app, "toast.emptyFields", "Fill in the title and text."));
+        } else {
+            add_text(app, &title, &author, &language, &content, "paste");
+            let mut st = state_lock();
+            st.new_title.clear();
+            st.new_author.clear();
+            st.new_content.clear();
+            // Keep the language field for the next entry.
+        }
+    }
+
+    ui.separator();
+
+    // --- Text list ----------------------------------------------------------
+    let query = state_lock().search.trim().to_lowercase();
+    let untitled = tr(app, "library.untitled", "Untitled");
+    let empty_msg = tr(app, "library.empty", "No texts match.");
+    let rows: Vec<RowData> = app
+        .data
+        .texts
+        .iter()
+        .filter(|t| {
+            query.is_empty()
+                || t.title.to_lowercase().contains(&query)
+                || t.author.to_lowercase().contains(&query)
+                || t.content.to_lowercase().contains(&query)
+        })
+        .map(|t| {
+            let chars = t.content.chars().count();
+            let progress_pct = if chars == 0 {
+                0
+            } else {
+                (t.position_chars * 100 / chars).min(100)
+            };
+            RowData {
+                id: t.id.clone(),
+                title: if t.title.trim().is_empty() {
+                    untitled.clone()
+                } else {
+                    t.title.clone()
+                },
+                author: t.author.clone(),
+                language: t.language.clone(),
+                kind: t.kind.clone(),
+                words: t.content.split_whitespace().count(),
+                chars,
+                progress_pct,
+            }
+        })
+        .collect();
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if rows.is_empty() {
+                ui.label(&empty_msg);
+                return;
+            }
+            for row in &rows {
+                let armed = {
+                    let st = state_lock();
+                    st.confirming_delete.as_deref() == Some(row.id.as_str())
+                };
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(row.title.clone()).strong());
+                    if !row.language.trim().is_empty() {
+                        ui.label(egui::RichText::new(format!("[{}]", row.language)).small());
+                    }
+                    if !row.kind.trim().is_empty() {
+                        ui.label(egui::RichText::new(row.kind.clone()).small());
+                    }
+                    if !row.author.trim().is_empty() {
+                        ui.label(row.author.clone());
+                    }
+                });
+
+                let mut open_clicked = false;
+                let mut delete_clicked = false;
+                let mut confirm_clicked = false;
+                let mut cancel_clicked = false;
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::ProgressBar::new(row.progress_pct as f32 / 100.0)
+                            .desired_width(120.0),
+                    );
+                    ui.label(format!(
+                        "{}% · {} words · {} chars",
+                        row.progress_pct, row.words, row.chars
+                    ));
+                    if ui.button("Open").clicked() {
+                        open_clicked = true;
+                    }
+                    if armed {
+                        if ui
+                            .button(
+                                egui::RichText::new(tr(
+                                    app,
+                                    "library.removeConfirmButton",
+                                    "Confirm delete?",
+                                ))
+                                .color(egui::Color32::RED),
+                            )
+                            .clicked()
+                        {
+                            confirm_clicked = true;
+                        }
+                        if ui.button(tr(app, "library.moveCancel", "Cancel")).clicked() {
+                            cancel_clicked = true;
+                        }
+                    } else if ui.button("Delete").clicked() {
+                        delete_clicked = true;
+                    }
+                });
+                ui.separator();
+
+                if open_clicked {
+                    app.selected_text_id = Some(row.id.clone());
+                    app.goto(View::Reader);
+                } else if confirm_clicked {
+                    let was_selected = app.selected_text_id.as_deref() == Some(row.id.as_str());
+                    app.data.remove_text(&row.id);
+                    if was_selected {
+                        app.selected_text_id = None;
+                    }
+                    {
+                        let mut st = state_lock();
+                        if st.confirming_delete.as_deref() == Some(row.id.as_str()) {
+                            st.confirming_delete = None;
+                        }
+                    }
+                    app.save();
+                    app.set_status(tr(app, "toast.textRemoved", "Text removed."));
+                } else if delete_clicked {
+                    let mut st = state_lock();
+                    st.confirming_delete = Some(row.id.clone());
+                } else if cancel_clicked {
+                    let mut st = state_lock();
+                    if st.confirming_delete.as_deref() == Some(row.id.as_str()) {
+                        st.confirming_delete = None;
+                    }
+                }
+            }
+        });
+}

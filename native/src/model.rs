@@ -1,0 +1,452 @@
+//! Domain model for the native experiment.
+//!
+//! Deliberately simpler than the web/Tauri state: one YAML file for the whole
+//! experiment. Compatibility with the production `records/v1` store is a
+//! follow-up integration step (the Tauri store modules are private to
+//! `src-tauri`); field names and semantics mirror the TS state where it
+//! matters for the ported logic (SRS fields, vocab statuses).
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub fn today_iso() -> String {
+    days_to_iso(days_since_epoch())
+}
+
+pub fn add_days_iso(days: i64) -> String {
+    days_to_iso(days_since_epoch() + days)
+}
+
+pub fn days_since_epoch() -> i64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    secs.div_euclid(86_400)
+}
+
+/// Howard Hinnant's civil-from-days algorithm (public domain formula).
+pub fn days_to_iso(z_in: i64) -> String {
+    let z = z_in + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Days-from-civil for a `YYYY-MM-DD` string; `None` when malformed.
+pub fn iso_to_days(iso: &str) -> Option<i64> {
+    let mut parts = iso.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let d: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// Current UTC timestamp as `YYYY-MM-DDTHH:MM:SSZ` (second precision).
+pub fn now_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        days_to_iso(days),
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VocabStatus {
+    New,
+    Learning,
+    Known,
+    Ignored,
+}
+
+impl VocabStatus {
+    pub fn all() -> [VocabStatus; 4] {
+        [
+            VocabStatus::New,
+            VocabStatus::Learning,
+            VocabStatus::Known,
+            VocabStatus::Ignored,
+        ]
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VocabStatus::New => "new",
+            VocabStatus::Learning => "learning",
+            VocabStatus::Known => "known",
+            VocabStatus::Ignored => "ignored",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> VocabStatus {
+        match value {
+            "learning" => VocabStatus::Learning,
+            "known" => VocabStatus::Known,
+            "ignored" => VocabStatus::Ignored,
+            _ => VocabStatus::New,
+        }
+    }
+}
+
+impl Default for VocabStatus {
+    fn default() -> Self {
+        VocabStatus::New
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WordEntry {
+    #[serde(default)]
+    pub word: String,
+    #[serde(default)]
+    pub status: VocabStatus,
+    #[serde(default)]
+    pub translation: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub example: String,
+    #[serde(default)]
+    pub context: String,
+    #[serde(default)]
+    pub source_title: String,
+    // SRS scheduling fields (mirror sm2.ts SrsEntry).
+    #[serde(default)]
+    pub repetition: i64,
+    #[serde(default)]
+    pub interval: i64,
+    #[serde(default = "default_efactor")]
+    pub efactor: f64,
+    #[serde(default)]
+    pub stability: f64,
+    #[serde(default = "default_difficulty")]
+    pub difficulty: f64,
+    #[serde(default)]
+    pub next_date: String,
+    #[serde(default)]
+    pub last_reviewed_at: String,
+    #[serde(default)]
+    pub added_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub learning_started_at: String,
+    #[serde(default = "default_algorithm")]
+    pub srs_algorithm: String,
+}
+
+fn default_efactor() -> f64 {
+    2.5
+}
+fn default_difficulty() -> f64 {
+    5.0
+}
+fn default_algorithm() -> String {
+    "sm2".to_string()
+}
+
+impl Default for WordEntry {
+    fn default() -> Self {
+        WordEntry {
+            word: String::new(),
+            status: VocabStatus::New,
+            translation: String::new(),
+            note: String::new(),
+            example: String::new(),
+            context: String::new(),
+            source_title: String::new(),
+            repetition: 0,
+            interval: 0,
+            efactor: 2.5,
+            stability: 0.0,
+            difficulty: 5.0,
+            next_date: today_iso(),
+            last_reviewed_at: String::new(),
+            added_at: now_iso(),
+            updated_at: now_iso(),
+            learning_started_at: String::new(),
+            srs_algorithm: "sm2".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextDoc {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    /// Reading position as a character offset into `content`.
+    #[serde(default)]
+    pub position_chars: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Profile {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub code: String,
+    /// Keyed by `tokenizer::vocabulary_word_key`.
+    #[serde(default)]
+    pub vocab: BTreeMap<String, WordEntry>,
+    #[serde(default)]
+    pub reviews_by_day: BTreeMap<String, i64>,
+}
+
+impl Profile {
+    pub fn new(code: &str, name: &str) -> Self {
+        Profile {
+            name: name.to_string(),
+            code: code.to_string(),
+            vocab: BTreeMap::new(),
+            reviews_by_day: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Prefs {
+    /// familiar | alt | classic-light | classic-dark | pixel
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default = "default_locale")]
+    pub locale: String,
+    #[serde(default = "default_lang")]
+    pub learning_language: String,
+    #[serde(default = "default_font_size")]
+    pub reader_font_size: f32,
+    #[serde(default = "default_pref_algorithm")]
+    pub srs_algorithm: String,
+    #[serde(default = "default_true")]
+    pub auto_add_learning_only: bool,
+    #[serde(default = "default_true")]
+    pub hide_known_ignored: bool,
+    #[serde(default)]
+    pub highlight_new: bool,
+    #[serde(default)]
+    pub dictionary_url: String,
+}
+
+fn default_theme() -> String {
+    "familiar".to_string()
+}
+fn default_locale() -> String {
+    "en".to_string()
+}
+fn default_lang() -> String {
+    "de".to_string()
+}
+fn default_font_size() -> f32 {
+    18.0
+}
+fn default_pref_algorithm() -> String {
+    "fsrs".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs {
+            theme: default_theme(),
+            locale: default_locale(),
+            learning_language: default_lang(),
+            reader_font_size: default_font_size(),
+            srs_algorithm: default_pref_algorithm(),
+            auto_add_learning_only: true,
+            hide_known_ignored: true,
+            highlight_new: false,
+            dictionary_url: "https://en.wiktionary.org/wiki/{{word}}".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppData {
+    #[serde(default = "default_schema")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, Profile>,
+    #[serde(default)]
+    pub texts: Vec<TextDoc>,
+    #[serde(default)]
+    pub prefs: Prefs,
+}
+
+fn default_schema() -> u32 {
+    1
+}
+
+impl Default for AppData {
+    fn default() -> Self {
+        AppData {
+            schema_version: 1,
+            profiles: BTreeMap::new(),
+            texts: Vec::new(),
+            prefs: Prefs::default(),
+        }
+    }
+}
+
+impl AppData {
+    pub fn current_lang(&self) -> String {
+        let lang = self.prefs.learning_language.trim();
+        if lang.is_empty() {
+            "de".to_string()
+        } else {
+            lang.to_string()
+        }
+    }
+
+    pub fn profile(&self) -> Option<&Profile> {
+        self.profiles.get(&self.current_lang())
+    }
+
+    pub fn profile_mut(&mut self) -> &mut Profile {
+        let lang = self.current_lang();
+        self.profiles
+            .entry(lang.clone())
+            .or_insert_with(|| Profile::new(&lang, &lang))
+    }
+
+    pub fn ensure_profile(&mut self, code: &str, name: &str) {
+        self.profiles
+            .entry(code.to_string())
+            .or_insert_with(|| Profile::new(code, name));
+    }
+
+    pub fn text(&self, id: &str) -> Option<&TextDoc> {
+        self.texts.iter().find(|t| t.id == id)
+    }
+
+    pub fn text_mut(&mut self, id: &str) -> Option<&mut TextDoc> {
+        self.texts.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn remove_text(&mut self, id: &str) {
+        self.texts.retain(|t| t.id != id);
+    }
+}
+
+/// Demo data so the experiment is usable on first launch without any import.
+pub fn seed_data() -> AppData {
+    let mut data = AppData::default();
+    data.ensure_profile("de", "German");
+    data.ensure_profile("en", "English");
+
+    let sample = "Guten Morgen! Lisa steht früh auf, weil sie gern zu Fuß zur Arbeit geht. \
+Der Weg durch den Park ist schön: Die Vögel singen, die Sonne scheint, und irgendwo \
+duftet es nach frischem Brot. Lisa kauft unterwegs eine Zeitung und trinkt einen Kaffee. \
+Heute hat sie ein wichtiges Gespräch mit ihrer Chefin. Sie fühlt sich ruhig, denn sie \
+hat gut geschlafen und alles vorbereitet. Am Abend möchte sie ihre Freunde besuchen \
+und gemeinsam kochen. Morgen fährt sie mit dem Zug zu ihrer Schwester nach Hamburg. \
+Die Fahrt dauert drei Stunden, aber die Landschaft ist wunderschön. Sie freut sich \
+schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
+
+    data.texts.push(TextDoc {
+        id: "seed-de-1".to_string(),
+        title: "Ein schöner Morgen (Demo)".to_string(),
+        author: "Word Hunter seed".to_string(),
+        language: "de".to_string(),
+        content: sample.to_string(),
+        kind: "demo".to_string(),
+        created_at: now_iso(),
+        updated_at: now_iso(),
+        position_chars: 0,
+    });
+
+    if let Some(profile) = data.profiles.get_mut("de") {
+        let today = today_iso();
+        let yesterday = add_days_iso(-1);
+        let mut add = |word: &str,
+                       status: VocabStatus,
+                       translation: &str,
+                       next_date: &str,
+                       repetition: i64,
+                       interval: i64| {
+            let mut entry = WordEntry {
+                word: word.to_string(),
+                status,
+                translation: translation.to_string(),
+                next_date: next_date.to_string(),
+                repetition,
+                interval,
+                added_at: now_iso(),
+                updated_at: now_iso(),
+                ..WordEntry::default()
+            };
+            if status == VocabStatus::Learning {
+                entry.learning_started_at = yesterday.clone();
+            }
+            profile.vocab.insert(word.to_string(), entry);
+        };
+        add(
+            "morgen",
+            VocabStatus::Learning,
+            "morning / tomorrow",
+            &today,
+            1,
+            1,
+        );
+        add("schön", VocabStatus::Learning, "beautiful", &today, 2, 6);
+        add(
+            "freut",
+            VocabStatus::New,
+            "is pleased / looks forward",
+            &today,
+            0,
+            0,
+        );
+        add(
+            "gespräch",
+            VocabStatus::Known,
+            "conversation",
+            &add_days_iso(9),
+            3,
+            16,
+        );
+        profile.reviews_by_day.insert(yesterday, 4);
+        profile.reviews_by_day.insert(today.clone(), 2);
+    }
+
+    data
+}

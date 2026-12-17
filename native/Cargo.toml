@@ -1,0 +1,27 @@
+[package]
+name = "wordhunter-native"
+version = "0.1.0"
+description = "Word Hunter native egui experiment (no WebView, no TypeScript/CSS/HTML)"
+authors = ["Ironship"]
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[dependencies]
+eframe = { version = "0", default-features = false, features = ["glow", "default_fonts"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+regex = "1"
+unicode-segmentation = "1"
+unicode-normalization = "0.1"
+rfd = { version = "0.15", default-features = false }
+
+# Size/performance profile for the experiment: compare the release binary
+# against the 68 MB Tauri installer (most of which is the OCR runtime, not UI).
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+strip = "symbols"
+panic = "abort"
