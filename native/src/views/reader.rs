@@ -1430,7 +1430,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 .default_size(280.0)
                 .min_size(180.0)
                 .show(ui, |ui| {
-                    show_word_panel(app, ui, &lang);
+                    // Scrollable so long AI explanations / notes don't clip
+                    // at the panel bottom (seen with a live LLM response).
+                    egui::ScrollArea::vertical()
+                        .id_salt("reader-word-panel-scroll-right")
+                        .show(ui, |ui| {
+                            show_word_panel(app, ui, &lang);
+                        });
                 });
         }
     }
