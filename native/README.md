@@ -12,6 +12,30 @@ Measure whether a native UI can beat the WebView shell on cold start, memory
 and binary size while keeping Android Pocket viable, and validate the hardest
 piece — the reader (clickable highlighted words, JA/ZH wrapping) — in egui.
 
+## Screenshots
+
+The egui UI mirrors the production web UI (see docs/screenshots in repo root for the originals).
+
+Desktop Library — sidebar, book cards, accent Read buttons
+
+![](docs/screenshots/desktop-library.png)
+
+Desktop Reader (JA) — serif body, amber learning underlines, stats bar
+
+![](docs/screenshots/desktop-reader-ja.png)
+
+Pocket drawer overlay (Android emulator)
+
+![](docs/screenshots/pocket-drawer.png)
+
+Pocket Reader (bottom-sheet word panel)
+
+![](docs/screenshots/pocket-reader.png)
+
+Linux (WSL) Library
+
+![](docs/screenshots/linux-library.png)
+
 ## Run
 
 ```bash

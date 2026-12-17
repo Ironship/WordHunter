@@ -572,10 +572,10 @@ fn no_text_layer_error() -> String {
 
 /// Text layer first; when the PDF has none, fall back to OCR (desktop only,
 /// see [`pdf_ocr_text`]). Other extraction errors are returned unchanged.
-pub fn pdf_text_or_ocr(path: &Path) -> Result<String, String> {
+pub fn pdf_text_or_ocr(path: &Path, lang: &str) -> Result<String, String> {
     match pdf_text(path) {
         Ok(text) => Ok(text),
-        Err(e) if e == NO_TEXT_LAYER_ERROR => match pdf_ocr_text(path) {
+        Err(e) if e == NO_TEXT_LAYER_ERROR => match pdf_ocr_text(path, lang) {
             Ok(text) if !text.trim().is_empty() => Ok(text),
             Ok(_) => Err(e),
             Err(ocr_error) => Err(ocr_error),
@@ -607,15 +607,17 @@ const OCR_TOOLS_NOT_FOUND: &str = "OCR tools not found: install poppler-utils \
 /// OCR a scanned/image-only PDF to plain text (pages joined with "\n\n").
 ///
 /// Desktop only: prefers system pdftoppm + tesseract, falls back to the
-/// PaddleOCR runner binary. Errors with [`OCR_TOOLS_NOT_FOUND`] when
-/// neither is available.
+/// PaddleOCR runner binary. `lang` is the profile language of the text
+/// being imported (the `WORDHUNTER_OCR_LANG` env var, when set, overrides
+/// it for both tools). Errors with [`OCR_TOOLS_NOT_FOUND`] when neither
+/// is available.
 #[cfg(not(target_os = "android"))]
-pub fn pdf_ocr_text(path: &Path) -> Result<String, String> {
+pub fn pdf_ocr_text(path: &Path, lang: &str) -> Result<String, String> {
     if tesseract_available() && pdftoppm_available() {
-        return tesseract_pdf_text(path);
+        return tesseract_pdf_text(path, lang);
     }
     if let Some(runner) = find_paddle_runner() {
-        let text = run_paddle_runner(&runner, path, 0)?;
+        let text = run_paddle_runner(&runner, path, 0, lang)?;
         if text.trim().is_empty() {
             return Err("OCR did not find readable text in this PDF".to_string());
         }
@@ -627,12 +629,12 @@ pub fn pdf_ocr_text(path: &Path) -> Result<String, String> {
 /// OCR a single image (JPG/PNG/WebP) to plain text. Desktop only; see
 /// [`pdf_ocr_text`] for the tool chain.
 #[cfg(not(target_os = "android"))]
-pub fn image_ocr_text(path: &Path) -> Result<String, String> {
+pub fn image_ocr_text(path: &Path, lang: &str) -> Result<String, String> {
     if tesseract_available() {
-        return tesseract_image_text(&tesseract_bin(), path);
+        return tesseract_image_text(&tesseract_bin(), path, lang);
     }
     if let Some(runner) = find_paddle_runner() {
-        let text = run_paddle_runner(&runner, path, 1)?;
+        let text = run_paddle_runner(&runner, path, 1, lang)?;
         if text.trim().is_empty() {
             return Err("OCR did not find readable text in this image".to_string());
         }
@@ -643,13 +645,13 @@ pub fn image_ocr_text(path: &Path) -> Result<String, String> {
 
 /// OCR needs external desktop binaries the Android build cannot provide.
 #[cfg(target_os = "android")]
-pub fn pdf_ocr_text(_path: &Path) -> Result<String, String> {
+pub fn pdf_ocr_text(_path: &Path, _lang: &str) -> Result<String, String> {
     Err("OCR is desktop-only in this build.".to_string())
 }
 
 /// OCR needs external desktop binaries the Android build cannot provide.
 #[cfg(target_os = "android")]
-pub fn image_ocr_text(_path: &Path) -> Result<String, String> {
+pub fn image_ocr_text(_path: &Path, _lang: &str) -> Result<String, String> {
     Err("OCR is desktop-only in this build.".to_string())
 }
 
@@ -747,43 +749,94 @@ fn make_temp_dir(tag: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// A failed tesseract attempt; `language_load_failure` marks the
+/// missing-tessdata failures that are worth one retry without `-l`.
 #[cfg(not(target_os = "android"))]
-fn tesseract_image_text(bin: &std::ffi::OsStr, path: &Path) -> Result<String, String> {
+struct TesseractFailure {
+    message: String,
+    language_load_failure: bool,
+}
+
+#[cfg(not(target_os = "android"))]
+fn tesseract_image_text(bin: &std::ffi::OsStr, path: &Path, lang: &str) -> Result<String, String> {
+    let code = tesseract_lang(&ocr_lang_base(lang));
+    match tesseract_once(bin, path, Some(code)) {
+        Ok(text) => Ok(text),
+        Err(failure) if failure.language_load_failure => {
+            // The requested tessdata is not installed: retry once with
+            // tesseract's `-l`-less default (`eng`) before giving up.
+            // Other failures are returned unchanged, without a retry.
+            match tesseract_once(bin, path, None) {
+                Ok(text) => Ok(text),
+                Err(retry) => Err(retry.message),
+            }
+        }
+        Err(failure) => Err(failure.message),
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn tesseract_once(
+    bin: &std::ffi::OsStr,
+    path: &Path,
+    lang_code: Option<&str>,
+) -> Result<String, TesseractFailure> {
     let mut command = Command::new(bin);
-    command
-        .arg(path)
-        .arg("stdout")
-        .arg("--psm")
-        .arg("6")
-        .stdin(Stdio::null());
+    command.arg(path).arg("stdout").arg("--psm").arg("6");
+    if let Some(code) = lang_code {
+        command.arg("-l").arg(code);
+    }
+    command.stdin(Stdio::null());
     no_window(&mut command);
     let output = match command.output() {
         Ok(output) => output,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(OCR_TOOLS_NOT_FOUND.to_string());
+            return Err(TesseractFailure {
+                message: OCR_TOOLS_NOT_FOUND.to_string(),
+                language_load_failure: false,
+            });
         }
-        Err(e) => return Err(format!("Could not start tesseract: {e}")),
+        Err(e) => {
+            return Err(TesseractFailure {
+                message: format!("Could not start tesseract: {e}"),
+                language_load_failure: false,
+            });
+        }
     };
     if !output.status.success() {
-        return Err(tool_failure("tesseract", &output));
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let language_load_failure = combined.contains("Failed loading language")
+            || combined.contains("Error opening data file")
+            || combined.contains("specified language");
+        return Err(TesseractFailure {
+            message: tool_failure("tesseract", &output),
+            language_load_failure,
+        });
     }
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if text.is_empty() {
-        return Err("OCR did not find readable text in this image".to_string());
+        return Err(TesseractFailure {
+            message: "OCR did not find readable text in this image".to_string(),
+            language_load_failure: false,
+        });
     }
     Ok(text)
 }
 
 #[cfg(not(target_os = "android"))]
-fn tesseract_pdf_text(path: &Path) -> Result<String, String> {
+fn tesseract_pdf_text(path: &Path, lang: &str) -> Result<String, String> {
     let tmp = make_temp_dir("ocr-pdf")?;
-    let result = tesseract_pdf_text_inner(path, &tmp);
+    let result = tesseract_pdf_text_inner(path, &tmp, lang);
     let _ = std::fs::remove_dir_all(&tmp);
     result
 }
 
 #[cfg(not(target_os = "android"))]
-fn tesseract_pdf_text_inner(path: &Path, tmp: &Path) -> Result<String, String> {
+fn tesseract_pdf_text_inner(path: &Path, tmp: &Path, lang: &str) -> Result<String, String> {
     let prefix = tmp.join("page");
     let mut command = Command::new(pdftoppm_bin());
     command
@@ -822,7 +875,7 @@ fn tesseract_pdf_text_inner(path: &Path, tmp: &Path) -> Result<String, String> {
     let bin = tesseract_bin();
     let mut texts = Vec::new();
     for page in &pages {
-        match tesseract_image_text(&bin, page) {
+        match tesseract_image_text(&bin, page, lang) {
             Ok(text) => texts.push(text),
             // A blank page is not a failed import; pages with text still count.
             Err(e) if e == "OCR did not find readable text in this image" => {}
@@ -836,22 +889,68 @@ fn tesseract_pdf_text_inner(path: &Path, tmp: &Path) -> Result<String, String> {
     Ok(text)
 }
 
-/// Recognizer language for the PaddleOCR runner: `WORDHUNTER_OCR_LANG` when
-/// set (sanitized like production's `requested_lang`), otherwise `auto`
-/// (the runner then uses its bundled Chinese/English model; set e.g.
-/// `WORDHUNTER_OCR_LANG=de` for the Latin recognizer family).
+/// Effective OCR language base: `WORDHUNTER_OCR_LANG` (trimmed, non-empty)
+/// overrides the passed profile `lang`; the result is normalized to its
+/// base subtag (`split('-')[0].split('_')[0]`, lowercased), e.g. `de-DE`
+/// and `pt_BR` become `de` / `pt`.
 #[cfg(not(target_os = "android"))]
-fn ocr_lang() -> String {
-    let raw = std::env::var("WORDHUNTER_OCR_LANG").unwrap_or_default();
-    let sanitized: String = raw
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-        .take(16)
-        .collect();
-    if sanitized.is_empty() {
-        "auto".to_string()
+fn ocr_lang_base(lang: &str) -> String {
+    let env_lang = std::env::var("WORDHUNTER_OCR_LANG").unwrap_or_default();
+    let raw = if env_lang.trim().is_empty() {
+        lang
     } else {
-        sanitized
+        env_lang.trim()
+    };
+    raw.trim()
+        .split('-')
+        .next()
+        .unwrap_or_default()
+        .split('_')
+        .next()
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
+/// Language passed to the PaddleOCR runner (`--lang`), mirroring
+/// production: there is no translation table in
+/// `src-tauri/src/pdf_ocr/mod.rs` — `requested_lang` sanitizes/defaults
+/// (`"en"` when empty) and passes the profile language through verbatim
+/// (`en`->`en`, `ja`->`ja`, `zh`->`zh`, `de`->`de`, …), and the runner
+/// itself derives the recognizer from that base (`ocr-runner`'s
+/// `recognizer_family`: de/pl/fr/es/it/pt/…->latin, ru/uk/be->eslav,
+/// bg/mk/sr/…->cyrillic, el/grc->el, ar/fa/ur/ug->arabic,
+/// hi/mr/ne/sa->devanagari, ko->korean, th->th, otherwise a `{base}_rec`
+/// model if present else the bundled Chinese/English model). So the
+/// runner code here is the normalized base unchanged, with production's
+/// empty->`en` fallback.
+#[cfg(not(target_os = "android"))]
+fn paddle_runner_lang(base: &str) -> String {
+    if base.is_empty() {
+        "en".to_string()
+    } else {
+        base.to_string()
+    }
+}
+
+/// tesseract `-l` code for a normalized language base. Anything not
+/// listed falls back to `eng` (tesseract's own default).
+#[cfg(not(target_os = "android"))]
+fn tesseract_lang(base: &str) -> &'static str {
+    match base {
+        "en" => "eng",
+        "de" => "deu",
+        "es" => "spa",
+        "fr" => "fra",
+        "it" => "ita",
+        "pl" => "pol",
+        "pt" => "por",
+        "ru" => "rus",
+        "uk" => "ukr",
+        "ja" => "jpn",
+        "zh" => "chi_sim",
+        "la" => "lat",
+        "grc" => "grc",
+        _ => "eng",
     }
 }
 
@@ -931,9 +1030,14 @@ fn paddle_models_dir(runner: &Path) -> Option<PathBuf> {
 /// Tries `--device auto` first and retries on the CPU like production does
 /// (without production's job deadlines/cancellation).
 #[cfg(not(target_os = "android"))]
-fn run_paddle_runner(runner: &Path, input: &Path, max_pages: u64) -> Result<String, String> {
+fn run_paddle_runner(
+    runner: &Path,
+    input: &Path,
+    max_pages: u64,
+    lang: &str,
+) -> Result<String, String> {
     let tmp = make_temp_dir("paddleocr")?;
-    let result = run_paddle_runner_inner(runner, input, max_pages, &tmp);
+    let result = run_paddle_runner_inner(runner, input, max_pages, lang, &tmp);
     let _ = std::fs::remove_dir_all(&tmp);
     result
 }
@@ -943,12 +1047,13 @@ fn run_paddle_runner_inner(
     runner: &Path,
     input: &Path,
     max_pages: u64,
+    lang: &str,
     tmp: &Path,
 ) -> Result<String, String> {
     let pages_dir = tmp.join("pages");
     std::fs::create_dir_all(&pages_dir).map_err(|e| e.to_string())?;
     let json_path = tmp.join("ocr.json");
-    let lang = ocr_lang();
+    let runner_lang = paddle_runner_lang(&ocr_lang_base(lang));
     let models_dir = paddle_models_dir(runner);
 
     let mut accelerated_error = None;
@@ -969,7 +1074,7 @@ fn run_paddle_runner_inner(
             .arg("--json")
             .arg(&json_path)
             .arg("--lang")
-            .arg(&lang)
+            .arg(&runner_lang)
             .arg("--max-pages")
             .arg(max_pages.to_string())
             .arg("--device")

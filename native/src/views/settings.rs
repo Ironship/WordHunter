@@ -44,6 +44,23 @@ fn ai_api_key_draft() -> &'static Mutex<Option<String>> {
     DRAFT.get_or_init(|| Mutex::new(None))
 }
 
+/// Drafts for the translator fields (DeepL key, LM Studio endpoint/model),
+/// saved explicitly via one Save button, like the AI fields above.
+fn deepl_api_key_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+fn lmstudio_endpoint_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+fn lmstudio_model_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
 /// Armed flag for the two-step "import production data" confirmation.
 fn import_armed() -> &'static Mutex<bool> {
     static ARMED: OnceLock<Mutex<bool>> = OnceLock::new();
@@ -413,6 +430,109 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             );
         });
 
+    // --- Translator -----------------------------------------------------------
+    egui::CollapsingHeader::new("Translator")
+        .default_open(true)
+        .show(ui, |ui| {
+            // Provider: immediate-save ComboBox, like theme/SRS above.
+            ui.horizontal(|ui| {
+                ui.label("Translation provider");
+                let current = app.data.prefs.translation_provider.clone();
+                let selected_label = match current.as_str() {
+                    "deepl" => "DeepL",
+                    "lmstudio" => "LM Studio",
+                    _ => "Google",
+                };
+                let mut chosen: Option<String> = None;
+                egui::ComboBox::from_id_salt("settings-translation-provider")
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        for (code, label) in [
+                            ("google", "Google"),
+                            ("deepl", "DeepL"),
+                            ("lmstudio", "LM Studio"),
+                        ] {
+                            if ui.selectable_label(current == code, label).clicked() {
+                                chosen = Some(code.to_string());
+                            }
+                        }
+                    });
+                if let Some(code) = chosen {
+                    if code != app.data.prefs.translation_provider {
+                        app.data.prefs.translation_provider = code;
+                        app.save();
+                    }
+                }
+            });
+            let r = ui.checkbox(
+                &mut app.data.prefs.auto_translate_words,
+                "Auto-translate words",
+            );
+            if r.changed() {
+                app.save();
+            }
+            // Free-text fields: drafts with one Save button, like the AI
+            // explanations section above.
+            let mut deepl_key_typed = String::new();
+            let mut lm_endpoint_typed = String::new();
+            let mut lm_model_typed = String::new();
+            ui.label("DeepL API key");
+            ui.horizontal(|ui| {
+                let mut draft = deepl_api_key_draft()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let buf = draft.get_or_insert_with(|| app.data.prefs.deepl_api_key.clone());
+                ui.add(
+                    egui::TextEdit::singleline(buf)
+                        .desired_width(360.0)
+                        .password(true)
+                        .hint_text("DeepL-Auth-Key …"),
+                );
+                deepl_key_typed = buf.clone();
+                drop(draft);
+            });
+            ui.label("LM Studio endpoint");
+            ui.horizontal(|ui| {
+                let mut draft = lmstudio_endpoint_draft()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let buf = draft.get_or_insert_with(|| app.data.prefs.lmstudio_endpoint.clone());
+                ui.add(
+                    egui::TextEdit::singleline(buf)
+                        .desired_width(360.0)
+                        .hint_text("http://127.0.0.1:1234/v1/chat/completions"),
+                );
+                lm_endpoint_typed = buf.clone();
+                drop(draft);
+            });
+            ui.label("LM Studio model");
+            ui.horizontal(|ui| {
+                let mut draft = lmstudio_model_draft()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let buf = draft.get_or_insert_with(|| app.data.prefs.lmstudio_model.clone());
+                ui.add(
+                    egui::TextEdit::singleline(buf)
+                        .desired_width(240.0)
+                        .hint_text("local-model"),
+                );
+                lm_model_typed = buf.clone();
+                drop(draft);
+            });
+            if ui.button("Save").clicked() {
+                app.data.prefs.deepl_api_key = deepl_key_typed;
+                app.data.prefs.lmstudio_endpoint = lm_endpoint_typed;
+                app.data.prefs.lmstudio_model = lm_model_typed;
+                app.save();
+                app.set_status("Translator settings saved.");
+            }
+            ui.label(
+                "Used by the reader word panel's Auto-translate button (and \
+                 automatically for words without a translation when \
+                 “Auto-translate words” is on).",
+            );
+        });
+
     // --- Data -----------------------------------------------------------------
     egui::CollapsingHeader::new(app.t("settings.dataEyebrow"))
         .default_open(true)
@@ -482,6 +602,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             .unwrap_or_else(|e| e.into_inner()) = None;
                         *ai_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
                         *ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *deepl_api_key_draft()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                        *lmstudio_endpoint_draft()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                        *lmstudio_model_draft()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
                         app.set_status(format!(
                             "Imported {} texts, {} words ({} profiles).",
                             report.texts, report.vocab_words, report.profiles
@@ -532,6 +661,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .unwrap_or_else(|e| e.into_inner()) = None;
                 *ai_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *deepl_api_key_draft()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                *lmstudio_endpoint_draft()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                *lmstudio_model_draft()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
             }
         });
 }

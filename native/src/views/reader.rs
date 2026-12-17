@@ -84,6 +84,32 @@ pub struct ReaderState {
     /// Ask the find TextEdit to take focus on its next render (set by
     /// F3-open and by Enter-in-field stepping, consumed by the find bar).
     pub find_focus_pending: bool,
+    /// Auto-translate worker (word panel, `translate_text`): in-flight
+    /// flag/receiver plus the key+lang the result belongs to (the result
+    /// applies to that entry even if the selection moved on meanwhile).
+    /// `translate_overwrite` is true for the manual button (replace an
+    /// existing translation) and false for auto-translate (fill only).
+    pub translate_receiver: Option<mpsc::Receiver<Result<String, String>>>,
+    pub translate_loading: bool,
+    pub translate_for_key: Option<String>,
+    pub translate_for_lang: Option<String>,
+    pub translate_overwrite: bool,
+    /// Auto-translate queued by `select_word` (new/empty translation);
+    /// consumed by the `show()` poll near the AI poll, which spawns the
+    /// worker when none is active.
+    pub translate_pending_for: Option<String>,
+    /// In-text review mode (production `inTextReview`): session-only here,
+    /// deliberately NOT persisted (deviation: production stores the pref,
+    /// default on). Toggled by the toolbar checkbox or plain `r`.
+    pub in_review_mode: bool,
+    /// Vocabulary key whose in-text answer was revealed for the current
+    /// selection; reset by every `select_word`.
+    pub review_revealed_for: Option<String>,
+    /// A review grade was just recorded in the panel/keyboard path; the
+    /// `show()` advance step (which has the document locals) selects the
+    /// next in-text-due word after the current ordinal, or reports the
+    /// review complete for this text.
+    pub review_advance_pending: bool,
 }
 
 /// Word-panel text fields addressable by keyboard focus shortcuts.
@@ -153,6 +179,15 @@ impl Default for ReaderState {
             find_current: 0,
             find_text_id: None,
             find_focus_pending: false,
+            translate_receiver: None,
+            translate_loading: false,
+            translate_for_key: None,
+            translate_for_lang: None,
+            translate_overwrite: false,
+            translate_pending_for: None,
+            in_review_mode: false,
+            review_revealed_for: None,
+            review_advance_pending: false,
         }
     }
 }
@@ -236,6 +271,14 @@ struct KeyPresses {
     key_5: bool,
     ctrl_c: bool,
     ctrl_e: bool,
+    // In-text review (production reader-keys.ts): plain Enter reveals the
+    // answer, digits 1-5 grade once revealed (taking precedence over the
+    // 1-4 status digits and the '5' suggestion). Plain 'r' toggles review
+    // mode — a native keyboard-accessibility addition (production toggles
+    // via the settings checkbox only).
+    key_r: bool,
+    enter: bool,
+    review_digit: Option<i32>,
 }
 
 /// One token of a paragraph, with ranges in both bytes (for slicing the
@@ -300,6 +343,381 @@ fn percent_encode(value: &str) -> String {
         }
     }
     out
+}
+
+/// Translate `text` from `src_lang` to `target_lang` with the configured
+/// provider ("google" / "deepl" / "lmstudio"; empty means google).
+/// Request/response shapes mirror production `external_translator.rs`,
+/// with the task-specified simplifications: DeepL always uses the free
+/// endpoint and rejects JA/ZH targets, and LM Studio falls back to the
+/// model name "local-model" (production requires an explicit model and a
+/// local-only endpoint; neither check is applied here).
+pub fn translate_text(
+    provider: &str,
+    deepl_key: &str,
+    lm_endpoint: &str,
+    lm_model: &str,
+    text: &str,
+    src_lang: &str,
+    target_lang: &str,
+) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("Nothing to translate".to_string());
+    }
+    let src = src_lang
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let target = target_lang
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let target = if target.is_empty() {
+        "en".to_string()
+    } else {
+        target
+    };
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "" | "google" => translate_google(text, &src, &target),
+        "deepl" => translate_deepl(text, &src, &target, deepl_key),
+        "lmstudio" | "lm_studio" | "lm-studio" => {
+            translate_lmstudio(text, &src, &target, lm_endpoint, lm_model)
+        }
+        other => Err(format!("Unknown translation provider: {other}")),
+    }
+}
+
+fn translate_agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+}
+
+/// Language names for the LM Studio prompt; unknown codes pass through.
+fn translation_language_name(code: &str) -> String {
+    let name = match code {
+        "en" => "English",
+        "de" => "German",
+        "pl" => "Polish",
+        "fr" => "French",
+        "es" => "Spanish",
+        "it" => "Italian",
+        "pt" => "Portuguese",
+        "nl" => "Dutch",
+        "sv" => "Swedish",
+        "da" => "Danish",
+        "fi" => "Finnish",
+        "no" => "Norwegian",
+        "cs" => "Czech",
+        "sk" => "Slovak",
+        "hu" => "Hungarian",
+        "ro" => "Romanian",
+        "bg" => "Bulgarian",
+        "uk" => "Ukrainian",
+        "ru" => "Russian",
+        "el" => "Greek",
+        "grc" => "Ancient Greek",
+        "tr" => "Turkish",
+        "ar" => "Arabic",
+        "fa" => "Persian",
+        "he" => "Hebrew",
+        "hi" => "Hindi",
+        "bn" => "Bengali",
+        "ja" => "Japanese",
+        "zh" => "Chinese",
+        "ko" => "Korean",
+        "la" => "Latin",
+        _ => return code.to_string(),
+    };
+    name.to_string()
+}
+
+fn google_translate_lang(code: &str) -> &str {
+    // Production `google_lang` mapping (external_translator.rs).
+    match code {
+        "zh" => "zh-CN",
+        "grc" => "el",
+        other => other,
+    }
+}
+
+fn translate_google(text: &str, src: &str, target: &str) -> Result<String, String> {
+    let url = format!(
+        "https://translate.googleapis.com/translate_a/single?client=gtx&sl={}&tl={}&dt=t&q={}",
+        percent_encode(google_translate_lang(src)),
+        percent_encode(google_translate_lang(target)),
+        percent_encode(text),
+    );
+    let response = translate_agent(15)
+        .get(&url)
+        .call()
+        .map_err(|error| error.to_string())?;
+    let body = response.into_string().map_err(|error| error.to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| error.to_string())?;
+    // Response shape: [0] is an array of [translated_chunk, src_chunk, ...].
+    let chunks = value
+        .get(0)
+        .and_then(|chunk| chunk.as_array())
+        .ok_or_else(|| "Google Translate returned no translation".to_string())?;
+    let translated: String = chunks
+        .iter()
+        .filter_map(|chunk| {
+            chunk
+                .as_array()
+                .and_then(|parts| parts.first())
+                .and_then(|part| part.as_str())
+        })
+        .collect();
+    if translated.is_empty() {
+        Err("Google Translate returned no translation".to_string())
+    } else {
+        Ok(translated)
+    }
+}
+
+/// Production `deepl_lang` (external_translator.rs): English targets need
+/// a regional variant (EN-US), everything else is uppercased.
+fn deepl_lang(code: &str, target: bool) -> String {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "en" if target => "EN-US".to_string(),
+        "en" => "EN".to_string(),
+        "zh" if target => "ZH-HANS".to_string(),
+        "zh" => "ZH".to_string(),
+        "grc" => "EL".to_string(),
+        other => other.to_ascii_uppercase().replace('_', "-"),
+    }
+}
+
+fn translate_deepl(text: &str, src: &str, target: &str, deepl_key: &str) -> Result<String, String> {
+    let key = deepl_key.trim();
+    if key.is_empty() {
+        return Err("Set a DeepL API key in Settings".to_string());
+    }
+    let target_base = target.trim().to_ascii_uppercase();
+    if target_base == "JA" || target_base == "ZH" {
+        return Err(format!(
+            "DeepL doesn't support {target_base}. Choose Google Translate or LM Studio in Settings."
+        ));
+    }
+    let target_code = deepl_lang(target, true);
+    let source_code = deepl_lang(src, false);
+    let mut form: Vec<(&str, &str)> = vec![("text", text), ("target_lang", &target_code)];
+    if !src.is_empty() && src != "auto" {
+        form.push(("source_lang", &source_code));
+    }
+    // ureq 2.12 `send_form` form-encodes the pairs and sets the
+    // application/x-www-form-urlencoded content type itself.
+    let response = translate_agent(15)
+        .post("https://api-free.deepl.com/v2/translate")
+        .set("Authorization", &format!("DeepL-Auth-Key {key}"))
+        .send_form(&form)
+        .map_err(|error| error.to_string())?;
+    let body = response.into_string().map_err(|error| error.to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| error.to_string())?;
+    let translated = value
+        .pointer("/translations/0/text")
+        .and_then(|text| text.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if translated.is_empty() {
+        Err("DeepL returned no translation".to_string())
+    } else {
+        Ok(translated)
+    }
+}
+
+fn translate_lmstudio(
+    text: &str,
+    src: &str,
+    target: &str,
+    lm_endpoint: &str,
+    lm_model: &str,
+) -> Result<String, String> {
+    let endpoint = if lm_endpoint.trim().is_empty() {
+        "http://127.0.0.1:1234/v1/chat/completions"
+    } else {
+        lm_endpoint.trim()
+    };
+    let model = if lm_model.trim().is_empty() {
+        "local-model"
+    } else {
+        lm_model.trim()
+    };
+    let prompt = format!(
+        "Translate the following {} text to {}. Return only the translation:\n\n{}",
+        translation_language_name(src),
+        translation_language_name(target),
+        text,
+    );
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+    })
+    .to_string();
+    let response = translate_agent(60)
+        .post(endpoint)
+        .set("Content-Type", "application/json")
+        .send_string(&body)
+        .map_err(|error| error.to_string())?;
+    let text_body = response.into_string().map_err(|error| error.to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text_body).map_err(|error| error.to_string())?;
+    let translated = value
+        .pointer("/choices/0/message/content")
+        .and_then(|content| content.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if translated.is_empty() {
+        Err("LM Studio returned no translation".to_string())
+    } else {
+        Ok(translated)
+    }
+}
+
+/// Queue an auto-translation for `key` when the pref is on and the entry's
+/// translation is still empty. Production scope note: production also
+/// re-translates an automatic translation made into a since-changed
+/// target language (it tracks translationSource/Language per entry);
+/// the native WordEntry has no such fields, so only empty translations
+/// are filled here. DeepL without a key is not queued (production's
+/// `canUseTranslationProvider` gate) — the manual button still surfaces
+/// the "set a key" error.
+fn queue_auto_translate(app: &mut WordHunterApp, lang: &str, key: &str) {
+    if !app.data.prefs.auto_translate_words {
+        return;
+    }
+    if app
+        .data
+        .prefs
+        .translation_provider
+        .trim()
+        .eq_ignore_ascii_case("deepl")
+        && app.data.prefs.deepl_api_key.trim().is_empty()
+    {
+        return;
+    }
+    let needs = app
+        .data
+        .profiles
+        .get(lang)
+        .and_then(|profile| profile.vocab.get(key))
+        .map_or(false, |entry| entry.translation.trim().is_empty());
+    if needs {
+        app.reader.translate_pending_for = Some(key.to_string());
+    }
+}
+
+/// Spawn the auto-translate worker thread for one word (mpsc pattern like
+/// the AI explain worker). No-op while another translation is in flight.
+fn spawn_translate(app: &mut WordHunterApp, lang: &str, key: &str, word: &str, overwrite: bool) {
+    if app.reader.translate_loading || app.reader.translate_receiver.is_some() {
+        return;
+    }
+    let word = word.trim().to_string();
+    if word.is_empty() {
+        return;
+    }
+    let provider = app.data.prefs.translation_provider.clone();
+    let deepl_key = app.data.prefs.deepl_api_key.clone();
+    let lm_endpoint = app.data.prefs.lmstudio_endpoint.clone();
+    let lm_model = app.data.prefs.lmstudio_model.clone();
+    let target = {
+        let locale = app.data.prefs.locale.trim();
+        let base = locale.split(['-', '_']).next().unwrap_or("");
+        if base.is_empty() {
+            "en".to_string()
+        } else {
+            base.to_string()
+        }
+    };
+    let src = lang
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    app.reader.translate_loading = true;
+    app.reader.translate_for_key = Some(key.to_string());
+    app.reader.translate_for_lang = Some(lang.to_string());
+    app.reader.translate_overwrite = overwrite;
+    if app.reader.translate_pending_for.as_deref() == Some(key) {
+        app.reader.translate_pending_for = None;
+    }
+    let (tx, rx) = mpsc::channel();
+    app.reader.translate_receiver = Some(rx);
+    std::thread::spawn(move || {
+        let result = translate_text(
+            &provider,
+            &deepl_key,
+            &lm_endpoint,
+            &lm_model,
+            &word,
+            &src,
+            &target,
+        );
+        let _ = tx.send(result);
+    });
+}
+
+/// Production `isInTextReviewDue` (sm2.ts): Learning status, first
+/// learning date strictly before today, and SRS-due. Native dates are
+/// `YYYY-MM-DD` (or full ISO timestamps); the date part is validated via
+/// `iso_to_days`, mirroring production's local-date parsing fallback
+/// chain (learning_started_at -> added_at -> updated_at when never
+/// reviewed and repetition is 0).
+fn valid_date_part(value: &str) -> &str {
+    let part = value.split('T').next().unwrap_or("");
+    if crate::model::iso_to_days(part).is_some() {
+        part
+    } else {
+        ""
+    }
+}
+
+fn is_in_text_review_due(entry: &WordEntry) -> bool {
+    if entry.status != VocabStatus::Learning {
+        return false;
+    }
+    let mut first = valid_date_part(&entry.learning_started_at);
+    if first.is_empty() {
+        first = valid_date_part(&entry.added_at);
+    }
+    if first.is_empty() && entry.last_reviewed_at.is_empty() && entry.repetition <= 0 {
+        first = valid_date_part(&entry.updated_at);
+    }
+    let today = crate::model::today_iso();
+    if !first.is_empty() && first >= today.as_str() {
+        return false;
+    }
+    srs::is_due(entry)
+}
+
+/// Apply one review grade to an entry and record the day (the shared
+/// tail of the panel grading row: `apply_review` + `record_review_day`
+/// + save). Used by the in-text keyboard grades; the panel's own grade
+/// block keeps its `do_save` flow.
+fn apply_review_grade(app: &mut WordHunterApp, lang: &str, key: &str, quality: i32) {
+    let algorithm = app.data.prefs.srs_algorithm.clone();
+    let profile = app
+        .data
+        .profiles
+        .entry(lang.to_string())
+        .or_insert_with(|| Profile::new(lang, lang));
+    if let Some(entry) = profile.vocab.get_mut(key) {
+        srs::apply_review(entry, quality, &algorithm);
+        entry.updated_at = crate::model::now_iso();
+    }
+    srs::record_review_day(profile);
+    app.save();
 }
 
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
@@ -502,14 +920,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     //     subset applied; the article subset needs WordEntry.article,
     //     which the native model does not have — see smart_suggestion).
     //
-    // Deliberately NOT implemented (verified in reader-keys.ts, no native
-    // equivalent within this file's ownership):
-    //   plain Enter show-answer and 1-5 in-text review grades (native has
-    //     no in-text review reveal state — the panel shows grade buttons
-    //     directly when due, and 1-4 already mean status here, matching
-    //     the previous round; production gives in-text grades precedence
-    //     only while its show-answer flow is active; consequently '5'
-    //     here never fights an in-text grade button).
+    // In-text review (production reader-keys.ts + word-panel.ts): with
+    // review mode on, a Learning word that is in-text-due shows a masked
+    // translation; plain Enter reveals it and digits 1-5 then grade it
+    // (production grade meanings 1-5, taking precedence over the 1-4
+    // status digits and the '5' suggestion, exactly like production).
+    // Plain 'r' toggles review mode (native keyboard addition;
+    // production toggles it in Settings).
     //
     // Escape / Ctrl+Enter / F6 are read OUTSIDE the guard below because
     // their whole point is to act while a panel edit has focus:
@@ -658,6 +1075,23 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             } else {
                 None
             };
+            let review_digit = if plain {
+                if i.key_pressed(egui::Key::Num1) {
+                    Some(1)
+                } else if i.key_pressed(egui::Key::Num2) {
+                    Some(2)
+                } else if i.key_pressed(egui::Key::Num3) {
+                    Some(3)
+                } else if i.key_pressed(egui::Key::Num4) {
+                    Some(4)
+                } else if i.key_pressed(egui::Key::Num5) {
+                    Some(5)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             KeyPresses {
                 left: plain && i.key_pressed(egui::Key::ArrowLeft),
                 right: plain && i.key_pressed(egui::Key::ArrowRight),
@@ -693,6 +1127,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 key_5: plain && i.key_pressed(egui::Key::Num5),
                 ctrl_c: exact_ctrl && i.key_pressed(egui::Key::C),
                 ctrl_e: exact_ctrl && i.key_pressed(egui::Key::E),
+                key_r: plain && i.key_pressed(egui::Key::R),
+                enter: plain && i.key_pressed(egui::Key::Enter),
+                review_digit,
             }
         });
         let count = word_positions.len();
@@ -851,26 +1288,64 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 speak_single(app, text, (current, current), p_idx, &lang);
             }
         }
-        if let Some(status) = keys.digit_status {
+        // In-text review keyboard flow (production reader-keys.ts):
+        // plain Enter reveals a masked due word; digits 1-5 grade a
+        // revealed one and take precedence over the 1-4 status digits
+        // and the '5' suggestion below. Plain 'r' toggles review mode
+        // (native addition; production toggles it in Settings).
+        let mut review_digit_consumed = false;
+        if keys.key_r {
+            app.reader.in_review_mode = !app.reader.in_review_mode;
+            app.set_status(if app.reader.in_review_mode {
+                "In-text review on."
+            } else {
+                "In-text review off."
+            });
+        }
+        if app.reader.in_review_mode {
             if let Some(key) = app.selected_word_key.clone() {
-                let mut word_label = key.clone();
+                let due = selected_entry_snapshot(app, &lang)
+                    .map_or(false, |entry| is_in_text_review_due(&entry));
+                if due
+                    && keys.enter
+                    && app.reader.review_revealed_for.as_deref() != Some(key.as_str())
                 {
-                    let profile = app
-                        .data
-                        .profiles
-                        .entry(lang.clone())
-                        .or_insert_with(|| Profile::new(&lang, &lang));
-                    if let Some(entry) = profile.vocab.get_mut(&key) {
-                        entry.status = status;
-                        if status == VocabStatus::Learning && entry.learning_started_at.is_empty() {
-                            entry.learning_started_at = crate::model::now_iso();
-                        }
-                        entry.updated_at = crate::model::now_iso();
-                        word_label = entry.word.clone();
+                    app.reader.review_revealed_for = Some(key.clone());
+                }
+                if due && app.reader.review_revealed_for.as_deref() == Some(key.as_str()) {
+                    if let Some(quality) = keys.review_digit {
+                        apply_review_grade(app, &lang, &key, quality);
+                        app.reader.review_advance_pending = true;
+                        review_digit_consumed = true;
+                        app.set_status("Review recorded.");
                     }
                 }
-                app.save();
-                app.set_status(format!("{word_label}: {}", status.as_str()));
+            }
+        }
+        if !review_digit_consumed {
+            if let Some(status) = keys.digit_status {
+                if let Some(key) = app.selected_word_key.clone() {
+                    let mut word_label = key.clone();
+                    {
+                        let profile = app
+                            .data
+                            .profiles
+                            .entry(lang.clone())
+                            .or_insert_with(|| Profile::new(&lang, &lang));
+                        if let Some(entry) = profile.vocab.get_mut(&key) {
+                            entry.status = status;
+                            if status == VocabStatus::Learning
+                                && entry.learning_started_at.is_empty()
+                            {
+                                entry.learning_started_at = crate::model::now_iso();
+                            }
+                            entry.updated_at = crate::model::now_iso();
+                            word_label = entry.word.clone();
+                        }
+                    }
+                    app.save();
+                    app.set_status(format!("{word_label}: {}", status.as_str()));
+                }
             }
         }
         // Plain-letter and Ctrl-letter word actions (production
@@ -1034,7 +1509,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 open_image_search(&word, &lang);
             }
         }
-        if keys.key_5 {
+        if keys.key_5 && !review_digit_consumed {
             // 5: accept the smart suggestion, if any (production clicks
             // #word-panel [data-suggest-word]; separable-verb suggestions
             // select the combined word, article suggestions set the
@@ -1078,6 +1553,81 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 app.reader.ai_loading = false;
+            }
+        }
+    }
+
+    // Poll the auto-translate worker (if any) and apply its result to the
+    // entry it was spawned for (`translate_for_key`/`translate_for_lang`,
+    // captured at spawn time — the text-language profile, like the panel,
+    // not the global learning-language profile). Auto results fill only a
+    // still-empty translation; manual results overwrite.
+    if let Some(rx) = app.reader.translate_receiver.take() {
+        match rx.try_recv() {
+            Ok(Ok(translated)) => {
+                app.reader.translate_loading = false;
+                let for_key = app.reader.translate_for_key.take();
+                let for_lang = app.reader.translate_for_lang.take();
+                let overwrite = app.reader.translate_overwrite;
+                app.reader.translate_overwrite = false;
+                if let (Some(for_key), Some(for_lang)) = (for_key, for_lang) {
+                    let still_selected = app.selected_word_key.as_deref() == Some(for_key.as_str());
+                    let mut word_label: Option<String> = None;
+                    {
+                        let profile = app
+                            .data
+                            .profiles
+                            .entry(for_lang.clone())
+                            .or_insert_with(|| Profile::new(&for_lang, &for_lang));
+                        if let Some(entry) = profile.vocab.get_mut(&for_key) {
+                            if overwrite || entry.translation.trim().is_empty() {
+                                entry.translation = translated;
+                                entry.updated_at = crate::model::now_iso();
+                                word_label = Some(entry.word.clone());
+                            }
+                        }
+                    }
+                    if let Some(word_label) = word_label {
+                        app.save();
+                        if still_selected {
+                            app.set_status(format!("Translated: {word_label}"));
+                        }
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                app.reader.translate_loading = false;
+                app.reader.translate_for_key = None;
+                app.reader.translate_for_lang = None;
+                app.reader.translate_overwrite = false;
+                app.set_status(format!("Translation failed: {error}"));
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                app.reader.translate_receiver = Some(rx);
+                ui.ctx().request_repaint();
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                app.reader.translate_loading = false;
+                app.reader.translate_for_key = None;
+                app.reader.translate_for_lang = None;
+                app.reader.translate_overwrite = false;
+            }
+        }
+    }
+    // Spawn a queued auto-translation (`select_word` sets the pending key
+    // for a newly created / still-empty entry) once no worker is active.
+    if app.reader.translate_pending_for.is_some()
+        && app.reader.translate_receiver.is_none()
+        && !app.reader.translate_loading
+    {
+        let pending_key = app.reader.translate_pending_for.take();
+        if let Some(pending_key) = pending_key {
+            if app.selected_word_key.as_deref() == Some(pending_key.as_str()) {
+                if let Some(entry) = selected_entry_snapshot(app, &lang) {
+                    if entry.translation.trim().is_empty() {
+                        spawn_translate(app, &lang, &pending_key, &entry.word, false);
+                    }
+                }
             }
         }
     }
@@ -1152,6 +1702,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 let mut show_panel = app.reader.show_word_panel;
                 if ui.checkbox(&mut show_panel, "Word panel").changed() {
                     app.reader.show_word_panel = show_panel;
+                }
+                // In-text review toggle (session-only, not persisted —
+                // see ReaderState::in_review_mode). Plain 'r' does the
+                // same when no edit is focused.
+                let mut review_mode = app.reader.in_review_mode;
+                if ui.checkbox(&mut review_mode, "In-text review").changed() {
+                    app.reader.in_review_mode = review_mode;
                 }
                 // Bookmarks (production toolbar button opens a dialog:
                 // add-at-position form + labeled/colored list with
@@ -1438,6 +1995,48 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             show_word_panel(app, ui, &lang);
                         });
                 });
+        }
+    }
+
+    // In-text review advance: a grade recorded this frame (panel buttons
+    // or keyboard 1-5) moves the selection to the next word token after
+    // the current ordinal whose entry is in-text-due (production
+    // `isInTextReviewDue`, checked against the live profile so the just
+    // graded word — possibly repeated later in the text — is skipped).
+    // Runs here, after the panel, where the document locals exist.
+    if app.reader.review_advance_pending {
+        app.reader.review_advance_pending = false;
+        let target =
+            resolve_current_ordinal(app, &word_positions, &tokenized).and_then(|current| {
+                let profile = app.data.profiles.get(&lang);
+                ((current + 1)..word_positions.len()).find(|&ordinal| {
+                    let (p_idx, t_idx) = word_positions[ordinal];
+                    let Some(token_key) = tokenized[p_idx][t_idx].key.as_deref() else {
+                        return false;
+                    };
+                    profile
+                        .and_then(|profile| profile.vocab.get(token_key))
+                        .map_or(false, is_in_text_review_due)
+                })
+            });
+        match target {
+            Some(ordinal) => {
+                select_ordinal(
+                    app,
+                    &text_id,
+                    &title,
+                    &lang,
+                    &paragraphs,
+                    &paragraph_char_offsets,
+                    &word_positions,
+                    &tokenized,
+                    ordinal,
+                );
+            }
+            None => {
+                app.reader.review_revealed_for = None;
+                app.set_status("Review complete for this text.");
+            }
         }
     }
 
@@ -2282,6 +2881,8 @@ fn select_word(
     app.selected_word_key = Some(key.clone());
     // A new selection invalidates any armed two-press `x` confirmation.
     app.reader.pending_delete_key = None;
+    // In-text review starts unrevealed for every new selection.
+    app.reader.review_revealed_for = None;
     app.reader.show_word_panel = true;
     app.reader.position_chars = click.paragraph_char_offset;
     if let Some(ordinal) = click.ordinal {
@@ -2307,6 +2908,10 @@ fn select_word(
         };
         profile.vocab.insert(key.clone(), entry);
     }
+    // Auto-translate a newly created entry (or an existing one whose
+    // translation is still empty) when the pref is on; consumed by the
+    // `show()` poll on this/next frame.
+    queue_auto_translate(app, lang, &key);
 
     if let Some(text) = app.data.text_mut(text_id) {
         text.position_chars = click.paragraph_char_offset;
@@ -2357,6 +2962,9 @@ fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui, lang: &str) {
     let ai_locale = app.data.prefs.locale.clone();
     let ai_loading = app.reader.ai_loading;
     let ai_text_snapshot = app.reader.ai_text.clone();
+    let translate_loading_snapshot = app.reader.translate_loading;
+    let in_review_mode_snapshot = app.reader.in_review_mode;
+    let review_revealed = app.reader.review_revealed_for.as_deref() == Some(key.as_str());
     // Smart suggestion (production word-panel suggestion item) computed
     // from an owned snapshot BEFORE the mutable entry borrow below (the
     // separable-verb check scans the vocab, which cannot run while the
@@ -2368,6 +2976,9 @@ fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui, lang: &str) {
 
     let mut do_save = false;
     let mut grade: Option<i32> = None;
+    let mut grade_via_review = false;
+    let mut reveal_requested = false;
+    let mut translate_request_word: Option<String> = None;
     let mut dictionary_url_to_open: Option<String> = None;
     let mut image_url_to_open: Option<String> = None;
     let mut apply_suggestion_word: Option<String> = None;
@@ -2408,14 +3019,43 @@ fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui, lang: &str) {
             }
         });
 
-        ui.label(&translation_label);
-        let translation_response = ui.add(
-            egui::TextEdit::singleline(&mut entry.translation)
-                .id(word_panel_edit_id(WordPanelField::Translation))
-                .hint_text("e.g. transformation"),
-        );
-        if focus_field == Some(WordPanelField::Translation) {
-            translation_response.request_focus();
+        // In-text review masking (production word-panel.ts
+        // renderInTextReview): review mode on + in-text-due + not yet
+        // revealed replaces the translation editor with a hidden marker
+        // and a Reveal prompt (Enter works too, see the keyboard flow).
+        let review_due = is_in_text_review_due(entry);
+        let review_masked = in_review_mode_snapshot && review_due && !review_revealed;
+        ui.horizontal(|ui| {
+            ui.label(&translation_label);
+            if ui
+                .add_enabled(
+                    !translate_loading_snapshot,
+                    egui::Button::new("Auto-translate"),
+                )
+                .clicked()
+            {
+                translate_request_word = Some(entry.word.clone());
+            }
+            if translate_loading_snapshot {
+                ui.spinner();
+            }
+        });
+        if review_masked {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("••• (hidden)").italics());
+                if ui.button("Reveal (Enter)").clicked() {
+                    reveal_requested = true;
+                }
+            });
+        } else {
+            let translation_response = ui.add(
+                egui::TextEdit::singleline(&mut entry.translation)
+                    .id(word_panel_edit_id(WordPanelField::Translation))
+                    .hint_text("e.g. transformation"),
+            );
+            if focus_field == Some(WordPanelField::Translation) {
+                translation_response.request_focus();
+            }
         }
         ui.label(&note_label);
         let note_response = ui.add(
@@ -2500,7 +3140,33 @@ fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui, lang: &str) {
             ui.label(ai_text.clone());
         }
 
-        if srs::is_due(entry) {
+        if review_masked {
+            // Answer still hidden: no grade row yet (production shows
+            // only the Show-answer prompt until reveal).
+        } else if in_review_mode_snapshot && review_due && review_revealed {
+            // In-text review grades 1-5 (production sm2.grade1-5
+            // meanings, entered as direct SM2/FSRS quality 1..=5):
+            // 1 wrong, but feels familiar; 2 wrong, recall after hint;
+            // 3 correct, hard; 4 correct, slight hesitation;
+            // 5 perfect recall.
+            ui.separator();
+            ui.label("How well did you recall it? (1–5)");
+            ui.horizontal_wrapped(|ui| {
+                for (quality, meaning) in [
+                    (1, "wrong, but feels familiar"),
+                    (2, "wrong, recall after hint"),
+                    (3, "correct, hard"),
+                    (4, "correct, slight hesitation"),
+                    (5, "perfect recall"),
+                ] {
+                    if ui.button(format!("{quality} — {meaning}")).clicked() {
+                        grade = Some(quality);
+                        grade_via_review = true;
+                    }
+                }
+            });
+            ui.label(format!("Next review: {}", entry.next_date));
+        } else if srs::is_due(entry) {
             ui.separator();
             ui.label("Review this word:");
             ui.horizontal_wrapped(|ui| {
@@ -2525,6 +3191,9 @@ fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui, lang: &str) {
         ));
     }
 
+    if reveal_requested {
+        app.reader.review_revealed_for = Some(key.clone());
+    }
     if let Some(quality) = grade {
         let profile = app
             .data
@@ -2537,6 +3206,10 @@ fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui, lang: &str) {
         }
         srs::record_review_day(profile);
         do_save = true;
+        if grade_via_review {
+            // The show() advance step selects the next in-text-due word.
+            app.reader.review_advance_pending = true;
+        }
     }
     if let Some((word, context)) = ai_explain_request {
         if ai_endpoint.trim().is_empty() {
@@ -2589,6 +3262,12 @@ fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui, lang: &str) {
             });
             ui.ctx().request_repaint();
         }
+    }
+    if let Some(word) = translate_request_word {
+        // Manual Auto-translate button: overwrite any existing translation
+        // (the show() poll applies the result marked by spawn_translate).
+        spawn_translate(app, lang, &key, &word, true);
+        ui.ctx().request_repaint();
     }
     if do_save {
         app.save();
@@ -3277,8 +3956,12 @@ fn apply_separable_suggestion(
             },
         );
     }
+    // New selection: in-text answer starts hidden, auto-translate queued
+    // for a still-empty translation (same hooks as select_word).
+    queue_auto_translate(app, lang, &key);
     app.selected_word_key = Some(key);
     app.reader.pending_delete_key = None;
+    app.reader.review_revealed_for = None;
     app.reader.show_word_panel = true;
     app.save();
     app.set_status(format!("Selected suggested word: {suggested}"));

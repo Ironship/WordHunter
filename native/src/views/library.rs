@@ -181,11 +181,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .extension()
                     .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
                     .unwrap_or_default();
+                // Same language `add_text` below gives the new TextDoc, so
+                // OCR (PDF fallback / images) recognizes in that language.
+                let lang = app.current_lang();
                 let content: Result<String, String> = match extension.as_str() {
                     "epub" => crate::import_formats::epub_text(&path),
                     // Text layer first; scanned PDFs fall back to OCR here.
-                    "pdf" => crate::import_formats::pdf_text_or_ocr(&path),
-                    "jpg" | "jpeg" | "png" | "webp" => crate::import_formats::image_ocr_text(&path),
+                    "pdf" => crate::import_formats::pdf_text_or_ocr(&path, &lang),
+                    "jpg" | "jpeg" | "png" | "webp" => {
+                        crate::import_formats::image_ocr_text(&path, &lang)
+                    }
                     "mobi" | "azw" | "azw3" => crate::import_formats::mobi_text(&path),
                     "srt" | "vtt" => crate::import_formats::subtitle_text(&path),
                     _ => std::fs::read_to_string(&path)
@@ -200,7 +205,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             .file_stem()
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "Untitled".to_string());
-                        let lang = app.current_lang();
                         add_text(app, &title, "", &lang, &content, "file", "");
                     }
                     Err(e) => {

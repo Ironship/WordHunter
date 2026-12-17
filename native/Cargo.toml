@@ -24,7 +24,7 @@ regex = "1"
 unicode-segmentation = "1"
 unicode-normalization = "0.1"
 winit = "0.30"
-ureq = { version = "2", default-features = false, features = ["rustls", "charset"] }
+ureq = { version = "2", default-features = false, features = ["tls", "charset"] }
 zip = "2"
 sha2 = "0.10"
 pdf-extract = "0.12"

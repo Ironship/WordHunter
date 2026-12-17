@@ -387,6 +387,20 @@ pub struct Prefs {
     pub ai_model: String,
     #[serde(default)]
     pub ai_api_key: String,
+    /// Word auto-translation provider: "google" (default), "deepl", or
+    /// "lmstudio" (mirrors production `translationProvider`).
+    #[serde(default = "default_translation_provider")]
+    pub translation_provider: String,
+    #[serde(default)]
+    pub deepl_api_key: String,
+    #[serde(default = "default_lmstudio_endpoint")]
+    pub lmstudio_endpoint: String,
+    #[serde(default)]
+    pub lmstudio_model: String,
+    /// Auto-translate words with an empty translation on selection
+    /// (production `autoTranslateWords`, default on).
+    #[serde(default = "default_true")]
+    pub auto_translate_words: bool,
     /// Reader bookmarks: text id -> bookmarks sorted by char offset
     /// (mirrors production `preferences.readerBookmarks`; legacy bare
     /// offsets deserialize via `BookmarkItem`'s custom `Deserialize`).
@@ -405,6 +419,12 @@ fn default_anki_statuses() -> Vec<String> {
 }
 fn default_reader_font() -> String {
     "serif".to_string()
+}
+fn default_translation_provider() -> String {
+    "google".to_string()
+}
+fn default_lmstudio_endpoint() -> String {
+    "http://127.0.0.1:1234/v1/chat/completions".to_string()
 }
 
 fn default_theme() -> String {
@@ -441,6 +461,11 @@ impl Default for Prefs {
             ai_endpoint: String::new(),
             ai_model: String::new(),
             ai_api_key: String::new(),
+            translation_provider: default_translation_provider(),
+            deepl_api_key: String::new(),
+            lmstudio_endpoint: default_lmstudio_endpoint(),
+            lmstudio_model: String::new(),
+            auto_translate_words: true,
             reader_bookmarks: BTreeMap::new(),
             anki_export_statuses: default_anki_statuses(),
             reader_font_family: default_reader_font(),
