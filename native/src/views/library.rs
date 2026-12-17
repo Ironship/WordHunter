@@ -14,6 +14,7 @@ struct LibraryState {
     new_title: String,
     new_author: String,
     new_language: String,
+    new_level: String,
     lang_initialized: bool,
     new_content: String,
     confirming_delete: Option<String>,
@@ -43,6 +44,7 @@ struct RowData {
     title: String,
     author: String,
     language: String,
+    level: String,
     kind: String,
     words: usize,
     chars: usize,
@@ -56,6 +58,7 @@ fn add_text(
     language: &str,
     content: &str,
     kind: &str,
+    level: &str,
 ) {
     let lang = {
         let lang = language.trim();
@@ -87,6 +90,7 @@ fn add_text(
         title: title.clone(),
         author: author.trim().to_string(),
         language: lang,
+        level: level.trim().to_string(),
         content: content.to_string(),
         kind: kind.to_string(),
         created_at: now.clone(),
@@ -175,7 +179,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "Untitled".to_string());
                     let lang = app.current_lang();
-                    add_text(app, &title, "", &lang, &content, "file");
+                    add_text(app, &title, "", &lang, &content, "file", "");
                 }
                 Err(e) => {
                     app.set_status(format!("Could not import file: {e}"));
@@ -197,7 +201,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     }
 
-    let mut add_request: Option<(String, String, String, String)> = None;
+    let mut add_request: Option<(String, String, String, String, String)> = None;
     egui::CollapsingHeader::new(tr(app, "import.heading", "Add text"))
         .default_open(false)
         .show(ui, |ui| {
@@ -220,6 +224,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .hint_text("de, en, fr…")
                     .desired_width(ui.available_width()),
             );
+            ui.label("Level (optional)");
+            ui.add(
+                egui::TextEdit::singleline(&mut st.new_level)
+                    .hint_text("A1, B1…")
+                    .desired_width(120.0),
+            );
             ui.label(tr(app, "import.text", "Text"));
             ui.add(
                 egui::TextEdit::multiline(&mut st.new_content)
@@ -240,14 +250,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     st.new_author.clone(),
                     st.new_language.clone(),
                     st.new_content.clone(),
+                    st.new_level.clone(),
                 ));
             }
         });
-    if let Some((title, author, language, content)) = add_request {
+    if let Some((title, author, language, content, level)) = add_request {
         if content.trim().is_empty() {
             app.set_status(tr(app, "toast.emptyFields", "Fill in the title and text."));
         } else {
-            add_text(app, &title, &author, &language, &content, "paste");
+            add_text(app, &title, &author, &language, &content, "paste", &level);
             let mut st = state_lock();
             st.new_title.clear();
             st.new_author.clear();
@@ -288,6 +299,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 },
                 author: t.author.clone(),
                 language: t.language.clone(),
+                level: t.level.clone(),
                 kind: t.kind.clone(),
                 words: t.content.split_whitespace().count(),
                 chars,
@@ -321,6 +333,44 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Generated cover placeholder (production built-in books
+                    // have real covers; user texts get a tinted initial tile).
+                    let (cover_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(54.0, 72.0),
+                        egui::Sense::hover(),
+                    );
+                    let hash = row
+                        .id
+                        .bytes()
+                        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+                    let base = egui::Color32::from_rgb(
+                        70 + (hash % 120) as u8,
+                        90 + ((hash >> 8) % 110) as u8,
+                        120 + ((hash >> 16) % 110) as u8,
+                    )
+                    .gamma_multiply(0.85);
+                    let p = ui.painter();
+                    p.rect_filled(cover_rect, egui::CornerRadius::same(4), base);
+                    let bottom = egui::Rect::from_min_max(
+                        cover_rect.left_bottom() + egui::vec2(0.0, -18.0),
+                        cover_rect.right_bottom(),
+                    );
+                    p.rect_filled(
+                        bottom,
+                        egui::CornerRadius::same(4),
+                        base.gamma_multiply(0.55),
+                    );
+                    let initial = row.title.chars().next().unwrap_or('?').to_string();
+                    p.text(
+                        cover_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        initial,
+                        egui::FontId::proportional(24.0),
+                        egui::Color32::WHITE,
+                    );
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new(row.title.clone())
@@ -330,6 +380,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     );
                     if !row.language.trim().is_empty() {
                         ui.label(egui::RichText::new(format!("[{}]", row.language)).small());
+                    }
+                    if !row.level.trim().is_empty() {
+                        ui.label(
+                            egui::RichText::new(row.level.clone())
+                                .small()
+                                .strong()
+                                .color(tokens.accent)
+                                .background_color(tokens.panel_strong),
+                        );
                     }
                     if !row.kind.trim().is_empty() {
                         ui.label(egui::RichText::new(row.kind.clone()).small());
@@ -383,6 +442,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     } else if ui.button("Delete").clicked() {
                         delete_clicked = true;
                     }
+                });
+                    });
                 });
                     });
                 ui.add_space(10.0);

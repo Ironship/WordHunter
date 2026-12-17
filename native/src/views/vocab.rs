@@ -82,6 +82,7 @@ struct VocabRow {
     word: String,
     status: VocabStatus,
     translation: String,
+    example: String,
     next_date: String,
     repetition: i64,
 }
@@ -181,6 +182,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 },
                 status: entry.status,
                 translation: entry.translation.clone(),
+                example: entry.example.clone(),
                 next_date: entry.next_date.clone(),
                 repetition: entry.repetition,
             });
@@ -189,39 +191,66 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let total_filtered = rows.len();
     ui.label(format!("{total_filtered} / {total} words"));
 
-    // Word list.
+    // Word table (production Word Base layout: Word | Status |
+    // Translation | Example). Clicking a word selects it for the editor.
     let mut clicked_key: Option<String> = None;
     let max_height = (ui.available_height() * 0.45).max(90.0);
+    let tokens = crate::app::tokens_for(&app.data.prefs.theme);
     egui::ScrollArea::vertical()
         .id_salt("vocab-list")
         .max_height(max_height)
         .show(ui, |ui| {
             if rows.is_empty() {
                 ui.label(app.t("vocab.empty"));
+                return;
             }
-            for row in rows.iter().take(MAX_RENDERED_ROWS) {
-                ui.horizontal(|ui| {
-                    let is_selected = app.selected_word_key.as_deref() == Some(row.key.as_str());
-                    let marker = if is_selected { "› " } else { "  " };
-                    ui.label(marker);
-                    let word_text =
-                        egui::RichText::new(row.word.clone()).color(status_color(row.status));
-                    if ui.button(word_text).clicked() {
-                        clicked_key = Some(row.key.clone());
+            egui::Grid::new("vocab-table")
+                .num_columns(4)
+                .spacing([18.0, 10.0])
+                .show(ui, |ui| {
+                    for header in [
+                        app.t("vocab.thWord"),
+                        app.t("vocab.thStatus"),
+                        app.t("vocab.thTranslation"),
+                        app.t("vocab.thExample"),
+                    ] {
+                        ui.label(
+                            egui::RichText::new(header)
+                                .small()
+                                .strong()
+                                .color(tokens.muted),
+                        );
                     }
-                    ui.label(truncate(&row.translation, 60));
-                    let next = if row.next_date.is_empty() {
-                        "—".to_string()
-                    } else {
-                        row.next_date.clone()
-                    };
-                    ui.label(
-                        egui::RichText::new(format!("{} · rep {}", next, row.repetition))
-                            .weak()
-                            .small(),
-                    );
+                    ui.end_row();
+                    for row in rows.iter().take(MAX_RENDERED_ROWS) {
+                        let is_selected =
+                            app.selected_word_key.as_deref() == Some(row.key.as_str());
+                        let marker = if is_selected { "› " } else { "" };
+                        let word_text = egui::RichText::new(format!("{marker}{}", row.word))
+                            .strong()
+                            .color(status_color(row.status));
+                        if ui.button(word_text).clicked() {
+                            clicked_key = Some(row.key.clone());
+                        }
+                        let (pill_fg, pill_bg) = match row.status {
+                            VocabStatus::New => (tokens.red, tokens.panel_strong),
+                            VocabStatus::Learning => (tokens.amber, tokens.panel_strong),
+                            VocabStatus::Known => (tokens.green, tokens.panel_strong),
+                            VocabStatus::Ignored => (tokens.muted, tokens.panel_strong),
+                        };
+                        ui.label(
+                            egui::RichText::new(status_label(app, row.status))
+                                .color(pill_fg)
+                                .background_color(pill_bg),
+                        );
+                        ui.label(truncate(&row.translation, 42));
+                        ui.label(
+                            egui::RichText::new(truncate(&row.example, 90))
+                                .color(tokens.muted),
+                        );
+                        ui.end_row();
+                    }
                 });
-            }
         });
     if let Some(key) = clicked_key {
         app.selected_word_key = Some(key);

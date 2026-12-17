@@ -205,6 +205,9 @@ pub struct TextDoc {
     pub author: String,
     #[serde(default)]
     pub language: String,
+    /// Optional CEFR level badge (e.g. "A1"), mirrors the production library.
+    #[serde(default)]
+    pub level: String,
     #[serde(default)]
     pub content: String,
     #[serde(default)]
@@ -393,6 +396,7 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
         title: "猫と本 (Demo)".to_string(),
         author: "Word Hunter seed".to_string(),
         language: "ja".to_string(),
+        level: String::new(),
         content: sample_ja.to_string(),
         kind: "demo".to_string(),
         created_at: now_iso(),
@@ -434,6 +438,7 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
         title: "Ein schöner Morgen (Demo)".to_string(),
         author: "Word Hunter seed".to_string(),
         language: "de".to_string(),
+        level: "A1".to_string(),
         content: sample.to_string(),
         kind: "demo".to_string(),
         created_at: now_iso(),

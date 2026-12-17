@@ -102,7 +102,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([760.0, 520.0])
+            .with_min_inner_size([380.0, 520.0])
             .with_title("Word Hunter — native experiment"),
         renderer: eframe::Renderer::Glow,
         ..Default::default()

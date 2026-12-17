@@ -20,13 +20,25 @@ use eframe::egui;
 use eframe::egui::text::{LayoutJob, TextFormat};
 use std::process::Command;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ReaderState {
     pub show_word_panel: bool,
     /// Mirror of the open text's `position_chars` (see module docs).
     pub position_chars: usize,
     /// Text id for which the saved position was already scrolled to.
     pub scroll_restored_for: Option<String>,
+}
+
+impl Default for ReaderState {
+    fn default() -> Self {
+        // Like production, the word panel is visible by default (with a
+        // placeholder until a word is clicked); the toolbar checkbox hides it.
+        ReaderState {
+            show_word_panel: true,
+            position_chars: 0,
+            scroll_restored_for: None,
+        }
+    }
 }
 
 /// One token of a paragraph, with ranges in both bytes (for slicing the
