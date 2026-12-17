@@ -1,0 +1,25 @@
+name: Native macOS check
+on: workflow_dispatch
+jobs:
+  build-macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust target
+        run: rustup target add aarch64-apple-darwin
+      - name: Check (lib, macOS target)
+        run: cargo check --lib --target aarch64-apple-darwin
+      - name: Build release binary
+        run: cargo build --release --bin wordhunter-native
+      - name: Report binary
+        run: ls -lh target/release/wordhunter-native && file target/release/wordhunter-native && du -h target/release/wordhunter-native
+      - name: Launch smoke test
+        run: |
+          ./target/release/wordhunter-native >launch.log 2>&1 &
+          APP_PID=$!
+          sleep 8
+          if kill -0 $APP_PID 2>/dev/null; then echo "APP_ALIVE pid=$APP_PID"; tail -n 50 launch.log || true; kill $APP_PID || true; sleep 1; else echo "APP_DIED"; cat launch.log; exit 1; fi
