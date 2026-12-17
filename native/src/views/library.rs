@@ -398,7 +398,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::ProgressBar::new(row.progress_pct as f32 / 100.0)
                             .desired_width(150.0)

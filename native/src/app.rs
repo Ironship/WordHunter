@@ -268,6 +268,8 @@ pub struct WordHunterApp {
     pub status: Option<String>,
     pub reader: ReaderState,
     pub flashcards: FlashcardState,
+    /// Compact-layout drawer state (hamburger) — ignored on desktop widths.
+    pub sidebar_open: bool,
     strings: HashMap<String, String>,
 }
 
@@ -324,6 +326,7 @@ impl WordHunterApp {
             status: None,
             reader: ReaderState::default(),
             flashcards: FlashcardState::default(),
+            sidebar_open: false,
             strings,
         };
         app.status = Some("Word Hunter native experiment (egui/glow)".to_string());
@@ -584,8 +587,8 @@ impl eframe::App for WordHunterApp {
         // instead of the desktop sidebar.
         let compact = ui.available_width() < 700.0;
 
-        // ---- Left sidebar (mirrors the production navigation column) ----
-        if !compact {
+        // ---- Left sidebar (desktop column; hamburger drawer when compact) ----
+        if !compact || self.sidebar_open {
         egui::Panel::left("sidebar")
             .default_size(212.0)
             .resizable(false)
@@ -709,52 +712,9 @@ impl eframe::App for WordHunterApp {
             });
         }
 
-        // ---- Pocket navigation (compact widths): bottom bar, like the
-        // production Android Pocket layout. ----
-        if compact {
-            egui::Panel::bottom("pocket-nav")
-                .frame(
-                    egui::Frame::new()
-                        .fill(tokens.sidebar_bg)
-                        .inner_margin(egui::Margin::same(6)),
-                )
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let n = View::all().len() as f32;
-                        let w = ui.available_width() / n;
-                        for view in View::all() {
-                            let (rect, response) = ui.allocate_exact_size(
-                                egui::vec2(w, 54.0),
-                                egui::Sense::click(),
-                            );
-                            let painter = ui.painter().clone();
-                            if self.view == view {
-                                painter.rect_filled(
-                                    rect,
-                                    egui::CornerRadius::same(8),
-                                    tokens.sidebar_active,
-                                );
-                            }
-                            paint_nav_icon(
-                                &painter,
-                                rect.center() + egui::vec2(0.0, -11.0),
-                                view,
-                                tokens.sidebar_ink,
-                            );
-                            painter.text(
-                                rect.center() + egui::vec2(0.0, 13.0),
-                                egui::Align2::CENTER_CENTER,
-                                self.t(view.i18n_key()),
-                                egui::FontId::proportional(10.0),
-                                tokens.sidebar_ink,
-                            );
-                            if response.clicked() {
-                                self.view = view;
-                            }
-                        }
-                    });
-                });
-        }
+        // Compact (Pocket) layout navigates via the hamburger drawer in
+        // the header, mirroring the production Android app — there is no
+        // bottom tab bar.
 
         // ---- Bottom status bar (desktop layout only) ----
         if !compact {
@@ -790,6 +750,32 @@ impl eframe::App for WordHunterApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    if compact {
+                        // Hamburger (production Pocket top-left button).
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(36.0, 36.0),
+                            egui::Sense::click(),
+                        );
+                        let p = ui.painter().clone();
+                        p.rect_filled(
+                            rect,
+                            egui::CornerRadius::same(6),
+                            tokens.accent,
+                        );
+                        for dy in [-6.0, 0.0, 6.0] {
+                            p.line_segment(
+                                [
+                                    rect.center() + egui::vec2(-8.0, dy),
+                                    rect.center() + egui::vec2(8.0, dy),
+                                ],
+                                egui::Stroke::new(2.0, tokens.accent_ink),
+                            );
+                        }
+                        if response.clicked() {
+                            self.sidebar_open = !self.sidebar_open;
+                        }
+                        ui.add_space(6.0);
+                    }
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new(self.view.eyebrow())

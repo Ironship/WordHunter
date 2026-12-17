@@ -408,11 +408,12 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
         let today = today_iso();
         let yesterday = add_days_iso(-1);
         let mut add_ja =
-            |word: &str, status: VocabStatus, translation: &str, next_date: &str| {
+            |word: &str, status: VocabStatus, translation: &str, example: &str, next_date: &str| {
                 let mut entry = WordEntry {
                     word: word.to_string(),
                     status,
                     translation: translation.to_string(),
+                    example: example.to_string(),
                     next_date: next_date.to_string(),
                     added_at: now_iso(),
                     updated_at: now_iso(),
@@ -425,10 +426,10 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
                 }
                 profile.vocab.insert(word.to_string(), entry);
             };
-        add_ja("猫", VocabStatus::Learning, "cat", &today);
-        add_ja("好き", VocabStatus::Learning, "to like", &today);
-        add_ja("本", VocabStatus::Known, "book", &add_days_iso(12));
-        add_ja("友達", VocabStatus::New, "friend", &today);
+        add_ja("猫", VocabStatus::Learning, "cat", "猫は窓のそばでよく眠ります。", &today);
+        add_ja("好き", VocabStatus::Learning, "to like", "猫は魚が好きです。", &today);
+        add_ja("本", VocabStatus::Known, "book", "私も本を読むことが好きです。", &add_days_iso(12));
+        add_ja("友達", VocabStatus::New, "friend", "猫は私の友達です。", &today);
         profile.reviews_by_day.insert(yesterday, 3);
         profile.reviews_by_day.insert(today.clone(), 1);
     }
@@ -452,6 +453,7 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
         let mut add = |word: &str,
                        status: VocabStatus,
                        translation: &str,
+                       example: &str,
                        next_date: &str,
                        repetition: i64,
                        interval: i64| {
@@ -459,6 +461,7 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
                 word: word.to_string(),
                 status,
                 translation: translation.to_string(),
+                example: example.to_string(),
                 next_date: next_date.to_string(),
                 repetition,
                 interval,
@@ -475,15 +478,25 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
             "morgen",
             VocabStatus::Learning,
             "morning / tomorrow",
+            "Guten Morgen! Lisa steht früh auf, weil sie gern zu Fuß zur Arbeit geht.",
             &today,
             1,
             1,
         );
-        add("schön", VocabStatus::Learning, "beautiful", &today, 2, 6);
+        add(
+            "schön",
+            VocabStatus::Learning,
+            "beautiful",
+            "Der Weg durch den Park ist schön: Die Vögel singen, die Sonne scheint.",
+            &today,
+            2,
+            6,
+        );
         add(
             "freut",
             VocabStatus::New,
             "is pleased / looks forward",
+            "Sie freut sich schon auf das Wiedersehen und auf lange Gespräche.",
             &today,
             0,
             0,
@@ -492,6 +505,7 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
             "gespräch",
             VocabStatus::Known,
             "conversation",
+            "Heute hat sie ein wichtiges Gespräch mit ihrer Chefin.",
             &add_days_iso(9),
             3,
             16,

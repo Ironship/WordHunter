@@ -235,14 +235,23 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         });
     });
 
-    // Word panel (right side, inside this view).
+    // Word panel: right column on desktop; bottom sheet on Pocket widths
+    // (mirrors the production Android reader).
     if app.reader.show_word_panel {
-        egui::Panel::right("reader-word-panel")
-            .default_size(280.0)
-            .min_size(180.0)
-            .show(ui, |ui| {
-                show_word_panel(app, ui, &lang);
-            });
+        if ui.available_width() < 700.0 {
+            egui::Panel::bottom("reader-word-panel")
+                .default_size(300.0)
+                .show(ui, |ui| {
+                    show_word_panel(app, ui, &lang);
+                });
+        } else {
+            egui::Panel::right("reader-word-panel")
+                .default_size(280.0)
+                .min_size(180.0)
+                .show(ui, |ui| {
+                    show_word_panel(app, ui, &lang);
+                });
+        }
     }
 
     // Document body.
