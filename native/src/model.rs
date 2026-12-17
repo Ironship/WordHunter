@@ -245,6 +245,119 @@ impl Profile {
     }
 }
 
+/// Production bookmark palette (`src/web/js/reader/bookmarks.ts`
+/// `BOOKMARK_COLORS`): stored verbatim as names. There is no "none" —
+/// every bookmark carries one of these colors.
+pub const BOOKMARK_COLORS: [&str; 5] = ["amber", "red", "green", "blue", "purple"];
+/// Production default bookmark color (`cleanColor` fallback / dialog
+/// pre-check / `addReaderBookmark` default parameter).
+pub const DEFAULT_BOOKMARK_COLOR: &str = "amber";
+
+pub fn default_bookmark_color() -> String {
+    DEFAULT_BOOKMARK_COLOR.to_string()
+}
+
+/// Production `cleanColor`: known palette names pass through verbatim,
+/// anything else (including "") becomes amber.
+pub fn clean_bookmark_color(color: &str) -> &'static str {
+    match color {
+        "red" => "red",
+        "green" => "green",
+        "blue" => "blue",
+        "purple" => "purple",
+        _ => "amber",
+    }
+}
+
+/// Next palette color after `current` (the reader menu's color-dot
+/// cycle); unknown values are treated as amber first.
+pub fn next_bookmark_color(current: &str) -> String {
+    let current = clean_bookmark_color(current);
+    let index = BOOKMARK_COLORS
+        .iter()
+        .position(|&color| color == current)
+        .unwrap_or(0);
+    BOOKMARK_COLORS[(index + 1) % BOOKMARK_COLORS.len()].to_string()
+}
+
+/// Production `cleanLabel` cleaning (trim, collapse whitespace, cap at
+/// 160 chars) *without* the "Bookmark {n}" fallback substitution: the
+/// native `b` toggle stores an empty label and the menu TextEdit shows
+/// the text snippet as its hint instead.
+pub fn clean_bookmark_label(label: &str) -> String {
+    let collapsed = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(160).collect()
+}
+
+/// One reader bookmark: a global char `offset` into the text content
+/// plus the production label/color fields. The native model has no
+/// page/scrollTop/wordIndex/anchor fields (see `bookmarks.ts`
+/// `WhReaderBookmark`); jump resolves the offset to the containing
+/// word token in the reader view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BookmarkItem {
+    pub offset: usize,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_bookmark_color")]
+    pub color: String,
+}
+
+impl BookmarkItem {
+    /// Bookmark as created by the `b` toggle: empty label, default
+    /// (amber) color — production `addReaderBookmark("", position)`
+    /// semantics, minus the default-label substitution.
+    pub fn new(offset: usize) -> Self {
+        BookmarkItem {
+            offset,
+            label: String::new(),
+            color: DEFAULT_BOOKMARK_COLOR.to_string(),
+        }
+    }
+}
+
+impl Default for BookmarkItem {
+    fn default() -> Self {
+        BookmarkItem::new(0)
+    }
+}
+
+/// Backward-compatible bookmark wire form: pre-labels state files hold
+/// bare offsets (`[1, 42]`); current files hold full objects. Serialize
+/// always emits the full object (derived `Serialize` above).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BookmarkItemDe {
+    Num(usize),
+    Full {
+        offset: usize,
+        #[serde(default)]
+        label: String,
+        #[serde(default = "default_bookmark_color")]
+        color: String,
+    },
+}
+
+impl<'de> Deserialize<'de> for BookmarkItem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match BookmarkItemDe::deserialize(deserializer)? {
+            BookmarkItemDe::Num(offset) => Ok(BookmarkItem::new(offset)),
+            BookmarkItemDe::Full {
+                offset,
+                label,
+                color,
+            } => Ok(BookmarkItem {
+                offset,
+                label,
+                color,
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Prefs {
     /// familiar | alt | classic-light | classic-dark | pixel
@@ -274,10 +387,11 @@ pub struct Prefs {
     pub ai_model: String,
     #[serde(default)]
     pub ai_api_key: String,
-    /// Reader bookmarks: text id -> sorted char offsets (mirrors production
-    /// `preferences.readerBookmarks`).
+    /// Reader bookmarks: text id -> bookmarks sorted by char offset
+    /// (mirrors production `preferences.readerBookmarks`; legacy bare
+    /// offsets deserialize via `BookmarkItem`'s custom `Deserialize`).
     #[serde(default)]
-    pub reader_bookmarks: BTreeMap<String, Vec<usize>>,
+    pub reader_bookmarks: BTreeMap<String, Vec<BookmarkItem>>,
     /// Statuses included in Anki TSV export (production default: learning).
     #[serde(default = "default_anki_statuses")]
     pub anki_export_statuses: Vec<String>,

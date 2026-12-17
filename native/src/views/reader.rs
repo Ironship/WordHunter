@@ -13,7 +13,10 @@
 //! for this oneshot experiment.
 
 use crate::app::{View, WordHunterApp};
-use crate::model::{Profile, VocabStatus, WordEntry};
+use crate::model::{
+    clean_bookmark_color, clean_bookmark_label, next_bookmark_color, BookmarkItem, Profile,
+    VocabStatus, WordEntry,
+};
 use crate::srs;
 use crate::tokenizer::{self, TokenKind};
 use eframe::egui;
@@ -487,7 +490,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // Bookmark/find/image/suggestion actions (this round):
     //   b toggles a persisted bookmark at the current word's global char
     //     offset (production toggleReaderBookmarkAtCurrentWord toggles by
-    //     wordIndex; the native model stores char offsets per text);
+    //     wordIndex; the native model stores `BookmarkItem`s keyed by char
+    //     offset per text, with the production label/color fields);
     //   F3 opens the find bar (+ Shift+F3 previous, Enter in the field
     //     next) — handled OUTSIDE the guard below, like production's find
     //     input keydown, because the find field itself has focus then;
@@ -979,11 +983,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             // toggleReaderBookmarkAtCurrentWord: removes the bookmark at
             // the same wordIndex if one exists, else adds one; multiple
             // per text allowed, capped at MAX_BOOKMARKS_PER_BOOK = 200).
-            // Native storage (model.rs): per-text sorted global char
-            // offsets, so "same word" = same token char_start — toggle
-            // equivalence holds for an unedited text/algorithm. No
-            // labels/colors/page info (production bookmark objects have
-            // those; the native model field is offsets only).
+            // Native storage (model.rs): per-text `BookmarkItem`s sorted
+            // by global char offset, so "same word" = same token
+            // char_start regardless of label/color — toggle equivalence
+            // holds for an unedited text/algorithm. New bookmarks carry
+            // an empty label + the production default color (amber);
+            // label/color are edited in the Bookmarks menu below.
             if let Some(current) = resolve_current_ordinal(app, &word_positions, &tokenized) {
                 let (p_idx, t_idx) = word_positions[current];
                 let offset = paragraph_char_offsets[p_idx] + tokenized[p_idx][t_idx].char_start;
@@ -995,7 +1000,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .reader_bookmarks
                         .entry(text_id.clone())
                         .or_default();
-                    match entry.binary_search(&offset) {
+                    match entry.binary_search_by(|item| item.offset.cmp(&offset)) {
                         Ok(pos) => {
                             entry.remove(pos);
                             (format!("Bookmark removed at '{word}'."), entry.is_empty())
@@ -1007,7 +1012,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     false,
                                 )
                             } else {
-                                entry.insert(pos, offset);
+                                entry.insert(pos, BookmarkItem::new(offset));
                                 (format!("Bookmark added at '{word}'."), false)
                             }
                         }
@@ -1150,36 +1155,95 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
                 // Bookmarks (production toolbar button opens a dialog:
                 // add-at-position form + labeled/colored list with
-                // edit/delete/jump; native stores bare char offsets, so
-                // the menu is a jump/delete list — see the 'b' handler).
+                // edit/delete/jump. The native menu carries the same
+                // per-bookmark fields: a color dot that cycles the
+                // production palette (amber/red/green/blue/purple — no
+                // "none", production always stores one), a label edit
+                // committing on focus loss/Enter, the ±20-char snippet as
+                // the jump surface, and × delete. Row index into the
+                // stored vec is snapshot-stable within the frame because
+                // delete/jump are applied after the toolbar panel.
                 let bookmark_count = app
                     .data
                     .prefs
                     .reader_bookmarks
                     .get(&text_id)
-                    .map_or(0, |offsets| offsets.len());
+                    .map_or(0, |items| items.len());
                 let bookmark_offsets: Vec<usize> = app
                     .data
                     .prefs
                     .reader_bookmarks
                     .get(&text_id)
-                    .cloned()
-                    .unwrap_or_default();
+                    .map_or_else(Vec::new, |items| {
+                        items.iter().map(|item| item.offset).collect()
+                    });
                 ui.menu_button(format!("Bookmarks ({bookmark_count})"), |ui| {
                     if bookmark_offsets.is_empty() {
                         ui.label("No bookmarks in this text yet (B on a word adds one).");
                     }
-                    for offset in &bookmark_offsets {
+                    for (index, &offset) in bookmark_offsets.iter().enumerate() {
+                        let snippet = bookmark_snippet(&content, offset);
                         ui.horizontal(|ui| {
+                            // Dot + label edit mutate the stored item
+                            // directly (scoped borrow, dropped before
+                            // save/cycle write-back); the snippet button
+                            // and × only record cell actions for the
+                            // post-toolbar apply below.
+                            let mut cycle_color: Option<String> = None;
+                            let mut label_committed = false;
+                            {
+                                let tokens = crate::app::tokens_for(&app.data.prefs.theme);
+                                let items = app.data.prefs.reader_bookmarks.get_mut(&text_id);
+                                if let Some(item) = items.and_then(|items| items.get_mut(index)) {
+                                    let dot = egui::RichText::new("●")
+                                        .color(bookmark_dot_color(&tokens, &item.color));
+                                    if ui
+                                        .button(dot)
+                                        .on_hover_text(format!(
+                                            "Bookmark color: {} (click to change)",
+                                            clean_bookmark_color(&item.color)
+                                        ))
+                                        .clicked()
+                                    {
+                                        cycle_color = Some(next_bookmark_color(&item.color));
+                                    }
+                                    let response = ui.add(
+                                        egui::TextEdit::singleline(&mut item.label)
+                                            .desired_width(140.0)
+                                            .hint_text(snippet.clone()),
+                                    );
+                                    let enter = response.has_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    if response.lost_focus() || enter {
+                                        item.label = clean_bookmark_label(&item.label);
+                                        label_committed = true;
+                                    }
+                                }
+                            }
+                            if let Some(color) = cycle_color {
+                                if let Some(item) = app
+                                    .data
+                                    .prefs
+                                    .reader_bookmarks
+                                    .get_mut(&text_id)
+                                    .and_then(|items| items.get_mut(index))
+                                {
+                                    item.color = color;
+                                }
+                                app.save();
+                            }
+                            if label_committed {
+                                app.save();
+                            }
                             if ui
-                                .button(bookmark_snippet(&content, *offset))
+                                .button(snippet)
                                 .on_hover_text(format!("Go to offset {offset}"))
                                 .clicked()
                             {
-                                bookmark_jump_offset.set(Some(*offset));
+                                bookmark_jump_offset.set(Some(offset));
                             }
                             if ui.button("×").on_hover_text("Delete bookmark").clicked() {
-                                bookmark_delete_offset.set(Some(*offset));
+                                bookmark_delete_offset.set(Some(offset));
                             }
                         });
                     }
@@ -1201,14 +1265,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             // jumps to the first (production runFind -> goToMatch(0));
             // that post-panel step runs below via find_query_before_toolbar.
             if app.reader.find_open {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Find:");
                     let focus_pending = app.reader.find_focus_pending;
                     app.reader.find_focus_pending = false;
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut app.reader.find_query)
                             .id(find_edit_id())
-                            .desired_width(200.0)
+                            .desired_width(140.0)
                             .hint_text("Find in text…"),
                     );
                     if focus_pending {
@@ -1243,11 +1307,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // one frame cannot resurrect it; the menu normally yields one action).
     if let Some(offset) = bookmark_delete_offset.get() {
         let now_empty = match app.data.prefs.reader_bookmarks.get_mut(&text_id) {
-            Some(offsets) => {
-                if let Ok(pos) = offsets.binary_search(&offset) {
-                    offsets.remove(pos);
+            Some(items) => {
+                if let Ok(pos) = items.binary_search_by(|item| item.offset.cmp(&offset)) {
+                    items.remove(pos);
                 }
-                offsets.is_empty()
+                items.is_empty()
             }
             None => false,
         };
@@ -1351,9 +1415,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     if app.reader.show_word_panel {
         if ui.available_width() < 700.0 {
             egui::Panel::bottom("reader-word-panel")
-                .default_size(300.0)
+                .default_size(420.0)
+                .min_size(240.0)
+                .resizable(true)
                 .show(ui, |ui| {
-                    show_word_panel(app, ui, &lang);
+                    egui::ScrollArea::vertical()
+                        .id_salt("reader-word-panel-scroll")
+                        .show(ui, |ui| {
+                            show_word_panel(app, ui, &lang);
+                        });
                 });
         } else {
             egui::Panel::right("reader-word-panel")
@@ -2688,6 +2758,21 @@ fn ordinal_for_char_offset(
         }
     }
     fallback
+}
+
+/// Menu color-dot paint for a stored bookmark color name. Production
+/// maps the names to theme CSS vars (`--amber` etc.); the native
+/// `ThemeTokens` cover amber/red/green/blue but have no purple token
+/// (`app.rs` is out of scope this round), so purple uses a fixed
+/// mid-purple constant. Unknown/empty names clean to amber.
+fn bookmark_dot_color(tokens: &crate::app::ThemeTokens, color: &str) -> egui::Color32 {
+    match clean_bookmark_color(color) {
+        "red" => tokens.red,
+        "green" => tokens.green,
+        "blue" => tokens.blue,
+        "purple" => egui::Color32::from_rgb(0x9b, 0x7e, 0xd8),
+        _ => tokens.amber,
+    }
 }
 
 /// One-line bookmark menu label: the text around `offset` (±20 chars),
