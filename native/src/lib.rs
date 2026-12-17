@@ -1,8 +1,10 @@
 mod app;
+pub mod import_formats;
 mod model;
 mod srs;
 mod store;
 mod tokenizer;
+pub mod tts;
 mod views;
 
 use eframe::egui;
@@ -21,6 +23,8 @@ fn install_system_fonts(ctx: &egui::Context) {
             "cjk-ja",
             &[
                 r"C:\Windows\Fonts\msgothic.ttc",
+                "/system/fonts/NotoSansCJK-Regular.ttc",
+                "/system/fonts/NotoSerifCJK-Regular.ttc",
                 "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
                 "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
                 "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
@@ -30,6 +34,8 @@ fn install_system_fonts(ctx: &egui::Context) {
             "cjk-zh",
             &[
                 r"C:\Windows\Fonts\msyh.ttc",
+                "/system/fonts/NotoSansCJK-Regular.ttc",
+                "/system/fonts/NotoSerifCJK-Regular.ttc",
                 "/System/Library/Fonts/PingFang.ttc",
                 "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
                 "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",

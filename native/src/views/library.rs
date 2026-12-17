@@ -17,6 +17,7 @@ struct LibraryState {
     new_level: String,
     lang_initialized: bool,
     new_content: String,
+    youtube_url: String,
     confirming_delete: Option<String>,
 }
 
@@ -169,9 +170,28 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("Text", &["txt", "md"])
+                .add_filter("EPUB", &["epub"])
+                .add_filter("PDF", &["pdf"])
+                .add_filter("Subtitles", &["srt", "vtt"])
+                .add_filter("Images (OCR)", &["jpg", "jpeg", "png", "webp"])
+                .add_filter("Ebooks", &["mobi", "azw", "azw3"])
                 .pick_file()
             {
-                match std::fs::read_to_string(&path) {
+                let extension = path
+                    .extension()
+                    .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let content: Result<String, String> = match extension.as_str() {
+                    "epub" => crate::import_formats::epub_text(&path),
+                    // Text layer first; scanned PDFs fall back to OCR here.
+                    "pdf" => crate::import_formats::pdf_text_or_ocr(&path),
+                    "jpg" | "jpeg" | "png" | "webp" => crate::import_formats::image_ocr_text(&path),
+                    "mobi" | "azw" | "azw3" => crate::import_formats::mobi_text(&path),
+                    "srt" | "vtt" => crate::import_formats::subtitle_text(&path),
+                    _ => std::fs::read_to_string(&path)
+                        .map_err(|e| format!("Could not import file: {e}")),
+                };
+                match content {
                     Ok(content) if content.trim().is_empty() => {
                         app.set_status("Imported file is empty.");
                     }
@@ -184,7 +204,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         add_text(app, &title, "", &lang, &content, "file", "");
                     }
                     Err(e) => {
-                        app.set_status(format!("Could not import file: {e}"));
+                        app.set_status(e);
                     }
                 }
             }
@@ -209,6 +229,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
 
     let mut add_request: Option<(String, String, String, String, String)> = None;
+    let mut youtube_request: Option<String> = None;
     egui::CollapsingHeader::new(tr(app, "import.heading", "Add text"))
         .default_open(false)
         .show(ui, |ui| {
@@ -260,6 +281,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     st.new_level.clone(),
                 ));
             }
+            ui.add_space(8.0);
+            ui.label("YouTube URL");
+            ui.add(
+                egui::TextEdit::singleline(&mut st.youtube_url)
+                    .hint_text("https://www.youtube.com/watch?v=…")
+                    .desired_width(ui.available_width()),
+            );
+            if ui.button("Import YouTube captions").clicked() {
+                youtube_request = Some(st.youtube_url.clone());
+            }
         });
     if let Some((title, author, language, content, level)) = add_request {
         if content.trim().is_empty() {
@@ -271,6 +302,52 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             st.new_author.clear();
             st.new_content.clear();
             // Keep the language field for the next entry.
+        }
+    }
+
+    if let Some(url) = youtube_request {
+        #[cfg(not(target_os = "android"))]
+        {
+            let url = url.trim();
+            if url.is_empty() {
+                app.set_status("Paste a YouTube URL first.");
+            } else {
+                // Runs synchronously: the UI freezes while yt-dlp downloads
+                // (acceptable for this experiment); egui only repaints with
+                // the outcome afterwards.
+                app.set_status("Fetching captions…");
+                match crate::import_formats::youtube_captions_text(url) {
+                    Ok(text) if text.trim().is_empty() => {
+                        app.set_status("Imported captions are empty.");
+                    }
+                    Ok(text) => {
+                        // No video title without a `yt-dlp -J` round trip:
+                        // use the first caption line (truncated) instead.
+                        let title: String = text
+                            .lines()
+                            .next()
+                            .map(|line| line.chars().take(60).collect::<String>())
+                            .unwrap_or_default();
+                        let title = if title.trim().is_empty() {
+                            "YouTube captions".to_string()
+                        } else {
+                            title.trim().to_string()
+                        };
+                        let lang = app.current_lang();
+                        add_text(app, &title, "", &lang, &text, "youtube", "");
+                        let mut st = state_lock();
+                        st.youtube_url.clear();
+                    }
+                    Err(e) => {
+                        app.set_status(e);
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = url;
+            app.set_status("YouTube captions are desktop-only in this build.");
         }
     }
 
@@ -340,118 +417,122 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // Generated cover placeholder (production built-in books
-                    // have real covers; user texts get a tinted initial tile).
-                    let (cover_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(54.0, 72.0),
-                        egui::Sense::hover(),
-                    );
-                    let hash = row
-                        .id
-                        .bytes()
-                        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-                    let base = egui::Color32::from_rgb(
-                        70 + (hash % 120) as u8,
-                        90 + ((hash >> 8) % 110) as u8,
-                        120 + ((hash >> 16) % 110) as u8,
-                    )
-                    .gamma_multiply(0.85);
-                    let p = ui.painter();
-                    p.rect_filled(cover_rect, egui::CornerRadius::same(4), base);
-                    let bottom = egui::Rect::from_min_max(
-                        cover_rect.left_bottom() + egui::vec2(0.0, -18.0),
-                        cover_rect.right_bottom(),
-                    );
-                    p.rect_filled(
-                        bottom,
-                        egui::CornerRadius::same(4),
-                        base.gamma_multiply(0.55),
-                    );
-                    let initial = row.title.chars().next().unwrap_or('?').to_string();
-                    p.text(
-                        cover_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        initial,
-                        egui::FontId::proportional(24.0),
-                        egui::Color32::WHITE,
-                    );
-                    ui.add_space(12.0);
-                    ui.vertical(|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(row.title.clone())
-                            .strong()
-                            .size(16.0)
-                            .color(tokens.ink),
-                    );
-                    if !row.language.trim().is_empty() {
-                        ui.label(egui::RichText::new(format!("[{}]", row.language)).small());
-                    }
-                    if !row.level.trim().is_empty() {
-                        ui.label(
-                            egui::RichText::new(row.level.clone())
-                                .small()
-                                .strong()
-                                .color(tokens.accent)
-                                .background_color(tokens.panel_strong),
-                        );
-                    }
-                    if !row.kind.trim().is_empty() {
-                        ui.label(egui::RichText::new(row.kind.clone()).small());
-                    }
-                    if !row.author.trim().is_empty() {
-                        ui.label(row.author.clone());
-                    }
-                });
+                        ui.horizontal(|ui| {
+                            // Generated cover placeholder (production built-in books
+                            // have real covers; user texts get a tinted initial tile).
+                            let (cover_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(54.0, 72.0), egui::Sense::hover());
+                            let hash = row
+                                .id
+                                .bytes()
+                                .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+                            let base = egui::Color32::from_rgb(
+                                70 + (hash % 120) as u8,
+                                90 + ((hash >> 8) % 110) as u8,
+                                120 + ((hash >> 16) % 110) as u8,
+                            )
+                            .gamma_multiply(0.85);
+                            let p = ui.painter();
+                            p.rect_filled(cover_rect, egui::CornerRadius::same(4), base);
+                            let bottom = egui::Rect::from_min_max(
+                                cover_rect.left_bottom() + egui::vec2(0.0, -18.0),
+                                cover_rect.right_bottom(),
+                            );
+                            p.rect_filled(
+                                bottom,
+                                egui::CornerRadius::same(4),
+                                base.gamma_multiply(0.55),
+                            );
+                            let initial = row.title.chars().next().unwrap_or('?').to_string();
+                            p.text(
+                                cover_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                initial,
+                                egui::FontId::proportional(24.0),
+                                egui::Color32::WHITE,
+                            );
+                            ui.add_space(12.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(row.title.clone())
+                                            .strong()
+                                            .size(16.0)
+                                            .color(tokens.ink),
+                                    );
+                                    if !row.language.trim().is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(format!("[{}]", row.language))
+                                                .small(),
+                                        );
+                                    }
+                                    if !row.level.trim().is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(row.level.clone())
+                                                .small()
+                                                .strong()
+                                                .color(tokens.accent)
+                                                .background_color(tokens.panel_strong),
+                                        );
+                                    }
+                                    if !row.kind.trim().is_empty() {
+                                        ui.label(egui::RichText::new(row.kind.clone()).small());
+                                    }
+                                    if !row.author.trim().is_empty() {
+                                        ui.label(row.author.clone());
+                                    }
+                                });
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::ProgressBar::new(row.progress_pct as f32 / 100.0)
-                            .desired_width(150.0)
-                            .fill(tokens.accent),
-                    );
-                    ui.label(format!(
-                        "{}% · {} words · {} chars",
-                        row.progress_pct, row.words, row.chars
-                    ));
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("Read")
-                                    .strong()
-                                    .color(tokens.accent_ink),
-                            )
-                            .fill(tokens.accent)
-                            .min_size(egui::vec2(110.0, 30.0)),
-                        )
-                        .clicked()
-                    {
-                        open_clicked = true;
-                    }
-                    if armed {
-                        if ui
-                            .button(
-                                egui::RichText::new(tr(
-                                    app,
-                                    "library.removeConfirmButton",
-                                    "Confirm delete?",
-                                ))
-                                .color(egui::Color32::RED),
-                            )
-                            .clicked()
-                        {
-                            confirm_clicked = true;
-                        }
-                        if ui.button(tr(app, "library.moveCancel", "Cancel")).clicked() {
-                            cancel_clicked = true;
-                        }
-                    } else if ui.button("Delete").clicked() {
-                        delete_clicked = true;
-                    }
-                });
-                    });
-                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(
+                                        egui::ProgressBar::new(row.progress_pct as f32 / 100.0)
+                                            .desired_width(150.0)
+                                            .fill(tokens.accent),
+                                    );
+                                    ui.label(format!(
+                                        "{}% · {} words · {} chars",
+                                        row.progress_pct, row.words, row.chars
+                                    ));
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Read")
+                                                    .strong()
+                                                    .color(tokens.accent_ink),
+                                            )
+                                            .fill(tokens.accent)
+                                            .min_size(egui::vec2(110.0, 30.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_clicked = true;
+                                    }
+                                    if armed {
+                                        if ui
+                                            .button(
+                                                egui::RichText::new(tr(
+                                                    app,
+                                                    "library.removeConfirmButton",
+                                                    "Confirm delete?",
+                                                ))
+                                                .color(egui::Color32::RED),
+                                            )
+                                            .clicked()
+                                        {
+                                            confirm_clicked = true;
+                                        }
+                                        if ui
+                                            .button(tr(app, "library.moveCancel", "Cancel"))
+                                            .clicked()
+                                        {
+                                            cancel_clicked = true;
+                                        }
+                                    } else if ui.button("Delete").clicked() {
+                                        delete_clicked = true;
+                                    }
+                                });
+                            });
+                        });
                     });
                 ui.add_space(10.0);
 

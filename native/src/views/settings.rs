@@ -26,6 +26,23 @@ fn dictionary_url_draft() -> &'static Mutex<Option<String>> {
     DRAFT.get_or_init(|| Mutex::new(None))
 }
 
+/// Drafts for the AI explanation endpoint/model/API-key fields (saved
+/// explicitly via one Save button, like the dictionary URL).
+fn ai_endpoint_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+fn ai_model_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+fn ai_api_key_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
 /// Armed flag for the two-step "import production data" confirmation.
 fn import_armed() -> &'static Mutex<bool> {
     static ARMED: OnceLock<Mutex<bool>> = OnceLock::new();
@@ -152,7 +169,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .default_open(true)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let mut draft = learning_lang_draft().lock().unwrap();
+                let mut draft = learning_lang_draft().lock().unwrap_or_else(|e| e.into_inner());
                 let buf = draft.get_or_insert_with(|| app.data.prefs.learning_language.clone());
                 ui.add(egui::TextEdit::singleline(buf).desired_width(80.0));
                 let typed = buf.clone();
@@ -243,7 +260,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .default_open(true)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let mut draft = dictionary_url_draft().lock().unwrap();
+                let mut draft = dictionary_url_draft().lock().unwrap_or_else(|e| e.into_inner());
                 let buf = draft.get_or_insert_with(|| app.data.prefs.dictionary_url.clone());
                 ui.add(
                     egui::TextEdit::singleline(buf)
@@ -261,6 +278,63 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             ui.label("Use {{word}} as the placeholder for the looked-up word.");
         });
 
+    // --- AI explanations --------------------------------------------------------
+    egui::CollapsingHeader::new("AI explanations")
+        .default_open(true)
+        .show(ui, |ui| {
+            let mut endpoint_typed = String::new();
+            let mut model_typed = String::new();
+            let mut key_typed = String::new();
+            ui.label("Endpoint");
+            ui.horizontal(|ui| {
+                let mut draft = ai_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner());
+                let buf = draft.get_or_insert_with(|| app.data.prefs.ai_endpoint.clone());
+                ui.add(
+                    egui::TextEdit::singleline(buf)
+                        .desired_width(360.0)
+                        .hint_text("https://api.openai.com/v1/chat/completions"),
+                );
+                endpoint_typed = buf.clone();
+                drop(draft);
+            });
+            ui.label("Model");
+            ui.horizontal(|ui| {
+                let mut draft = ai_model_draft().lock().unwrap_or_else(|e| e.into_inner());
+                let buf = draft.get_or_insert_with(|| app.data.prefs.ai_model.clone());
+                ui.add(
+                    egui::TextEdit::singleline(buf)
+                        .desired_width(240.0)
+                        .hint_text("gpt-4o-mini"),
+                );
+                model_typed = buf.clone();
+                drop(draft);
+            });
+            ui.label("API key");
+            ui.horizontal(|ui| {
+                let mut draft = ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner());
+                let buf = draft.get_or_insert_with(|| app.data.prefs.ai_api_key.clone());
+                ui.add(
+                    egui::TextEdit::singleline(buf)
+                        .desired_width(360.0)
+                        .password(true)
+                        .hint_text("sk-…"),
+                );
+                key_typed = buf.clone();
+                drop(draft);
+            });
+            if ui.button("Save").clicked() {
+                app.data.prefs.ai_endpoint = endpoint_typed;
+                app.data.prefs.ai_model = model_typed;
+                app.data.prefs.ai_api_key = key_typed;
+                app.save();
+                app.set_status("AI settings saved.");
+            }
+            ui.label(
+                "Sent from this device to the endpoint above by the reader's \
+                 “Explain with AI” button. Leave the endpoint empty to disable.",
+            );
+        });
+
     // --- Data -----------------------------------------------------------------
     egui::CollapsingHeader::new(app.t("settings.dataEyebrow"))
         .default_open(true)
@@ -276,7 +350,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .default_open(true)
         .show(ui, |ui| {
             let path_str = {
-                let mut draft = production_dir_draft().lock().unwrap();
+                let mut draft = production_dir_draft().lock().unwrap_or_else(|e| e.into_inner());
                 let buf =
                     draft.get_or_insert_with(|| default_production_dir().display().to_string());
                 ui.add(
@@ -292,7 +366,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             );
             let mut do_import = false;
             {
-                let mut armed = import_armed().lock().unwrap();
+                let mut armed = import_armed().lock().unwrap_or_else(|e| e.into_inner());
                 if *armed {
                     ui.label(
                         "This replaces ALL native experiment data with the \
@@ -317,8 +391,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         app.save();
                         app.reload_locale();
                         app.selected_text_id = app.data.texts.first().map(|t| t.id.clone());
-                        *learning_lang_draft().lock().unwrap() = None;
-                        *dictionary_url_draft().lock().unwrap() = None;
+                        *learning_lang_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *dictionary_url_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *ai_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *ai_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
                         app.set_status(format!(
                             "Imported {} texts, {} words ({} profiles).",
                             report.texts, report.vocab_words, report.profiles
@@ -336,7 +413,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     egui::CollapsingHeader::new("Danger zone")
         .default_open(false)
         .show(ui, |ui| {
-            let mut armed = reset_armed().lock().unwrap();
+            let mut armed = reset_armed().lock().unwrap_or_else(|e| e.into_inner());
             let mut do_reset = false;
             if *armed {
                 ui.label(
@@ -358,8 +435,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 app.save();
                 app.reload_locale();
                 app.set_status("Experiment data reset to seed demo data.");
-                *learning_lang_draft().lock().unwrap() = None;
-                *dictionary_url_draft().lock().unwrap() = None;
+                *learning_lang_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *dictionary_url_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *ai_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *ai_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         });
 }

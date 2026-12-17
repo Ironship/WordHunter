@@ -266,6 +266,14 @@ pub struct Prefs {
     pub highlight_new: bool,
     #[serde(default)]
     pub dictionary_url: String,
+    /// Full chat-completions URL for the reader's "Explain with AI" button;
+    /// empty disables AI explanations.
+    #[serde(default)]
+    pub ai_endpoint: String,
+    #[serde(default)]
+    pub ai_model: String,
+    #[serde(default)]
+    pub ai_api_key: String,
 }
 
 fn default_theme() -> String {
@@ -299,6 +307,9 @@ impl Default for Prefs {
             hide_known_ignored: true,
             highlight_new: false,
             dictionary_url: "https://en.wiktionary.org/wiki/{{word}}".to_string(),
+            ai_endpoint: String::new(),
+            ai_model: String::new(),
+            ai_api_key: String::new(),
         }
     }
 }

@@ -18,7 +18,10 @@ use crate::srs;
 use crate::tokenizer::{self, TokenKind};
 use eframe::egui;
 use eframe::egui::text::{LayoutJob, TextFormat};
+use std::collections::VecDeque;
 use std::process::Command;
+use std::sync::mpsc;
+use std::time::Instant;
 
 #[derive(Debug)]
 pub struct ReaderState {
@@ -33,6 +36,70 @@ pub struct ReaderState {
     /// Paragraph to scroll into view on the next render pass (set by
     /// keyboard navigation, consumed by the paragraph loop).
     pub nav_scroll_para: Option<usize>,
+    /// Phrase-selection anchor (global word ordinal) set by the first
+    /// Shift+←/→ press; the phrase spans anchor..=nav_ordinal.
+    pub phrase_anchor: Option<usize>,
+    /// AI explain request in flight / its last reply (word panel).
+    pub ai_loading: bool,
+    pub ai_text: Option<String>,
+    pub ai_receiver: Option<mpsc::Receiver<Result<String, String>>>,
+    /// Read-aloud TTS: player, pending sentence jobs, the in-flight
+    /// synthesis result channel, and the currently playing sentence.
+    pub tts_player: crate::tts::TtsPlayer,
+    pub tts_queue: VecDeque<TtsJob>,
+    pub tts_receiver: Option<mpsc::Receiver<Result<TtsAudio, String>>>,
+    pub playback: Option<Playback>,
+    /// Word ordinal currently highlighted by read-along playback.
+    pub playback_ordinal: Option<usize>,
+    /// Word-panel TextEdit to focus on the next panel render (set by the
+    /// plain `e`/`n` keys and by Ctrl+Enter/F6 focusing the panel, then
+    /// consumed by `show_word_panel` via `Response::request_focus`).
+    pub focus_field: Option<WordPanelField>,
+    /// Ctrl+E pressed: ask the word panel to run its AI-explain request on
+    /// the next panel render (consumed by `show_word_panel`).
+    pub ai_explain_pending: bool,
+    /// Two-press `x` confirmation (production `confirmAndDeleteWord` shows
+    /// a dialog when the entry has progress; native has no dialog here, so
+    /// the first `x` arms this key and a second `x` deletes). Cleared on
+    /// any new word selection (`select_word`).
+    pub pending_delete_key: Option<String>,
+    /// Per-word visual position from the previous frame's layout pass
+    /// (index = global word ordinal), for visual-line ↑/↓ navigation.
+    pub visual_positions: Vec<Option<VisualPos>>,
+    /// Text id `visual_positions` was built for; keyboard navigation only
+    /// trusts the map while it matches the open text.
+    pub visual_text_id: Option<String>,
+}
+
+/// Word-panel text fields addressable by keyboard focus shortcuts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordPanelField {
+    Translation,
+    Note,
+    Example,
+}
+
+/// Stable egui ids for the word-panel TextEdits (`TextEdit::id` exists in
+/// egui 0.38.1, widgets/text_edit/builder.rs; `Id::unique` is the
+/// non-deprecated name for the old `Id::new` root-id constructor).
+/// Stable ids are enough for focus requests and for recognising
+/// panel-edit focus (Escape/Ctrl+Enter).
+fn word_panel_edit_id(field: WordPanelField) -> egui::Id {
+    match field {
+        WordPanelField::Translation => egui::Id::unique("reader-word-translation"),
+        WordPanelField::Note => egui::Id::unique("reader-word-note"),
+        WordPanelField::Example => egui::Id::unique("reader-word-example"),
+    }
+}
+
+/// One word's position in the laid-out text: paragraph index, visual row
+/// within that paragraph's galley, and x of its first glyph in galley
+/// coordinates (comparable across paragraphs: same scroll width, x from 0).
+#[derive(Debug, Clone, Copy)]
+pub struct VisualPos {
+    para: usize,
+    row: usize,
+    x: f32,
 }
 
 impl Default for ReaderState {
@@ -45,8 +112,74 @@ impl Default for ReaderState {
             scroll_restored_for: None,
             nav_ordinal: None,
             nav_scroll_para: None,
+            phrase_anchor: None,
+            ai_loading: false,
+            ai_text: None,
+            ai_receiver: None,
+            tts_player: crate::tts::TtsPlayer::new(),
+            tts_queue: VecDeque::new(),
+            tts_receiver: None,
+            playback: None,
+            playback_ordinal: None,
+            focus_field: None,
+            ai_explain_pending: false,
+            pending_delete_key: None,
+            visual_positions: Vec::new(),
+            visual_text_id: None,
         }
     }
+}
+
+/// One sentence awaiting (or undergoing) TTS synthesis, with the global
+/// word-token ordinal range it covers (for read-along highlighting).
+#[derive(Debug, Clone)]
+pub(crate) struct TtsJob {
+    text: String,
+    lang: String,
+    token_range: (usize, usize),
+    para_idx: usize,
+}
+
+/// Synthesis output handed from the worker thread back to the UI thread.
+#[derive(Debug)]
+pub(crate) struct TtsAudio {
+    mp3: Vec<u8>,
+    job: TtsJob,
+}
+
+/// The sentence currently being played by the TTS player.
+#[derive(Debug)]
+pub(crate) struct Playback {
+    started: Instant,
+    duration: f32,
+    token_range: (usize, usize),
+}
+
+/// One frame's worth of reader shortcut presses (production
+/// `reader-keys.ts` semantics), read under the no-text-edit-focused guard.
+struct KeyPresses {
+    left: bool,
+    right: bool,
+    shift_left: bool,
+    shift_right: bool,
+    up: bool,
+    down: bool,
+    ctrl_home: bool,
+    ctrl_end: bool,
+    ctrl_space: bool,
+    shift_space: bool,
+    space: bool,
+    digit_status: Option<VocabStatus>,
+    // Production plain-letter / Ctrl-letter actions (reader-keys.ts):
+    // e/n focus panel fields, m dictionary, y YouGlish, x delete word,
+    // Ctrl+C copy word, Ctrl+E panel AI explain.
+    key_e: bool,
+    key_n: bool,
+    key_m: bool,
+    key_y: bool,
+    key_x: bool,
+    ctrl_c: bool,
+    ctrl_e: bool,
 }
 
 /// One token of a paragraph, with ranges in both bytes (for slicing the
@@ -63,6 +196,9 @@ struct TokenInfo {
     char_end: usize,
     key: Option<String>,
     status: Option<VocabStatus>,
+    /// Global WORD-token ordinal (reading order across paragraphs);
+    /// `None` for non-word tokens.
+    ordinal: Option<usize>,
 }
 
 struct ClickedWord {
@@ -157,6 +293,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     {
         let profile = app.data.profiles.get(&lang);
         let mut char_offset = 0usize;
+        let mut next_word_ordinal = 0usize;
         for paragraph in &paragraphs {
             paragraph_char_offsets.push(char_offset);
             char_offset += paragraph.chars().count() + 1; // '\n'
@@ -183,6 +320,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 // display reconstructs the original `[IMG:…]` text, so
                 // use the display length (not the stripped token length).
                 let byte_len = display.len();
+                let ordinal = if kind == TokenKind::Word {
+                    let ordinal = next_word_ordinal;
+                    next_word_ordinal += 1;
+                    Some(ordinal)
+                } else {
+                    None
+                };
                 tokens.push(TokenInfo {
                     text: token.to_string(),
                     kind,
@@ -193,6 +337,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     char_end: char_pos + char_len,
                     key,
                     status,
+                    ordinal,
                 });
                 byte_pos += byte_len;
                 char_pos += char_len;
@@ -225,134 +370,556 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     }
 
-    // Unique-word stats for the row under the toolbar: classify each unique
-    // word key once by its profile status (not in vocab counts as new).
-    let (unique_total, known_ignored_count, learning_count, new_count) = {
-        let mut unique: std::collections::HashMap<String, Option<VocabStatus>> =
-            std::collections::HashMap::new();
+    // Stats row under the toolbar (production semantics): percentages are
+    // over token OCCURRENCES (every Word token counts, repeats included),
+    // not unique words. The "{n} unique words" label still reports the
+    // unique-key count. Not-in-vocab occurrences count as new.
+    let (unique_total, occurrence_total, known_ignored_count, learning_count, new_count) = {
+        let mut unique_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let (mut occurrences, mut known_ignored, mut learning, mut new) =
+            (0usize, 0usize, 0usize, 0usize);
         for tokens in &tokenized {
             for token in tokens {
                 if token.kind == TokenKind::Word {
+                    occurrences += 1;
                     if let Some(key) = &token.key {
-                        unique.entry(key.clone()).or_insert(token.status);
+                        unique_keys.insert(key.as_str());
+                    }
+                    match token.status {
+                        Some(VocabStatus::Known | VocabStatus::Ignored) => known_ignored += 1,
+                        Some(VocabStatus::Learning) => learning += 1,
+                        _ => new += 1,
                     }
                 }
             }
         }
-        let (mut known_ignored, mut learning, mut new) = (0usize, 0usize, 0usize);
-        for status in unique.values() {
-            match status {
-                Some(VocabStatus::Known | VocabStatus::Ignored) => known_ignored += 1,
-                Some(VocabStatus::Learning) => learning += 1,
-                _ => new += 1,
-            }
-        }
-        (unique.len(), known_ignored, learning, new)
+        (unique_keys.len(), occurrences, known_ignored, learning, new)
     };
 
-    // Keyboard: ←/→ move word focus, Ctrl+Space would read the sentence.
-    // Skipped while any widget (e.g. a word-panel text edit) has focus, so
-    // arrow keys keep editing text instead of navigating words.
-    if ui.ctx().memory(|m| m.focused().is_none()) {
-        let (left_pressed, right_pressed, ctrl_space_pressed) = ui.ctx().input(|i| {
+    // Keyboard shortcuts (production reader-keys.ts semantics), all gated
+    // by the same no-text-edit-focused guard so arrows/digits keep editing
+    // text fields while one has focus:
+    //   ←/→ word navigation (clears phrase), Shift+←/→ phrase extension,
+    //   ↑/↓ visual-line movement (previous frame's galley rows; falls back
+    //   to same-index paragraph movement on the first frame / stale map),
+    //   Ctrl+Home/End jump to first/last word,
+    //   1-4 set status New/Learning/Known/Ignored (verified against
+    //   production reader-keys.ts + word-editor.ts shortcut maps),
+    //   Space speaks the word, Ctrl+Space the phrase/sentence,
+    //   Shift+Space toggles read-aloud (production clicks the tts
+    //   play/stop control; `toggle_read_aloud` is the same code path as
+    //   the toolbar button: stop when busy, else queue from the current
+    //   word's paragraph onward),
+    //   e/n focus the word-panel translation/note fields, m opens the
+    //   dictionary URL, y opens YouGlish, x deletes the word (two-press
+    //   confirm when the entry has progress), Ctrl+C copies the selected
+    //   word/phrase, Ctrl+E asks the panel for an AI explanation.
+    //
+    // Deliberately NOT implemented (verified in reader-keys.ts, no native
+    // equivalent within this file's ownership):
+    //   b toggles a persisted reader bookmark (bookmarks.ts stores them
+    //     in preferences.readerBookmarks; native `Prefs` in model.rs has
+    //     no such field and model.rs is out of scope — a session-only
+    //     bookmark would be fake parity);
+    //   i search/add image (native `WordEntry` has no image field and the
+    //     panel has no image search);
+    //   F3/Shift+F3 find-next/prev (no reader find UI in native);
+    //   plain Enter show-answer and 1-5 in-text review grades (native has
+    //     no in-text review reveal state — the panel shows grade buttons
+    //     directly when due, and 1-4 already mean status here, matching
+    //     the previous round; production gives in-text grades precedence
+    //     only while its show-answer flow is active);
+    //   5 accept smart suggestion (no smart-suggest feature in native).
+    //
+    // Escape / Ctrl+Enter / F6 are read OUTSIDE the guard below because
+    // their whole point is to act while a panel edit has focus:
+    //   Escape: panel edit focused -> surrender focus (production returns
+    //     focus to the current token; native tokens are non-focusable
+    //     Labels, so "back to text" = no widget focused); nothing focused
+    //     -> clear selection/phrase (production clearReaderSelection).
+    //   Ctrl+Enter / F6: toggle panel-edit focus vs. text. Production
+    //     Ctrl+Enter only (re)focuses+selects the current token (and
+    //     speaks it) and F6 only toggles pane focus; native tokens cannot
+    //     hold egui focus, so the toggle is surrender-focus (in an edit)
+    //     vs. focus the translation field (nothing focused).
+    {
+        let focused_id = ui.ctx().memory(|m| m.focused());
+        let in_panel_edit = focused_id.map_or(false, |id| {
+            id == word_panel_edit_id(WordPanelField::Translation)
+                || id == word_panel_edit_id(WordPanelField::Note)
+                || id == word_panel_edit_id(WordPanelField::Example)
+        });
+        let (escape_pressed, pane_toggle_pressed) = ui.ctx().input(|i| {
+            let m = &i.modifiers;
+            let exact_ctrl = m.ctrl && !m.alt && !m.shift && !m.mac_cmd;
             (
-                i.key_pressed(egui::Key::ArrowLeft),
-                i.key_pressed(egui::Key::ArrowRight),
-                i.modifiers.ctrl && i.key_pressed(egui::Key::Space),
+                i.key_pressed(egui::Key::Escape),
+                (exact_ctrl && i.key_pressed(egui::Key::Enter))
+                    || (!m.ctrl
+                        && !m.alt
+                        && !m.shift
+                        && !m.mac_cmd
+                        && i.key_pressed(egui::Key::F6)),
             )
         });
-        if ctrl_space_pressed {
-            app.set_status("Text-to-speech is not available in the native experiment yet.");
+        if escape_pressed {
+            if in_panel_edit {
+                if let Some(id) = focused_id {
+                    ui.ctx().memory_mut(|mem| mem.surrender_focus(id));
+                }
+            } else if focused_id.is_none() {
+                app.selected_word_key = None;
+                app.reader.nav_ordinal = None;
+                app.reader.phrase_anchor = None;
+                app.reader.pending_delete_key = None;
+                selected_key = None;
+            }
         }
-        if (left_pressed || right_pressed) && !word_positions.is_empty() {
-            let count = word_positions.len();
-            let first_selected = selected_key.as_deref().and_then(|selected| {
-                word_positions.iter().position(|&(p_idx, t_idx)| {
-                    tokenized[p_idx][t_idx].key.as_deref() == Some(selected)
-                })
-            });
-            // A stored ordinal is only trusted while it still points at the
-            // selected word (it can go stale when another text is opened or
-            // the selection is changed elsewhere); otherwise restart from
-            // the selected word's first occurrence.
-            let current = app
-                .reader
-                .nav_ordinal
-                .filter(|&ordinal| {
-                    ordinal < count
-                        && selected_key.as_deref().map_or(true, |selected| {
-                            let (p_idx, t_idx) = word_positions[ordinal];
-                            tokenized[p_idx][t_idx].key.as_deref() == Some(selected)
-                        })
-                })
-                .or(first_selected);
-            let new_ordinal = if right_pressed {
-                current.map_or(0, |c| (c + 1).min(count - 1))
-            } else {
-                current.map_or(count - 1, |c| c.saturating_sub(1))
-            };
-            let (p_idx, t_idx) = word_positions[new_ordinal];
-            let token = &tokenized[p_idx][t_idx];
-            let click = ClickedWord {
-                token: token.text.clone(),
-                paragraph: paragraphs[p_idx].to_string(),
-                byte_start: token.byte_start,
-                byte_end: token.byte_end,
-                paragraph_char_offset: paragraph_char_offsets[p_idx],
-                ordinal: Some(new_ordinal),
-            };
-            app.reader.nav_scroll_para = Some(p_idx);
-            select_word(app, &text_id, &title, &lang, &click);
-            // Refresh the highlight snapshot so this frame already paints
-            // the newly selected word as selected.
-            selected_key = app.selected_word_key.clone();
+        if pane_toggle_pressed {
+            if in_panel_edit {
+                if let Some(id) = focused_id {
+                    ui.ctx().memory_mut(|mem| mem.surrender_focus(id));
+                }
+            } else if focused_id.is_none()
+                && app.reader.show_word_panel
+                && app.selected_word_key.is_some()
+            {
+                app.reader.focus_field = Some(WordPanelField::Translation);
+            }
         }
     }
 
-    // Toolbar.
-    egui::Panel::top("reader-toolbar").show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(if title.is_empty() {
-                app.t("reader.title")
+    if ui.ctx().memory(|m| m.focused().is_none()) {
+        let keys = ui.ctx().input(|i| {
+            let m = &i.modifiers;
+            let plain = !m.ctrl && !m.alt && !m.shift && !m.mac_cmd;
+            let exact_ctrl = m.ctrl && !m.alt && !m.shift && !m.mac_cmd;
+            let digit_status = if plain {
+                if i.key_pressed(egui::Key::Num1) {
+                    Some(VocabStatus::New)
+                } else if i.key_pressed(egui::Key::Num2) {
+                    Some(VocabStatus::Learning)
+                } else if i.key_pressed(egui::Key::Num3) {
+                    Some(VocabStatus::Known)
+                } else if i.key_pressed(egui::Key::Num4) {
+                    Some(VocabStatus::Ignored)
+                } else {
+                    None
+                }
             } else {
-                title.clone()
+                None
+            };
+            KeyPresses {
+                left: plain && i.key_pressed(egui::Key::ArrowLeft),
+                right: plain && i.key_pressed(egui::Key::ArrowRight),
+                shift_left: m.shift
+                    && !m.ctrl
+                    && !m.alt
+                    && !m.mac_cmd
+                    && i.key_pressed(egui::Key::ArrowLeft),
+                shift_right: m.shift
+                    && !m.ctrl
+                    && !m.alt
+                    && !m.mac_cmd
+                    && i.key_pressed(egui::Key::ArrowRight),
+                up: (plain || exact_ctrl) && i.key_pressed(egui::Key::ArrowUp),
+                down: (plain || exact_ctrl) && i.key_pressed(egui::Key::ArrowDown),
+                ctrl_home: exact_ctrl && i.key_pressed(egui::Key::Home),
+                ctrl_end: exact_ctrl && i.key_pressed(egui::Key::End),
+                ctrl_space: exact_ctrl && i.key_pressed(egui::Key::Space),
+                shift_space: m.shift
+                    && !m.ctrl
+                    && !m.alt
+                    && !m.mac_cmd
+                    && i.key_pressed(egui::Key::Space),
+                space: plain && i.key_pressed(egui::Key::Space),
+                digit_status,
+                key_e: plain && i.key_pressed(egui::Key::E),
+                key_n: plain && i.key_pressed(egui::Key::N),
+                key_m: plain && i.key_pressed(egui::Key::M),
+                key_y: plain && i.key_pressed(egui::Key::Y),
+                key_x: plain && i.key_pressed(egui::Key::X),
+                ctrl_c: exact_ctrl && i.key_pressed(egui::Key::C),
+                ctrl_e: exact_ctrl && i.key_pressed(egui::Key::E),
+            }
+        });
+        let count = word_positions.len();
+        if count > 0 {
+            if keys.ctrl_home || keys.ctrl_end {
+                app.reader.phrase_anchor = None;
+                let target = if keys.ctrl_home { 0 } else { count - 1 };
+                select_ordinal(
+                    app,
+                    &text_id,
+                    &title,
+                    &lang,
+                    &paragraphs,
+                    &paragraph_char_offsets,
+                    &word_positions,
+                    &tokenized,
+                    target,
+                );
+            } else if keys.shift_left || keys.shift_right {
+                let current = resolve_current_ordinal(app, &word_positions, &tokenized);
+                let base = current.unwrap_or(if keys.shift_right { 0 } else { count - 1 });
+                let new_ordinal = if keys.shift_right {
+                    (base + 1).min(count - 1)
+                } else {
+                    base.saturating_sub(1)
+                };
+                if app.reader.phrase_anchor.is_none() {
+                    app.reader.phrase_anchor = Some(base);
+                }
+                select_ordinal(
+                    app,
+                    &text_id,
+                    &title,
+                    &lang,
+                    &paragraphs,
+                    &paragraph_char_offsets,
+                    &word_positions,
+                    &tokenized,
+                    new_ordinal,
+                );
+            } else if keys.up || keys.down {
+                // Visual-line movement (production reader-keys.ts scans to
+                // the first token on a different visual line): pick the
+                // word on the row above/below with the closest x, from the
+                // previous frame's galley layout. Falls back to the
+                // paragraph approximation when no layout map is available
+                // yet (first frame) or stale (text changed).
+                if let Some(current) = resolve_current_ordinal(app, &word_positions, &tokenized) {
+                    if let Some(target) = visual_line_target(app, &text_id, count, current, keys.up)
+                    {
+                        app.reader.phrase_anchor = None;
+                        select_ordinal(
+                            app,
+                            &text_id,
+                            &title,
+                            &lang,
+                            &paragraphs,
+                            &paragraph_char_offsets,
+                            &word_positions,
+                            &tokenized,
+                            target,
+                        );
+                    } else {
+                        let (p_idx, t_idx) = word_positions[current];
+                        let word_idx_in_para = tokenized[p_idx][..=t_idx]
+                            .iter()
+                            .filter(|t| t.kind == TokenKind::Word)
+                            .count()
+                            .saturating_sub(1);
+                        let dir: i32 = if keys.up { -1 } else { 1 };
+                        let mut p = p_idx as i32 + dir;
+                        let mut target: Option<usize> = None;
+                        while p >= 0 && (p as usize) < tokenized.len() {
+                            let words_in_para = tokenized[p as usize]
+                                .iter()
+                                .filter(|t| t.kind == TokenKind::Word)
+                                .count();
+                            if words_in_para > 0 {
+                                let wi = word_idx_in_para.min(words_in_para - 1);
+                                target = Some(paragraph_word_offsets[p as usize] + wi);
+                                break;
+                            }
+                            p += dir;
+                        }
+                        if let Some(target) = target {
+                            app.reader.phrase_anchor = None;
+                            select_ordinal(
+                                app,
+                                &text_id,
+                                &title,
+                                &lang,
+                                &paragraphs,
+                                &paragraph_char_offsets,
+                                &word_positions,
+                                &tokenized,
+                                target,
+                            );
+                        }
+                    }
+                }
+            } else if keys.left || keys.right {
+                app.reader.phrase_anchor = None;
+                let current = resolve_current_ordinal(app, &word_positions, &tokenized);
+                let new_ordinal = if keys.right {
+                    current.map_or(0, |c| (c + 1).min(count - 1))
+                } else {
+                    current.map_or(count - 1, |c| c.saturating_sub(1))
+                };
+                select_ordinal(
+                    app,
+                    &text_id,
+                    &title,
+                    &lang,
+                    &paragraphs,
+                    &paragraph_char_offsets,
+                    &word_positions,
+                    &tokenized,
+                    new_ordinal,
+                );
+            }
+        }
+        if keys.ctrl_space {
+            if let Some(current) = resolve_current_ordinal(app, &word_positions, &tokenized) {
+                if let Some(anchor) = app.reader.phrase_anchor {
+                    // Speak the phrase: token texts in the range, space-joined.
+                    let (lo, hi) = (anchor.min(current), anchor.max(current).min(count - 1));
+                    let text: Vec<&str> = (lo..=hi)
+                        .map(|ordinal| {
+                            let (p_idx, t_idx) = word_positions[ordinal];
+                            tokenized[p_idx][t_idx].text.as_str()
+                        })
+                        .collect();
+                    let text = text.join(" ");
+                    if !text.trim().is_empty() {
+                        speak_single(app, text, (lo, hi), word_positions[lo].0, &lang);
+                    }
+                } else {
+                    let (p_idx, t_idx) = word_positions[current];
+                    let token = &tokenized[p_idx][t_idx];
+                    let (start, end) =
+                        sentence_byte_range(paragraphs[p_idx], token.byte_start, token.byte_end);
+                    let text = paragraphs[p_idx][start..end].trim().to_string();
+                    let range = sentence_ordinal_range(&tokenized[p_idx], start, end)
+                        .unwrap_or((current, current));
+                    if !text.is_empty() {
+                        speak_single(app, text, range, p_idx, &lang);
+                    }
+                }
+            }
+        } else if keys.shift_space {
+            toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
+        } else if keys.space {
+            if let Some(current) = resolve_current_ordinal(app, &word_positions, &tokenized) {
+                let (p_idx, t_idx) = word_positions[current];
+                let text = tokenized[p_idx][t_idx].text.clone();
+                speak_single(app, text, (current, current), p_idx, &lang);
+            }
+        }
+        if let Some(status) = keys.digit_status {
+            if let Some(key) = app.selected_word_key.clone() {
+                let mut word_label = key.clone();
+                {
+                    let profile = app
+                        .data
+                        .profiles
+                        .entry(lang.clone())
+                        .or_insert_with(|| Profile::new(&lang, &lang));
+                    if let Some(entry) = profile.vocab.get_mut(&key) {
+                        entry.status = status;
+                        if status == VocabStatus::Learning && entry.learning_started_at.is_empty() {
+                            entry.learning_started_at = crate::model::now_iso();
+                        }
+                        entry.updated_at = crate::model::now_iso();
+                        word_label = entry.word.clone();
+                    }
+                }
+                app.save();
+                app.set_status(format!("{word_label}: {}", status.as_str()));
+            }
+        }
+        // Plain-letter and Ctrl-letter word actions (production
+        // reader-keys.ts). All require an actual selection, like
+        // production's `if (!state.selectedWord) return false` gate;
+        // m/y/Ctrl+C take their text from `selected_action_text`.
+        if keys.key_e || keys.key_n {
+            // e/n: focus the translation/note field (consumed when the
+            // panel renders later this frame). Arriving here means no
+            // edit has focus (guard above), so typing then goes to the
+            // field. Production also selects the field text; egui 0.38
+            // TextEdit has no select-all-on-focus option, focus only.
+            if app.reader.show_word_panel && app.selected_word_key.is_some() {
+                app.reader.focus_field = Some(if keys.key_e {
+                    WordPanelField::Translation
+                } else {
+                    WordPanelField::Note
+                });
+            }
+        }
+        if keys.key_m || keys.key_y {
+            if let Some(text) = selected_action_text(app, &word_positions, &tokenized) {
+                if keys.key_m {
+                    // m: dictionary, same {{word}} template as the panel
+                    // button (production openDictionary; its Argos offline
+                    // branch has no native reader equivalent).
+                    let template = {
+                        let url = app.data.prefs.dictionary_url.clone();
+                        if url.is_empty() {
+                            "https://en.wiktionary.org/wiki/{{word}}".to_string()
+                        } else {
+                            url
+                        }
+                    };
+                    open_url(&template.replace("{{word}}", &percent_encode(&text)));
+                } else {
+                    // y: YouGlish. Production (youglish.ts youglishPageUrl)
+                    // opens https://youglish.com/pronounce/<word>/<lang
+                    // name> (NOT /search/<lang>/<word>); its in-app widget
+                    // modal has no native equivalent, so open the site
+                    // directly like production's own fallback.
+                    let url = format!(
+                        "https://youglish.com/pronounce/{}/{}",
+                        percent_encode(&text),
+                        youglish_lang_name(&lang)
+                    );
+                    open_url(&url);
+                }
+            }
+        }
+        if keys.ctrl_c {
+            // Ctrl+C: copy the selected word/phrase (production
+            // copySelectedWordToClipboard). Context::copy_text exists in
+            // egui 0.38.1 (context.rs). While an edit is focused the
+            // guard above keeps egui's own copy behaviour instead.
+            if let Some(text) = selected_action_text(app, &word_positions, &tokenized) {
+                ui.ctx().copy_text(text.clone());
+                app.set_status(format!("Copied: {text}"));
+            }
+        }
+        if keys.ctrl_e && app.reader.show_word_panel && app.selected_word_key.is_some() {
+            // Ctrl+E: panel AI explain (word-panel badge; production
+            // navigation.ts clicks [data-ai-explain]).
+            app.reader.ai_explain_pending = true;
+        }
+        if keys.key_x {
+            // x: delete the word (production confirmAndDeleteWord ->
+            // deleteWord removes the vocab entry entirely; verified:
+            // removalBehavior is only stored in settings UI and never
+            // read by the delete path, so this is NOT set-Ignored).
+            // Production confirms via dialog only when the entry has
+            // progress; native equivalent = two-press confirm.
+            if let Some(key) = app.selected_word_key.clone() {
+                let (has_progress, word_label) = {
+                    let profile = app.data.profiles.get(&lang);
+                    match profile.and_then(|p| p.vocab.get(&key)) {
+                        Some(entry) => (
+                            entry.status != VocabStatus::New
+                                || !entry.translation.trim().is_empty()
+                                || !entry.note.trim().is_empty()
+                                || !entry.example.trim().is_empty()
+                                || !entry.learning_started_at.is_empty()
+                                || !entry.last_reviewed_at.is_empty()
+                                || entry.repetition > 0,
+                            entry.word.clone(),
+                        ),
+                        None => (false, key.clone()),
+                    }
+                };
+                if has_progress && app.reader.pending_delete_key.as_deref() != Some(key.as_str()) {
+                    app.reader.pending_delete_key = Some(key);
+                    app.set_status(format!(
+                        "Press X again to delete '{word_label}' (translation, note and progress will be lost)."
+                    ));
+                } else {
+                    if let Some(profile) = app.data.profiles.get_mut(&lang) {
+                        profile.vocab.remove(&key);
+                    }
+                    app.reader.pending_delete_key = None;
+                    app.selected_word_key = None;
+                    app.reader.nav_ordinal = None;
+                    app.reader.phrase_anchor = None;
+                    app.save();
+                    app.set_status(format!("Word removed: {word_label}"));
+                }
+            }
+        }
+        // Refresh the highlight snapshot so this frame already paints the
+        // newly selected word as selected.
+        selected_key = app.selected_word_key.clone();
+    }
+
+    // Poll the AI explain worker (if any) so its reply lands in the panel.
+    if let Some(rx) = app.reader.ai_receiver.take() {
+        match rx.try_recv() {
+            Ok(Ok(text)) => {
+                app.reader.ai_text = Some(text);
+                app.reader.ai_loading = false;
+            }
+            Ok(Err(error)) => {
+                app.reader.ai_loading = false;
+                app.set_status(format!("AI explain failed: {error}"));
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                app.reader.ai_receiver = Some(rx);
+                ui.ctx().request_repaint();
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                app.reader.ai_loading = false;
+            }
+        }
+    }
+
+    // Toolbar: two explicit rows so Pocket widths wrap deterministically
+    // (a single horizontal_wrapped row overflowed on the emulator).
+    egui::Panel::top("reader-toolbar").show(ui, |ui| {
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(if title.is_empty() {
+                    app.t("reader.title")
+                } else {
+                    title.clone()
+                });
+                if !author.is_empty() {
+                    ui.label(author.clone());
+                }
+                ui.separator();
+                ui.label(app.t("reader.fontSizeLabel"));
+                if ui.button("A-").clicked() {
+                    app.data.prefs.reader_font_size =
+                        (app.data.prefs.reader_font_size - 1.0).clamp(10.0, 36.0);
+                    app.save();
+                }
+                // Same 10..=36 range as the A-/A+ buttons (the slider always
+                // clamps its value into range, so a narrower range would undo
+                // the buttons below 12 / above 32).
+                let mut font_changed = false;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(140.0, 24.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if ui
+                            .add(egui::Slider::new(
+                                &mut app.data.prefs.reader_font_size,
+                                10.0..=36.0,
+                            ))
+                            .changed()
+                        {
+                            font_changed = true;
+                        }
+                    },
+                );
+                if font_changed {
+                    app.save();
+                }
+                if ui.button("A+").clicked() {
+                    app.data.prefs.reader_font_size =
+                        (app.data.prefs.reader_font_size + 1.0).clamp(10.0, 36.0);
+                    app.save();
+                }
             });
-            if !author.is_empty() {
-                ui.label(author.clone());
-            }
-            ui.separator();
-            ui.label(app.t("reader.fontSizeLabel"));
-            if ui.button("A-").clicked() {
-                app.data.prefs.reader_font_size =
-                    (app.data.prefs.reader_font_size - 1.0).clamp(10.0, 36.0);
-                app.save();
-            }
-            // Same 10..=36 range as the A-/A+ buttons (the slider always
-            // clamps its value into range, so a narrower range would undo
-            // the buttons below 12 / above 32).
-            let slider = egui::Slider::new(&mut app.data.prefs.reader_font_size, 10.0..=36.0);
-            if ui.add(slider).changed() {
-                app.save();
-            }
-            if ui.button("A+").clicked() {
-                app.data.prefs.reader_font_size =
-                    (app.data.prefs.reader_font_size + 1.0).clamp(10.0, 36.0);
-                app.save();
-            }
-            let mut hide = app.data.prefs.hide_known_ignored;
-            if ui.checkbox(&mut hide, "Hide known/ignored").changed() {
-                app.data.prefs.hide_known_ignored = hide;
-                app.save();
-            }
-            let mut highlight = app.data.prefs.highlight_new;
-            if ui.checkbox(&mut highlight, "Highlight new").changed() {
-                app.data.prefs.highlight_new = highlight;
-                app.save();
-            }
-            let mut show_panel = app.reader.show_word_panel;
-            if ui.checkbox(&mut show_panel, "Word panel").changed() {
-                app.reader.show_word_panel = show_panel;
-            }
+            ui.horizontal_wrapped(|ui| {
+                let mut hide = app.data.prefs.hide_known_ignored;
+                if ui.checkbox(&mut hide, "Hide known/ignored").changed() {
+                    app.data.prefs.hide_known_ignored = hide;
+                    app.save();
+                }
+                let mut highlight = app.data.prefs.highlight_new;
+                if ui.checkbox(&mut highlight, "Highlight new").changed() {
+                    app.data.prefs.highlight_new = highlight;
+                    app.save();
+                }
+                let mut show_panel = app.reader.show_word_panel;
+                if ui.checkbox(&mut show_panel, "Word panel").changed() {
+                    app.reader.show_word_panel = show_panel;
+                }
+                let tts_label = if tts_busy(app) { "Stop" } else { "Read aloud" };
+                if ui.button(tts_label).clicked() {
+                    toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
+                }
+            });
         });
     });
 
@@ -375,11 +942,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     }
 
-    // Text stats row (production pc-reader): percentage of unique words by
-    // status, unique-word count, and a segmented progress bar.
+    // Text stats row (production pc-reader): occurrence percentages by
+    // status, the unique-word count, and a segmented progress bar.
     let theme_tokens = crate::app::tokens_for(&app.data.prefs.theme);
-    if unique_total > 0 {
-        let total = unique_total as f32;
+    if occurrence_total > 0 {
+        let total = occurrence_total as f32;
         let known_frac = known_ignored_count as f32 / total;
         let learning_frac = learning_count as f32 / total;
         let new_frac = new_count as f32 / total;
@@ -448,6 +1015,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         ui.add_space(6.0);
     }
 
+    // Advance TTS synthesis playback / read-along highlighting before
+    // painting the document, so this frame shows the current position.
+    pump_tts(app, ui.ctx());
+
     // Document body.
     let mut clicked: Option<ClickedWord> = None;
     let default_color = ui.visuals().text_color();
@@ -455,6 +1026,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // Taken out so the (FnMut) paragraph loop can consume it; written back
     // after the ScrollArea (None when the paragraph was scrolled to).
     let mut nav_scroll_para = std::mem::take(&mut app.reader.nav_scroll_para);
+    let phrase_range = match (app.reader.phrase_anchor, app.reader.nav_ordinal) {
+        (Some(anchor), Some(current)) => Some((anchor.min(current), anchor.max(current))),
+        _ => None,
+    };
+    // Visual (paragraph, row, x) per word ordinal, rebuilt from this
+    // frame's galley layout below and consumed by NEXT frame's ↑/↓.
+    let mut visual_positions: Vec<Option<VisualPos>> = vec![None; word_positions.len()];
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -479,6 +1057,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     );
                 } else {
                     for token in tokens {
+                        // Phrase range (anchor..=nav) and the read-along
+                        // playback token share the selection background.
+                        let in_phrase = phrase_range.map_or(false, |(lo, hi)| {
+                            token.ordinal.map_or(false, |o| o >= lo && o <= hi)
+                        });
+                        let is_playback_token =
+                            token.ordinal.is_some() && app.reader.playback_ordinal == token.ordinal;
                         let format = token_format(
                             token,
                             font_size,
@@ -487,6 +1072,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             highlight_new,
                             selected_key.as_deref(),
                             ui.visuals().selection.bg_fill,
+                            in_phrase || is_playback_token,
                             &theme_tokens,
                         );
                         job.append(&token.display, 0.0, format);
@@ -498,6 +1084,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .sense(egui::Sense::click())
                     .wrap();
                 let (galley_pos, galley, response) = label.layout_in_ui(ui);
+                record_visual_positions(&galley, tokens, p_idx, &mut visual_positions);
                 if ui.is_rect_visible(response.rect) {
                     ui.painter().add(egui::epaint::TextShape::new(
                         galley_pos,
@@ -554,8 +1141,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         });
     app.reader.nav_scroll_para = nav_scroll_para;
+    app.reader.visual_positions = visual_positions;
+    app.reader.visual_text_id = Some(text_id.clone());
 
     if let Some(click) = clicked {
+        app.reader.phrase_anchor = None;
         select_word(app, &text_id, &title, &lang, &click);
     }
 }
@@ -579,6 +1169,9 @@ fn token_format(
     highlight_new: bool,
     selected_key: Option<&str>,
     selection_bg: egui::Color32,
+    // True when this token is inside the phrase selection or is the
+    // current read-along playback token (selection background).
+    highlighted: bool,
     tokens: &crate::app::ThemeTokens,
 ) -> TextFormat {
     // Production styling: learning words carry a thick amber underline in
@@ -613,6 +1206,9 @@ fn token_format(
         {
             color = egui::Color32::from_gray(100);
         }
+        if highlighted {
+            background = selection_bg;
+        }
         if let (Some(key), Some(selected)) = (&token.key, selected_key) {
             if key == selected {
                 background = selection_bg;
@@ -643,26 +1239,470 @@ fn token_at_char(tokens: &[TokenInfo], char_idx: usize) -> Option<&TokenInfo> {
         })
 }
 
-fn extract_sentence(paragraph: &str, byte_start: usize, byte_end: usize) -> String {
-    let is_terminator = |c: char| matches!(c, '.' | '!' | '?' | '\u{2026}');
+fn is_sentence_terminator(c: char) -> bool {
+    matches!(
+        c,
+        '.' | '!' | '?' | '\u{2026}' | '\u{3002}' | '\u{ff01}' | '\u{ff1f}'
+    )
+}
+
+/// Byte range of the sentence containing [`byte_start`, `byte_end`) within
+/// its paragraph (terminator inclusive on both ends of the scan).
+fn sentence_byte_range(paragraph: &str, byte_start: usize, byte_end: usize) -> (usize, usize) {
     let start = paragraph[..byte_start]
         .char_indices()
         .rev()
-        .find(|(_, c)| is_terminator(*c))
+        .find(|(_, c)| is_sentence_terminator(*c))
         .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     let mut end = paragraph.len();
     for (i, c) in paragraph[byte_end..].char_indices() {
-        if is_terminator(c) {
+        if is_sentence_terminator(c) {
             end = byte_end + i + c.len_utf8();
             break;
         }
     }
+    (start, end)
+}
+
+fn extract_sentence(paragraph: &str, byte_start: usize, byte_end: usize) -> String {
+    let (start, end) = sentence_byte_range(paragraph, byte_start, byte_end);
     let sentence = paragraph[start..end].trim();
     if sentence.is_empty() {
         paragraph.trim().to_string()
     } else {
         sentence.to_string()
+    }
+}
+
+/// All sentence byte ranges of a paragraph (terminator inclusive; a
+/// trailing run without a terminator becomes a final range).
+fn sentence_ranges(paragraph: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    for (i, c) in paragraph.char_indices() {
+        if is_sentence_terminator(c) {
+            ranges.push((start, i + c.len_utf8()));
+            start = i + c.len_utf8();
+        }
+    }
+    if start < paragraph.len() {
+        ranges.push((start, paragraph.len()));
+    }
+    ranges
+}
+
+/// First..=last global word ordinals of the Word tokens of one paragraph
+/// that overlap byte range [`start`, `end`).
+fn sentence_ordinal_range(
+    tokens: &[TokenInfo],
+    start: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    let ordinals: Vec<usize> = tokens
+        .iter()
+        .filter(|t| t.kind == TokenKind::Word && t.byte_start < end && t.byte_end > start)
+        .filter_map(|t| t.ordinal)
+        .collect();
+    match (ordinals.first(), ordinals.last()) {
+        (Some(first), Some(last)) => Some((*first, *last)),
+        _ => None,
+    }
+}
+
+/// Record each word token's visual row and x from a laid-out paragraph
+/// galley (egui 0.38.1 exposes `Galley.rows: Vec<PlacedRow>`, each with
+/// `pos` and `row.glyphs[].pos`; rows split at `ends_with_newline`, whose
+/// newline char has no glyph — same accounting as `Galley::cursor_from_pos`).
+/// A word's position is its first glyph's x on the row containing its
+/// first character.
+fn record_visual_positions(
+    galley: &egui::text::Galley,
+    tokens: &[TokenInfo],
+    p_idx: usize,
+    out: &mut [Option<VisualPos>],
+) {
+    let mut words = tokens.iter().filter(|t| t.ordinal.is_some());
+    let Some(mut next_word) = words.next() else {
+        return;
+    };
+    let mut char_idx = 0usize;
+    for (row_idx, placed) in galley.rows.iter().enumerate() {
+        for glyph in &placed.row.glyphs {
+            while next_word.char_start <= char_idx {
+                if let Some(ordinal) = next_word.ordinal {
+                    if ordinal < out.len() {
+                        out[ordinal] = Some(VisualPos {
+                            para: p_idx,
+                            row: row_idx,
+                            x: placed.pos.x + glyph.pos.x,
+                        });
+                    }
+                }
+                match words.next() {
+                    Some(word) => next_word = word,
+                    None => return,
+                }
+            }
+            char_idx += 1;
+        }
+        if placed.ends_with_newline {
+            char_idx += 1;
+        }
+    }
+}
+
+/// Visual-line ↑/↓ target: the word on the nearest row above/below the
+/// current word (same paragraph first; otherwise the first/last word-row
+/// of the nearest paragraph in that direction that has words), choosing
+/// the closest x. `None` when the layout map is missing/stale, letting
+/// the caller fall back to paragraph movement.
+fn visual_line_target(
+    app: &WordHunterApp,
+    text_id: &str,
+    word_count: usize,
+    current: usize,
+    up: bool,
+) -> Option<usize> {
+    if app.reader.visual_text_id.as_deref() != Some(text_id)
+        || app.reader.visual_positions.len() != word_count
+    {
+        return None;
+    }
+    let positions = &app.reader.visual_positions;
+    let cur = positions.get(current).copied().flatten()?;
+    let closest_in_row = |para: usize, row: usize| -> Option<usize> {
+        let mut best: Option<(usize, f32)> = None;
+        for (ordinal, pos) in positions.iter().enumerate() {
+            if let Some(pos) = pos {
+                if pos.para == para && pos.row == row {
+                    let dx = (pos.x - cur.x).abs();
+                    if best.map_or(true, |(_, best_dx)| dx < best_dx) {
+                        best = Some((ordinal, dx));
+                    }
+                }
+            }
+        }
+        best.map(|(ordinal, _)| ordinal)
+    };
+    // Nearest row in the required direction within the same paragraph.
+    let same_para_row = positions
+        .iter()
+        .filter_map(|p| *p)
+        .filter(|p| p.para == cur.para && if up { p.row < cur.row } else { p.row > cur.row })
+        .map(|p| p.row)
+        .reduce(|a, b| if up { a.max(b) } else { a.min(b) });
+    if let Some(row) = same_para_row {
+        return closest_in_row(cur.para, row);
+    }
+    // Nearest paragraph in that direction that has any laid-out words;
+    // use its last (↑) or first (↓) row containing a word.
+    let mut paras: Vec<usize> = positions
+        .iter()
+        .filter_map(|p| *p)
+        .filter(|p| {
+            if up {
+                p.para < cur.para
+            } else {
+                p.para > cur.para
+            }
+        })
+        .map(|p| p.para)
+        .collect();
+    paras.sort_unstable();
+    paras.dedup();
+    let para = if up { paras.last() } else { paras.first() }.copied()?;
+    let row = positions
+        .iter()
+        .filter_map(|p| *p)
+        .filter(|p| p.para == para)
+        .map(|p| p.row)
+        .reduce(|a, b| if up { a.max(b) } else { a.min(b) })?;
+    closest_in_row(para, row)
+}
+
+/// Text for the m/y/Ctrl+C word actions (production
+/// `getSelectedReaderActionText`): the phrase-selection token texts when
+/// a phrase is active, else the current word token's text.
+fn selected_action_text(
+    app: &WordHunterApp,
+    word_positions: &[(usize, usize)],
+    tokenized: &[Vec<TokenInfo>],
+) -> Option<String> {
+    let current = resolve_current_ordinal(app, word_positions, tokenized)?;
+    if let Some(anchor) = app.reader.phrase_anchor {
+        let (lo, hi) = (anchor.min(current), anchor.max(current));
+        if hi < word_positions.len() {
+            let text: Vec<&str> = (lo..=hi)
+                .map(|ordinal| {
+                    let (p_idx, t_idx) = word_positions[ordinal];
+                    tokenized[p_idx][t_idx].text.as_str()
+                })
+                .collect();
+            let text = text.join(" ");
+            if !text.trim().is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    let (p_idx, t_idx) = word_positions[current];
+    Some(tokenized[p_idx][t_idx].text.clone())
+}
+
+/// YouGlish language names, copied from production youglish.ts
+/// (`getYouglishLang`); unknown codes fall back to "english".
+fn youglish_lang_name(lang: &str) -> &'static str {
+    match lang {
+        "en" => "english",
+        "de" => "german",
+        "es" => "spanish",
+        "it" => "italian",
+        "fr" => "french",
+        "pl" => "polish",
+        "ru" => "russian",
+        "uk" => "ukrainian",
+        "ja" => "japanese",
+        "zh" => "chinese",
+        "la" => "latin",
+        "grc" => "greek",
+        _ => "english",
+    }
+}
+
+/// The ordinal keyboard navigation should continue from: the stored
+/// `nav_ordinal` while it still points at the selected word (it can go
+/// stale when another text is opened or the selection changes elsewhere),
+/// otherwise the selected word's first occurrence.
+fn resolve_current_ordinal(
+    app: &WordHunterApp,
+    word_positions: &[(usize, usize)],
+    tokenized: &[Vec<TokenInfo>],
+) -> Option<usize> {
+    let count = word_positions.len();
+    let first_selected = app.selected_word_key.as_deref().and_then(|selected| {
+        word_positions
+            .iter()
+            .position(|&(p_idx, t_idx)| tokenized[p_idx][t_idx].key.as_deref() == Some(selected))
+    });
+    app.reader
+        .nav_ordinal
+        .filter(|&ordinal| {
+            ordinal < count
+                && app.selected_word_key.as_deref().map_or(true, |selected| {
+                    let (p_idx, t_idx) = word_positions[ordinal];
+                    tokenized[p_idx][t_idx].key.as_deref() == Some(selected)
+                })
+        })
+        .or(first_selected)
+}
+
+/// Select the word at global `ordinal`, scrolling its paragraph into view.
+#[allow(clippy::too_many_arguments)]
+fn select_ordinal(
+    app: &mut WordHunterApp,
+    text_id: &str,
+    title: &str,
+    lang: &str,
+    paragraphs: &[&str],
+    paragraph_char_offsets: &[usize],
+    word_positions: &[(usize, usize)],
+    tokenized: &[Vec<TokenInfo>],
+    ordinal: usize,
+) {
+    let (p_idx, t_idx) = word_positions[ordinal];
+    let token = &tokenized[p_idx][t_idx];
+    let click = ClickedWord {
+        token: token.text.clone(),
+        paragraph: paragraphs[p_idx].to_string(),
+        byte_start: token.byte_start,
+        byte_end: token.byte_end,
+        paragraph_char_offset: paragraph_char_offsets[p_idx],
+        ordinal: Some(ordinal),
+    };
+    app.reader.nav_scroll_para = Some(p_idx);
+    select_word(app, text_id, title, lang, &click);
+}
+
+fn tts_busy(app: &WordHunterApp) -> bool {
+    !app.reader.tts_queue.is_empty()
+        || app.reader.tts_receiver.is_some()
+        || app.reader.playback.is_some()
+}
+
+/// Stop all read-aloud activity: audio, pending/in-flight synthesis and
+/// highlighting (including any phrase selection).
+fn stop_tts(app: &mut WordHunterApp) {
+    app.reader.tts_player.stop();
+    app.reader.tts_queue.clear();
+    app.reader.tts_receiver = None;
+    app.reader.playback = None;
+    app.reader.playback_ordinal = None;
+    app.reader.phrase_anchor = None;
+}
+
+/// Queue a one-off utterance (word/phrase/sentence), replacing any current
+/// read-aloud playback. Synthesis happens on a worker thread in `pump_tts`.
+fn speak_single(
+    app: &mut WordHunterApp,
+    text: String,
+    token_range: (usize, usize),
+    para_idx: usize,
+    lang: &str,
+) {
+    stop_tts(app);
+    app.reader.tts_queue.push_back(TtsJob {
+        text,
+        lang: lang.to_string(),
+        token_range,
+        para_idx,
+    });
+}
+
+/// Sentence jobs for read-aloud, starting at `start_para`: every sentence
+/// of every remaining paragraph that contains at least one word token.
+fn build_read_aloud_queue(
+    tokenized: &[Vec<TokenInfo>],
+    paragraphs: &[&str],
+    lang: &str,
+    start_para: usize,
+) -> VecDeque<TtsJob> {
+    let mut queue = VecDeque::new();
+    for p_idx in start_para.min(paragraphs.len())..paragraphs.len() {
+        for (start, end) in sentence_ranges(paragraphs[p_idx]) {
+            let text = paragraphs[p_idx][start..end].trim().to_string();
+            if text.is_empty() {
+                continue;
+            }
+            let Some(token_range) = sentence_ordinal_range(&tokenized[p_idx], start, end) else {
+                continue;
+            };
+            queue.push_back(TtsJob {
+                text,
+                lang: lang.to_string(),
+                token_range,
+                para_idx: p_idx,
+            });
+        }
+    }
+    queue
+}
+
+/// Toolbar "Read aloud" / Shift+Space toggle: stop when busy, otherwise
+/// queue the text from the current word's paragraph onward.
+fn toggle_read_aloud(
+    app: &mut WordHunterApp,
+    tokenized: &[Vec<TokenInfo>],
+    paragraphs: &[&str],
+    lang: &str,
+) {
+    if tts_busy(app) {
+        stop_tts(app);
+        return;
+    }
+    let start_para = app
+        .reader
+        .nav_ordinal
+        .and_then(|ordinal| {
+            tokenized
+                .iter()
+                .position(|para| para.iter().any(|t| t.ordinal == Some(ordinal)))
+        })
+        .unwrap_or(0);
+    let queue = build_read_aloud_queue(tokenized, paragraphs, lang, start_para);
+    if queue.is_empty() {
+        app.set_status("No readable sentences found in this text.");
+        return;
+    }
+    app.reader.tts_queue = queue;
+    app.set_status("Reading aloud…");
+}
+
+/// Advance read-aloud once per frame: collect finished syntheses, move the
+/// read-along highlight across the playing sentence, and start the next
+/// synthesis when idle. Synthesis runs on a worker thread; only playback
+/// (rodio) touches the UI thread here.
+fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
+    if let Some(rx) = app.reader.tts_receiver.take() {
+        match rx.try_recv() {
+            Ok(Ok(audio)) => {
+                let TtsAudio { mp3, job } = audio;
+                match app.reader.tts_player.play(mp3) {
+                    Ok(duration) => {
+                        app.reader.playback_ordinal = Some(job.token_range.0);
+                        app.reader.nav_scroll_para = Some(job.para_idx);
+                        app.reader.playback = Some(Playback {
+                            started: Instant::now(),
+                            duration,
+                            token_range: job.token_range,
+                        });
+                    }
+                    Err(error) => {
+                        app.set_status(format!("Text-to-speech failed: {error}"));
+                        stop_tts(app);
+                        return;
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                app.set_status(format!("Text-to-speech failed: {error}"));
+                stop_tts(app);
+                return;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                app.reader.tts_receiver = Some(rx);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
+
+    // Read-along: interpolate the highlighted word across the sentence
+    // from elapsed/duration; finish when the duration elapsed (or, with an
+    // unknown duration, when the sink runs empty).
+    let snapshot = app
+        .reader
+        .playback
+        .as_ref()
+        .map(|playback| (playback.started, playback.duration, playback.token_range));
+    if let Some((started, duration, token_range)) = snapshot {
+        let elapsed = started.elapsed().as_secs_f32();
+        let finished = if duration > 0.0 {
+            elapsed >= duration
+        } else {
+            elapsed > 0.3 && !app.reader.tts_player.is_playing()
+        };
+        if finished {
+            app.reader.playback = None;
+            app.reader.playback_ordinal = None;
+        } else {
+            let len = (token_range.1 - token_range.0 + 1).max(1) as f32;
+            let frac = if duration > 0.0 {
+                (elapsed / duration).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let current = token_range.0 + ((frac * len) as usize).min(len as usize - 1);
+            app.reader.playback_ordinal = Some(current);
+        }
+    }
+
+    if app.reader.playback.is_none() && app.reader.tts_receiver.is_none() {
+        if let Some(job) = app.reader.tts_queue.pop_front() {
+            let (tx, rx) = mpsc::channel();
+            app.reader.tts_receiver = Some(rx);
+            std::thread::spawn(move || {
+                let text = job.text.clone();
+                let lang = job.lang.clone();
+                let result = crate::tts::synthesize(&text, &lang).map(|mp3| TtsAudio { mp3, job });
+                let _ = tx.send(result);
+            });
+        }
+    }
+
+    if app.reader.tts_receiver.is_some()
+        || app.reader.playback.is_some()
+        || !app.reader.tts_queue.is_empty()
+    {
+        ctx.request_repaint();
     }
 }
 
@@ -675,6 +1715,8 @@ fn select_word(
 ) {
     let key = tokenizer::vocabulary_word_key(&click.token, lang);
     app.selected_word_key = Some(key.clone());
+    // A new selection invalidates any armed two-press `x` confirmation.
+    app.reader.pending_delete_key = None;
     app.reader.show_word_panel = true;
     app.reader.position_chars = click.paragraph_char_offset;
     if let Some(ordinal) = click.ordinal {
@@ -709,6 +1751,11 @@ fn select_word(
 }
 
 fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui, lang: &str) {
+    // Consume keyboard focus / AI-explain requests even on the early
+    // return below, so they cannot fire stale on a later selection.
+    let focus_field = app.reader.focus_field.take();
+    let ai_explain_pending = app.reader.ai_explain_pending;
+    app.reader.ai_explain_pending = false;
     ui.heading(app.t("reader.wordPanelEyebrow"));
     let Some(key) = app.selected_word_key.clone() else {
         ui.label(app.t("reader.wordPanelHeading"));
@@ -739,10 +1786,17 @@ fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui, lang: &str) {
         }
     };
     let srs_algorithm = app.data.prefs.srs_algorithm.clone();
+    let ai_endpoint = app.data.prefs.ai_endpoint.clone();
+    let ai_model = app.data.prefs.ai_model.clone();
+    let ai_api_key = app.data.prefs.ai_api_key.clone();
+    let ai_locale = app.data.prefs.locale.clone();
+    let ai_loading = app.reader.ai_loading;
+    let ai_text_snapshot = app.reader.ai_text.clone();
 
     let mut do_save = false;
     let mut grade: Option<i32> = None;
     let mut dictionary_url_to_open: Option<String> = None;
+    let mut ai_explain_request: Option<(String, String)> = None;
 
     {
         let profile = app
@@ -780,16 +1834,28 @@ fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui, lang: &str) {
         });
 
         ui.label(&translation_label);
-        ui.add(egui::TextEdit::singleline(&mut entry.translation).hint_text("e.g. transformation"));
+        let translation_response = ui.add(
+            egui::TextEdit::singleline(&mut entry.translation)
+                .id(word_panel_edit_id(WordPanelField::Translation))
+                .hint_text("e.g. transformation"),
+        );
+        if focus_field == Some(WordPanelField::Translation) {
+            translation_response.request_focus();
+        }
         ui.label(&note_label);
-        ui.add(
+        let note_response = ui.add(
             egui::TextEdit::multiline(&mut entry.note)
+                .id(word_panel_edit_id(WordPanelField::Note))
                 .desired_rows(2)
                 .hint_text("Note…"),
         );
+        if focus_field == Some(WordPanelField::Note) {
+            note_response.request_focus();
+        }
         ui.label(&example_label);
-        ui.add(
+        let _example_response = ui.add(
             egui::TextEdit::multiline(&mut entry.example)
+                .id(word_panel_edit_id(WordPanelField::Example))
                 .desired_rows(2)
                 .hint_text("Example…"),
         );
@@ -810,6 +1876,27 @@ fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui, lang: &str) {
         } else {
             let context = entry.context.clone();
             ui.label(context);
+        }
+
+        if ui
+            .add_enabled(!ai_loading, egui::Button::new("Explain with AI"))
+            .clicked()
+        {
+            ai_explain_request = Some((entry.word.clone(), entry.context.clone()));
+        }
+        if ai_explain_pending {
+            // Ctrl+E keyboard request; the handler below applies the
+            // same endpoint/loading guards as the button click.
+            ai_explain_request = Some((entry.word.clone(), entry.context.clone()));
+        }
+        if ai_loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Asking AI…");
+            });
+        }
+        if let Some(ai_text) = &ai_text_snapshot {
+            ui.label(ai_text.clone());
         }
 
         if srs::is_due(entry) {
@@ -849,6 +1936,58 @@ fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui, lang: &str) {
         }
         srs::record_review_day(profile);
         do_save = true;
+    }
+    if let Some((word, context)) = ai_explain_request {
+        if ai_endpoint.trim().is_empty() {
+            app.set_status("Set an AI endpoint in Settings → AI explanations.");
+        } else if !app.reader.ai_loading {
+            let model = if ai_model.trim().is_empty() {
+                "gpt-4o-mini".to_string()
+            } else {
+                ai_model.clone()
+            };
+            let prompt = format!(
+                "Explain the {lang} word '{word}' in this sentence: {context}. \
+                 Answer in {ai_locale} in 2-3 sentences."
+            );
+            let (tx, rx) = mpsc::channel();
+            app.reader.ai_receiver = Some(rx);
+            app.reader.ai_loading = true;
+            app.reader.ai_text = None;
+            std::thread::spawn(move || {
+                // ureq's `json` feature is not enabled on this dependency;
+                // send_string + serde_json produce the same request.
+                let run = || -> Result<String, String> {
+                    let agent = ureq::AgentBuilder::new()
+                        .timeout(std::time::Duration::from_secs(20))
+                        .build();
+                    let body = serde_json::json!({
+                        "model": model,
+                        "messages": [{"role": "user", "content": prompt}],
+                    })
+                    .to_string();
+                    let mut request = agent
+                        .post(&ai_endpoint)
+                        .set("Content-Type", "application/json");
+                    if !ai_api_key.is_empty() {
+                        request = request.set("Authorization", &format!("Bearer {ai_api_key}"));
+                    }
+                    let response = request
+                        .send_string(&body)
+                        .map_err(|error| error.to_string())?;
+                    let text = response.into_string().map_err(|error| error.to_string())?;
+                    let value: serde_json::Value =
+                        serde_json::from_str(&text).map_err(|error| error.to_string())?;
+                    value
+                        .pointer("/choices/0/message/content")
+                        .and_then(|content| content.as_str())
+                        .map(|content| content.to_string())
+                        .ok_or_else(|| "AI response had no choices[0].message.content".to_string())
+                };
+                let _ = tx.send(run());
+            });
+            ui.ctx().request_repaint();
+        }
     }
     if do_save {
         app.save();

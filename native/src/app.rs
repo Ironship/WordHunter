@@ -695,6 +695,9 @@ impl eframe::App for WordHunterApp {
                             );
                             if response.clicked() {
                                 self.view = view;
+                                if compact {
+                                    self.sidebar_open = false;
+                                }
                             }
                             ui.add_space(3.0);
                         }
@@ -797,7 +800,7 @@ impl eframe::App for WordHunterApp {
                         );
                         ui.label(egui::RichText::new("·").color(tokens.muted));
                         ui.label(
-                            egui::RichText::new(format!("✓ {}", self.due_count()))
+                            egui::RichText::new(format!("Due: {}", self.due_count()))
                                 .color(tokens.green),
                         );
                     });
@@ -805,6 +808,13 @@ impl eframe::App for WordHunterApp {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(10.0);
+                if compact {
+                    if let Some(status) = &self.status {
+                        let s = status.clone();
+                        ui.label(egui::RichText::new(s).color(tokens.muted).small());
+                        ui.add_space(4.0);
+                    }
+                }
 
                 match self.view {
                     View::Library => crate::views::library::show(self, ui),

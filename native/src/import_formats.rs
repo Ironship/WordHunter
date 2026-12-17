@@ -1,0 +1,1417 @@
+//! Import formats for the native build: EPUB, PDF (text layer, with an OCR
+//! fallback for scanned PDFs on desktop), SRT/VTT subtitles, YouTube
+//! captions (via yt-dlp on desktop) and MOBI/AZW via Calibre (desktop).
+//!
+//! Mirrors the production implementations in `src-tauri` (`ebook/`,
+//! `subtitles.rs`, `youtube_captions.rs`, `pdf_text_layer.rs`, `pdf_ocr/`)
+//! with simplifications noted where they occur: no cover/author extraction,
+//! no page-image/word-box overlays from OCR, no yt-dlp timeout machinery and
+//! no watch-page scraping for YouTube. Desktop OCR prefers the system
+//! tesseract + pdftoppm pair and otherwise falls back to the production
+//! PaddleOCR runner binary (`wordhunter-paddleocr`) when one is found.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+#[cfg(not(target_os = "android"))]
+use std::path::PathBuf;
+#[cfg(not(target_os = "android"))]
+use std::process::{Command, Stdio};
+use zip::ZipArchive;
+
+// ---------------------------------------------------------------------------
+// EPUB
+// ---------------------------------------------------------------------------
+
+/// Extract plain text from an EPUB file.
+///
+/// Chapter order follows the OPF spine when it can be read cheaply
+/// (container.xml -> rootfile -> manifest/spine); otherwise entries are
+/// sorted by filename with a numeric-aware (natural) key. Limitation: the
+/// fallback order is only as good as the producer's filenames.
+pub fn epub_text(path: &Path) -> Result<String, String> {
+    let file = File::open(path).map_err(|e| format!("Could not open EPUB file: {e}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("Invalid EPUB file: {e}"))?;
+
+    let spine = spine_order(&mut archive);
+    let mut ordered = if spine.is_empty() {
+        html_entries_natural(&mut archive)
+    } else {
+        spine.clone()
+    };
+
+    let mut chapters = Vec::new();
+    for name in &ordered {
+        if let Some(bytes) = read_zip_entry(&mut archive, name) {
+            let markup = String::from_utf8_lossy(&bytes);
+            let text = extract_xhtml_text(&markup);
+            if !text.is_empty() {
+                chapters.push(text);
+            }
+        }
+    }
+
+    if chapters.is_empty() && !spine.is_empty() {
+        // Mirror production: when the spine yields no text, fall back to an
+        // archive scan (natural order here instead of archive order).
+        ordered = html_entries_natural(&mut archive)
+            .into_iter()
+            .filter(|name| !spine.contains(name))
+            .collect();
+        for name in &ordered {
+            if let Some(bytes) = read_zip_entry(&mut archive, name) {
+                let markup = String::from_utf8_lossy(&bytes);
+                let text = extract_xhtml_text(&markup);
+                if !text.is_empty() {
+                    chapters.push(text);
+                }
+            }
+        }
+    }
+
+    if chapters.is_empty() {
+        return Err("No readable text found in EPUB".to_string());
+    }
+    Ok(chapters.join("\n\n"))
+}
+
+fn is_html_path(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm")
+}
+
+fn html_entries_natural(archive: &mut ZipArchive<File>) -> Vec<String> {
+    let mut names: Vec<String> = (0..archive.len())
+        .filter_map(|index| archive.by_index(index).ok().map(|f| f.name().to_string()))
+        .filter(|name| is_html_path(name) && !name.to_ascii_lowercase().starts_with("meta-inf/"))
+        .collect();
+    names.sort_by(|a, b| natural_key(a).cmp(&natural_key(b)).then_with(|| a.cmp(b)));
+    names
+}
+
+/// Numeric-aware sort key: every run of digits is zero-padded so that
+/// "chapter2" sorts before "chapter10".
+fn natural_key(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut key = String::with_capacity(name.len() + 16);
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let run: String = chars[start..i].iter().collect();
+            key.push_str(&format!("{:0>12}", run));
+        } else {
+            key.extend(chars[i].to_lowercase());
+            i += 1;
+        }
+    }
+    key
+}
+
+fn read_zip_entry(archive: &mut ZipArchive<File>, name: &str) -> Option<Vec<u8>> {
+    let mut entry = archive.by_name(name).ok()?;
+    let mut bytes = Vec::new();
+    entry.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn read_zip_text(archive: &mut ZipArchive<File>, name: &str) -> Option<String> {
+    let bytes = read_zip_entry(archive, name)?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Chapter paths in spine order, or an empty vec when the container/OPF
+/// cannot be followed (the caller then falls back to a natural sort).
+fn spine_order(archive: &mut ZipArchive<File>) -> Vec<String> {
+    let Some(container) = read_zip_text(archive, "META-INF/container.xml") else {
+        return Vec::new();
+    };
+    let Ok(container_doc) = roxmltree::Document::parse(&container) else {
+        return Vec::new();
+    };
+    let Some(rootfile) = container_doc
+        .descendants()
+        .find(|node| node.has_tag_name("rootfile"))
+        .and_then(|node| node.attribute("full-path"))
+        .filter(|path| !path.trim().is_empty())
+        .map(str::to_string)
+    else {
+        return Vec::new();
+    };
+    let Some(rootfile_path) = normalize_zip_path("", &rootfile) else {
+        return Vec::new();
+    };
+    let Some(opf) = read_zip_text(archive, &rootfile_path) else {
+        return Vec::new();
+    };
+    let Ok(opf_doc) = roxmltree::Document::parse(&opf) else {
+        return Vec::new();
+    };
+    let opf_dir = rootfile_path
+        .rsplit_once('/')
+        .map(|(parent, _)| parent.to_string())
+        .unwrap_or_default();
+
+    let mut manifest: HashMap<String, String> = HashMap::new();
+    let mut spine_ids: Vec<String> = Vec::new();
+    for node in opf_doc.descendants().filter(|node| node.is_element()) {
+        if node.has_tag_name("item") {
+            if let (Some(id), Some(href)) = (node.attribute("id"), node.attribute("href")) {
+                manifest.insert(id.to_string(), href.to_string());
+            }
+        } else if node.has_tag_name("itemref") {
+            if let Some(idref) = node.attribute("idref") {
+                spine_ids.push(idref.to_string());
+            }
+        }
+    }
+
+    let mut order: Vec<String> = Vec::new();
+    for idref in spine_ids {
+        let Some(href) = manifest.get(&idref) else {
+            continue;
+        };
+        let Some(path) = normalize_zip_path(&opf_dir, href) else {
+            continue;
+        };
+        if is_html_path(&path) && !order.contains(&path) {
+            order.push(path);
+        }
+    }
+    order
+}
+
+/// Join `href` onto `base_dir` inside the archive, rejecting paths that
+/// escape the archive root (same guard as production's `epub_href`).
+fn normalize_zip_path(base_dir: &str, href: &str) -> Option<String> {
+    let href = href.split('#').next().unwrap_or(href);
+    let decoded = percent_decode(href);
+    let joined = if base_dir.is_empty() {
+        decoded
+    } else {
+        format!("{}/{}", base_dir.trim_end_matches('/'), decoded)
+    };
+    let normalized = joined.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for part in normalized.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            item => parts.push(item.to_string()),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = if bytes[i] == b'%' && i + 2 < bytes.len() {
+            match (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                (Some(hi), Some(lo)) => Some((hi * 16 + lo) as u8),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(byte) = hex {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Text of one XHTML document: block elements become separate paragraphs,
+/// inline markup is flattened with whitespace collapsed per block.
+fn extract_xhtml_text(markup: &str) -> String {
+    match roxmltree::Document::parse(markup) {
+        Ok(doc) => {
+            let mut blocks: Vec<String> = Vec::new();
+            let mut current = String::new();
+            walk_node(doc.root(), &mut current, &mut blocks);
+            flush_block(&mut current, &mut blocks);
+            blocks.join("\n\n")
+        }
+        Err(_) => strip_tags_manual(markup),
+    }
+}
+
+fn is_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "div"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "li"
+            | "section"
+            | "article"
+            | "blockquote"
+            | "pre"
+            | "ul"
+            | "ol"
+            | "tr"
+            | "header"
+            | "footer"
+            | "main"
+            | "figure"
+            | "figcaption"
+    )
+}
+
+fn is_skip_tag(tag: &str) -> bool {
+    matches!(tag, "script" | "style" | "head" | "svg" | "math")
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn flush_block(current: &mut String, blocks: &mut Vec<String>) {
+    let normalized = collapse_whitespace(current);
+    current.clear();
+    if !normalized.is_empty() {
+        blocks.push(normalized);
+    }
+}
+
+fn walk_node(node: roxmltree::Node, current: &mut String, blocks: &mut Vec<String>) {
+    if node.is_text() {
+        current.push_str(node.text().unwrap_or(""));
+        return;
+    }
+    if node.is_element() {
+        let tag = node.tag_name().name().to_ascii_lowercase();
+        if is_skip_tag(&tag) {
+            return;
+        }
+        if tag == "br" {
+            current.push(' ');
+            return;
+        }
+        if is_block_tag(&tag) {
+            flush_block(current, blocks);
+            for child in node.children() {
+                walk_node(child, current, blocks);
+            }
+            flush_block(current, blocks);
+            return;
+        }
+        // Inline or transparent container (html/body/span/a/...).
+        for child in node.children() {
+            walk_node(child, current, blocks);
+        }
+        return;
+    }
+    // Document node and anything else: walk children.
+    for child in node.children() {
+        walk_node(child, current, blocks);
+    }
+}
+
+/// Fallback for XHTML that roxmltree rejects (e.g. undefined entities such
+/// as `&nbsp;`): strip tags by hand, turn block boundaries into paragraph
+/// breaks, then decode common entities.
+fn strip_tags_manual(markup: &str) -> String {
+    let chars: Vec<char> = markup.chars().collect();
+    let mut out = String::with_capacity(markup.len());
+    let mut skip_tag: Option<String> = None;
+    let mut skip_depth = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '<' {
+            let Some(end) = (i + 1..chars.len()).find(|&j| chars[j] == '>') else {
+                break;
+            };
+            let inside: String = chars[i + 1..end].iter().collect();
+            let trimmed = inside.trim();
+            let closing = trimmed.starts_with('/');
+            let name_raw: String = trimmed
+                .trim_start_matches('/')
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_'))
+                .collect();
+            let name = name_raw
+                .rsplit(':')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let self_closing = trimmed.ends_with('/');
+            if let Some(skip) = &skip_tag {
+                if !closing && name == *skip && !self_closing {
+                    skip_depth += 1;
+                } else if closing && name == *skip {
+                    if skip_depth == 0 {
+                        skip_tag = None;
+                    } else {
+                        skip_depth -= 1;
+                    }
+                }
+            } else if !closing && is_skip_tag(&name) && !self_closing {
+                skip_tag = Some(name);
+            } else if is_block_tag(&name) || name == "br" {
+                out.push('\u{E000}');
+            }
+            i = end + 1;
+            continue;
+        }
+        if skip_tag.is_none() {
+            out.push(chars[i]);
+        }
+        i += 1;
+    }
+    let decoded = decode_entities(&out);
+    decoded
+        .split('\u{E000}')
+        .map(collapse_whitespace)
+        .filter(|block| !block.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Decode the common named entities plus decimal/hex numeric references.
+/// Unknown entities are left untouched.
+fn decode_entities(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '&' {
+            // Find a plausible terminator close by.
+            let mut end = None;
+            let mut j = i + 1;
+            while j < chars.len() && j - i <= 34 {
+                if chars[j] == ';' {
+                    end = Some(j);
+                    break;
+                }
+                if chars[j].is_whitespace() || chars[j] == '<' || chars[j] == '&' {
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = end {
+                let entity: String = chars[i + 1..end].iter().collect();
+                if let Some(replacement) = decode_entity(&entity) {
+                    out.push_str(&replacement);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn decode_entity(entity: &str) -> Option<String> {
+    if let Some(hex) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        return u32::from_str_radix(hex, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string());
+    }
+    if let Some(dec) = entity.strip_prefix('#') {
+        return dec
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string());
+    }
+    let replacement = match entity {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        "nbsp" => "\u{00A0}",
+        "copy" => "©",
+        "reg" => "®",
+        "trade" => "™",
+        "hellip" => "…",
+        "mdash" => "—",
+        "ndash" => "–",
+        "lsquo" => "‘",
+        "rsquo" => "’",
+        "ldquo" => "“",
+        "rdquo" => "”",
+        "laquo" => "«",
+        "raquo" => "»",
+        "deg" => "°",
+        "middot" => "·",
+        "bull" => "•",
+        "dagger" => "†",
+        "permil" => "‰",
+        "euro" => "€",
+        "pound" => "£",
+        "yen" => "¥",
+        "cent" => "¢",
+        "sect" => "§",
+        "para" => "¶",
+        "szlig" => "ß",
+        "agrave" => "à",
+        "aacute" => "á",
+        "acirc" => "â",
+        "atilde" => "ã",
+        "auml" => "ä",
+        "aring" => "å",
+        "aelig" => "æ",
+        "ccedil" => "ç",
+        "egrave" => "è",
+        "eacute" => "é",
+        "ecirc" => "ê",
+        "euml" => "ë",
+        "igrave" => "ì",
+        "iacute" => "í",
+        "icirc" => "î",
+        "iuml" => "ï",
+        "ntilde" => "ñ",
+        "ograve" => "ò",
+        "oacute" => "ó",
+        "ocirc" => "ô",
+        "otilde" => "õ",
+        "ouml" => "ö",
+        "oslash" => "ø",
+        "ugrave" => "ù",
+        "uacute" => "ú",
+        "ucirc" => "û",
+        "uuml" => "ü",
+        "yacute" => "ý",
+        "yuml" => "ÿ",
+        "Agrave" => "À",
+        "Aacute" => "Á",
+        "Acirc" => "Â",
+        "Atilde" => "Ã",
+        "Auml" => "Ä",
+        "Aring" => "Å",
+        "AElig" => "Æ",
+        "Ccedil" => "Ç",
+        "Egrave" => "È",
+        "Eacute" => "É",
+        "Ecirc" => "Ê",
+        "Euml" => "Ë",
+        "Igrave" => "Ì",
+        "Iacute" => "Í",
+        "Icirc" => "Î",
+        "Iuml" => "Ï",
+        "Ntilde" => "Ñ",
+        "Ograve" => "Ò",
+        "Oacute" => "Ó",
+        "Ocirc" => "Ô",
+        "Otilde" => "Õ",
+        "Ouml" => "Ö",
+        "Oslash" => "Ø",
+        "Ugrave" => "Ù",
+        "Uacute" => "Ú",
+        "Ucirc" => "Û",
+        "Uuml" => "Ü",
+        "Yacute" => "Ý",
+        _ => return None,
+    };
+    Some(replacement.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// PDF
+// ---------------------------------------------------------------------------
+
+/// Extract the embedded text layer of a PDF with pdf-extract. Scanned/image
+/// PDFs have no text layer and fail with [`NO_TEXT_LAYER_ERROR`]; use
+/// [`pdf_text_or_ocr`] to fall back to OCR on desktop.
+pub fn pdf_text(path: &Path) -> Result<String, String> {
+    let text = pdf_extract::extract_text(path).map_err(|e| e.to_string())?;
+    if text.trim().is_empty() {
+        return Err(no_text_layer_error());
+    }
+    let cleaned = text
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        return Err(no_text_layer_error());
+    }
+    Ok(cleaned)
+}
+
+const NO_TEXT_LAYER_ERROR: &str = "No embedded text layer found in this PDF \
+     (scanned/image PDF?). Install poppler-utils (pdftoppm) and tesseract-ocr, \
+     or bundle the PaddleOCR runner, to OCR it — or import it with the \
+     desktop app first.";
+
+fn no_text_layer_error() -> String {
+    NO_TEXT_LAYER_ERROR.to_string()
+}
+
+/// Text layer first; when the PDF has none, fall back to OCR (desktop only,
+/// see [`pdf_ocr_text`]). Other extraction errors are returned unchanged.
+pub fn pdf_text_or_ocr(path: &Path) -> Result<String, String> {
+    match pdf_text(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e == NO_TEXT_LAYER_ERROR => match pdf_ocr_text(path) {
+            Ok(text) if !text.trim().is_empty() => Ok(text),
+            Ok(_) => Err(e),
+            Err(ocr_error) => Err(ocr_error),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OCR (desktop only): tesseract + pdftoppm, else the PaddleOCR runner
+// ---------------------------------------------------------------------------
+//
+// Production OCR (`src-tauri/src/pdf_ocr/`) spawns the bundled
+// `wordhunter-paddleocr` runner (`src-tauri/ocr-runner`) with
+// `--input/--output-dir/--json/--lang/--max-pages/--device` and reads the
+// per-page `text` back from the JSON. The native build has no bundled
+// runtime, so it first tries a system tesseract (images directly, PDFs via
+// pdftoppm page renders) and otherwise looks for that same runner binary
+// (env `WORDHUNTER_PADDLEOCR_RUNNER`, next to the executable under
+// `ocr-runtime/bin/`, or in this repo's `src-tauri/ocr-runtime/bin/`) and
+// speaks the identical protocol to it. Simplifications vs production: no
+// job state/cancellation/deadlines, no page-image or word-box overlays —
+// only the joined page texts are kept.
+
+#[cfg(not(target_os = "android"))]
+const OCR_TOOLS_NOT_FOUND: &str = "OCR tools not found: install poppler-utils \
+     (pdftoppm) and tesseract-ocr (desktop app bundles its own OCR)";
+
+/// OCR a scanned/image-only PDF to plain text (pages joined with "\n\n").
+///
+/// Desktop only: prefers system pdftoppm + tesseract, falls back to the
+/// PaddleOCR runner binary. Errors with [`OCR_TOOLS_NOT_FOUND`] when
+/// neither is available.
+#[cfg(not(target_os = "android"))]
+pub fn pdf_ocr_text(path: &Path) -> Result<String, String> {
+    if tesseract_available() && pdftoppm_available() {
+        return tesseract_pdf_text(path);
+    }
+    if let Some(runner) = find_paddle_runner() {
+        let text = run_paddle_runner(&runner, path, 0)?;
+        if text.trim().is_empty() {
+            return Err("OCR did not find readable text in this PDF".to_string());
+        }
+        return Ok(text);
+    }
+    Err(OCR_TOOLS_NOT_FOUND.to_string())
+}
+
+/// OCR a single image (JPG/PNG/WebP) to plain text. Desktop only; see
+/// [`pdf_ocr_text`] for the tool chain.
+#[cfg(not(target_os = "android"))]
+pub fn image_ocr_text(path: &Path) -> Result<String, String> {
+    if tesseract_available() {
+        return tesseract_image_text(&tesseract_bin(), path);
+    }
+    if let Some(runner) = find_paddle_runner() {
+        let text = run_paddle_runner(&runner, path, 1)?;
+        if text.trim().is_empty() {
+            return Err("OCR did not find readable text in this image".to_string());
+        }
+        return Ok(text);
+    }
+    Err(OCR_TOOLS_NOT_FOUND.to_string())
+}
+
+/// OCR needs external desktop binaries the Android build cannot provide.
+#[cfg(target_os = "android")]
+pub fn pdf_ocr_text(_path: &Path) -> Result<String, String> {
+    Err("OCR is desktop-only in this build.".to_string())
+}
+
+/// OCR needs external desktop binaries the Android build cannot provide.
+#[cfg(target_os = "android")]
+pub fn image_ocr_text(_path: &Path) -> Result<String, String> {
+    Err("OCR is desktop-only in this build.".to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+fn env_bin(var: &str, fallback: &str) -> std::ffi::OsString {
+    std::env::var_os(var)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| fallback.into())
+}
+
+#[cfg(not(target_os = "android"))]
+fn tesseract_bin() -> std::ffi::OsString {
+    env_bin("WORDHUNTER_TESSERACT", "tesseract")
+}
+
+#[cfg(not(target_os = "android"))]
+fn pdftoppm_bin() -> std::ffi::OsString {
+    env_bin("WORDHUNTER_PDFTOPPM", "pdftoppm")
+}
+
+/// Production probes pdftoppm the same way (`-v` must exit successfully).
+#[cfg(not(target_os = "android"))]
+fn binary_works(bin: &std::ffi::OsStr, arg: &str) -> bool {
+    let mut command = Command::new(bin);
+    command
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    no_window(&mut command);
+    command.status().is_ok_and(|status| status.success())
+}
+
+#[cfg(not(target_os = "android"))]
+fn tesseract_available() -> bool {
+    binary_works(&tesseract_bin(), "--version")
+}
+
+#[cfg(not(target_os = "android"))]
+fn pdftoppm_available() -> bool {
+    binary_works(&pdftoppm_bin(), "-v")
+}
+
+/// Never pop a visible console window on Windows when spawning helpers.
+#[cfg(not(target_os = "android"))]
+fn no_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
+/// Last ~600 chars of a tool's output, for error messages.
+#[cfg(not(target_os = "android"))]
+fn excerpt(text: &str) -> String {
+    let text = text.trim();
+    if text.chars().count() <= 600 {
+        return text.to_string();
+    }
+    let skip = text.len() - text.char_indices().nth_back(600).map_or(0, |(i, _)| i);
+    format!("...{}", &text[skip..])
+}
+
+#[cfg(not(target_os = "android"))]
+fn tool_failure(tool: &str, output: &std::process::Output) -> String {
+    let mut message = String::from_utf8_lossy(&output.stderr).into_owned();
+    if message.trim().is_empty() {
+        message = String::from_utf8_lossy(&output.stdout).into_owned();
+    }
+    let code = output
+        .status
+        .code()
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| output.status.to_string());
+    if message.trim().is_empty() {
+        format!("{tool} failed with exit code {code}")
+    } else {
+        format!("{tool} failed with exit code {code}: {}", excerpt(&message))
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn make_temp_dir(tag: &str) -> Result<PathBuf, String> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("wordhunter-{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+#[cfg(not(target_os = "android"))]
+fn tesseract_image_text(bin: &std::ffi::OsStr, path: &Path) -> Result<String, String> {
+    let mut command = Command::new(bin);
+    command
+        .arg(path)
+        .arg("stdout")
+        .arg("--psm")
+        .arg("6")
+        .stdin(Stdio::null());
+    no_window(&mut command);
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(OCR_TOOLS_NOT_FOUND.to_string());
+        }
+        Err(e) => return Err(format!("Could not start tesseract: {e}")),
+    };
+    if !output.status.success() {
+        return Err(tool_failure("tesseract", &output));
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        return Err("OCR did not find readable text in this image".to_string());
+    }
+    Ok(text)
+}
+
+#[cfg(not(target_os = "android"))]
+fn tesseract_pdf_text(path: &Path) -> Result<String, String> {
+    let tmp = make_temp_dir("ocr-pdf")?;
+    let result = tesseract_pdf_text_inner(path, &tmp);
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
+#[cfg(not(target_os = "android"))]
+fn tesseract_pdf_text_inner(path: &Path, tmp: &Path) -> Result<String, String> {
+    let prefix = tmp.join("page");
+    let mut command = Command::new(pdftoppm_bin());
+    command
+        .arg("-png")
+        .arg("-r")
+        .arg("200")
+        .arg(path)
+        .arg(&prefix)
+        .stdin(Stdio::null());
+    no_window(&mut command);
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(OCR_TOOLS_NOT_FOUND.to_string());
+        }
+        Err(e) => return Err(format!("Could not start pdftoppm: {e}")),
+    };
+    if !output.status.success() {
+        return Err(tool_failure("pdftoppm", &output));
+    }
+
+    let mut pages: Vec<PathBuf> = std::fs::read_dir(tmp)
+        .map_err(|e| e.to_string())?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|page| {
+            page.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        })
+        .collect();
+    pages.sort();
+    if pages.is_empty() {
+        return Err("pdftoppm rendered no pages from this PDF".to_string());
+    }
+
+    let bin = tesseract_bin();
+    let mut texts = Vec::new();
+    for page in &pages {
+        match tesseract_image_text(&bin, page) {
+            Ok(text) => texts.push(text),
+            // A blank page is not a failed import; pages with text still count.
+            Err(e) if e == "OCR did not find readable text in this image" => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let text = texts.join("\n\n");
+    if text.trim().is_empty() {
+        return Err("OCR did not find readable text in this PDF".to_string());
+    }
+    Ok(text)
+}
+
+/// Recognizer language for the PaddleOCR runner: `WORDHUNTER_OCR_LANG` when
+/// set (sanitized like production's `requested_lang`), otherwise `auto`
+/// (the runner then uses its bundled Chinese/English model; set e.g.
+/// `WORDHUNTER_OCR_LANG=de` for the Latin recognizer family).
+#[cfg(not(target_os = "android"))]
+fn ocr_lang() -> String {
+    let raw = std::env::var("WORDHUNTER_OCR_LANG").unwrap_or_default();
+    let sanitized: String = raw
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        .take(16)
+        .collect();
+    if sanitized.is_empty() {
+        "auto".to_string()
+    } else {
+        sanitized
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn paddle_runner_name() -> &'static str {
+    if cfg!(windows) {
+        "wordhunter-paddleocr.exe"
+    } else {
+        "wordhunter-paddleocr"
+    }
+}
+
+/// Where a usable PaddleOCR runner may live, best first (production's
+/// `runner_candidates`, minus Tauri's resource dir which the native build
+/// does not have, plus this repo's `src-tauri/ocr-runtime/bin/` for running
+/// from a checkout).
+#[cfg(not(target_os = "android"))]
+fn find_paddle_runner() -> Option<PathBuf> {
+    let name = paddle_runner_name();
+    let mut candidates = Vec::new();
+    if let Ok(path) = std::env::var("WORDHUNTER_PADDLEOCR_RUNNER") {
+        if !path.trim().is_empty() {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("ocr-runtime").join("bin").join(name));
+            candidates.push(
+                dir.join("resources")
+                    .join("ocr-runtime")
+                    .join("bin")
+                    .join(name),
+            );
+            candidates.push(dir.join("ocr-runtime").join(name));
+        }
+    }
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("src-tauri")
+            .join("ocr-runtime")
+            .join("bin")
+            .join(name),
+    );
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            candidates.push(
+                ancestor
+                    .join("src-tauri")
+                    .join("ocr-runtime")
+                    .join("bin")
+                    .join(name),
+            );
+        }
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+/// The runner resolves its models as `<runtime>/models` from its own
+/// location (`.../ocr-runtime/bin/<runner>` -> `.../ocr-runtime/models`);
+/// pass that directory explicitly when it exists (production relies on the
+/// default by running the runner with the bin dir as working directory).
+#[cfg(not(target_os = "android"))]
+fn paddle_models_dir(runner: &Path) -> Option<PathBuf> {
+    let parent = runner.parent()?;
+    let models = if parent.file_name().and_then(|n| n.to_str()) == Some("bin") {
+        parent.parent()?.join("models")
+    } else {
+        parent.join("models")
+    };
+    models.is_dir().then_some(models)
+}
+
+/// Run the PaddleOCR runner over `input` (`max_pages` 0 = all pages, the
+/// runner's convention) and return the joined page texts, possibly empty.
+/// Tries `--device auto` first and retries on the CPU like production does
+/// (without production's job deadlines/cancellation).
+#[cfg(not(target_os = "android"))]
+fn run_paddle_runner(runner: &Path, input: &Path, max_pages: u64) -> Result<String, String> {
+    let tmp = make_temp_dir("paddleocr")?;
+    let result = run_paddle_runner_inner(runner, input, max_pages, &tmp);
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
+#[cfg(not(target_os = "android"))]
+fn run_paddle_runner_inner(
+    runner: &Path,
+    input: &Path,
+    max_pages: u64,
+    tmp: &Path,
+) -> Result<String, String> {
+    let pages_dir = tmp.join("pages");
+    std::fs::create_dir_all(&pages_dir).map_err(|e| e.to_string())?;
+    let json_path = tmp.join("ocr.json");
+    let lang = ocr_lang();
+    let models_dir = paddle_models_dir(runner);
+
+    let mut accelerated_error = None;
+    for device in ["auto", "cpu"] {
+        if device == "cpu" {
+            // Clear the failed accelerated attempt's partial output, like
+            // production's `reset_attempt_output`.
+            let _ = std::fs::remove_file(&json_path);
+            let _ = std::fs::remove_dir_all(&pages_dir);
+            std::fs::create_dir_all(&pages_dir).map_err(|e| e.to_string())?;
+        }
+        let mut command = Command::new(runner);
+        command
+            .arg("--input")
+            .arg(input)
+            .arg("--output-dir")
+            .arg(&pages_dir)
+            .arg("--json")
+            .arg(&json_path)
+            .arg("--lang")
+            .arg(&lang)
+            .arg("--max-pages")
+            .arg(max_pages.to_string())
+            .arg("--device")
+            .arg(device)
+            .stdin(Stdio::null());
+        if let Some(models_dir) = &models_dir {
+            command.arg("--models-dir").arg(models_dir);
+        }
+        if let Some(parent) = runner.parent() {
+            command.current_dir(parent);
+        }
+        no_window(&mut command);
+        let output = match command.output() {
+            Ok(output) => output,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("PaddleOCR runner not found: {}", runner.display()));
+            }
+            Err(e) => return Err(format!("Could not start PaddleOCR runner: {e}")),
+        };
+        if !output.status.success() {
+            let error = format!(
+                "PaddleOCR runner failed (device {device}): {}",
+                tool_failure("runner", &output)
+            );
+            if device == "auto" {
+                accelerated_error = Some(error);
+                continue;
+            }
+            return Err(match accelerated_error {
+                Some(accelerated) => format!(
+                    "Accelerated OCR failed; the CPU fallback also failed.\n\nAccelerated attempt:\n{accelerated}\n\nCPU fallback:\n{error}"
+                ),
+                None => error,
+            });
+        }
+        return paddle_runner_text(&json_path);
+    }
+    Err(accelerated_error.unwrap_or_else(|| OCR_TOOLS_NOT_FOUND.to_string()))
+}
+
+/// Joined page texts from the runner's JSON, extracting each page's text the
+/// way production's `extract_page_text` does (`text`, else joined `words`,
+/// else joined `lines`).
+#[cfg(not(target_os = "android"))]
+fn paddle_runner_text(json_path: &Path) -> Result<String, String> {
+    let raw = std::fs::read_to_string(json_path)
+        .map_err(|e| format!("PaddleOCR runner did not write OCR JSON: {e}"))?;
+    let output: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("PaddleOCR runner wrote invalid JSON: {e}"))?;
+    let pages = output
+        .get("pages")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "PaddleOCR runner did not return a pages array".to_string())?;
+    let mut texts = Vec::new();
+    for page in pages {
+        let text = paddle_page_text(page);
+        if !text.is_empty() {
+            texts.push(text);
+        }
+    }
+    Ok(texts.join("\n\n").trim().to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+fn paddle_page_text(page: &serde_json::Value) -> String {
+    if let Some(text) = page
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        return text.to_string();
+    }
+    let words = page
+        .get("words")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("text").and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>();
+    if !words.is_empty() {
+        return words.join(" ");
+    }
+    page.get("lines")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            item.as_str()
+                .or_else(|| item.get("text").and_then(serde_json::Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// MOBI/AZW via Calibre (desktop only)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_os = "android"))]
+const CALIBRE_NOT_FOUND: &str = "MOBI/AZW import requires Calibre \
+     (ebook-convert) — install Calibre or set WORDHUNTER_EBOOK_CONVERT \
+     to its ebook-convert binary.";
+
+/// Extract text from a MOBI/AZW/AZW3 ebook by converting it to EPUB with
+/// Calibre's `ebook-convert` and running the result through [`epub_text`].
+/// Production converts to plain text instead; converting to EPUB reuses
+/// this build's own EPUB extractor. Desktop only.
+#[cfg(not(target_os = "android"))]
+pub fn mobi_text(path: &Path) -> Result<String, String> {
+    let tmp = make_temp_dir("mobi")?;
+    let result = mobi_text_inner(path, &tmp);
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
+/// MOBI/AZW conversion needs a Calibre subprocess the Android build has no
+/// way to provide.
+#[cfg(target_os = "android")]
+pub fn mobi_text(_path: &Path) -> Result<String, String> {
+    Err("MOBI/AZW import is desktop-only in this build.".to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+fn ebook_convert_candidates() -> Vec<std::ffi::OsString> {
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os("WORDHUNTER_EBOOK_CONVERT") {
+        if !path.is_empty() {
+            candidates.push(path);
+        }
+    }
+    candidates.push("ebook-convert".into());
+    // Production also checks Calibre's Windows install dir, whose tools are
+    // not always on PATH.
+    #[cfg(windows)]
+    for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(base) = std::env::var_os(key) {
+            let candidate = PathBuf::from(base)
+                .join("Calibre2")
+                .join("ebook-convert.exe");
+            if candidate.is_file() {
+                candidates.push(candidate.into_os_string());
+            }
+        }
+    }
+    candidates
+}
+
+#[cfg(not(target_os = "android"))]
+fn mobi_text_inner(path: &Path, tmp: &Path) -> Result<String, String> {
+    let target = tmp.join("converted.epub");
+    for bin in ebook_convert_candidates() {
+        let mut command = Command::new(&bin);
+        command.arg(path).arg(&target).stdin(Stdio::null());
+        no_window(&mut command);
+        let output = match command.output() {
+            Ok(output) => output,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Could not start ebook-convert: {e}")),
+        };
+        if !output.status.success() {
+            return Err(tool_failure("ebook-convert", &output));
+        }
+        return epub_text(&target);
+    }
+    Err(CALIBRE_NOT_FOUND.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Subtitles (SRT / VTT)
+// ---------------------------------------------------------------------------
+
+/// Read an SRT or VTT file and return its cue texts (one cue per line).
+///
+/// Timing lines, sequence numbers and WEBVTT/STYLE/NOTE/REGION blocks are
+/// dropped, inline tags are stripped, consecutive duplicate lines/cues
+/// (rolling auto-captions) are collapsed, the lines of one cue are joined
+/// with a space and cues are separated by "\n". Mirrors production's
+/// `subtitles::parse_vtt` normalization (tag/ASS/bracket stripping,
+/// duplicate collapsing) with cue-level joining.
+pub fn subtitle_text(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let raw = String::from_utf8_lossy(&bytes).into_owned();
+    let text = parse_subtitle_text(&raw);
+    if text.is_empty() {
+        return Err("No readable text found in subtitle file".to_string());
+    }
+    Ok(text)
+}
+
+fn parse_subtitle_text(raw: &str) -> String {
+    let body = raw
+        .trim_start_matches('\u{FEFF}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let is_vtt = body.trim_start().to_ascii_lowercase().starts_with("webvtt");
+
+    // Split into blank-line-separated blocks.
+    let mut blocks: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line.to_string());
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
+    let mut cues: Vec<String> = Vec::new();
+    for block in &blocks {
+        let first_lower = block[0].to_ascii_lowercase();
+        if is_block_header_line(&first_lower) {
+            continue;
+        }
+        let timing_pos = block.iter().position(|line| line.contains("-->"));
+        if is_vtt && first_lower.starts_with("webvtt") && timing_pos.is_none() {
+            continue;
+        }
+        let payload_lines: Vec<&str> = match timing_pos {
+            Some(index) => block[index + 1..].iter().map(String::as_str).collect(),
+            None => block
+                .iter()
+                .map(String::as_str)
+                .filter(|line| !is_non_payload_line(line))
+                .collect(),
+        };
+
+        let mut normalized_lines: Vec<String> = Vec::new();
+        for line in payload_lines {
+            let normalized = normalize_subtitle_line(line);
+            if normalized.is_empty() {
+                continue;
+            }
+            if normalized_lines.last() == Some(&normalized) {
+                continue;
+            }
+            normalized_lines.push(normalized);
+        }
+        if normalized_lines.is_empty() {
+            continue;
+        }
+        let cue = normalized_lines.join(" ");
+        if cues.last() == Some(&cue) {
+            continue;
+        }
+        cues.push(cue);
+    }
+    cues.join("\n")
+}
+
+fn is_block_header_line(lower_line: &str) -> bool {
+    ["note", "style", "region"].iter().any(|name| {
+        lower_line == *name
+            || lower_line
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with([':', ' ', '\t']))
+    })
+}
+
+fn is_non_payload_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return true; // SRT sequence number
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("webvtt")
+        || lower.starts_with("kind:")
+        || lower.starts_with("language:")
+        || lower.starts_with("::cue")
+        || trimmed == "}"
+        || is_block_header_line(&lower)
+}
+
+fn normalize_subtitle_line(line: &str) -> String {
+    // Drop zero-width characters (production parity).
+    let visible: String = line
+        .chars()
+        .filter(|ch| {
+            !matches!(
+                ch,
+                '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+            )
+        })
+        .collect();
+    let chars: Vec<char> = visible.chars().collect();
+    let mut out = String::with_capacity(visible.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        // ASS hard breaks become spaces.
+        if c == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], 'N' | 'n' | 'h') {
+            out.push(' ');
+            i += 2;
+            continue;
+        }
+        // Inline tags <...>, ASS overrides {...} and bracketed notes [...]
+        // are removed when properly terminated; otherwise kept literally.
+        let closer = match c {
+            '<' => Some('>'),
+            '{' => Some('}'),
+            '[' => Some(']'),
+            _ => None,
+        };
+        if let Some(closer) = closer {
+            if let Some(pos) = (i + 1..chars.len()).find(|&j| chars[j] == closer) {
+                i = pos + 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    collapse_whitespace(&decode_entities(&out))
+}
+
+// ---------------------------------------------------------------------------
+// YouTube captions (desktop only, via yt-dlp)
+// ---------------------------------------------------------------------------
+
+/// Download captions for a YouTube URL with yt-dlp and return their text.
+///
+/// Production (`youtube_captions.rs`) scrapes the watch page, offers track
+/// selection and downloads one chosen track with deadlines. This simplified
+/// version asks yt-dlp for both manual and automatic subtitles in English
+/// or German (`--sub-langs "en.*|de.*"`, `--sub-format vtt`, mirroring
+/// production's flags otherwise) and waits without a timeout.
+#[cfg(not(target_os = "android"))]
+pub fn youtube_captions_text(url: &str) -> Result<String, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("Paste a YouTube URL first.".to_string());
+    }
+    let bin = std::env::var_os("WORDHUNTER_YTDLP")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "yt-dlp".into());
+    let tmp = std::env::temp_dir().join(format!("wordhunter-yt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+
+    let result = youtube_captions_inner(&bin, &tmp, url);
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
+#[cfg(not(target_os = "android"))]
+fn youtube_captions_inner(
+    bin: &std::ffi::OsString,
+    tmp: &Path,
+    url: &str,
+) -> Result<String, String> {
+    let template = tmp.join("cap.%(ext)s");
+    let mut command = Command::new(bin);
+    command
+        .arg("--skip-download")
+        .arg("--write-auto-subs")
+        .arg("--write-subs")
+        .arg("--sub-langs")
+        .arg("en.*|de.*")
+        .arg("--sub-format")
+        .arg("vtt")
+        .arg("--no-playlist")
+        .arg("--no-progress")
+        .arg("--no-warnings")
+        .arg("-o")
+        .arg(&template)
+        .arg(url);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("yt-dlp not found — install yt-dlp or set WORDHUNTER_YTDLP".to_string());
+        }
+        Err(e) => return Err(format!("Could not start yt-dlp: {e}")),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut message = if stderr.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            stderr.trim().to_string()
+        };
+        if message.len() > 600 {
+            let mut end = 600;
+            while !message.is_char_boundary(end) {
+                end -= 1;
+            }
+            message.truncate(end);
+            message.push_str("...");
+        }
+        let code = output
+            .status
+            .code()
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| output.status.to_string());
+        return Err(if message.is_empty() {
+            format!("yt-dlp failed with exit code {code}")
+        } else {
+            format!("yt-dlp failed with exit code {code}: {message}")
+        });
+    }
+
+    let mut vtt_files: Vec<std::path::PathBuf> = std::fs::read_dir(tmp)
+        .map_err(|e| e.to_string())?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("vtt"))
+        })
+        .collect();
+    vtt_files.sort();
+    let Some(vtt_path) = vtt_files.into_iter().next() else {
+        return Err("no captions found".to_string());
+    };
+    let text = subtitle_text(&vtt_path)?;
+    if text.trim().is_empty() {
+        return Err("no captions found".to_string());
+    }
+    Ok(text)
+}
+
+/// YouTube captions need a yt-dlp subprocess, which the Android build has
+/// no way to provide.
+#[cfg(target_os = "android")]
+pub fn youtube_captions_text(_url: &str) -> Result<String, String> {
+    Err("YouTube captions are desktop-only in this build.".to_string())
+}

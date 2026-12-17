@@ -4,6 +4,9 @@
 //! holding the whole native `AppData`, plus a `manifest.json`). It is not
 //! the production desktop/Android ZIP (per-record YAML files + book images,
 //! see README "Exports, imports, and backups") and is labelled as such.
+//! The separate production section below imports the real transfer ZIP
+//! (`store::import_production_zip`); production export awaits the `sha2`
+//! dependency (see `store::export_production_zip`).
 //!
 //! The Anki TSV mirrors production `src-tauri/src/vocab_export/tsv.rs`:
 //! `#separator:tab` / `#html:false` / `#columns:word<TAB>translation<TAB>
@@ -29,6 +32,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 const TRANSFER_FORMAT: &str = "wordhunter-native-transfer";
 #[cfg(not(target_os = "android"))]
 const TRANSFER_DEFAULT_NAME: &str = "wordhunter-native-transfer.zip";
+#[cfg(not(target_os = "android"))]
+const PRODUCTION_DEFAULT_NAME: &str = "wordhunter-desktop-transfer.zip";
 
 #[derive(Default)]
 struct ExportState {
@@ -38,6 +43,10 @@ struct ExportState {
     pending_texts: usize,
     pending_words: usize,
     pending_name: String,
+    /// Profile count for production-package confirms (0 for native ZIPs).
+    pending_profiles: usize,
+    /// True when the pending package is a production transfer ZIP.
+    pending_production: bool,
 }
 
 static STATE: OnceLock<Mutex<ExportState>> = OnceLock::new();
@@ -275,14 +284,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let pending_info = {
         let st = state_lock();
         if st.armed && st.pending.is_some() {
-            Some((st.pending_name.clone(), st.pending_texts, st.pending_words))
+            Some((
+                st.pending_name.clone(),
+                st.pending_texts,
+                st.pending_words,
+                st.pending_profiles,
+                st.pending_production,
+            ))
         } else {
             None
         }
     };
     let mut confirm_clicked = false;
     let mut cancel_clicked = false;
-    if let Some((name, texts, words)) = pending_info {
+    if let Some((name, texts, words, profiles, production)) = pending_info {
         ui.add_space(6.0);
         egui::Frame::new()
             .fill(tokens.panel_strong)
@@ -295,9 +310,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .strong()
                         .color(tokens.red),
                 );
-                ui.label(format!(
-                    "{name}: {texts} texts · {words} words. Importing replaces all current native data."
-                ));
+                if production {
+                    ui.label(format!(
+                        "{name}: {profiles} profiles · {texts} texts · {words} words. \
+                         Importing replaces all current native data."
+                    ));
+                } else {
+                    ui.label(format!(
+                        "{name}: {texts} texts · {words} words. Importing replaces all current native data."
+                    ));
+                }
                 ui.horizontal(|ui| {
                     if ui
                         .add(
@@ -366,6 +388,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             st.pending_texts = texts;
                             st.pending_words = words;
                             st.pending_name = name.clone();
+                            st.pending_profiles = 0;
+                            st.pending_production = false;
                             st.armed = true;
                         }
                         app.set_status(format!(
@@ -386,30 +410,132 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
 
     if confirm_clicked {
-        let pending = {
+        let (pending, production) = {
             let mut st = state_lock();
             st.armed = false;
-            st.pending.take()
+            (st.pending.take(), st.pending_production)
         };
         if let Some(data) = pending {
             let texts = data.texts.len();
             let words = total_words(&data);
+            let profiles = data.profiles.len();
             app.data = data;
             app.selected_text_id = app.data.texts.first().map(|t| t.id.clone());
             app.reload_locale();
             app.save();
-            app.set_status(format!(
-                "Native transfer imported: {texts} texts · {words} words. Previous data replaced."
-            ));
+            if production {
+                app.set_status(format!(
+                    "Production package imported: {profiles} profiles · {texts} texts · \
+                     {words} words. Previous data replaced."
+                ));
+            } else {
+                app.set_status(format!(
+                    "Native transfer imported: {texts} texts · {words} words. Previous data replaced."
+                ));
+            }
         }
     }
     if cancel_clicked {
         {
             let mut st = state_lock();
             st.pending = None;
+            st.pending_production = false;
             st.armed = false;
         }
         app.set_status(tr(app, "toast.importCancelled", "Import cancelled."));
+    }
+
+    ui.add_space(14.0);
+    ui.separator();
+    ui.add_space(10.0);
+
+    // --- Production format (desktop-compatible) -------------------------------
+    ui.label(
+        egui::RichText::new("Production format (desktop-compatible)")
+            .strong()
+            .size(17.0)
+            .color(tokens.ink),
+    );
+    ui.label(
+        egui::RichText::new(
+            "The production WordHunter transfer ZIP (manifest.yaml plus per-record \
+             YAML files). Importing replaces all current native data, including \
+             profiles, texts, vocabulary and preferences; book images in the \
+             package are not imported (the native app has no image assets). \
+             Export writes the production layout without book images.",
+        )
+        .color(tokens.muted),
+    );
+    ui.add_space(6.0);
+
+    let mut export_production_clicked = false;
+    let mut import_production_clicked = false;
+    ui.horizontal(|ui| {
+        if ui.button("Export production ZIP").clicked() {
+            export_production_clicked = true;
+        }
+        if ui.button("Import production ZIP").clicked() {
+            import_production_clicked = true;
+        }
+    });
+
+    if export_production_clicked {
+        #[cfg(target_os = "android")]
+        desktop_only_status(app);
+        #[cfg(not(target_os = "android"))]
+        {
+            if let Some(path) = save_path(PRODUCTION_DEFAULT_NAME, &["zip"]) {
+                match crate::store::export_production_zip(&path, &app.data) {
+                    Ok(count) => app.set_status(format!(
+                        "Exported production ZIP ({count} files, book images not included) to {}",
+                        path.display()
+                    )),
+                    Err(e) => app.set_status(format!("Could not export production ZIP: {e}")),
+                }
+            }
+        }
+    }
+
+    if import_production_clicked {
+        #[cfg(target_os = "android")]
+        desktop_only_status(app);
+        #[cfg(not(target_os = "android"))]
+        {
+            if let Some(path) = open_zip_path() {
+                match crate::store::import_production_zip(&path) {
+                    Ok((data, report)) => {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "package.zip".to_string());
+                        {
+                            let mut st = state_lock();
+                            st.pending = Some(data);
+                            st.pending_texts = report.texts;
+                            st.pending_words = report.vocab_words;
+                            st.pending_profiles = report.profiles;
+                            st.pending_name = name.clone();
+                            st.pending_production = true;
+                            st.armed = true;
+                        }
+                        app.set_status(format!(
+                            "Loaded {name} ({} profiles · {} texts · {} words). \
+                             Confirm to replace current data.",
+                            report.profiles, report.texts, report.vocab_words
+                        ));
+                    }
+                    Err(e) => {
+                        {
+                            let mut st = state_lock();
+                            st.pending = None;
+                            st.pending_production = false;
+                            st.armed = false;
+                        }
+                        app.set_status(format!("Could not import production ZIP: {e}"));
+                    }
+                }
+            }
+        }
     }
 
     ui.add_space(14.0);
