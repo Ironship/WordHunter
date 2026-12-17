@@ -36,6 +36,13 @@ flashcards (SM-2 + FSRS ported from `sm2.ts`, reverse cards, keyboard
 grading), graphs (stats, status bars, review heatmap, 14-day charts),
 settings, translator (dictionary/Google Translate links only).
 
+The seed data includes a German and a Japanese demo text. Japanese/Chinese
+glyphs come from a system CJK font loaded at startup as an egui fallback
+(`install_cjk_fallbacks` in `src/main.rs`) — egui's bundled fonts have no CJK
+coverage, and loading from the system keeps the binary size unchanged. The
+reader resolves vocabulary against the *text's* language profile, not the
+global learning language.
+
 Not in scope: OCR/PDF import pipeline, EPUB/MOBI/subtitles/YouTube import,
 Project Gutenberg catalog (Discover view), offline translator (CTranslate2),
 Edge TTS and read-along playback, AI explainer, ZIP transfer packages,

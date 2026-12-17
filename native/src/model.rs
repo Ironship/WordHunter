@@ -372,6 +372,7 @@ pub fn seed_data() -> AppData {
     let mut data = AppData::default();
     data.ensure_profile("de", "German");
     data.ensure_profile("en", "English");
+    data.ensure_profile("ja", "Japanese");
 
     let sample = "Guten Morgen! Lisa steht früh auf, weil sie gern zu Fuß zur Arbeit geht. \
 Der Weg durch den Park ist schön: Die Vögel singen, die Sonne scheint, und irgendwo \
@@ -381,6 +382,52 @@ hat gut geschlafen und alles vorbereitet. Am Abend möchte sie ihre Freunde besu
 und gemeinsam kochen. Morgen fährt sie mit dem Zug zu ihrer Schwester nach Hamburg. \
 Die Fahrt dauert drei Stunden, aber die Landschaft ist wunderschön. Sie freut sich \
 schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
+
+    let sample_ja = "猫は私の友達です。毎日、猫と一緒に過ごします。猫は魚が好きで、 \
+窓のそばでよく眠ります。私も本を読むことが好きです。静かな部屋で、 \
+お茶を飲みながら本を読むと、時間がゆっくり流れます。週末は図書館へ行って、 \
+新しい本を借ります。";
+
+    data.texts.push(TextDoc {
+        id: "seed-ja-1".to_string(),
+        title: "猫と本 (Demo)".to_string(),
+        author: "Word Hunter seed".to_string(),
+        language: "ja".to_string(),
+        content: sample_ja.to_string(),
+        kind: "demo".to_string(),
+        created_at: now_iso(),
+        updated_at: now_iso(),
+        position_chars: 0,
+    });
+
+    if let Some(profile) = data.profiles.get_mut("ja") {
+        let today = today_iso();
+        let yesterday = add_days_iso(-1);
+        let mut add_ja =
+            |word: &str, status: VocabStatus, translation: &str, next_date: &str| {
+                let mut entry = WordEntry {
+                    word: word.to_string(),
+                    status,
+                    translation: translation.to_string(),
+                    next_date: next_date.to_string(),
+                    added_at: now_iso(),
+                    updated_at: now_iso(),
+                    ..WordEntry::default()
+                };
+                if status == VocabStatus::Learning {
+                    entry.learning_started_at = yesterday.clone();
+                    entry.repetition = 1;
+                    entry.interval = 1;
+                }
+                profile.vocab.insert(word.to_string(), entry);
+            };
+        add_ja("猫", VocabStatus::Learning, "cat", &today);
+        add_ja("好き", VocabStatus::Learning, "to like", &today);
+        add_ja("本", VocabStatus::Known, "book", &add_days_iso(12));
+        add_ja("友達", VocabStatus::New, "friend", &today);
+        profile.reviews_by_day.insert(yesterday, 3);
+        profile.reviews_by_day.insert(today.clone(), 1);
+    }
 
     data.texts.push(TextDoc {
         id: "seed-de-1".to_string(),

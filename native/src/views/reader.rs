@@ -13,7 +13,7 @@
 //! for this oneshot experiment.
 
 use crate::app::{View, WordHunterApp};
-use crate::model::{VocabStatus, WordEntry};
+use crate::model::{Profile, VocabStatus, WordEntry};
 use crate::srs;
 use crate::tokenizer::{self, TokenKind};
 use eframe::egui;
@@ -96,7 +96,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     // Snapshot everything the render loop needs from `app` so the loop
     // itself only reads local data and defers mutations to a click action.
-    let (title, author, content, saved_position) = {
+    let (title, author, content, saved_position, text_language) = {
         let Some(text) = app.data.text(&text_id) else {
             show_no_text_hint(app, ui);
             return;
@@ -106,10 +106,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             text.author.clone(),
             text.content.clone(),
             text.position_chars,
+            text.language.clone(),
         )
     };
 
-    let lang = app.current_lang();
+    // Vocabulary lookup uses the TEXT's language profile, not the global
+    // learning language: opening a Japanese text while the current profile
+    // is German must still highlight Japanese words from the ja profile.
+    let lang = if text_language.trim().is_empty() {
+        app.current_lang()
+    } else {
+        text_language.clone()
+    };
     let font_size = app.data.prefs.reader_font_size;
     let hide_known_ignored = app.data.prefs.hide_known_ignored;
     let highlight_new = app.data.prefs.highlight_new;
@@ -125,7 +133,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut paragraph_char_offsets: Vec<usize> = Vec::with_capacity(paragraphs.len());
     let mut tokenized: Vec<Vec<TokenInfo>> = Vec::with_capacity(paragraphs.len());
     {
-        let profile = app.data.profile();
+        let profile = app.data.profiles.get(&lang);
         let mut char_offset = 0usize;
         for paragraph in &paragraphs {
             paragraph_char_offsets.push(char_offset);
@@ -221,7 +229,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .default_size(280.0)
             .min_size(180.0)
             .show(ui, |ui| {
-                show_word_panel(app, ui);
+                show_word_panel(app, ui, &lang);
             });
     }
 
@@ -423,7 +431,11 @@ fn select_word(
     app.reader.show_word_panel = true;
     app.reader.position_chars = click.paragraph_char_offset;
 
-    let profile = app.data.profile_mut();
+    let profile = app
+        .data
+        .profiles
+        .entry(lang.to_string())
+        .or_insert_with(|| Profile::new(lang, lang));
     if !profile.vocab.contains_key(&key) {
         let now = crate::model::now_iso();
         let entry = WordEntry {
@@ -446,7 +458,7 @@ fn select_word(
     app.set_status(format!("Selected: {}", click.token));
 }
 
-fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui) {
+fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui, lang: &str) {
     ui.heading(app.t("reader.wordPanelEyebrow"));
     let Some(key) = app.selected_word_key.clone() else {
         ui.label(app.t("reader.wordPanelHeading"));
@@ -483,7 +495,11 @@ fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut dictionary_url_to_open: Option<String> = None;
 
     {
-        let profile = app.data.profile_mut();
+        let profile = app
+            .data
+            .profiles
+            .entry(lang.to_string())
+            .or_insert_with(|| Profile::new(lang, lang));
         let Some(entry) = profile.vocab.get_mut(&key) else {
             ui.label("This word is not in the vocabulary yet.");
             return;
@@ -572,7 +588,11 @@ fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
 
     if let Some(quality) = grade {
-        let profile = app.data.profile_mut();
+        let profile = app
+            .data
+            .profiles
+            .entry(lang.to_string())
+            .or_insert_with(|| Profile::new(lang, lang));
         if let Some(entry) = profile.vocab.get_mut(&key) {
             srs::apply_review(entry, quality, &srs_algorithm);
             entry.updated_at = crate::model::now_iso();
