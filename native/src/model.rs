@@ -274,6 +274,23 @@ pub struct Prefs {
     pub ai_model: String,
     #[serde(default)]
     pub ai_api_key: String,
+    /// Reader bookmarks: text id -> sorted char offsets (mirrors production
+    /// `preferences.readerBookmarks`).
+    #[serde(default)]
+    pub reader_bookmarks: BTreeMap<String, Vec<usize>>,
+    /// Statuses included in Anki TSV export (production default: learning).
+    #[serde(default = "default_anki_statuses")]
+    pub anki_export_statuses: Vec<String>,
+    /// Reader body font family: "serif" (default), "sans", or "dyslexia".
+    #[serde(default = "default_reader_font")]
+    pub reader_font_family: String,
+}
+
+fn default_anki_statuses() -> Vec<String> {
+    vec!["learning".to_string()]
+}
+fn default_reader_font() -> String {
+    "serif".to_string()
 }
 
 fn default_theme() -> String {
@@ -310,6 +327,9 @@ impl Default for Prefs {
             ai_endpoint: String::new(),
             ai_model: String::new(),
             ai_api_key: String::new(),
+            reader_bookmarks: BTreeMap::new(),
+            anki_export_statuses: default_anki_statuses(),
+            reader_font_family: default_reader_font(),
         }
     }
 }

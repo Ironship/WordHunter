@@ -373,3 +373,179 @@ working tree on branch `feat/egui-native-oneshot`:
   and the probe parsed `choices[0].message.content` →
   `MOCK-EXPLANATION: cat means 猫`. This validates the wire
   format/parse; the in-app button click-through is separate.
+
+### Live probes II (2026-12-17)
+
+Second round on branch `feat/egui-native-oneshot`: live OCR/Calibre tool
+probes plus a production-ZIP schema audit of
+`store::export_production_zip` against the production expectations in
+`src-tauri/src/store/transfer.rs`, `record_files/model.rs` and
+`record_files/io.rs`. Temporary probe bins (`native/src/bin/ocr_probe2.rs`,
+`native/src/bin/zip_audit_probe.rs`; the latter needed a temporary
+`pub mod model/store` shim in `lib.rs`, reverted afterwards) were run and
+deleted, as was the TEMP audit dir; the only permanent change from this
+round is this subsection. The pre-existing fixture dir
+`%TEMP%\wordhunter-import-probe\` (hello.png, scan.pdf, probe.epub) was
+reused as-is.
+
+- **Tool installs via winget (`--scope user`).** `winget search tesseract`
+  confirmed `UB-Mannheim.TesseractOCR` 5.4.0.20240606 (and
+  `tesseract-ocr.tesseract` 5.5.3); both installs failed verbatim with
+  `Es wurde kein anwendbarer Installer gefunden. Weitere Informationen
+  finden Sie in den Protokollen.` (exit `-1978335216`) — the Nullsoft
+  installers are machine-scoped, so the user-scope filter leaves no
+  applicable installer (stopped there per probe scope; not re-tried with
+  elevation). Poppler **installed**: `oschwartz10612.Poppler` 26.09.0-0
+  (exit 0, alias `pdftoppm` added, user PATH updated; this harness's
+  already-running shells did not pick the new PATH up, so the probe used
+  the direct binary path
+  `%LOCALAPPDATA%\Microsoft\WinGet\Packages\oschwartz10612.Poppler_...\poppler-26.09.0\Library\bin\pdftoppm.exe`,
+  `pdftoppm version 26.09.0`). Calibre (`calibre.calibre` 9.20.0) failed
+  with the same verbatim no-applicable-installer error (exit
+  `-1978335216`). After the attempts, `where.exe` found none of
+  `tesseract`/`pdftoppm`/`ebook-convert` in the inherited PATH, and
+  `C:\Program Files\Tesseract-OCR\tesseract.exe`,
+  `%LOCALAPPDATA%\Programs\Calibre2\ebook-convert.exe` and
+  `C:\Program Files\Calibre2\ebook-convert.exe` do not exist;
+  `winget list` confirms only Poppler is installed.
+- **OCR probe (temporary `ocr_probe2` bin calling
+  `import_formats::{image_ocr_text, pdf_ocr_text, mobi_text}`).** With
+  `WORDHUNTER_PDFTOPPM` set to the found pdftoppm and no tesseract on
+  PATH / `WORDHUNTER_TESSERACT` unset: `image_ocr_text(hello.png)` →
+  `OK: "Hello OCR world 123"` and `pdf_ocr_text(scan.pdf)` →
+  `OK: "Hello OCR world 123"` — both exact expected strings, but via the
+  **PaddleOCR runner fallback** branch, not tesseract: in
+  `import_formats.rs` the image path gates on `tesseract_available()`
+  (`tesseract --version`) and the PDF path on
+  `tesseract_available() && pdftoppm_available()`, so with tesseract
+  absent both fall through to the found
+  `src-tauri/ocr-runtime/bin/wordhunter-paddleocr.exe` runner (the
+  pdftoppm half of the PDF gate is satisfied, the tesseract half is not).
+  The newly installed pdftoppm itself works standalone on `scan.pdf`
+  (exit 0, rendered a 150,054-byte page PNG at 200 dpi), so the
+  tesseract+pdftoppm PDF branch is expected to work once a user-scoped
+  tesseract exists — that branch itself was **not** exercised here.
+  `mobi_text` on the EPUB fixture returned the gate error verbatim:
+  `MOBI/AZW import requires Calibre (ebook-convert) — install Calibre or
+  set WORDHUNTER_EBOOK_CONVERT to its ebook-convert binary.` The
+  EPUB→MOBI→`mobi_text` conversion probe was **not run** because the
+  Calibre install failed.
+- **Production-ZIP schema audit (temporary `zip_audit_probe` bin +
+  TEMP Python script).** `export_production_zip(&path, &seed_data())`
+  succeeded: 23 entries, 10,792 bytes (1 manifest + 8 `words/` + 12
+  `records/` (3 profile + 9 pref) + 2 `books/<id>/book.yaml` for the
+  seed's 2 texts, `de`/`ja` vocab 4+4, `en` 0). Note the probe brief's
+  assumed signature `export_production_zip(seed_data())` differs from
+  the actual `(zip_path, &AppData)`, and `store`/`model` are private
+  modules (hence the temporary shim above). Audit result: **0
+  discrepancies**, conformance per item — `manifest.yaml` is exactly
+  `{format:"wordhunter-transfer" (str), schemaVersion:1 (int),
+  appVersion:"0.1.0" (str, the native crate version; production import
+  validates only format+schemaVersion), exportedAt:"<digit string>"
+  (str), scope:"all" (str)}`; every envelope (incl. those inside
+  `book.yaml` wrappers) has exactly the production `record_value` keys
+  `{format:1 int, schemaVersion:2 int, key, kind (== infer_kind(key)),
+  updatedAt:"<digit string>", deletedAt:null, deviceId:"wordhunter-native",
+  causal:{"wordhunter-native":<int millis>}, data}`; every
+  `words/<stem>.yaml` / `records/<stem>.yaml` stem recomputes (Python
+  `hashlib.sha256`) to the 64-hex SHA-256 of its envelope `key`; each
+  `books/<id>/book.yaml` is exactly
+  `{schemaVersion:1, bookId:<dir id>, records:[<text envelope with
+  data.id==bookId>]}`; no unexpected or duplicate zip entries, and no
+  device-secret (`…apikey`) pref exported. Vocab payloads vs the
+  canonical field union in production `record_files/merge.rs`
+  (status/schedule bundles + word/article/note/imageUrl/translation*/
+  examples/addedAt/updatedAt): the union of native seed keys is a strict
+  **subset** — present: addedAt, difficulty, efactor, examples, interval,
+  lastReviewedAt, learningStartedAt, nextDate, note, repetition,
+  srsAlgorithm, stability, status, translation, updatedAt, word; missing
+  (native model has no such fields; production treats them as absent):
+  article, imageUrl, knownAt, statusUpdatedAt, translationAutoRejected,
+  translationLanguage, translationSource. Native-only extras on the seed
+  export: none (`context`/`sourceTitle` are emitted by the exporter only
+  when non-empty, and are empty in the seed). Profile payloads
+  (`{name, preferences:{dictionaryUrl}, reviewsByDay:{day:int}}`) and the
+  9 pref payloads (theme/locale/learningLanguage/readerFontSize/
+  srsAlgorithm/autoAddLearningOnly/hideKnownIgnored/highlightNewTokens/
+  dictionaryUrl, raw values) match the shapes `import_production` maps
+  back.
+
+### Live probes III (conda OCR/MOBI) (2026-12-17)
+
+Third round on branch `feat/egui-native-oneshot`: re-probe of the tesseract
+and MOBI branches left unexercised by "Live probes II", using user-space
+installs only (no elevation, nothing machine-scoped). Temporary probe bin
+`native/src/bin/ocr_probe3.rs` (calling
+`import_formats::{image_ocr_text, pdf_ocr_text, mobi_text}`) was run and
+deleted (`src/bin/` removed); the only permanent change from this round is
+this subsection. Fixtures were reused from
+`%TEMP%\wordhunter-import-probe\` (hello.png, hello.jpg, scan.pdf,
+probe.epub); probe.mobi was created this round (see MOBI bullet).
+
+- **micromamba bootstrap.** `https://micro.mamba.pm/api/micromamba/win-64/latest`
+  → `%TEMP%\micromamba.tar.bz2` (4,696,444 bytes), expanded with Windows
+  bsdtar; the binary is at `%TEMP%\micromamba\Library\bin\micromamba.exe`
+  (`micromamba 2.10.0`), not the tarball-root path.
+- **tesseract + poppler via conda-forge: installed.** `micromamba create -y
+  -p %TEMP%\wh-conda -c conda-forge tesseract poppler` (exit 0, 54 packages,
+  236 MB download): `tesseract 5.5.5` (`tesseract --version`:
+  `tesseract 5.5.5`, leptonica 1.87.0) and `poppler 26.12.0`
+  (`pdftoppm -v` → `pdftoppm version 26.12.0`), both in
+  `%TEMP%\wh-conda\Library\bin\`. Gotcha: tesseract run directly from that
+  dir fails with `Error opening data file ./eng.traineddata … Please make
+  sure the TESSDATA_PREFIX environment variable is set` (exit 1) — the 125
+  traineddata files live in `%TEMP%\wh-conda\share\tessdata\`, and only a
+  `micromamba run`-activated shell sets `TESSDATA_PREFIX` itself. The probe
+  therefore exported `TESSDATA_PREFIX=%TEMP%\wh-conda\share\tessdata` in its
+  shell (child processes inherit it); with it, direct
+  `tesseract hello.png stdout --psm 6` → `Hello OCR world 123`, exit 0.
+  pdftoppm needed no such help (rendered scan.pdf at 200 dpi standalone).
+- **calibre via conda-forge: not available for win-64.** Adding it to the
+  same env failed verbatim: `error libmamba Could not solve for environment
+  specs — The following package could not be installed └─ calibre =* *
+  does not exist (perhaps a typo or a missing channel).` (exit 1,
+  `critical libmamba Could not solve for environment specs`);
+  `micromamba search -c conda-forge calibre` → `No entries matching
+  "calibre" found`. So conda-forge win-64 ships no calibre package at all.
+  Fallback used (user-space, no installer): the official portable build —
+  `calibre-portable-installer-9.20.0.exe` (GitHub release v9.20.0 asset,
+  264,527,112 bytes) carries its payload as a LZIP tar in an `.rsrc` EXTRA
+  resource (7-Zip lists it only as PE sections and its embedded-LZIP build
+  refuses it); extracting that resource and running bsdtar on it
+  (`tar -xf payload.lz`, libarchive decompresses LZIP itself) yields
+  `Calibre Portable\Calibre\ebook-convert.exe` under
+  `%TEMP%\calibre-winport\`, and `ebook-convert --version` →
+  `ebook-convert.exe (calibre 9.20.0)`. (The similarly named
+  `calibre-9.20.0-x86_64.txz` release asset is the *Linux* portable build —
+  ELF launchers, useless on Windows; deleted again.)
+- **OCR probe: tesseract branch exercised for image and PDF.**
+  With `WORDHUNTER_TESSERACT=%TEMP%\wh-conda\Library\bin\tesseract.exe`,
+  `WORDHUNTER_PDFTOPPM=%TEMP%\wh-conda\Library\bin\pdftoppm.exe` and
+  `TESSDATA_PREFIX` as above: `image_ocr_text(hello.png)` →
+  `OK: "Hello OCR world 123"`, `image_ocr_text(hello.jpg)` →
+  `OK: "Hello OCR world 123"`, `pdf_ocr_text(scan.pdf)` →
+  `OK: "Hello OCR world 123"` (all exact). Branch proof beyond code reading
+  (`image_ocr_text` gates solely on `tesseract_available()` =
+  `tesseract --version`; `pdf_ocr_text` gates on tesseract **and**
+  pdftoppm, then renders pages with pdftoppm and OCRs each with tesseract):
+  a second run with `TESSDATA_PREFIX` pointed at a nonexistent dir made all
+  three calls fail with `tesseract failed with exit code 1: … Error opening
+  data file ./eng.traineddata … Could not initialize tesseract.` — `--version`
+  still passes there, so the tesseract probe succeeds and its error is
+  returned directly with **no** fall-through to the PaddleOCR runner (which,
+  per round II, would have succeeded). The PDF error being tesseract's (not
+  pdftoppm's) also shows pdftoppm rendering succeeded first. This closes
+  round II's gap: the tesseract+pdftoppm PDF branch works with a
+  user-scoped tesseract; note only the `TESSDATA_PREFIX` caveat above
+  (activation/`micromamba run` sets it, a bare PATH entry would not).
+- **MOBI probe: success path exercised for the first time.**
+  `ebook-convert probe.epub probe.mobi` (shell, calibre 9.20.0 portable,
+  exit 0, `MOBI output written to …\probe.mobi`, 9,866 bytes), then with
+  `WORDHUNTER_EBOOK_CONVERT=%TEMP%\calibre-winport\Calibre Portable\Calibre\ebook-convert.exe`
+  (the env candidate is tried first in `ebook_convert_candidates()`; no
+  `ebook-convert` is on PATH and no `Program Files\Calibre2` exists):
+  `mobi_text(probe.mobi)` →
+  `OK: "Chapter two comes first in spine.\n\nChapter One Heading\n\nHello EPUB world & friends.\n\nSecond paragraph one.\n\nTable of Contents\n\nChapter One Heading"`
+  — expected chapter strings present, fixture spine order (chapter2 before
+  chapter1) preserved through MOBI→EPUB reconversion, plus calibre's
+  generated in-line TOC heading at the end.

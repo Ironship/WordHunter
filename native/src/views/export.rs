@@ -4,17 +4,17 @@
 //! holding the whole native `AppData`, plus a `manifest.json`). It is not
 //! the production desktop/Android ZIP (per-record YAML files + book images,
 //! see README "Exports, imports, and backups") and is labelled as such.
-//! The separate production section below imports the real transfer ZIP
-//! (`store::import_production_zip`); production export awaits the `sha2`
-//! dependency (see `store::export_production_zip`).
+//! The separate production section below imports and exports the real
+//! production transfer ZIP (`store::import_production_zip` /
+//! `store::export_production_zip`, sha256-named record files).
 //!
 //! The Anki TSV mirrors production `src-tauri/src/vocab_export/tsv.rs`:
 //! `#separator:tab` / `#html:false` / `#columns:word<TAB>translation<TAB>
 //! context<TAB>article` header lines, tab-separated rows in that column
-//! order, whitespace-collapsed cells, sorted by word. Production defaults
-//! its exported statuses to `["learning"]`
-//! (`state/defaults.ts` `ankiExportStatuses`), so this view exports
-//! learning words only. The native `WordEntry` has no article field, so
+//! order, whitespace-collapsed cells, sorted by word. The exported
+//! statuses come from `prefs.anki_export_statuses` (production
+//! `state/defaults.ts` `ankiExportStatuses` defaults to `["learning"]`,
+//! editable in Settings). The native `WordEntry` has no article field, so
 //! the article column is empty (a trailing tab is kept).
 
 use crate::app::{tokens_for, WordHunterApp};
@@ -168,14 +168,29 @@ fn display_word<'a>(key: &'a str, entry: &'a WordEntry) -> &'a str {
     }
 }
 
-/// Builds the Anki TSV for learning words only (production default
+/// Statuses selected for Anki export (`prefs.anki_export_statuses`, parsed
+/// with `VocabStatus::from_str_lossy`), deduplicated in first-seen order.
+fn selected_anki_statuses(app: &WordHunterApp) -> Vec<VocabStatus> {
+    let mut selected: Vec<VocabStatus> = Vec::new();
+    for raw in &app.data.prefs.anki_export_statuses {
+        let status = VocabStatus::from_str_lossy(raw);
+        if !selected.contains(&status) {
+            selected.push(status);
+        }
+    }
+    selected
+}
+
+/// Builds the Anki TSV for words whose status is in
+/// `prefs.anki_export_statuses` (production default
 /// `ankiExportStatuses: ["learning"]`). Returns (content, row count).
 #[cfg(not(target_os = "android"))]
 fn build_anki_tsv(app: &WordHunterApp) -> (String, usize) {
+    let selected = selected_anki_statuses(app);
     let mut entries: Vec<(&String, &WordEntry)> = Vec::new();
     if let Some(profile) = app.data.profile() {
         for (key, entry) in &profile.vocab {
-            if entry.status == VocabStatus::Learning {
+            if selected.contains(&entry.status) {
                 entries.push((key, entry));
             }
         }
@@ -229,16 +244,18 @@ fn desktop_only_status(app: &mut WordHunterApp) {
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let tokens = tokens_for(&app.data.prefs.theme);
     let current_lang = app.current_lang();
-    let (profile_words, learning_words) = match app.data.profile() {
+    let selected_statuses = selected_anki_statuses(app);
+    let (profile_words, selected_words) = match app.data.profile() {
         Some(p) => (
             p.vocab.len(),
             p.vocab
                 .values()
-                .filter(|w| w.status == VocabStatus::Learning)
+                .filter(|w| selected_statuses.contains(&w.status))
                 .count(),
         ),
         None => (0, 0),
     };
+    let selected_labels: Vec<&str> = selected_statuses.iter().map(|s| s.as_str()).collect();
 
     // --- Transfer package (native format) ----------------------------------
     ui.label(
@@ -603,8 +620,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     );
     ui.label(
         egui::RichText::new(format!(
-            "Exports learning words only ({learning_words} in {current_lang}) as a TSV file \
-             with columns word, translation, context, article (production format)."
+            "Exports {selected_words} words with selected statuses ({}) as TSV \
+             with columns word, translation, context, article (production format).",
+            if selected_labels.is_empty() {
+                "none selected".to_string()
+            } else {
+                selected_labels.join(", ")
+            }
         ))
         .color(tokens.muted),
     );
@@ -618,7 +640,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .color(tokens.muted),
     );
     ui.add_space(6.0);
-    if ui.button("Export learning words to Anki (TSV)").clicked() {
+    if ui.button("Export words to Anki (TSV)").clicked() {
         #[cfg(target_os = "android")]
         desktop_only_status(app);
         #[cfg(not(target_os = "android"))]
@@ -632,10 +654,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 ));
             } else if let Some(path) = save_path("vocab-anki.tsv", &["tsv", "txt"]) {
                 match std::fs::write(&path, tsv) {
-                    Ok(()) => app.set_status(format!(
-                        "Exported {count} learning words to {}",
-                        path.display()
-                    )),
+                    Ok(()) => {
+                        app.set_status(format!("Exported {count} words to {}", path.display()))
+                    }
                     Err(e) => app.set_status(format!("Could not export to Anki: {e}")),
                 }
             }

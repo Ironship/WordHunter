@@ -11,6 +11,16 @@ use std::fmt;
 
 pub const DESKTOP_ONLY_ERROR: &str = "Text-to-speech is desktop-only in this build.";
 
+/// One spoken word and when it occurs in the synthesized audio, as reported
+/// by Edge TTS word-boundary metadata. `offset` is from the start of the
+/// audio; `duration` is how long the word is spoken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordTiming {
+    pub text: String,
+    pub offset: std::time::Duration,
+    pub duration: std::time::Duration,
+}
+
 /// Voice by language prefix. Mirrors the production voice table in
 /// `src-tauri/src/tts.rs` (plus `pt`, which production falls back to English
 /// for). Unknown languages use `en-US-AriaNeural`.
@@ -35,12 +45,30 @@ fn voice_for(lang: &str) -> &'static str {
     }
 }
 
+/// Edge TTS reports boundary timings in 100ns ticks (10,000,000 per second).
+#[cfg(not(target_os = "android"))]
+fn ticks_to_duration(ticks: u64) -> std::time::Duration {
+    std::time::Duration::new(ticks / 10_000_000, ((ticks % 10_000_000) * 100) as u32)
+}
+
 /// Blocking synthesis of `text` spoken in `lang` to MP3 bytes. Safe to call
 /// from any thread (never from the UI thread in practice: it blocks on the
 /// network). A shared tokio runtime and Edge TTS client are created once
 /// per process and cached, with a 14s timeout like production.
 #[cfg(not(target_os = "android"))]
 pub fn synthesize(text: &str, lang: &str) -> Result<Vec<u8>, String> {
+    Ok(synthesize_full(text, lang)?.0)
+}
+
+/// Like [`synthesize`], but also returns the per-word boundary timings Edge
+/// TTS reports for the audio (in spoken order), for read-along highlighting.
+#[cfg(not(target_os = "android"))]
+pub fn synthesize_timed(text: &str, lang: &str) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
+    synthesize_full(text, lang)
+}
+
+#[cfg(not(target_os = "android"))]
+fn synthesize_full(text: &str, lang: &str) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
     use edge_tts_rust::{Boundary, EdgeTtsClient, SpeakOptions};
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
@@ -99,11 +127,28 @@ pub fn synthesize(text: &str, lang: &str) -> Result<Vec<u8>, String> {
         .map_err(|_| format!("TTS request timed out after {TIMEOUT_SECONDS} seconds"))?
         .map_err(|error| error.to_string())
     })?;
-    Ok(result.audio)
+    // `client.synthesize` already collects the metadata the server sends
+    // for `Boundary::Word` into `SynthesisResult::boundaries`, in order.
+    let timings = result
+        .boundaries
+        .into_iter()
+        .filter(|boundary| boundary.kind == Boundary::Word)
+        .map(|boundary| WordTiming {
+            text: boundary.text,
+            offset: ticks_to_duration(boundary.offset_ticks),
+            duration: ticks_to_duration(boundary.duration_ticks),
+        })
+        .collect();
+    Ok((result.audio, timings))
 }
 
 #[cfg(target_os = "android")]
 pub fn synthesize(_text: &str, _lang: &str) -> Result<Vec<u8>, String> {
+    Err(DESKTOP_ONLY_ERROR.to_string())
+}
+
+#[cfg(target_os = "android")]
+pub fn synthesize_timed(_text: &str, _lang: &str) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
     Err(DESKTOP_ONLY_ERROR.to_string())
 }
 

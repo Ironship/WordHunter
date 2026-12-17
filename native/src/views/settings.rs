@@ -4,6 +4,7 @@
 //! buttons so we don't write the file on every keystroke.
 
 use crate::app::WordHunterApp;
+use crate::model::VocabStatus;
 use eframe::egui;
 use std::sync::{Mutex, OnceLock};
 
@@ -169,7 +170,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .default_open(true)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let mut draft = learning_lang_draft().lock().unwrap_or_else(|e| e.into_inner());
+                let mut draft = learning_lang_draft()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let buf = draft.get_or_insert_with(|| app.data.prefs.learning_language.clone());
                 ui.add(egui::TextEdit::singleline(buf).desired_width(80.0));
                 let typed = buf.clone();
@@ -196,6 +199,37 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     egui::CollapsingHeader::new(app.t("settings.groupReader"))
         .default_open(true)
         .show(ui, |ui| {
+            // Reader font family ("serif" | "sans" | "dyslexia"; consumption
+            // by the reader view is handled there).
+            ui.horizontal(|ui| {
+                ui.label("Reader font family");
+                let current = app.data.prefs.reader_font_family.clone();
+                let selected_label = match current.as_str() {
+                    "sans" => "Sans",
+                    "dyslexia" => "Dyslexia-friendly",
+                    _ => "Serif",
+                };
+                let mut chosen: Option<String> = None;
+                egui::ComboBox::from_id_salt("settings-reader-font-family")
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        for (code, label) in [
+                            ("serif", "Serif"),
+                            ("sans", "Sans"),
+                            ("dyslexia", "Dyslexia-friendly"),
+                        ] {
+                            if ui.selectable_label(current == code, label).clicked() {
+                                chosen = Some(code.to_string());
+                            }
+                        }
+                    });
+                if let Some(code) = chosen {
+                    if code != app.data.prefs.reader_font_family {
+                        app.data.prefs.reader_font_family = code;
+                        app.save();
+                    }
+                }
+            });
             let size_label = format!("{:.0}px", app.data.prefs.reader_font_size);
             let resp = ui.add(
                 egui::Slider::new(&mut app.data.prefs.reader_font_size, 12.0..=32.0)
@@ -255,12 +289,54 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         });
 
+    // --- Anki export ----------------------------------------------------------
+    egui::CollapsingHeader::new("Anki export")
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.label("Statuses included in the Anki TSV export:");
+            // Rebuilt in canonical VocabStatus::all() order on any change,
+            // so the stored vec never gains duplicates. An empty selection
+            // is allowed here; the export view then reports that no words
+            // match the selected statuses.
+            let mut selected: Vec<String> = Vec::new();
+            let mut changed = false;
+            ui.horizontal_wrapped(|ui| {
+                for status in VocabStatus::all() {
+                    let code = status.as_str();
+                    let label = match status {
+                        VocabStatus::New => "New",
+                        VocabStatus::Learning => "Learning",
+                        VocabStatus::Known => "Known",
+                        VocabStatus::Ignored => "Ignored",
+                    };
+                    let mut checked = app
+                        .data
+                        .prefs
+                        .anki_export_statuses
+                        .iter()
+                        .any(|s| s == code);
+                    if ui.checkbox(&mut checked, label).changed() {
+                        changed = true;
+                    }
+                    if checked {
+                        selected.push(code.to_string());
+                    }
+                }
+            });
+            if changed {
+                app.data.prefs.anki_export_statuses = selected;
+                app.save();
+            }
+        });
+
     // --- Dictionary URL -------------------------------------------------------
     egui::CollapsingHeader::new("Dictionary")
         .default_open(true)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let mut draft = dictionary_url_draft().lock().unwrap_or_else(|e| e.into_inner());
+                let mut draft = dictionary_url_draft()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let buf = draft.get_or_insert_with(|| app.data.prefs.dictionary_url.clone());
                 ui.add(
                     egui::TextEdit::singleline(buf)
@@ -287,7 +363,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             let mut key_typed = String::new();
             ui.label("Endpoint");
             ui.horizontal(|ui| {
-                let mut draft = ai_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner());
+                let mut draft = ai_endpoint_draft()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let buf = draft.get_or_insert_with(|| app.data.prefs.ai_endpoint.clone());
                 ui.add(
                     egui::TextEdit::singleline(buf)
@@ -350,7 +428,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .default_open(true)
         .show(ui, |ui| {
             let path_str = {
-                let mut draft = production_dir_draft().lock().unwrap_or_else(|e| e.into_inner());
+                let mut draft = production_dir_draft()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let buf =
                     draft.get_or_insert_with(|| default_production_dir().display().to_string());
                 ui.add(
@@ -391,9 +471,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         app.save();
                         app.reload_locale();
                         app.selected_text_id = app.data.texts.first().map(|t| t.id.clone());
-                        *learning_lang_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        *dictionary_url_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        *ai_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *learning_lang_draft()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                        *dictionary_url_draft()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                        *ai_endpoint_draft()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
                         *ai_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
                         *ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
                         app.set_status(format!(
@@ -435,9 +521,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 app.save();
                 app.reload_locale();
                 app.set_status("Experiment data reset to seed demo data.");
-                *learning_lang_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
-                *dictionary_url_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
-                *ai_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *learning_lang_draft()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                *dictionary_url_draft()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                *ai_endpoint_draft()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 *ai_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
             }

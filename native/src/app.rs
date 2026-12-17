@@ -417,6 +417,116 @@ impl WordHunterApp {
             self.view = View::Settings;
         }
     }
+
+    /// Sidebar content shared by the desktop panel and the compact
+    /// (Pocket) overlay drawer: title, language row, nav rows, theme button.
+    /// `compact` is passed in because the nav-click handler closes the
+    /// drawer only in the compact layout (the available width inside a
+    /// panel/area cannot be used to derive it).
+    fn sidebar_content(&mut self, ui: &mut egui::Ui, tokens: &ThemeTokens, compact: bool) {
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new(self.t("app.title"))
+                    .strong()
+                    .size(17.0)
+                    .color(tokens.sidebar_ink),
+            );
+            ui.add_space(6.0);
+            // Language row: native (interface lang) -> learning lang.
+            ui.horizontal(|ui| {
+                let lang = self.current_lang();
+                let (flag_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(22.0, 15.0), egui::Sense::hover());
+                paint_flag(ui.painter(), flag_rect, &self.data.prefs.locale);
+                ui.label(egui::RichText::new("→").small().color(tokens.muted));
+                let (flag_rect2, _) =
+                    ui.allocate_exact_size(egui::vec2(22.0, 15.0), egui::Sense::hover());
+                paint_flag(ui.painter(), flag_rect2, &lang);
+                let codes: Vec<String> = self.data.profiles.keys().cloned().collect();
+                egui::ComboBox::from_id_salt("lang")
+                    .selected_text(lang.clone())
+                    .show_ui(ui, |ui| {
+                        for code in &codes {
+                            if ui.selectable_label(&lang == code, code.clone()).clicked() {
+                                self.data.prefs.learning_language = code.clone();
+                                self.save();
+                                ui.ctx().memory_mut(|m| {
+                                    if let Some(fid) = m.focused() {
+                                        m.surrender_focus(fid);
+                                    }
+                                });
+                            }
+                        }
+                    });
+            });
+            ui.add_space(14.0);
+            for view in View::all() {
+                let selected = self.view == view;
+                let (rect, response) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 36.0),
+                    egui::Sense::click(),
+                );
+                let painter = ui.painter().clone();
+                if selected {
+                    painter.rect_filled(rect, egui::CornerRadius::same(6), tokens.sidebar_active);
+                    painter.rect_stroke(
+                        rect,
+                        egui::CornerRadius::same(6),
+                        egui::Stroke::new(1.0, tokens.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                } else if response.hovered() {
+                    painter.rect_filled(
+                        rect,
+                        egui::CornerRadius::same(6),
+                        tokens.sidebar_active.gamma_multiply(0.45),
+                    );
+                }
+                paint_nav_icon(
+                    &painter,
+                    rect.min + egui::vec2(20.0, 18.0),
+                    view,
+                    tokens.sidebar_ink,
+                );
+                painter.text(
+                    rect.min + egui::vec2(42.0, 18.0),
+                    egui::Align2::LEFT_CENTER,
+                    self.t(view.i18n_key()),
+                    egui::FontId::proportional(15.0),
+                    tokens.sidebar_ink,
+                );
+                painter.text(
+                    rect.right_center() - egui::vec2(4.0, 0.0),
+                    egui::Align2::RIGHT_CENTER,
+                    view.shortcut(),
+                    egui::FontId::proportional(10.0),
+                    tokens.muted,
+                );
+                if response.clicked() {
+                    self.view = view;
+                    if compact {
+                        self.sidebar_open = false;
+                    }
+                }
+                ui.add_space(3.0);
+            }
+
+            // Theme cycle pinned to the sidebar bottom.
+            let remaining = ui.available_height();
+            if remaining > 48.0 {
+                ui.add_space(remaining - 42.0);
+            }
+            if ui
+                .button(
+                    egui::RichText::new(format!("Theme: {}", self.data.prefs.theme))
+                        .color(tokens.sidebar_ink),
+                )
+                .clicked()
+            {
+                self.cycle_theme();
+            }
+        });
+    }
 }
 
 /// Minimal line icons drawn with the painter (production uses Lucide icons;
@@ -598,12 +708,12 @@ impl eframe::App for WordHunterApp {
         apply_theme(&ctx, &theme);
         let tokens = tokens_for(&theme);
         self.handle_shortcuts(&ctx);
-        // Compact (Pocket-like) layout below this width: bottom navigation
-        // instead of the desktop sidebar.
+        // Compact (Pocket-like) layout below this width: hamburger drawer
+        // overlay instead of the desktop sidebar.
         let compact = ui.available_width() < 700.0;
 
         // ---- Left sidebar (desktop column; hamburger drawer when compact) ----
-        if !compact || self.sidebar_open {
+        if !compact {
             egui::Panel::left("sidebar")
                 .default_size(212.0)
                 .resizable(false)
@@ -613,111 +723,45 @@ impl eframe::App for WordHunterApp {
                         .inner_margin(egui::Margin::same(12)),
                 )
                 .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(self.t("app.title"))
-                                .strong()
-                                .size(17.0)
-                                .color(tokens.sidebar_ink),
-                        );
-                        ui.add_space(6.0);
-                        // Language row: native (interface lang) -> learning lang.
-                        ui.horizontal(|ui| {
-                            let lang = self.current_lang();
-                            let (flag_rect, _) = ui
-                                .allocate_exact_size(egui::vec2(22.0, 15.0), egui::Sense::hover());
-                            paint_flag(ui.painter(), flag_rect, &self.data.prefs.locale);
-                            ui.label(egui::RichText::new("→").small().color(tokens.muted));
-                            let (flag_rect2, _) = ui
-                                .allocate_exact_size(egui::vec2(22.0, 15.0), egui::Sense::hover());
-                            paint_flag(ui.painter(), flag_rect2, &lang);
-                            let codes: Vec<String> = self.data.profiles.keys().cloned().collect();
-                            egui::ComboBox::from_id_salt("lang")
-                                .selected_text(lang.clone())
-                                .show_ui(ui, |ui| {
-                                    for code in &codes {
-                                        if ui
-                                            .selectable_label(&lang == code, code.clone())
-                                            .clicked()
-                                        {
-                                            self.data.prefs.learning_language = code.clone();
-                                            self.save();
-                                        }
-                                    }
-                                });
-                        });
-                        ui.add_space(14.0);
-                        for view in View::all() {
-                            let selected = self.view == view;
-                            let (rect, response) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 36.0),
-                                egui::Sense::click(),
-                            );
-                            let painter = ui.painter().clone();
-                            if selected {
-                                painter.rect_filled(
-                                    rect,
-                                    egui::CornerRadius::same(6),
-                                    tokens.sidebar_active,
-                                );
-                                painter.rect_stroke(
-                                    rect,
-                                    egui::CornerRadius::same(6),
-                                    egui::Stroke::new(1.0, tokens.accent),
-                                    egui::StrokeKind::Inside,
-                                );
-                            } else if response.hovered() {
-                                painter.rect_filled(
-                                    rect,
-                                    egui::CornerRadius::same(6),
-                                    tokens.sidebar_active.gamma_multiply(0.45),
-                                );
-                            }
-                            paint_nav_icon(
-                                &painter,
-                                rect.min + egui::vec2(20.0, 18.0),
-                                view,
-                                tokens.sidebar_ink,
-                            );
-                            painter.text(
-                                rect.min + egui::vec2(42.0, 18.0),
-                                egui::Align2::LEFT_CENTER,
-                                self.t(view.i18n_key()),
-                                egui::FontId::proportional(15.0),
-                                tokens.sidebar_ink,
-                            );
-                            painter.text(
-                                rect.right_center() - egui::vec2(4.0, 0.0),
-                                egui::Align2::RIGHT_CENTER,
-                                view.shortcut(),
-                                egui::FontId::proportional(10.0),
-                                tokens.muted,
-                            );
-                            if response.clicked() {
-                                self.view = view;
-                                if compact {
-                                    self.sidebar_open = false;
-                                }
-                            }
-                            ui.add_space(3.0);
-                        }
-
-                        // Theme cycle pinned to the sidebar bottom.
-                        let remaining = ui.available_height();
-                        if remaining > 48.0 {
-                            ui.add_space(remaining - 42.0);
-                        }
-                        if ui
-                            .button(
-                                egui::RichText::new(format!("Theme: {}", self.data.prefs.theme))
-                                    .color(tokens.sidebar_ink),
-                            )
-                            .clicked()
-                        {
-                            self.cycle_theme();
-                        }
-                    });
+                    self.sidebar_content(ui, &tokens, compact);
                 });
+        } else if self.sidebar_open {
+            // Pocket drawer: an overlay area on top of the content (like the
+            // production Android drawer), not a space-reserving panel — a
+            // panel would push/clip the main content instead of covering it.
+            let drawer = egui::Area::new(egui::Id::new("pocket-drawer"))
+                .fixed_pos(ctx.content_rect().min)
+                .order(egui::Order::Foreground)
+                .movable(false)
+                .sense(egui::Sense::click())
+                .show(&ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(tokens.sidebar_bg)
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(260.0);
+                            // Full-height drawer (minus frame margins) on any
+                            // screen height; also drives the theme-button
+                            // pinning via ui.available_height() below.
+                            ui.set_height((ctx.content_rect().height() - 24.0).max(0.0));
+                            self.sidebar_content(ui, &tokens, compact)
+                        })
+                });
+            // Tap outside the drawer closes it (the press that opened it via
+            // the hamburger is inside the drawer rect, so it cannot
+            // immediately re-close it; nav selection also closes — see
+            // sidebar_content).
+            let drawer_rect = drawer.response.rect;
+            let outside_press = ctx.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .or_else(|| i.pointer.press_origin())
+                        .map_or(false, |pos| !drawer_rect.contains(pos))
+            });
+            if outside_press {
+                self.sidebar_open = false;
+            }
         }
 
         // Compact (Pocket) layout navigates via the hamburger drawer in

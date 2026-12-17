@@ -1,10 +1,53 @@
 //! Graphs view: vocab stats, status distribution, review heatmap, and
-//! short bar charts for reviews / words added over the last 14 days.
+//! bar charts for reviews / words added over the selected range.
+//!
+//! Production `graphRange` is only `"recent" | "all"` (default `"recent"`);
+//! this view expands it to 7d / 30d / 90d / All buttons, mapping the
+//! production default `recent` to 30 days.
 
 use crate::app::WordHunterApp;
-use crate::model::{days_since_epoch, days_to_iso, VocabStatus};
+use crate::model::{days_since_epoch, days_to_iso, iso_to_days, VocabStatus};
 use eframe::egui;
 use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
+
+/// Selected heatmap / bar-chart range. Default is 30 days, mirroring
+/// production's default `graphRange: "recent"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GraphRange {
+    Days7,
+    Days30,
+    Days90,
+    All,
+}
+
+fn graph_range_state() -> &'static Mutex<GraphRange> {
+    static RANGE: OnceLock<Mutex<GraphRange>> = OnceLock::new();
+    RANGE.get_or_init(|| Mutex::new(GraphRange::Days30))
+}
+
+/// Resolve a range to a day count. `All` covers every day present in
+/// `reviews_by_day`, with a 182-day minimum fallback and a 366-day cap.
+fn resolve_range_days(
+    range: GraphRange,
+    reviews_by_day: &BTreeMap<String, i64>,
+    today_days: i64,
+) -> i64 {
+    match range {
+        GraphRange::Days7 => 7,
+        GraphRange::Days30 => 30,
+        GraphRange::Days90 => 90,
+        GraphRange::All => {
+            let span = reviews_by_day
+                .keys()
+                .filter_map(|iso| iso_to_days(iso))
+                .min()
+                .map(|earliest| (today_days - earliest + 1).max(1))
+                .unwrap_or(182);
+            span.max(182).min(366)
+        }
+    }
+}
 
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // Page title/eyebrow come from the app shell header.
@@ -52,6 +95,31 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         ui.label(app.t("graphs.empty"));
     }
 
+    // --- Range selector -----------------------------------------------------
+    let selected_range = {
+        let mut range = graph_range_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ui.horizontal(|ui| {
+            ui.label("Range:");
+            for (value, label) in [
+                (GraphRange::Days7, "7d"),
+                (GraphRange::Days30, "30d"),
+                (GraphRange::Days90, "90d"),
+                (GraphRange::All, "All"),
+            ] {
+                if ui.selectable_label(*range == value, label).clicked() {
+                    *range = value;
+                }
+            }
+        });
+        *range
+    };
+    let range_days = resolve_range_days(selected_range, &reviews_by_day, today_days);
+    // Bar charts get at most 90 bars (and at least the 7-day range).
+    let bar_days = range_days.clamp(7, 90);
+    ui.add_space(8.0);
+
     // --- Stat cards -------------------------------------------------------
     ui.horizontal_wrapped(|ui| {
         stat_card(ui, "Total words", total);
@@ -85,9 +153,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
     ui.add_space(8.0);
 
-    // --- Review heatmap: last 26 weeks ------------------------------------
-    ui.heading("Review heatmap (last 26 weeks)");
-    heatmap(ui, &reviews_by_day, today_days);
+    // --- Review heatmap: selected range -----------------------------------
+    ui.heading(format!("Review heatmap (last {range_days} days)"));
+    heatmap(ui, &reviews_by_day, today_days, range_days);
     ui.horizontal(|ui| {
         let less = app.t("graphs.less");
         let more = app.t("graphs.more");
@@ -114,9 +182,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     });
     ui.add_space(8.0);
 
-    // --- Last 14 days: reviews --------------------------------------------
-    ui.heading("Reviews — last 14 days");
-    let review_series = last_days_series(today_days, 14, &reviews_by_day);
+    // --- Reviews over the selected range ----------------------------------
+    ui.heading(format!("Reviews — last {bar_days} days"));
+    let review_series = last_days_series(today_days, bar_days, &reviews_by_day);
     bar_chart(
         ui,
         &review_series,
@@ -124,10 +192,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     );
     ui.add_space(8.0);
 
-    // --- Last 14 days: words added -----------------------------------------
+    // --- Words added over the selected range -------------------------------
     ui.heading(app.t("graphs.addedOverTime"));
-    ui.label("Words added per day — last 14 days");
-    let added_series = last_days_series(today_days, 14, &added_by_day);
+    ui.label(format!("Words added per day — last {bar_days} days"));
+    let added_series = last_days_series(today_days, bar_days, &added_by_day);
     bar_chart(ui, &added_series, egui::Color32::from_rgb(0x4d, 0xa3, 0xff));
 }
 
@@ -179,14 +247,25 @@ fn heat_color(count: i64, empty: egui::Color32) -> egui::Color32 {
     )
 }
 
-/// Last-26-weeks monospace heatmap. Hover is resolved manually against the
-/// allocated grid rect and rendered as a small painted tooltip.
-fn heatmap(ui: &mut egui::Ui, reviews: &BTreeMap<String, i64>, today_days: i64) {
-    let cell: f32 = 11.0;
-    let gap: f32 = 2.0;
-    let step = cell + gap;
-    let days: i64 = 182; // 26 weeks
-    let cols = ((days + 6) / 7) as f32; // 26
+/// Heatmap over the last `days` days (`ceil(days / 7)` columns). Hover is
+/// resolved manually against the allocated grid rect and rendered as a
+/// small painted tooltip. The cell shrinks to fit the available width.
+fn heatmap(ui: &mut egui::Ui, reviews: &BTreeMap<String, i64>, today_days: i64, days: i64) {
+    let days = days.max(1);
+    let cols = ((days + 6) / 7) as f32;
+    // Preferred 11px cells with 2px gaps; shrink the step so the whole
+    // grid fits the available width (narrow windows / 366-day `All`).
+    let desired_step: f32 = 13.0;
+    let fit_step = ((ui.available_width() + 2.0) / cols).max(2.5);
+    let step = desired_step.min(fit_step);
+    let gap: f32 = if step >= 10.0 {
+        2.0
+    } else if step >= 6.0 {
+        1.0
+    } else {
+        0.5
+    };
+    let cell = (step - gap).max(1.0);
     let size = egui::vec2(cols * step - gap, 7.0 * step - gap);
     let (_, rect) = ui.allocate_space(size);
     let empty = ui.visuals().faint_bg_color;

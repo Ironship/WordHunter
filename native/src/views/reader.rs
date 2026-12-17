@@ -69,6 +69,18 @@ pub struct ReaderState {
     /// Text id `visual_positions` was built for; keyboard navigation only
     /// trusts the map while it matches the open text.
     pub visual_text_id: Option<String>,
+    /// In-text find (production find.ts): bar open, current query, the
+    /// matching word-token ordinals (reading order, one entry per match
+    /// occurrence), and the index of the current match within them.
+    pub find_open: bool,
+    pub find_query: String,
+    pub find_matches: Vec<usize>,
+    pub find_current: usize,
+    /// Text id `find_matches` were computed for; a mismatch clears them.
+    pub find_text_id: Option<String>,
+    /// Ask the find TextEdit to take focus on its next render (set by
+    /// F3-open and by Enter-in-field stepping, consumed by the find bar).
+    pub find_focus_pending: bool,
 }
 
 /// Word-panel text fields addressable by keyboard focus shortcuts.
@@ -84,6 +96,12 @@ pub enum WordPanelField {
 /// non-deprecated name for the old `Id::new` root-id constructor).
 /// Stable ids are enough for focus requests and for recognising
 /// panel-edit focus (Escape/Ctrl+Enter).
+/// Stable egui id of the find bar's TextEdit (same `Id::unique` pattern
+/// as the word-panel edits; used for focus checks and Escape handling).
+fn find_edit_id() -> egui::Id {
+    egui::Id::unique("reader-find")
+}
+
 fn word_panel_edit_id(field: WordPanelField) -> egui::Id {
     match field {
         WordPanelField::Translation => egui::Id::unique("reader-word-translation"),
@@ -126,6 +144,12 @@ impl Default for ReaderState {
             pending_delete_key: None,
             visual_positions: Vec::new(),
             visual_text_id: None,
+            find_open: false,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_current: 0,
+            find_text_id: None,
+            find_focus_pending: false,
         }
     }
 }
@@ -145,6 +169,9 @@ pub(crate) struct TtsJob {
 pub(crate) struct TtsAudio {
     mp3: Vec<u8>,
     job: TtsJob,
+    /// Per-word timings from Edge TTS (`synthesize_timed`); empty when the
+    /// backend reported none (read-along then interpolates, see pump_tts).
+    timings: Vec<crate::tts::WordTiming>,
 }
 
 /// The sentence currently being played by the TTS player.
@@ -153,6 +180,27 @@ pub(crate) struct Playback {
     started: Instant,
     duration: f32,
     token_range: (usize, usize),
+    /// Word timings of the playing sentence (spoken order); indexes map
+    /// onto `token_range` by word order. Empty = duration interpolation.
+    timings: Vec<crate::tts::WordTiming>,
+}
+
+/// How strongly a token participates in the current find: the current
+/// match gets the selection background, other matches an amber wash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FindState {
+    None,
+    Match,
+    Current,
+}
+
+/// Pending find-bar button action, applied after the toolbar panel closes
+/// (so the selection/scroll helpers can run with the document locals).
+#[derive(Debug, Clone, Copy)]
+enum FindAction {
+    Next,
+    Prev,
+    Close,
 }
 
 /// One frame's worth of reader shortcut presses (production
@@ -178,6 +226,11 @@ struct KeyPresses {
     key_m: bool,
     key_y: bool,
     key_x: bool,
+    // b bookmark toggle, i image search, 5 accept smart suggestion
+    // (production reader-keys.ts).
+    key_b: bool,
+    key_i: bool,
+    key_5: bool,
     ctrl_c: bool,
     ctrl_e: bool,
 }
@@ -277,6 +330,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         text_language.clone()
     };
     let font_size = app.data.prefs.reader_font_size;
+    // Reader body font family from prefs ("serif" default, "sans",
+    // "dyslexia"); unknown values fall back to the serif family. The
+    // "reader-dyslexia" face is registered in lib.rs like "reader-serif".
+    let reader_font_family = match app.data.prefs.reader_font_family.as_str() {
+        "sans" => egui::FontFamily::Proportional,
+        "dyslexia" => egui::FontFamily::Name("reader-dyslexia".into()),
+        _ => egui::FontFamily::Name("reader-serif".into()),
+    };
     let hide_known_ignored = app.data.prefs.hide_known_ignored;
     let highlight_new = app.data.prefs.highlight_new;
     let mut selected_key = app.selected_word_key.clone();
@@ -396,6 +457,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         (unique_keys.len(), occurrences, known_ignored, learning, new)
     };
 
+    // Find matches belong to one text; switching texts invalidates them
+    // (the bar/query stay, matches recompute on the next step/typing).
+    if app.reader.find_text_id.as_deref() != Some(text_id.as_str()) {
+        app.reader.find_text_id = Some(text_id.clone());
+        app.reader.find_matches.clear();
+        app.reader.find_current = 0;
+    }
+
     // Keyboard shortcuts (production reader-keys.ts semantics), all gated
     // by the same no-text-edit-focused guard so arrows/digits keep editing
     // text fields while one has focus:
@@ -415,21 +484,28 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     //   confirm when the entry has progress), Ctrl+C copies the selected
     //   word/phrase, Ctrl+E asks the panel for an AI explanation.
     //
+    // Bookmark/find/image/suggestion actions (this round):
+    //   b toggles a persisted bookmark at the current word's global char
+    //     offset (production toggleReaderBookmarkAtCurrentWord toggles by
+    //     wordIndex; the native model stores char offsets per text);
+    //   F3 opens the find bar (+ Shift+F3 previous, Enter in the field
+    //     next) — handled OUTSIDE the guard below, like production's find
+    //     input keydown, because the find field itself has focus then;
+    //   i opens Wikipedia image search for the selected word in the
+    //     browser (production fetches thumbnails in-panel and saves one
+    //     into entry.imageUrl; native WordEntry has no image field);
+    //   5 accepts the panel's smart suggestion (German separable-verb
+    //     subset applied; the article subset needs WordEntry.article,
+    //     which the native model does not have — see smart_suggestion).
+    //
     // Deliberately NOT implemented (verified in reader-keys.ts, no native
     // equivalent within this file's ownership):
-    //   b toggles a persisted reader bookmark (bookmarks.ts stores them
-    //     in preferences.readerBookmarks; native `Prefs` in model.rs has
-    //     no such field and model.rs is out of scope — a session-only
-    //     bookmark would be fake parity);
-    //   i search/add image (native `WordEntry` has no image field and the
-    //     panel has no image search);
-    //   F3/Shift+F3 find-next/prev (no reader find UI in native);
     //   plain Enter show-answer and 1-5 in-text review grades (native has
     //     no in-text review reveal state — the panel shows grade buttons
     //     directly when due, and 1-4 already mean status here, matching
     //     the previous round; production gives in-text grades precedence
-    //     only while its show-answer flow is active);
-    //   5 accept smart suggestion (no smart-suggest feature in native).
+    //     only while its show-answer flow is active; consequently '5'
+    //     here never fights an in-text grade button).
     //
     // Escape / Ctrl+Enter / F6 are read OUTSIDE the guard below because
     // their whole point is to act while a panel edit has focus:
@@ -449,21 +525,38 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 || id == word_panel_edit_id(WordPanelField::Note)
                 || id == word_panel_edit_id(WordPanelField::Example)
         });
-        let (escape_pressed, pane_toggle_pressed) = ui.ctx().input(|i| {
-            let m = &i.modifiers;
-            let exact_ctrl = m.ctrl && !m.alt && !m.shift && !m.mac_cmd;
-            (
-                i.key_pressed(egui::Key::Escape),
-                (exact_ctrl && i.key_pressed(egui::Key::Enter))
-                    || (!m.ctrl
-                        && !m.alt
-                        && !m.shift
-                        && !m.mac_cmd
-                        && i.key_pressed(egui::Key::F6)),
-            )
-        });
+        let find_edit_focused = focused_id == Some(find_edit_id());
+        let (escape_pressed, pane_toggle_pressed, f3_plain, f3_shift, enter_pressed) =
+            ui.ctx().input(|i| {
+                let m = &i.modifiers;
+                let exact_ctrl = m.ctrl && !m.alt && !m.shift && !m.mac_cmd;
+                let no_mod = !m.ctrl && !m.alt && !m.mac_cmd && !m.shift;
+                let shift_only = m.shift && !m.ctrl && !m.alt && !m.mac_cmd;
+                (
+                    i.key_pressed(egui::Key::Escape),
+                    (exact_ctrl && i.key_pressed(egui::Key::Enter))
+                        || (no_mod && i.key_pressed(egui::Key::F6)),
+                    no_mod && i.key_pressed(egui::Key::F3),
+                    shift_only && i.key_pressed(egui::Key::F3),
+                    i.key_pressed(egui::Key::Enter),
+                )
+            });
         if escape_pressed {
-            if in_panel_edit {
+            if app.reader.find_open {
+                // Find open: Escape closes find first (production
+                // closeReaderFind), ahead of panel-edit surrender and
+                // selection clearing. Matches clear; the query text is
+                // kept (production keeps the input value too).
+                app.reader.find_open = false;
+                app.reader.find_matches.clear();
+                app.reader.find_current = 0;
+                app.reader.find_focus_pending = false;
+                if find_edit_focused {
+                    if let Some(id) = focused_id {
+                        ui.ctx().memory_mut(|mem| mem.surrender_focus(id));
+                    }
+                }
+            } else if in_panel_edit {
                 if let Some(id) = focused_id {
                     ui.ctx().memory_mut(|mem| mem.surrender_focus(id));
                 }
@@ -474,6 +567,58 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 app.reader.pending_delete_key = None;
                 selected_key = None;
             }
+        }
+        // F3 / Shift+F3 (production reader-keys.ts + find.ts input
+        // keydown): read here, outside the no-edit guard, because the
+        // find field legitimately holds focus while it is open. F3 with
+        // the bar closed opens it and focuses the input; with it open,
+        // F3/Enter-in-field step to the next match, Shift+F3 previous.
+        // (Production's reader-keys F3 gate is `plainKey`, which makes
+        // its Shift+F3 branch unreachable there; the find input's own
+        // keydown handles Shift+F3 — native mirrors the input handler.)
+        if f3_plain || f3_shift {
+            let dir = if f3_shift { -1 } else { 1 };
+            if !app.reader.find_open {
+                app.reader.find_open = true;
+                app.reader.find_focus_pending = true;
+            } else {
+                step_find(
+                    app,
+                    &text_id,
+                    &title,
+                    &lang,
+                    &content,
+                    &paragraphs,
+                    &paragraph_char_offsets,
+                    &word_positions,
+                    &tokenized,
+                    dir,
+                );
+                if find_edit_focused {
+                    app.reader.find_focus_pending = true;
+                }
+            }
+        }
+        if enter_pressed && find_edit_focused && app.reader.find_open {
+            // Enter in the find field = next match (production find input
+            // keydown: runFind(!shiftKey)). Shift+Enter = previous.
+            let shift = ui.ctx().input(|i| i.modifiers.shift);
+            step_find(
+                app,
+                &text_id,
+                &title,
+                &lang,
+                &content,
+                &paragraphs,
+                &paragraph_char_offsets,
+                &word_positions,
+                &tokenized,
+                if shift { -1 } else { 1 },
+            );
+            // Singleline TextEdit surrenders focus on Enter; reclaim it
+            // so typing/F3 keep working in the field (production keeps
+            // focus in the input).
+            app.reader.find_focus_pending = true;
         }
         if pane_toggle_pressed {
             if in_panel_edit {
@@ -539,6 +684,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 key_m: plain && i.key_pressed(egui::Key::M),
                 key_y: plain && i.key_pressed(egui::Key::Y),
                 key_x: plain && i.key_pressed(egui::Key::X),
+                key_b: plain && i.key_pressed(egui::Key::B),
+                key_i: plain && i.key_pressed(egui::Key::I),
+                key_5: plain && i.key_pressed(egui::Key::Num5),
                 ctrl_c: exact_ctrl && i.key_pressed(egui::Key::C),
                 ctrl_e: exact_ctrl && i.key_pressed(egui::Key::E),
             }
@@ -826,6 +974,83 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
             }
         }
+        if keys.key_b {
+            // b: toggle a bookmark at the current word (production
+            // toggleReaderBookmarkAtCurrentWord: removes the bookmark at
+            // the same wordIndex if one exists, else adds one; multiple
+            // per text allowed, capped at MAX_BOOKMARKS_PER_BOOK = 200).
+            // Native storage (model.rs): per-text sorted global char
+            // offsets, so "same word" = same token char_start — toggle
+            // equivalence holds for an unedited text/algorithm. No
+            // labels/colors/page info (production bookmark objects have
+            // those; the native model field is offsets only).
+            if let Some(current) = resolve_current_ordinal(app, &word_positions, &tokenized) {
+                let (p_idx, t_idx) = word_positions[current];
+                let offset = paragraph_char_offsets[p_idx] + tokenized[p_idx][t_idx].char_start;
+                let word = tokenized[p_idx][t_idx].text.clone();
+                let (message, now_empty) = {
+                    let entry = app
+                        .data
+                        .prefs
+                        .reader_bookmarks
+                        .entry(text_id.clone())
+                        .or_default();
+                    match entry.binary_search(&offset) {
+                        Ok(pos) => {
+                            entry.remove(pos);
+                            (format!("Bookmark removed at '{word}'."), entry.is_empty())
+                        }
+                        Err(pos) => {
+                            if entry.len() >= 200 {
+                                (
+                                    "Bookmark limit (200) reached for this text.".to_string(),
+                                    false,
+                                )
+                            } else {
+                                entry.insert(pos, offset);
+                                (format!("Bookmark added at '{word}'."), false)
+                            }
+                        }
+                    }
+                };
+                if now_empty {
+                    app.data.prefs.reader_bookmarks.remove(&text_id);
+                }
+                app.save();
+                app.set_status(message);
+            }
+        }
+        if keys.key_i {
+            // i: search image for the selected word (production clicks
+            // the panel's [data-action="search-image"] button, which
+            // fetches Wikipedia thumbnails in-panel — see
+            // open_image_search for the native browser variant).
+            if let Some(word) = selected_word_display(app, &lang, &word_positions, &tokenized) {
+                open_image_search(&word, &lang);
+            }
+        }
+        if keys.key_5 {
+            // 5: accept the smart suggestion, if any (production clicks
+            // #word-panel [data-suggest-word]; separable-verb suggestions
+            // select the combined word, article suggestions set the
+            // entry's article — the latter has no native field, so it is
+            // reported, not applied; see smart_suggestion).
+            if let Some(suggestion) = selected_smart_suggestion(app, &lang) {
+                match suggestion {
+                    SmartSuggestion::Separable { word } => {
+                        let (context, source_title) = selected_entry_snapshot(app, &lang)
+                            .map(|entry| (entry.context, entry.source_title))
+                            .unwrap_or_default();
+                        apply_separable_suggestion(app, &lang, &word, &context, &source_title);
+                    }
+                    SmartSuggestion::Article { article, word } => {
+                        app.set_status(format!(
+                            "Suggested article '{article}' for '{word}' (native entries have no article field yet)."
+                        ));
+                    }
+                }
+            }
+        }
         // Refresh the highlight snapshot so this frame already paints the
         // newly selected word as selected.
         selected_key = app.selected_word_key.clone();
@@ -851,6 +1076,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         }
     }
+
+    // Find/bookmark toolbar actions are collected in Cells (the nested
+    // egui closures cannot move the outer variables) and applied after
+    // the toolbar panel, where select_ordinal's document locals exist.
+    let find_query_before_toolbar = app.reader.find_query.clone();
+    let find_toolbar_action = std::cell::Cell::<Option<FindAction>>::new(None);
+    let bookmark_jump_offset = std::cell::Cell::<Option<usize>>::new(None);
+    let bookmark_delete_offset = std::cell::Cell::<Option<usize>>::new(None);
 
     // Toolbar: two explicit rows so Pocket widths wrap deterministically
     // (a single horizontal_wrapped row overflowed on the emulator).
@@ -915,13 +1148,203 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 if ui.checkbox(&mut show_panel, "Word panel").changed() {
                     app.reader.show_word_panel = show_panel;
                 }
+                // Bookmarks (production toolbar button opens a dialog:
+                // add-at-position form + labeled/colored list with
+                // edit/delete/jump; native stores bare char offsets, so
+                // the menu is a jump/delete list — see the 'b' handler).
+                let bookmark_count = app
+                    .data
+                    .prefs
+                    .reader_bookmarks
+                    .get(&text_id)
+                    .map_or(0, |offsets| offsets.len());
+                let bookmark_offsets: Vec<usize> = app
+                    .data
+                    .prefs
+                    .reader_bookmarks
+                    .get(&text_id)
+                    .cloned()
+                    .unwrap_or_default();
+                ui.menu_button(format!("Bookmarks ({bookmark_count})"), |ui| {
+                    if bookmark_offsets.is_empty() {
+                        ui.label("No bookmarks in this text yet (B on a word adds one).");
+                    }
+                    for offset in &bookmark_offsets {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(bookmark_snippet(&content, *offset))
+                                .on_hover_text(format!("Go to offset {offset}"))
+                                .clicked()
+                            {
+                                bookmark_jump_offset.set(Some(*offset));
+                            }
+                            if ui.button("×").on_hover_text("Delete bookmark").clicked() {
+                                bookmark_delete_offset.set(Some(*offset));
+                            }
+                        });
+                    }
+                });
+                if ui.button("Find").clicked() {
+                    // Mouse equivalent of F3/Ctrl+F: open + focus (a
+                    // repeated click while open just refocuses, mirroring
+                    // production toggleReaderFind).
+                    app.reader.find_open = true;
+                    app.reader.find_focus_pending = true;
+                }
                 let tts_label = if tts_busy(app) { "Stop" } else { "Read aloud" };
                 if ui.button(tts_label).clicked() {
                     toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
                 }
             });
+            // Find bar (production reader-find-bar): query field, match
+            // counter, prev/next, close. Typing recomputes matches and
+            // jumps to the first (production runFind -> goToMatch(0));
+            // that post-panel step runs below via find_query_before_toolbar.
+            if app.reader.find_open {
+                ui.horizontal(|ui| {
+                    ui.label("Find:");
+                    let focus_pending = app.reader.find_focus_pending;
+                    app.reader.find_focus_pending = false;
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut app.reader.find_query)
+                            .id(find_edit_id())
+                            .desired_width(200.0)
+                            .hint_text("Find in text…"),
+                    );
+                    if focus_pending {
+                        response.request_focus();
+                    }
+                    // Enter in the field steps to the next match; egui
+                    // surrenders focus on Enter, which the pre-toolbar
+                    // handler noted (find_focus_pending) and this render
+                    // has now reclaimed.
+                    let total = app.reader.find_matches.len();
+                    let shown = if total > 0 {
+                        app.reader.find_current.min(total - 1) + 1
+                    } else {
+                        0
+                    };
+                    ui.label(format!("{shown}/{total}"));
+                    if ui.button("Prev").clicked() {
+                        find_toolbar_action.set(Some(FindAction::Prev));
+                    }
+                    if ui.button("Next").clicked() {
+                        find_toolbar_action.set(Some(FindAction::Next));
+                    }
+                    if ui.button("×").clicked() {
+                        find_toolbar_action.set(Some(FindAction::Close));
+                    }
+                });
+            }
         });
     });
+
+    // Apply bookmark menu actions (delete first so a same-offset jump in
+    // one frame cannot resurrect it; the menu normally yields one action).
+    if let Some(offset) = bookmark_delete_offset.get() {
+        let now_empty = match app.data.prefs.reader_bookmarks.get_mut(&text_id) {
+            Some(offsets) => {
+                if let Ok(pos) = offsets.binary_search(&offset) {
+                    offsets.remove(pos);
+                }
+                offsets.is_empty()
+            }
+            None => false,
+        };
+        if now_empty {
+            app.data.prefs.reader_bookmarks.remove(&text_id);
+        }
+        app.save();
+        app.set_status("Bookmark deleted.");
+    }
+    if let Some(offset) = bookmark_jump_offset.get() {
+        // Production jumpToReaderBookmark restores page + scroll +
+        // wordIndex; native selects the word token containing the char
+        // offset (nearest preceding word as fallback) and scrolls to it.
+        if let Some(ordinal) = ordinal_for_char_offset(&tokenized, &paragraph_char_offsets, offset)
+        {
+            app.reader.phrase_anchor = None;
+            select_ordinal(
+                app,
+                &text_id,
+                &title,
+                &lang,
+                &paragraphs,
+                &paragraph_char_offsets,
+                &word_positions,
+                &tokenized,
+                ordinal,
+            );
+        }
+    }
+
+    // Find bar actions + query-change recompute, applied after the
+    // toolbar so selection/scroll use this frame's document locals.
+    match find_toolbar_action.get() {
+        Some(FindAction::Close) => {
+            app.reader.find_open = false;
+            app.reader.find_matches.clear();
+            app.reader.find_current = 0;
+            app.reader.find_focus_pending = false;
+            if ui.ctx().memory(|m| m.focused()) == Some(find_edit_id()) {
+                ui.ctx()
+                    .memory_mut(|mem| mem.surrender_focus(find_edit_id()));
+            }
+        }
+        Some(FindAction::Next) => {
+            step_find(
+                app,
+                &text_id,
+                &title,
+                &lang,
+                &content,
+                &paragraphs,
+                &paragraph_char_offsets,
+                &word_positions,
+                &tokenized,
+                1,
+            );
+        }
+        Some(FindAction::Prev) => {
+            step_find(
+                app,
+                &text_id,
+                &title,
+                &lang,
+                &content,
+                &paragraphs,
+                &paragraph_char_offsets,
+                &word_positions,
+                &tokenized,
+                -1,
+            );
+        }
+        None => {}
+    }
+    if app.reader.find_open && app.reader.find_query != find_query_before_toolbar {
+        // Query changed this frame (production input event -> runFind):
+        // recompute and jump to the first match (goToMatch(0)).
+        app.reader.find_matches = compute_find_matches(
+            &content,
+            &tokenized,
+            &paragraph_char_offsets,
+            &app.reader.find_query,
+        );
+        app.reader.find_current = 0;
+        if let Some(&first) = app.reader.find_matches.first() {
+            select_ordinal(
+                app,
+                &text_id,
+                &title,
+                &lang,
+                &paragraphs,
+                &paragraph_char_offsets,
+                &word_positions,
+                &tokenized,
+                first,
+            );
+        }
+    }
 
     // Word panel: right column on desktop; bottom sheet on Pocket widths
     // (mirrors the production Android reader).
@@ -1033,6 +1456,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // Visual (paragraph, row, x) per word ordinal, rebuilt from this
     // frame's galley layout below and consumed by NEXT frame's ↑/↓.
     let mut visual_positions: Vec<Option<VisualPos>> = vec![None; word_positions.len()];
+    // Find highlights: every match gets the amber wash, the current
+    // match the selection background (production .find-match class,
+    // which paints all matches on the rendered page).
+    let find_match_set: std::collections::HashSet<usize> = if app.reader.find_open {
+        app.reader.find_matches.iter().copied().collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let find_current_ordinal: Option<usize> = if app.reader.find_open {
+        app.reader
+            .find_matches
+            .get(app.reader.find_current)
+            .copied()
+    } else {
+        None
+    };
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -1045,10 +1484,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         " ",
                         0.0,
                         TextFormat {
-                            font_id: egui::FontId::new(
-                                font_size,
-                                egui::FontFamily::Name("reader-serif".into()),
-                            ),
+                            font_id: egui::FontId::new(font_size, reader_font_family.clone()),
                             color: default_color,
                             background: egui::Color32::TRANSPARENT,
                             line_height: Some(font_size * 1.45),
@@ -1064,15 +1500,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         });
                         let is_playback_token =
                             token.ordinal.is_some() && app.reader.playback_ordinal == token.ordinal;
+                        let find_state = match token.ordinal {
+                            Some(ordinal) if Some(ordinal) == find_current_ordinal => {
+                                FindState::Current
+                            }
+                            Some(ordinal) if find_match_set.contains(&ordinal) => FindState::Match,
+                            _ => FindState::None,
+                        };
                         let format = token_format(
                             token,
                             font_size,
+                            reader_font_family.clone(),
                             default_color,
                             hide_known_ignored,
                             highlight_new,
                             selected_key.as_deref(),
                             ui.visuals().selection.bg_fill,
                             in_phrase || is_playback_token,
+                            find_state,
                             &theme_tokens,
                         );
                         job.append(&token.display, 0.0, format);
@@ -1164,6 +1609,7 @@ fn show_no_text_hint(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 fn token_format(
     token: &TokenInfo,
     font_size: f32,
+    font_family: egui::FontFamily,
     default_color: egui::Color32,
     hide_known_ignored: bool,
     highlight_new: bool,
@@ -1172,6 +1618,7 @@ fn token_format(
     // True when this token is inside the phrase selection or is the
     // current read-along playback token (selection background).
     highlighted: bool,
+    find_state: FindState,
     tokens: &crate::app::ThemeTokens,
 ) -> TextFormat {
     // Production styling: learning words carry a thick amber underline in
@@ -1206,6 +1653,22 @@ fn token_format(
         {
             color = egui::Color32::from_gray(100);
         }
+        // Find wash first (amber at 40% alpha — egui 0.38.1 has no
+        // Color32::gamma; from_rgba_unmultiplied is the alpha blend the
+        // gamma-0.4 intent describes), so phrase/playback/selection
+        // backgrounds below still win where they overlap.
+        match find_state {
+            FindState::Current => background = selection_bg,
+            FindState::Match => {
+                background = egui::Color32::from_rgba_unmultiplied(
+                    tokens.amber.r(),
+                    tokens.amber.g(),
+                    tokens.amber.b(),
+                    102, // 0.4 * 255
+                );
+            }
+            FindState::None => {}
+        }
         if highlighted {
             background = selection_bg;
         }
@@ -1217,7 +1680,7 @@ fn token_format(
         }
     }
     TextFormat {
-        font_id: egui::FontId::new(font_size, egui::FontFamily::Name("reader-serif".into())),
+        font_id: egui::FontId::new(font_size, font_family),
         color,
         background,
         underline,
@@ -1625,7 +2088,7 @@ fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
     if let Some(rx) = app.reader.tts_receiver.take() {
         match rx.try_recv() {
             Ok(Ok(audio)) => {
-                let TtsAudio { mp3, job } = audio;
+                let TtsAudio { mp3, job, timings } = audio;
                 match app.reader.tts_player.play(mp3) {
                     Ok(duration) => {
                         app.reader.playback_ordinal = Some(job.token_range.0);
@@ -1634,6 +2097,7 @@ fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
                             started: Instant::now(),
                             duration,
                             token_range: job.token_range,
+                            timings,
                         });
                     }
                     Err(error) => {
@@ -1655,34 +2119,56 @@ fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
         }
     }
 
-    // Read-along: interpolate the highlighted word across the sentence
-    // from elapsed/duration; finish when the duration elapsed (or, with an
-    // unknown duration, when the sink runs empty).
-    let snapshot = app
-        .reader
-        .playback
-        .as_ref()
-        .map(|playback| (playback.started, playback.duration, playback.token_range));
-    if let Some((started, duration, token_range)) = snapshot {
-        let elapsed = started.elapsed().as_secs_f32();
-        let finished = if duration > 0.0 {
-            elapsed >= duration
+    // Read-along highlighting. With Edge word timings, the highlighted
+    // token is the one whose timing window contains the elapsed time:
+    // timings[i] is the i-th spoken word of the sentence, mapped onto
+    // the sentence's token ordinal range by word order (clamped when
+    // the tokenizer and the TTS segmenter disagree on the count). The
+    // last started timing stays current during gaps between words.
+    // Without timings (empty vec), keep interpolating elapsed/duration.
+    // Finish when the rodio duration elapsed (or, with an unknown
+    // duration, when the sink runs empty) — unchanged either way.
+    let mut next_ordinal: Option<Option<usize>> = None;
+    if let Some(playback) = app.reader.playback.as_ref() {
+        let elapsed = playback.started.elapsed();
+        let elapsed_secs = elapsed.as_secs_f32();
+        let finished = if playback.duration > 0.0 {
+            elapsed_secs >= playback.duration
         } else {
-            elapsed > 0.3 && !app.reader.tts_player.is_playing()
+            elapsed_secs > 0.3 && !app.reader.tts_player.is_playing()
         };
         if finished {
+            next_ordinal = Some(None);
+        } else {
+            let (lo, hi) = playback.token_range;
+            let len = (hi - lo + 1).max(1);
+            let current = if !playback.timings.is_empty() {
+                let index = playback
+                    .timings
+                    .iter()
+                    .rposition(|timing| timing.offset <= elapsed)
+                    .unwrap_or(0);
+                lo + index.min(len - 1)
+            } else {
+                let frac = if playback.duration > 0.0 {
+                    (elapsed_secs / playback.duration).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                lo + ((frac * len as f32) as usize).min(len - 1)
+            };
+            next_ordinal = Some(Some(current));
+        }
+    }
+    match next_ordinal {
+        Some(None) => {
             app.reader.playback = None;
             app.reader.playback_ordinal = None;
-        } else {
-            let len = (token_range.1 - token_range.0 + 1).max(1) as f32;
-            let frac = if duration > 0.0 {
-                (elapsed / duration).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let current = token_range.0 + ((frac * len) as usize).min(len as usize - 1);
+        }
+        Some(Some(current)) => {
             app.reader.playback_ordinal = Some(current);
         }
+        None => {}
     }
 
     if app.reader.playback.is_none() && app.reader.tts_receiver.is_none() {
@@ -1692,7 +2178,10 @@ fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
             std::thread::spawn(move || {
                 let text = job.text.clone();
                 let lang = job.lang.clone();
-                let result = crate::tts::synthesize(&text, &lang).map(|mp3| TtsAudio { mp3, job });
+                // Timed synthesis: same Edge call as synthesize(), plus
+                // the per-word boundary timings used for read-along.
+                let result = crate::tts::synthesize_timed(&text, &lang)
+                    .map(|(mp3, timings)| TtsAudio { mp3, job, timings });
                 let _ = tx.send(result);
             });
         }
@@ -1792,10 +2281,20 @@ fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui, lang: &str) {
     let ai_locale = app.data.prefs.locale.clone();
     let ai_loading = app.reader.ai_loading;
     let ai_text_snapshot = app.reader.ai_text.clone();
+    // Smart suggestion (production word-panel suggestion item) computed
+    // from an owned snapshot BEFORE the mutable entry borrow below (the
+    // separable-verb check scans the vocab, which cannot run while the
+    // entry is borrowed mutably).
+    let smart_suggestion = selected_smart_suggestion(app, lang);
+    let (entry_context_snapshot, entry_title_snapshot) = selected_entry_snapshot(app, lang)
+        .map(|entry| (entry.context, entry.source_title))
+        .unwrap_or_default();
 
     let mut do_save = false;
     let mut grade: Option<i32> = None;
     let mut dictionary_url_to_open: Option<String> = None;
+    let mut image_url_to_open: Option<String> = None;
+    let mut apply_suggestion_word: Option<String> = None;
     let mut ai_explain_request: Option<(String, String)> = None;
 
     {
@@ -1867,6 +2366,32 @@ fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui, lang: &str) {
         if ui.button(&dictionary_label).clicked() {
             dictionary_url_to_open =
                 Some(dictionary_template.replace("{{word}}", &percent_encode(&entry.word)));
+        }
+        if ui.button("Search image (I)").clicked() {
+            image_url_to_open = Some(image_search_url(&entry.word, lang));
+        }
+
+        // Smart suggestion (production renders it above the translation
+        // editor, badged with the '5' shortcut; '5' clicks it):
+        // separable-verb = applyable button; article = info only (the
+        // native WordEntry has no article field to set — see
+        // smart_suggestion).
+        if let Some(suggestion) = &smart_suggestion {
+            match suggestion {
+                SmartSuggestion::Separable { word } => {
+                    if ui
+                        .button(format!("Use suggested word '{word}' (5)"))
+                        .clicked()
+                    {
+                        apply_suggestion_word = Some(word.clone());
+                    }
+                }
+                SmartSuggestion::Article { article, word } => {
+                    ui.label(format!(
+                        "Smart suggestion: article '{article}' for '{word}' (5)"
+                    ));
+                }
+            }
         }
 
         ui.separator();
@@ -1997,7 +2522,673 @@ fn show_word_panel(app: &mut WordHunterApp, ui: &mut egui::Ui, lang: &str) {
             app.set_status("Word saved.");
         }
     }
+    if let Some(suggested) = apply_suggestion_word {
+        apply_separable_suggestion(
+            app,
+            lang,
+            &suggested,
+            &entry_context_snapshot,
+            &entry_title_snapshot,
+        );
+    }
     if let Some(url) = dictionary_url_to_open {
         open_url(&url);
     }
+    if let Some(url) = image_url_to_open {
+        open_url(&url);
+    }
+}
+
+/// Compute find matches as global word-token ordinals.
+///
+/// Production matching unit (find.ts `computeMatches`): NOT per-token —
+/// it substring-searches the whole marker-free plain text (case-
+/// insensitive, non-overlapping occurrences), then maps each occurrence
+/// to the word token whose char range contains the match start.
+/// Occurrences starting on punctuation/whitespace map to no token and
+/// drop out. Native mirrors that over `content` (char offsets instead
+/// of production's UTF-16 offsets; both are self-consistent). One entry
+/// per occurrence, so a repeated match inside one token repeats its
+/// ordinal (production likewise yields two matches on that token).
+fn compute_find_matches(
+    content: &str,
+    tokenized: &[Vec<TokenInfo>],
+    paragraph_char_offsets: &[usize],
+    query: &str,
+) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let haystack = content.to_lowercase();
+    // Flattened (global char start, global char end, ordinal) word ranges.
+    let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
+    for (p_idx, tokens) in tokenized.iter().enumerate() {
+        for token in tokens {
+            if token.kind == TokenKind::Word {
+                if let Some(ordinal) = token.ordinal {
+                    ranges.push((
+                        paragraph_char_offsets[p_idx] + token.char_start,
+                        paragraph_char_offsets[p_idx] + token.char_end,
+                        ordinal,
+                    ));
+                }
+            }
+        }
+    }
+    let mut matches = Vec::new();
+    let mut range_idx = 0usize;
+    let mut from = 0usize;
+    while from < haystack.len() {
+        let Some(found) = haystack[from..].find(&needle) else {
+            break;
+        };
+        let byte_at = from + found;
+        // Char index of the match start in the lowercased text (offsets
+        // drift from the original only under length-changing lowercase
+        // mappings such as İ — accepted, as with any case-fold search).
+        let char_at = haystack[..byte_at].chars().count();
+        while range_idx < ranges.len() && ranges[range_idx].1 <= char_at {
+            range_idx += 1;
+        }
+        if range_idx < ranges.len()
+            && ranges[range_idx].0 <= char_at
+            && char_at < ranges[range_idx].1
+        {
+            matches.push(ranges[range_idx].2);
+        }
+        from = byte_at + needle.len().max(1);
+    }
+    matches
+}
+
+/// Step to the next/previous find match and select it (scrolls its
+/// paragraph into view via select_ordinal). Freshly (re)computed
+/// matches land on the first one, like production's goToMatch(0) after
+/// a query change; stepping clamps at both ends (production goToMatch
+/// clamps too — no wrap-around).
+#[allow(clippy::too_many_arguments)]
+fn step_find(
+    app: &mut WordHunterApp,
+    text_id: &str,
+    title: &str,
+    lang: &str,
+    content: &str,
+    paragraphs: &[&str],
+    paragraph_char_offsets: &[usize],
+    word_positions: &[(usize, usize)],
+    tokenized: &[Vec<TokenInfo>],
+    dir: i32,
+) {
+    let fresh = app.reader.find_matches.is_empty();
+    if fresh {
+        app.reader.find_matches = compute_find_matches(
+            content,
+            tokenized,
+            paragraph_char_offsets,
+            &app.reader.find_query,
+        );
+    }
+    if app.reader.find_matches.is_empty() {
+        return;
+    }
+    let len = app.reader.find_matches.len();
+    let current = app.reader.find_current.min(len - 1);
+    let next = if fresh {
+        0
+    } else if dir > 0 {
+        (current + 1).min(len - 1)
+    } else {
+        current.saturating_sub(1)
+    };
+    app.reader.find_current = next;
+    let ordinal = app.reader.find_matches[next];
+    select_ordinal(
+        app,
+        text_id,
+        title,
+        lang,
+        paragraphs,
+        paragraph_char_offsets,
+        word_positions,
+        tokenized,
+        ordinal,
+    );
+}
+
+/// Global word ordinal of the word token containing global char
+/// `offset` (bookmark jump target); falls back to the nearest preceding
+/// word token (offset on punctuation/space or past the last word
+/// start), then to the first word.
+fn ordinal_for_char_offset(
+    tokenized: &[Vec<TokenInfo>],
+    paragraph_char_offsets: &[usize],
+    offset: usize,
+) -> Option<usize> {
+    let mut fallback: Option<usize> = None;
+    for (p_idx, tokens) in tokenized.iter().enumerate() {
+        for token in tokens {
+            if token.kind != TokenKind::Word {
+                continue;
+            }
+            let Some(ordinal) = token.ordinal else {
+                continue;
+            };
+            if fallback.is_none() {
+                fallback = Some(ordinal);
+            }
+            let global_start = paragraph_char_offsets[p_idx] + token.char_start;
+            let global_end = paragraph_char_offsets[p_idx] + token.char_end;
+            if global_start <= offset && offset < global_end {
+                return Some(ordinal);
+            }
+            if global_start <= offset {
+                fallback = Some(ordinal);
+            }
+        }
+    }
+    fallback
+}
+
+/// One-line bookmark menu label: the text around `offset` (±20 chars),
+/// whitespace collapsed, ellipsized where truncated.
+fn bookmark_snippet(content: &str, offset: usize) -> String {
+    let chars: Vec<char> = content.chars().collect();
+    if chars.is_empty() {
+        return "(empty text)".to_string();
+    }
+    let offset = offset.min(chars.len());
+    let start = offset.saturating_sub(20);
+    let end = (offset + 21).min(chars.len());
+    let raw: String = chars[start..end].iter().collect();
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "(bookmark)".to_string();
+    }
+    let mut snippet = if start > 0 {
+        format!("…{collapsed}")
+    } else {
+        collapsed
+    };
+    if end < chars.len() {
+        snippet.push('…');
+    }
+    snippet
+}
+
+/// Wikipedia edition for image search, mirroring production
+/// image-search.ts: the learning language's edition, Ancient Greek
+/// (`grc`) searched on the Greek (`el`) edition, English fallback when
+/// the language has no Wikipedia of its own.
+fn wiki_edition(lang: &str) -> String {
+    let base = lang
+        .to_lowercase()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let known = matches!(
+        base.as_str(),
+        "en" | "de"
+            | "es"
+            | "fr"
+            | "it"
+            | "pl"
+            | "pt"
+            | "nl"
+            | "sv"
+            | "da"
+            | "fi"
+            | "no"
+            | "cs"
+            | "sk"
+            | "hu"
+            | "ro"
+            | "bg"
+            | "uk"
+            | "ru"
+            | "sr"
+            | "hr"
+            | "sl"
+            | "et"
+            | "lv"
+            | "lt"
+            | "el"
+            | "tr"
+            | "ar"
+            | "fa"
+            | "he"
+            | "hi"
+            | "bn"
+            | "ur"
+            | "id"
+            | "vi"
+            | "ja"
+            | "zh"
+            | "ko"
+    );
+    if base == "grc" {
+        "el".to_string()
+    } else if known {
+        base
+    } else {
+        "en".to_string()
+    }
+}
+
+/// Browser image-search URL for a word: the edition's MediaSearch page.
+/// Production (image-search.ts `renderImageSearch`) instead fetches
+/// `https://{edition}.wikipedia.org/w/api.php?action=query&generator=
+/// search&gsrsearch={word}&gsrlimit=10&prop=pageimages&format=json&
+/// pithumbsize=300&origin=*` with fetch/ureq, renders up to 3
+/// thumbnails plus an upload card in the word panel, and saving one
+/// stores its URL via setWordImage into entry.imageUrl. That fetch is
+/// ureq-feasible (same JSON), but the native WordEntry model has no
+/// image field and the panel no thumbnail display, so the native 'i'
+/// action opens MediaSearch in the browser (deviation, see report).
+fn image_search_url(word: &str, lang: &str) -> String {
+    format!(
+        "https://{}.wikipedia.org/wiki/Special:MediaSearch?search={}&type=image",
+        wiki_edition(lang),
+        percent_encode(word)
+    )
+}
+
+fn open_image_search(word: &str, lang: &str) {
+    open_url(&image_search_url(word, lang));
+}
+
+/// Display word for the i action: the selected entry's word when an
+/// entry exists (production uses the selected vocab key), else the
+/// current token's text.
+fn selected_word_display(
+    app: &WordHunterApp,
+    lang: &str,
+    word_positions: &[(usize, usize)],
+    tokenized: &[Vec<TokenInfo>],
+) -> Option<String> {
+    if let Some(entry) = selected_entry_snapshot(app, lang) {
+        if !entry.word.is_empty() {
+            return Some(entry.word);
+        }
+    }
+    let current = resolve_current_ordinal(app, word_positions, tokenized)?;
+    let (p_idx, t_idx) = word_positions[current];
+    Some(tokenized[p_idx][t_idx].text.clone())
+}
+
+fn selected_entry_snapshot(app: &WordHunterApp, lang: &str) -> Option<WordEntry> {
+    let key = app.selected_word_key.as_ref()?;
+    app.data.profiles.get(lang)?.vocab.get(key).cloned()
+}
+
+/// Production smart suggestion (smart-suggest.ts `getSmartSuggestion`):
+/// an article suggestion (sets the entry's article) or a German
+/// separable-verb suggestion (selects `word particle` as one entry).
+/// `getSmartSuggestion` returns null for multi-word selections and
+/// empty contexts; the article check runs first and shadows the
+/// separable one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SmartSuggestion {
+    Article { article: String, word: String },
+    Separable { word: String },
+}
+
+fn selected_smart_suggestion(app: &WordHunterApp, lang: &str) -> Option<SmartSuggestion> {
+    let entry = selected_entry_snapshot(app, lang)?;
+    smart_suggestion(app, lang, &entry.word, &entry.context)
+}
+
+fn smart_suggestion(
+    app: &WordHunterApp,
+    lang: &str,
+    word: &str,
+    context: &str,
+) -> Option<SmartSuggestion> {
+    if context.trim().is_empty() || word.trim().is_empty() || word.contains(' ') {
+        return None;
+    }
+    // Article subset: detected faithfully, but NOT applyable — the
+    // native WordEntry has no `article` field (production sets it via
+    // updateWordField(word, "article", …) and renders formatHeadword
+    // with it). Callers report it instead of applying it. Its presence
+    // still shadows the separable suggestion, exactly like production.
+    if let Some((article, target)) = detect_article_suggestion(context, word, lang) {
+        return Some(SmartSuggestion::Article {
+            article,
+            word: target,
+        });
+    }
+    let base = lang
+        .to_lowercase()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    if base == "de" {
+        let vocab = &app.data.profiles.get(lang)?.vocab;
+        if let Some(suggested) = detect_separable_verb(word, context, vocab) {
+            return Some(SmartSuggestion::Separable { word: suggested });
+        }
+    }
+    None
+}
+
+/// Port of production `detectArticle` (smart-suggest.ts), minus its
+/// `state.vocab[word]?.article` emptiness checks (native entries never
+/// carry an article). Boundaries: production uses `\p{L}\p{M}` classes;
+/// native approximates with `char::is_alphabetic` (covers letters in
+/// the supported languages de/fr/es/it). Matching runs on a
+/// whitespace-collapsed lowercase copy of the context, so `\s+` in the
+/// production patterns becomes a single space.
+fn detect_article_suggestion(context: &str, word: &str, lang: &str) -> Option<(String, String)> {
+    let base = lang
+        .to_lowercase()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    // SUGGESTIBLE_ARTICLES: for de only the unambiguous der/die/das
+    // (inflected dem/den/… do not identify one dictionary article).
+    let articles: &[&str] = match base.as_str() {
+        "de" => &["der", "die", "das"],
+        "fr" => &["le", "la", "les", "un", "une", "l'"],
+        "es" => &["el", "la", "los", "las", "un", "una", "unos", "unas"],
+        "it" => &[
+            "il", "lo", "la", "i", "gli", "le", "un", "uno", "una", "l'", "un'",
+        ],
+        _ => return None,
+    };
+    let ctx = context
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let word_lower = word.to_lowercase();
+    let boundary_ok = |start: usize, end: usize| -> bool {
+        let before_ok = ctx[..start]
+            .chars()
+            .next_back()
+            .map_or(true, |c| !c.is_alphabetic());
+        let after_ok = ctx[end..]
+            .chars()
+            .next()
+            .map_or(true, |c| !c.is_alphabetic());
+        before_ok && after_ok
+    };
+    let find_bounded = |needle: &str| -> bool {
+        let mut from = 0usize;
+        while let Some(found) = ctx[from..].find(needle) {
+            let at = from + found;
+            if boundary_ok(at, at + needle.len()) {
+                return true;
+            }
+            from = at + 1;
+        }
+        false
+    };
+    let spaced: Vec<&str> = articles
+        .iter()
+        .filter(|a| !a.ends_with('\''))
+        .copied()
+        .collect();
+    let attached: Vec<&str> = articles
+        .iter()
+        .filter(|a| a.ends_with('\''))
+        .copied()
+        .collect();
+    for article in &spaced {
+        let needle = format!("{article} {word_lower}");
+        if find_bounded(&needle) {
+            return Some(((*article).to_string(), word.to_string()));
+        }
+    }
+    for article in &attached {
+        let head = article.trim_end_matches('\'');
+        for quote in ['\'', '\u{2019}'] {
+            let needle = format!("{head}{quote}{word_lower}");
+            if find_bounded(&needle) {
+                return Some((format!("{head}'"), word.to_string()));
+            }
+        }
+    }
+    // The selected word IS an article: the next token is its noun.
+    if spaced.contains(&word_lower.as_str()) {
+        let tokens: Vec<&str> = ctx.split(' ').collect();
+        if let Some(pos) = tokens.iter().position(|token| *token == word_lower) {
+            if let Some(next) = tokens.get(pos + 1) {
+                let target = next.trim_matches(|c: char| !c.is_alphabetic());
+                if !target.is_empty() {
+                    return Some((word_lower, target.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn split_context_words(text: &str) -> Vec<&str> {
+    // Production splits on /[\s.,!?;:"'(){}\[\]„”«»\-]+/.
+    text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | ','
+                    | '!'
+                    | '?'
+                    | ';'
+                    | ':'
+                    | '"'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '['
+                    | ']'
+                    | '\u{201e}'
+                    | '\u{201d}'
+                    | '\u{ab}'
+                    | '\u{bb}'
+                    | '-'
+            )
+    })
+    .filter(|word| !word.is_empty())
+    .collect()
+}
+
+/// Port of production `checkGermanSeparableVerb` (smart-suggest.ts):
+/// if the clause containing the selected verb ends with a separable
+/// prefix (and no saved `verb prefix` entry already consumes it),
+/// suggest the combined entry word. Lists copied verbatim from
+/// production. The vocab scan mirrors its prefix index: entries are
+/// multi-word keys ending in the prefix word, status != New, compared
+/// in the folded vocabulary key form for German.
+fn detect_separable_verb(
+    word: &str,
+    context: &str,
+    vocab: &std::collections::BTreeMap<String, WordEntry>,
+) -> Option<String> {
+    const DE_PREFIXES: &[&str] = &[
+        "ab", "an", "auf", "aus", "bei", "ein", "fest", "her", "herein", "hin", "hinaus", "los",
+        "mit", "nach", "vor", "vorbei", "weg", "weiter", "zu", "zurück", "zusammen", "dran",
+        "drauf", "raus", "rein", "rüber", "runter",
+    ];
+    const PRONOUNS: &[&str] = &[
+        "ich", "du", "er", "sie", "es", "wir", "ihr", "mich", "dich", "ihn", "uns", "euch",
+        "ihnen", "mir", "dir", "ihm",
+    ];
+    const DE_ARTICLES: &[&str] = &[
+        "der", "die", "das", "ein", "eine", "einen", "einem", "einer", "eines", "dem", "den", "des",
+    ];
+    const DE_PREPOSITIONS: &[&str] = &[
+        "um", "in", "auf", "unter", "über", "vor", "nach", "für", "mit", "ohne", "aus", "bei",
+        "von", "zu", "durch", "gegen", "wider", "entlang", "bis", "ab", "seit", "wegen", "während",
+        "trotz", "statt",
+    ];
+    const DE_CONJUNCTIONS: &[&str] = &[
+        "und", "oder", "aber", "weil", "dass", "wenn", "als", "denn", "ob", "obwohl", "da",
+        "damit", "sodass",
+    ];
+    const DE_ADVERBS: &[&str] = &[
+        "nicht",
+        "auch",
+        "so",
+        "nur",
+        "noch",
+        "schon",
+        "sehr",
+        "immer",
+        "oft",
+        "hier",
+        "da",
+        "dort",
+        "heute",
+        "morgen",
+        "gestern",
+        "jetzt",
+        "dann",
+        "danach",
+        "vorher",
+        "wieder",
+        "gerne",
+        "vielleicht",
+        "wohl",
+        "ja",
+        "nein",
+        "doch",
+        "mal",
+        "eben",
+        "einfach",
+        "halt",
+        "ganz",
+        "gar",
+    ];
+    const DE_OTHERS: &[&str] = &[
+        "sich", "mein", "dein", "sein", "unser", "euer", "ihr", "meine", "deine", "seine",
+        "unsere", "eure", "ihren", "was", "wer", "wie", "wo", "wann", "warum", "wieso", "weshalb",
+        "wohin", "woher", "wem", "wen", "man", "alle", "alles", "viele", "einige", "andere",
+        "jedes", "jeder", "kein", "keine", "keinen", "keinem", "keiner", "gut", "viel", "wenig",
+        "mehr",
+    ];
+    let is_non_verb = |candidate: &str| -> bool {
+        let candidate = candidate.to_lowercase();
+        PRONOUNS.contains(&candidate.as_str())
+            || DE_ARTICLES.contains(&candidate.as_str())
+            || DE_PREPOSITIONS.contains(&candidate.as_str())
+            || DE_CONJUNCTIONS.contains(&candidate.as_str())
+            || DE_ADVERBS.contains(&candidate.as_str())
+            || DE_OTHERS.contains(&candidate.as_str())
+    };
+
+    let words_in_context = split_context_words(context);
+    if words_in_context.len() <= 1 {
+        return None;
+    }
+    let word_lower = word.to_lowercase();
+    let is_number = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_numeric() || matches!(c, '.' | ','));
+    if is_non_verb(word) || is_number {
+        return None;
+    }
+    let word_index = words_in_context
+        .iter()
+        .position(|candidate| candidate.to_lowercase() == word_lower);
+    let original_word = word_index.map_or(word, |index| words_in_context[index]);
+    let is_capitalized = original_word
+        .chars()
+        .next()
+        .map_or(false, |c| c.is_uppercase());
+    let is_first_word = word_index == Some(0);
+    if is_capitalized && !is_first_word {
+        // Likely a noun; the prefix-at-clause-end heuristic is for verbs.
+        return None;
+    }
+    // The separable prefix sits at the end of the clause (comma segment)
+    // containing the verb, not necessarily at the sentence end.
+    let mut clause_words = words_in_context.clone();
+    for segment in context.split(',') {
+        let segment_words = split_context_words(segment);
+        if segment_words
+            .iter()
+            .any(|candidate| candidate.to_lowercase() == word_lower)
+        {
+            clause_words = segment_words;
+            break;
+        }
+    }
+    if clause_words.len() <= 1 {
+        return None;
+    }
+    let last_word = clause_words[clause_words.len() - 1].to_lowercase();
+    if !DE_PREFIXES.contains(&last_word.as_str()) || last_word == word_lower {
+        return None;
+    }
+    // Already consumed? A saved non-New entry "{verb} {prefix}" whose
+    // verb part occurs in this context (production compares folded
+    // vocabulary forms, so "schließe" matches a saved "schliesse ab").
+    let context_folded: std::collections::HashSet<String> = words_in_context
+        .iter()
+        .map(|candidate| tokenizer::vocabulary_word_key(candidate, "de"))
+        .collect();
+    for (key, entry) in vocab {
+        if entry.status == VocabStatus::New {
+            continue;
+        }
+        let Some((verb_part, tail)) = key.rsplit_once(' ') else {
+            continue;
+        };
+        if tail.to_lowercase() != last_word || verb_part.is_empty() {
+            continue;
+        }
+        if context_folded.contains(&tokenizer::vocabulary_word_key(verb_part, "de")) {
+            return None;
+        }
+    }
+    Some(format!("{word} {last_word}"))
+}
+
+/// Apply a separable-verb suggestion (production views/reader.ts:
+/// `selectWord(suggestedWord, normalizeWord, true, selectedWordIndex)`
+/// — select the combined entry, creating it when missing). Native
+/// equivalent: create the entry with the current sentence as context
+/// and select it. Reading position/nav ordinal are left alone (the
+/// combined word has no token of its own; resolve_current_ordinal
+/// ignores the stale nav_ordinal because its key no longer matches).
+fn apply_separable_suggestion(
+    app: &mut WordHunterApp,
+    lang: &str,
+    suggested: &str,
+    context: &str,
+    source_title: &str,
+) {
+    let key = tokenizer::vocabulary_word_key(suggested, lang);
+    let profile = app
+        .data
+        .profiles
+        .entry(lang.to_string())
+        .or_insert_with(|| Profile::new(lang, lang));
+    if !profile.vocab.contains_key(&key) {
+        let now = crate::model::now_iso();
+        profile.vocab.insert(
+            key.clone(),
+            WordEntry {
+                word: suggested.to_string(),
+                status: VocabStatus::New,
+                context: context.to_string(),
+                source_title: source_title.to_string(),
+                added_at: now.clone(),
+                updated_at: now,
+                next_date: crate::model::today_iso(),
+                ..WordEntry::default()
+            },
+        );
+    }
+    app.selected_word_key = Some(key);
+    app.reader.pending_delete_key = None;
+    app.reader.show_word_panel = true;
+    app.save();
+    app.set_status(format!("Selected suggested word: {suggested}"));
 }

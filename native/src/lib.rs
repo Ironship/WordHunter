@@ -14,8 +14,8 @@ use std::sync::Arc;
 /// tofu) and no serif face for the reader body. Load system fonts as extra
 /// families instead of embedding them — zero binary-size cost, at the price
 /// of RAM for the parsed fonts. Missing files are skipped silently (Latin/
-/// Cyrillic/Greek work regardless); `reader-serif` falls back to the default
-/// proportional font when no serif face is found on the system.
+/// Cyrillic/Greek work regardless); `reader-serif` and `reader-dyslexia`
+/// fall back to the default proportional font when no face is found.
 fn install_system_fonts(ctx: &egui::Context) {
     // (font name, candidate paths in preference order)
     let candidates: &[(&str, &[&str])] = &[
@@ -48,6 +48,22 @@ fn install_system_fonts(ctx: &egui::Context) {
                 r"C:\Windows\Fonts\times.ttf",
                 "/System/Library/Fonts/Supplemental/Georgia.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+            ],
+        ),
+        // Atkinson Hyperlegible (dyslexia-friendly design): the reader's
+        // optional "dyslexia" body family (`reader_font_family` pref).
+        // The macOS user font dir is ~/Library/Fonts; candidates are read
+        // with fs::read, which does not expand "~" (same limitation as the
+        // other entries), so the system-wide /Library/Fonts path is used.
+        (
+            "reader-dyslexia",
+            &[
+                r"C:\Windows\Fonts\AtkinsonHyperlegible-Regular.ttf",
+                "/usr/share/fonts/truetype/atkynson/AtkinsonHyperlegible-Regular.ttf",
+                "/usr/share/fonts/truetype/atkinson/AtkinsonHyperlegible-Regular.ttf",
+                "/usr/share/fonts/opentype/atkinson/AtkinsonHyperlegible-Regular.ttf",
+                "/Library/Fonts/AtkinsonHyperlegible-Regular.ttf",
+                "/system/fonts/AtkinsonHyperlegible-Regular.ttf",
             ],
         ),
     ];
@@ -87,18 +103,21 @@ fn install_system_fonts(ctx: &egui::Context) {
                     list.push(name.to_string());
                 }
             }
-        } else if *name == "reader-serif" {
-            // The reader body family: serif first, CJK fallbacks after it so
-            // Japanese/Chinese reader text still resolves glyphs.
+        } else if *name == "reader-serif" || *name == "reader-dyslexia" {
+            // Reader body families (serif / dyslexia): the loaded face
+            // first, CJK fallbacks after it so Japanese/Chinese reader
+            // text still resolves glyphs; when no face file was found the
+            // default proportional font stands in (same fallback the
+            // serif family has always used).
             let mut family = vec![if loaded {
-                "reader-serif".to_string()
+                (*name).to_string()
             } else {
                 default_proportional_first.clone()
             }];
             family.extend(loaded_cjk.iter().cloned());
             fonts
                 .families
-                .insert(egui::FontFamily::Name("reader-serif".into()), family);
+                .insert(egui::FontFamily::Name((*name).into()), family);
         }
     }
     ctx.set_fonts(fonts);
