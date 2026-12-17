@@ -426,10 +426,34 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
                 }
                 profile.vocab.insert(word.to_string(), entry);
             };
-        add_ja("猫", VocabStatus::Learning, "cat", "猫は窓のそばでよく眠ります。", &today);
-        add_ja("好き", VocabStatus::Learning, "to like", "猫は魚が好きです。", &today);
-        add_ja("本", VocabStatus::Known, "book", "私も本を読むことが好きです。", &add_days_iso(12));
-        add_ja("友達", VocabStatus::New, "friend", "猫は私の友達です。", &today);
+        add_ja(
+            "猫",
+            VocabStatus::Learning,
+            "cat",
+            "猫は窓のそばでよく眠ります。",
+            &today,
+        );
+        add_ja(
+            "好き",
+            VocabStatus::Learning,
+            "to like",
+            "猫は魚が好きです。",
+            &today,
+        );
+        add_ja(
+            "本",
+            VocabStatus::Known,
+            "book",
+            "私も本を読むことが好きです。",
+            &add_days_iso(12),
+        );
+        add_ja(
+            "友達",
+            VocabStatus::New,
+            "friend",
+            "猫は私の友達です。",
+            &today,
+        );
         profile.reviews_by_day.insert(yesterday, 3);
         profile.reviews_by_day.insert(today.clone(), 1);
     }

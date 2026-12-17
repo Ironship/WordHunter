@@ -27,6 +27,12 @@ pub struct ReaderState {
     pub position_chars: usize,
     /// Text id for which the saved position was already scrolled to.
     pub scroll_restored_for: Option<String>,
+    /// Index among WORD tokens flattened across paragraphs (reading order)
+    /// of the word last selected by mouse or keyboard navigation.
+    pub nav_ordinal: Option<usize>,
+    /// Paragraph to scroll into view on the next render pass (set by
+    /// keyboard navigation, consumed by the paragraph loop).
+    pub nav_scroll_para: Option<usize>,
 }
 
 impl Default for ReaderState {
@@ -37,6 +43,8 @@ impl Default for ReaderState {
             show_word_panel: true,
             position_chars: 0,
             scroll_restored_for: None,
+            nav_ordinal: None,
+            nav_scroll_para: None,
         }
     }
 }
@@ -63,6 +71,8 @@ struct ClickedWord {
     byte_start: usize,
     byte_end: usize,
     paragraph_char_offset: usize,
+    /// Flattened WORD-token ordinal (see `ReaderState::nav_ordinal`).
+    ordinal: Option<usize>,
 }
 
 /// Open a URL with the platform handler. Errors are ignored.
@@ -133,7 +143,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let font_size = app.data.prefs.reader_font_size;
     let hide_known_ignored = app.data.prefs.hide_known_ignored;
     let highlight_new = app.data.prefs.highlight_new;
-    let selected_key = app.selected_word_key.clone();
+    let mut selected_key = app.selected_word_key.clone();
 
     if app.reader.scroll_restored_for.as_deref() != Some(text_id.as_str()) {
         app.reader.position_chars = saved_position;
@@ -201,6 +211,104 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         None
     };
 
+    // Flattened WORD-token positions (reading order) plus the ordinal at
+    // which each paragraph's words start; used by arrow-key navigation and
+    // to tag mouse clicks with a global ordinal.
+    let mut word_positions: Vec<(usize, usize)> = Vec::new();
+    let mut paragraph_word_offsets: Vec<usize> = Vec::with_capacity(tokenized.len());
+    for (p_idx, tokens) in tokenized.iter().enumerate() {
+        paragraph_word_offsets.push(word_positions.len());
+        for (t_idx, token) in tokens.iter().enumerate() {
+            if token.kind == TokenKind::Word {
+                word_positions.push((p_idx, t_idx));
+            }
+        }
+    }
+
+    // Unique-word stats for the row under the toolbar: classify each unique
+    // word key once by its profile status (not in vocab counts as new).
+    let (unique_total, known_ignored_count, learning_count, new_count) = {
+        let mut unique: std::collections::HashMap<String, Option<VocabStatus>> =
+            std::collections::HashMap::new();
+        for tokens in &tokenized {
+            for token in tokens {
+                if token.kind == TokenKind::Word {
+                    if let Some(key) = &token.key {
+                        unique.entry(key.clone()).or_insert(token.status);
+                    }
+                }
+            }
+        }
+        let (mut known_ignored, mut learning, mut new) = (0usize, 0usize, 0usize);
+        for status in unique.values() {
+            match status {
+                Some(VocabStatus::Known | VocabStatus::Ignored) => known_ignored += 1,
+                Some(VocabStatus::Learning) => learning += 1,
+                _ => new += 1,
+            }
+        }
+        (unique.len(), known_ignored, learning, new)
+    };
+
+    // Keyboard: ←/→ move word focus, Ctrl+Space would read the sentence.
+    // Skipped while any widget (e.g. a word-panel text edit) has focus, so
+    // arrow keys keep editing text instead of navigating words.
+    if ui.ctx().memory(|m| m.focused().is_none()) {
+        let (left_pressed, right_pressed, ctrl_space_pressed) = ui.ctx().input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::Space),
+            )
+        });
+        if ctrl_space_pressed {
+            app.set_status("Text-to-speech is not available in the native experiment yet.");
+        }
+        if (left_pressed || right_pressed) && !word_positions.is_empty() {
+            let count = word_positions.len();
+            let first_selected = selected_key.as_deref().and_then(|selected| {
+                word_positions.iter().position(|&(p_idx, t_idx)| {
+                    tokenized[p_idx][t_idx].key.as_deref() == Some(selected)
+                })
+            });
+            // A stored ordinal is only trusted while it still points at the
+            // selected word (it can go stale when another text is opened or
+            // the selection is changed elsewhere); otherwise restart from
+            // the selected word's first occurrence.
+            let current = app
+                .reader
+                .nav_ordinal
+                .filter(|&ordinal| {
+                    ordinal < count
+                        && selected_key.as_deref().map_or(true, |selected| {
+                            let (p_idx, t_idx) = word_positions[ordinal];
+                            tokenized[p_idx][t_idx].key.as_deref() == Some(selected)
+                        })
+                })
+                .or(first_selected);
+            let new_ordinal = if right_pressed {
+                current.map_or(0, |c| (c + 1).min(count - 1))
+            } else {
+                current.map_or(count - 1, |c| c.saturating_sub(1))
+            };
+            let (p_idx, t_idx) = word_positions[new_ordinal];
+            let token = &tokenized[p_idx][t_idx];
+            let click = ClickedWord {
+                token: token.text.clone(),
+                paragraph: paragraphs[p_idx].to_string(),
+                byte_start: token.byte_start,
+                byte_end: token.byte_end,
+                paragraph_char_offset: paragraph_char_offsets[p_idx],
+                ordinal: Some(new_ordinal),
+            };
+            app.reader.nav_scroll_para = Some(p_idx);
+            select_word(app, &text_id, &title, &lang, &click);
+            // Refresh the highlight snapshot so this frame already paints
+            // the newly selected word as selected.
+            selected_key = app.selected_word_key.clone();
+        }
+    }
+
     // Toolbar.
     egui::Panel::top("reader-toolbar").show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -214,8 +322,21 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
             ui.separator();
             ui.label(app.t("reader.fontSizeLabel"));
-            let slider = egui::Slider::new(&mut app.data.prefs.reader_font_size, 12.0..=32.0);
+            if ui.button("A-").clicked() {
+                app.data.prefs.reader_font_size =
+                    (app.data.prefs.reader_font_size - 1.0).clamp(10.0, 36.0);
+                app.save();
+            }
+            // Same 10..=36 range as the A-/A+ buttons (the slider always
+            // clamps its value into range, so a narrower range would undo
+            // the buttons below 12 / above 32).
+            let slider = egui::Slider::new(&mut app.data.prefs.reader_font_size, 10.0..=36.0);
             if ui.add(slider).changed() {
+                app.save();
+            }
+            if ui.button("A+").clicked() {
+                app.data.prefs.reader_font_size =
+                    (app.data.prefs.reader_font_size + 1.0).clamp(10.0, 36.0);
                 app.save();
             }
             let mut hide = app.data.prefs.hide_known_ignored;
@@ -254,11 +375,86 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     }
 
+    // Text stats row (production pc-reader): percentage of unique words by
+    // status, unique-word count, and a segmented progress bar.
+    let theme_tokens = crate::app::tokens_for(&app.data.prefs.theme);
+    if unique_total > 0 {
+        let total = unique_total as f32;
+        let known_frac = known_ignored_count as f32 / total;
+        let learning_frac = learning_count as f32 / total;
+        let new_frac = new_count as f32 / total;
+        let pct = |frac: f32| (frac * 100.0).round() as i32;
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}% {}",
+                    pct(known_frac),
+                    app.t("reader.statsKnownIgnored")
+                ))
+                .small()
+                .color(theme_tokens.green),
+            );
+            ui.label(egui::RichText::new("·").small().color(theme_tokens.muted));
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}% {}",
+                    pct(learning_frac),
+                    app.t("reader.statsLearning")
+                ))
+                .small()
+                .color(theme_tokens.blue),
+            );
+            ui.label(egui::RichText::new("·").small().color(theme_tokens.muted));
+            ui.label(
+                egui::RichText::new(format!("{}% {}", pct(new_frac), app.t("reader.statsNew")))
+                    .small()
+                    .color(theme_tokens.amber),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        app.t("reader.uniqueSummary")
+                            .replace("{n}", &unique_total.to_string()),
+                    )
+                    .small()
+                    .color(theme_tokens.muted),
+                );
+            });
+        });
+        ui.add_space(2.0);
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::same(3), theme_tokens.panel_strong);
+        let mut segment_x = rect.min.x;
+        for (frac, color) in [
+            (known_frac, theme_tokens.green),
+            (learning_frac, theme_tokens.blue),
+            (new_frac, theme_tokens.amber),
+        ] {
+            let segment_width = frac * rect.width();
+            if segment_width > 0.0 {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(segment_x, rect.min.y),
+                        egui::pos2((segment_x + segment_width).min(rect.right()), rect.max.y),
+                    ),
+                    egui::CornerRadius::ZERO,
+                    color,
+                );
+            }
+            segment_x += segment_width;
+        }
+        ui.add_space(6.0);
+    }
+
     // Document body.
     let mut clicked: Option<ClickedWord> = None;
-    let theme_tokens = crate::app::tokens_for(&app.data.prefs.theme);
     let default_color = ui.visuals().text_color();
     let fallback_color = ui.visuals().text_color();
+    // Taken out so the (FnMut) paragraph loop can consume it; written back
+    // after the ScrollArea (None when the paragraph was scrolled to).
+    let mut nav_scroll_para = std::mem::take(&mut app.reader.nav_scroll_para);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -317,6 +513,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     app.reader.scroll_restored_for = Some(text_id.clone());
                 }
 
+                if nav_scroll_para == Some(p_idx) {
+                    ui.scroll_to_rect(response.rect, Some(egui::Align::Center));
+                    nav_scroll_para = None;
+                }
+
                 if response.clicked() {
                     if let Some(pos) = response.interact_pointer_pos() {
                         // Galley::cursor_from_pos takes galley-local coords
@@ -324,12 +525,26 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         let cursor = galley.cursor_from_pos(pos - galley_pos);
                         let char_idx: usize = cursor.index.into();
                         if let Some(token) = token_at_char(tokens, char_idx) {
+                            // Global WORD ordinal: words in previous
+                            // paragraphs + this token's index among the
+                            // WORD tokens of its own paragraph.
+                            let token_pos = tokens
+                                .iter()
+                                .position(|t| std::ptr::eq(t, token))
+                                .unwrap_or(0);
+                            let word_in_para = tokens[..=token_pos]
+                                .iter()
+                                .filter(|t| t.kind == TokenKind::Word)
+                                .count()
+                                .saturating_sub(1);
+                            let ordinal = paragraph_word_offsets[p_idx] + word_in_para;
                             clicked = Some(ClickedWord {
                                 token: token.text.clone(),
                                 paragraph: (*paragraph).to_string(),
                                 byte_start: token.byte_start,
                                 byte_end: token.byte_end,
                                 paragraph_char_offset: paragraph_char_offsets[p_idx],
+                                ordinal: Some(ordinal),
                             });
                         }
                     }
@@ -338,6 +553,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 ui.add_space(font_size * 0.35);
             }
         });
+    app.reader.nav_scroll_para = nav_scroll_para;
 
     if let Some(click) = clicked {
         select_word(app, &text_id, &title, &lang, &click);
@@ -405,10 +621,7 @@ fn token_format(
         }
     }
     TextFormat {
-        font_id: egui::FontId::new(
-            font_size,
-            egui::FontFamily::Name("reader-serif".into()),
-        ),
+        font_id: egui::FontId::new(font_size, egui::FontFamily::Name("reader-serif".into())),
         color,
         background,
         underline,
@@ -464,6 +677,9 @@ fn select_word(
     app.selected_word_key = Some(key.clone());
     app.reader.show_word_panel = true;
     app.reader.position_chars = click.paragraph_char_offset;
+    if let Some(ordinal) = click.ordinal {
+        app.reader.nav_ordinal = Some(ordinal);
+    }
 
     let profile = app
         .data

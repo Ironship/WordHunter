@@ -1,0 +1,518 @@
+//! Export view: native transfer ZIP, words-as-YAML, and Anki TSV export.
+//!
+//! The transfer package is a *native-only* format (a single `state.yaml`
+//! holding the whole native `AppData`, plus a `manifest.json`). It is not
+//! the production desktop/Android ZIP (per-record YAML files + book images,
+//! see README "Exports, imports, and backups") and is labelled as such.
+//!
+//! The Anki TSV mirrors production `src-tauri/src/vocab_export/tsv.rs`:
+//! `#separator:tab` / `#html:false` / `#columns:word<TAB>translation<TAB>
+//! context<TAB>article` header lines, tab-separated rows in that column
+//! order, whitespace-collapsed cells, sorted by word. Production defaults
+//! its exported statuses to `["learning"]`
+//! (`state/defaults.ts` `ankiExportStatuses`), so this view exports
+//! learning words only. The native `WordEntry` has no article field, so
+//! the article column is empty (a trailing tab is kept).
+
+use crate::app::{tokens_for, WordHunterApp};
+#[cfg(not(target_os = "android"))]
+use crate::model::{now_iso, WordEntry};
+use crate::model::{AppData, VocabStatus};
+use eframe::egui;
+#[cfg(not(target_os = "android"))]
+use std::io::{Cursor, Read, Write};
+#[cfg(not(target_os = "android"))]
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+#[cfg(not(target_os = "android"))]
+const TRANSFER_FORMAT: &str = "wordhunter-native-transfer";
+#[cfg(not(target_os = "android"))]
+const TRANSFER_DEFAULT_NAME: &str = "wordhunter-native-transfer.zip";
+
+#[derive(Default)]
+struct ExportState {
+    /// Two-step import confirm: a parsed package waiting for confirmation.
+    armed: bool,
+    pending: Option<AppData>,
+    pending_texts: usize,
+    pending_words: usize,
+    pending_name: String,
+}
+
+static STATE: OnceLock<Mutex<ExportState>> = OnceLock::new();
+
+fn state_lock() -> MutexGuard<'static, ExportState> {
+    STATE
+        .get_or_init(|| Mutex::new(ExportState::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// `app.t(key)` with a literal fallback when the key is missing.
+fn tr(app: &WordHunterApp, key: &str, fallback: &str) -> String {
+    let s = app.t(key);
+    if s == key {
+        fallback.to_string()
+    } else {
+        s
+    }
+}
+
+fn total_words(data: &AppData) -> usize {
+    data.profiles.values().map(|p| p.vocab.len()).sum()
+}
+
+// --- Native transfer ZIP ----------------------------------------------------
+
+#[cfg(not(target_os = "android"))]
+fn build_transfer_zip(data: &AppData) -> Result<Vec<u8>, String> {
+    let state_yaml = serde_yaml_ng::to_string(data).map_err(|e| e.to_string())?;
+    let manifest = serde_json::to_string_pretty(&serde_json::json!({
+        "format": TRANSFER_FORMAT,
+        "version": 1,
+        "exported_at": now_iso(),
+        "texts": data.texts.len(),
+        "words": total_words(data),
+    }))
+    .map_err(|e| e.to_string())?;
+
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let options: zip::write::SimpleFileOptions = zip::write::FileOptions::default();
+        writer
+            .start_file("state.yaml", options)
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_all(state_yaml.as_bytes())
+            .map_err(|e| e.to_string())?;
+        writer
+            .start_file("manifest.json", options)
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_all(manifest.as_bytes())
+            .map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())?;
+    }
+    Ok(cursor.into_inner())
+}
+
+#[cfg(not(target_os = "android"))]
+fn read_app_data_from_zip(bytes: Vec<u8>) -> Result<AppData, String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let mut state_name: Option<String> = None;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().to_string();
+        if name == "state.yaml" || name.ends_with("/state.yaml") {
+            state_name = Some(name);
+            break;
+        }
+    }
+    let state_name = state_name.ok_or_else(|| "state.yaml not found in ZIP".to_string())?;
+    let mut file = archive.by_name(&state_name).map_err(|e| e.to_string())?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(|e| e.to_string())?;
+    serde_yaml_ng::from_str(&text).map_err(|e| format!("Invalid state.yaml: {e}"))
+}
+
+// --- Anki TSV (production vocab_export.rs format) ---------------------------
+
+/// Mirrors `clean_cell` in production `vocab_export/tsv.rs`.
+#[cfg(not(target_os = "android"))]
+fn clean_cell(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c == '\t' || c == '\r' || c == '\n' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Production context is the first example, else the note. The native
+/// entry stores the sentence in `context`/`example`, so prefer those.
+#[cfg(not(target_os = "android"))]
+fn entry_context(entry: &WordEntry) -> String {
+    for raw in [&entry.context, &entry.example, &entry.note] {
+        let cleaned = clean_cell(raw);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    String::new()
+}
+
+#[cfg(not(target_os = "android"))]
+fn display_word<'a>(key: &'a str, entry: &'a WordEntry) -> &'a str {
+    if entry.word.trim().is_empty() {
+        key
+    } else {
+        entry.word.as_str()
+    }
+}
+
+/// Builds the Anki TSV for learning words only (production default
+/// `ankiExportStatuses: ["learning"]`). Returns (content, row count).
+#[cfg(not(target_os = "android"))]
+fn build_anki_tsv(app: &WordHunterApp) -> (String, usize) {
+    let mut entries: Vec<(&String, &WordEntry)> = Vec::new();
+    if let Some(profile) = app.data.profile() {
+        for (key, entry) in &profile.vocab {
+            if entry.status == VocabStatus::Learning {
+                entries.push((key, entry));
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        display_word(a.0, a.1)
+            .to_lowercase()
+            .cmp(&display_word(b.0, b.1).to_lowercase())
+    });
+
+    // DEFAULT_ANKI_HEADER in production tsv.rs, with its Anki directives.
+    let mut out =
+        String::from("#separator:tab\n#html:false\n#columns:word\ttranslation\tcontext\tarticle\n");
+    let mut count = 0usize;
+    for (key, entry) in &entries {
+        let word = clean_cell(display_word(key, entry));
+        if word.is_empty() {
+            continue;
+        }
+        let translation = clean_cell(&entry.translation);
+        let context = entry_context(entry);
+        let article = String::new(); // native WordEntry has no article field
+        out.push_str(&format!("{word}\t{translation}\t{context}\t{article}\n"));
+        count += 1;
+    }
+    (out, count)
+}
+
+// --- File dialogs (desktop only; rfd has no Android backend here) ----------
+
+#[cfg(not(target_os = "android"))]
+fn save_path(default_name: &str, filters: &[&str]) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("Word Hunter export", filters)
+        .set_file_name(default_name)
+        .save_file()
+}
+
+#[cfg(not(target_os = "android"))]
+fn open_zip_path() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("ZIP package", &["zip"])
+        .pick_file()
+}
+
+#[cfg(target_os = "android")]
+fn desktop_only_status(app: &mut WordHunterApp) {
+    app.set_status("File export/import is desktop only in the native app.");
+}
+
+pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
+    let tokens = tokens_for(&app.data.prefs.theme);
+    let current_lang = app.current_lang();
+    let (profile_words, learning_words) = match app.data.profile() {
+        Some(p) => (
+            p.vocab.len(),
+            p.vocab
+                .values()
+                .filter(|w| w.status == VocabStatus::Learning)
+                .count(),
+        ),
+        None => (0, 0),
+    };
+
+    // --- Transfer package (native format) ----------------------------------
+    ui.label(
+        egui::RichText::new("Transfer package (native format)")
+            .strong()
+            .size(17.0)
+            .color(tokens.ink),
+    );
+    ui.label(
+        egui::RichText::new(
+            "Native format — not compatible with the desktop ZIP transfer yet. \
+             The package contains state.yaml (the whole native state) plus manifest.json.",
+        )
+        .color(tokens.muted),
+    );
+    ui.add_space(6.0);
+
+    let mut export_zip_clicked = false;
+    let mut import_zip_clicked = false;
+    ui.horizontal(|ui| {
+        if ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new(tr(app, "transfer.exportAll", "Export everything"))
+                        .strong()
+                        .color(tokens.accent_ink),
+                )
+                .fill(tokens.accent),
+            )
+            .clicked()
+        {
+            export_zip_clicked = true;
+        }
+        if ui
+            .button(tr(app, "transfer.import", "Import package"))
+            .clicked()
+        {
+            import_zip_clicked = true;
+        }
+    });
+
+    // Two-step import confirm (shown once a package has been parsed).
+    let pending_info = {
+        let st = state_lock();
+        if st.armed && st.pending.is_some() {
+            Some((st.pending_name.clone(), st.pending_texts, st.pending_words))
+        } else {
+            None
+        }
+    };
+    let mut confirm_clicked = false;
+    let mut cancel_clicked = false;
+    if let Some((name, texts, words)) = pending_info {
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(tokens.panel_strong)
+            .stroke(egui::Stroke::new(1.0, tokens.red))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Replace current data?")
+                        .strong()
+                        .color(tokens.red),
+                );
+                ui.label(format!(
+                    "{name}: {texts} texts · {words} words. Importing replaces all current native data."
+                ));
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Confirm import — replace current data")
+                                    .strong()
+                                    .color(tokens.accent_ink),
+                            )
+                            .fill(tokens.accent),
+                        )
+                        .clicked()
+                    {
+                        confirm_clicked = true;
+                    }
+                    if ui.button(tr(app, "library.moveCancel", "Cancel")).clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+    }
+
+    if export_zip_clicked {
+        #[cfg(target_os = "android")]
+        desktop_only_status(app);
+        #[cfg(not(target_os = "android"))]
+        {
+            if let Some(path) = save_path(TRANSFER_DEFAULT_NAME, &["zip"]) {
+                match build_transfer_zip(&app.data)
+                    .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()))
+                {
+                    Ok(()) => app.set_status(format!(
+                        "{}: {}",
+                        tr(
+                            app,
+                            "toast.transferExported",
+                            "WordHunter package exported."
+                        ),
+                        path.display()
+                    )),
+                    Err(e) => app.set_status(format!("Could not export transfer package: {e}")),
+                }
+            }
+        }
+    }
+
+    if import_zip_clicked {
+        #[cfg(target_os = "android")]
+        desktop_only_status(app);
+        #[cfg(not(target_os = "android"))]
+        {
+            if let Some(path) = open_zip_path() {
+                let result = std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(read_app_data_from_zip);
+                match result {
+                    Ok(data) => {
+                        let texts = data.texts.len();
+                        let words = total_words(&data);
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "package.zip".to_string());
+                        {
+                            let mut st = state_lock();
+                            st.pending = Some(data);
+                            st.pending_texts = texts;
+                            st.pending_words = words;
+                            st.pending_name = name.clone();
+                            st.armed = true;
+                        }
+                        app.set_status(format!(
+                            "Loaded {name} ({texts} texts · {words} words). Confirm to replace current data."
+                        ));
+                    }
+                    Err(e) => {
+                        {
+                            let mut st = state_lock();
+                            st.pending = None;
+                            st.armed = false;
+                        }
+                        app.set_status(format!("Could not import ZIP package: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    if confirm_clicked {
+        let pending = {
+            let mut st = state_lock();
+            st.armed = false;
+            st.pending.take()
+        };
+        if let Some(data) = pending {
+            let texts = data.texts.len();
+            let words = total_words(&data);
+            app.data = data;
+            app.selected_text_id = app.data.texts.first().map(|t| t.id.clone());
+            app.reload_locale();
+            app.save();
+            app.set_status(format!(
+                "Native transfer imported: {texts} texts · {words} words. Previous data replaced."
+            ));
+        }
+    }
+    if cancel_clicked {
+        {
+            let mut st = state_lock();
+            st.pending = None;
+            st.armed = false;
+        }
+        app.set_status(tr(app, "toast.importCancelled", "Import cancelled."));
+    }
+
+    ui.add_space(14.0);
+    ui.separator();
+    ui.add_space(10.0);
+
+    // --- Words only (YAML) ---------------------------------------------------
+    ui.label(
+        egui::RichText::new(tr(app, "transfer.wordsTitle", "Words only"))
+            .strong()
+            .size(17.0)
+            .color(tokens.ink),
+    );
+    ui.label(
+        egui::RichText::new(format!(
+            "Exports the current profile ({current_lang}) vocabulary as a YAML file: {profile_words} words."
+        ))
+        .color(tokens.muted),
+    );
+    ui.add_space(6.0);
+    if ui
+        .button(tr(app, "transfer.exportWords", "Export words"))
+        .clicked()
+    {
+        #[cfg(target_os = "android")]
+        desktop_only_status(app);
+        #[cfg(not(target_os = "android"))]
+        {
+            let exported = app
+                .data
+                .profile()
+                .map(|p| serde_yaml_ng::to_string(&p.vocab).map_err(|e| e.to_string()))
+                .transpose();
+            match exported {
+                Ok(Some(yaml)) => {
+                    let default_name = format!("wordhunter-words-{current_lang}.yaml");
+                    if let Some(path) = save_path(&default_name, &["yaml", "yml"]) {
+                        match std::fs::write(&path, yaml) {
+                            Ok(()) => app.set_status(format!(
+                                "Exported {profile_words} words to {}",
+                                path.display()
+                            )),
+                            Err(e) => app.set_status(format!("Could not export words: {e}")),
+                        }
+                    }
+                }
+                Ok(None) => {
+                    app.set_status(format!("No vocabulary profile for {current_lang} yet."))
+                }
+                Err(e) => app.set_status(format!("Could not export words: {e}")),
+            }
+        }
+    }
+
+    ui.add_space(14.0);
+    ui.separator();
+    ui.add_space(10.0);
+
+    // --- Anki ------------------------------------------------------------------
+    ui.label(
+        egui::RichText::new("Anki")
+            .strong()
+            .size(17.0)
+            .color(tokens.ink),
+    );
+    ui.label(
+        egui::RichText::new(format!(
+            "Exports learning words only ({learning_words} in {current_lang}) as a TSV file \
+             with columns word, translation, context, article (production format)."
+        ))
+        .color(tokens.muted),
+    );
+    ui.label(
+        egui::RichText::new(tr(
+            app,
+            "settings.ankiHint",
+            "TSV exports words, translations, the first context, and optional articles.",
+        ))
+        .small()
+        .color(tokens.muted),
+    );
+    ui.add_space(6.0);
+    if ui.button("Export learning words to Anki (TSV)").clicked() {
+        #[cfg(target_os = "android")]
+        desktop_only_status(app);
+        #[cfg(not(target_os = "android"))]
+        {
+            let (tsv, count) = build_anki_tsv(app);
+            if count == 0 {
+                app.set_status(tr(
+                    app,
+                    "toast.ankiExportEmpty",
+                    "No words match the selected export statuses.",
+                ));
+            } else if let Some(path) = save_path("vocab-anki.tsv", &["tsv", "txt"]) {
+                match std::fs::write(&path, tsv) {
+                    Ok(()) => app.set_status(format!(
+                        "Exported {count} learning words to {}",
+                        path.display()
+                    )),
+                    Err(e) => app.set_status(format!("Could not export to Anki: {e}")),
+                }
+            }
+        }
+    }
+}

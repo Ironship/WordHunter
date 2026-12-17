@@ -26,6 +26,70 @@ fn dictionary_url_draft() -> &'static Mutex<Option<String>> {
     DRAFT.get_or_init(|| Mutex::new(None))
 }
 
+/// Armed flag for the two-step "import production data" confirmation.
+fn import_armed() -> &'static Mutex<bool> {
+    static ARMED: OnceLock<Mutex<bool>> = OnceLock::new();
+    ARMED.get_or_init(|| Mutex::new(false))
+}
+
+/// Draft for the production data directory text field; initialized once from
+/// `default_production_dir()` so edits survive redraws.
+fn production_dir_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+/// Default production (Tauri app) data directory for this OS. The app folder
+/// name mirrors `APP_NAME` in src-tauri (`WordHunter`): Windows uses
+/// %APPDATA%, macOS ~/Library/Application Support, Linux $XDG_DATA_HOME or
+/// ~/.local/share. A production install with a custom data folder shows up
+/// as a different path — the field is editable for that case.
+fn default_production_dir() -> std::path::PathBuf {
+    const APP_NAME: &str = "WordHunter";
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                return std::path::PathBuf::from(appdata).join(APP_NAME);
+            }
+        }
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            if !home.trim().is_empty() {
+                return std::path::PathBuf::from(home)
+                    .join("AppData")
+                    .join("Roaming")
+                    .join(APP_NAME);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return std::path::PathBuf::from(home)
+                    .join("Library/Application Support")
+                    .join(APP_NAME);
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.trim().is_empty() {
+                return std::path::PathBuf::from(xdg).join(APP_NAME);
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return std::path::PathBuf::from(home)
+                    .join(".local/share")
+                    .join(APP_NAME);
+            }
+        }
+    }
+    std::path::PathBuf::from(APP_NAME)
+}
+
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // Page title/eyebrow come from the app shell header.
 
@@ -205,6 +269,66 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             let path = app.store.path().display().to_string();
             ui.label(format!("Learning language: {current}"));
             ui.label(format!("Data file: {path}"));
+        });
+
+    // --- Production data import ----------------------------------------------
+    egui::CollapsingHeader::new("Production data")
+        .default_open(true)
+        .show(ui, |ui| {
+            let path_str = {
+                let mut draft = production_dir_draft().lock().unwrap();
+                let buf =
+                    draft.get_or_insert_with(|| default_production_dir().display().to_string());
+                ui.add(
+                    egui::TextEdit::singleline(buf)
+                        .desired_width(360.0)
+                        .hint_text("Production data directory"),
+                );
+                buf.clone()
+            };
+            ui.label(
+                "Reads the Tauri app's records/v1 store (read-only). \
+                 Native state.yaml is overwritten after confirm.",
+            );
+            let mut do_import = false;
+            {
+                let mut armed = import_armed().lock().unwrap();
+                if *armed {
+                    ui.label(
+                        "This replaces ALL native experiment data with the \
+                         production records from the folder above.",
+                    );
+                    do_import = ui.button("Confirm import").clicked();
+                    if ui.button("Cancel").clicked() {
+                        *armed = false;
+                    }
+                    if do_import {
+                        *armed = false;
+                    }
+                } else if ui.button("Import production data").clicked() {
+                    *armed = true;
+                }
+            }
+            if do_import {
+                let dir = std::path::Path::new(&path_str);
+                match crate::store::import_production(dir) {
+                    Ok((data, report)) => {
+                        app.data = data;
+                        app.save();
+                        app.reload_locale();
+                        app.selected_text_id = app.data.texts.first().map(|t| t.id.clone());
+                        *learning_lang_draft().lock().unwrap() = None;
+                        *dictionary_url_draft().lock().unwrap() = None;
+                        app.set_status(format!(
+                            "Imported {} texts, {} words ({} profiles).",
+                            report.texts, report.vocab_words, report.profiles
+                        ));
+                    }
+                    Err(e) => {
+                        app.set_status(format!("Production import failed: {e}"));
+                    }
+                }
+            }
         });
 
     // --- Danger zone ----------------------------------------------------------

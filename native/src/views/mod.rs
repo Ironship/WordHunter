@@ -1,3 +1,5 @@
+pub mod discover;
+pub mod export;
 pub mod flashcards;
 pub mod graphs;
 pub mod help;

@@ -165,26 +165,33 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .button(tr(app, "import.fileLabel", "Import file…"))
         .clicked()
     {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Text", &["txt", "md"])
-            .pick_file()
+        #[cfg(not(target_os = "android"))]
         {
-            match std::fs::read_to_string(&path) {
-                Ok(content) if content.trim().is_empty() => {
-                    app.set_status("Imported file is empty.");
-                }
-                Ok(content) => {
-                    let title = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "Untitled".to_string());
-                    let lang = app.current_lang();
-                    add_text(app, &title, "", &lang, &content, "file", "");
-                }
-                Err(e) => {
-                    app.set_status(format!("Could not import file: {e}"));
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Text", &["txt", "md"])
+                .pick_file()
+            {
+                match std::fs::read_to_string(&path) {
+                    Ok(content) if content.trim().is_empty() => {
+                        app.set_status("Imported file is empty.");
+                    }
+                    Ok(content) => {
+                        let title = path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Untitled".to_string());
+                        let lang = app.current_lang();
+                        add_text(app, &title, "", &lang, &content, "file", "");
+                    }
+                    Err(e) => {
+                        app.set_status(format!("Could not import file: {e}"));
+                    }
                 }
             }
+        }
+        #[cfg(target_os = "android")]
+        {
+            app.set_status("File import is desktop-only in this build.");
         }
     }
     ui.add_space(4.0);

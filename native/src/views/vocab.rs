@@ -245,8 +245,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         );
                         ui.label(truncate(&row.translation, 42));
                         ui.label(
-                            egui::RichText::new(truncate(&row.example, 90))
-                                .color(tokens.muted),
+                            egui::RichText::new(truncate(&row.example, 90)).color(tokens.muted),
                         );
                         ui.end_row();
                     }

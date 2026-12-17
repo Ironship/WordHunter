@@ -1,7 +1,9 @@
 //! Single-file YAML persistence for the experiment.
 
-use crate::model::{seed_data, AppData};
-use std::path::PathBuf;
+use crate::model::{days_to_iso, seed_data, AppData, Profile, TextDoc, VocabStatus, WordEntry};
+use serde_yaml_ng::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 pub struct Store {
     path: PathBuf,
@@ -98,4 +100,808 @@ pub fn data_file_path() -> PathBuf {
         }
     }
     PathBuf::from("wordhunter-native-data/state.yaml")
+}
+
+// ---------------------------------------------------------------------------
+// Production-data import (Tauri `records/v1` per-record YAML store).
+//
+// On-disk envelope (src-tauri/src/store/record_files/{model,io}.rs):
+//   {format: 1, schemaVersion: 2, key, kind, updatedAt: "<millis>",
+//    deletedAt: "<millis>" | null, deviceId, causal: {...}, data: <payload>}
+// Files live under `<data>/records/v1/{profiles,vocab,texts,prefs,hidden,books}/
+// <sha256(key)>.yaml` (legacy FNV names and .json/.yml/.bak siblings are also
+// read by production; *.sync-conflict-* files are skipped). Payloads:
+//   profile:<lang>            -> {preferences:{dictionaryUrl,
+//                                  translationSourceLanguage,...},
+//                                  reviewsByDay:{day:count}, ...}
+//   vocab:<lang>:<word-key>   -> WhVocabEntry (word, status, translation,
+//                                  note, examples[], repetition, interval,
+//                                  efactor, stability, difficulty,
+//                                  srsAlgorithm, nextDate, addedAt,
+//                                  updatedAt, learningStartedAt,
+//                                  lastReviewedAt, knownAt, ...)
+//   text:<id>                 -> WhText {id, title, author, text, lang,
+//                                  level, createdAt, updatedAt, ...}
+//   book:<lang>:<id>          -> same WhText shape under books/; the transfer
+//                                  package layout books/<id>/book.yaml wraps
+//                                  envelopes in a {records:[...]} object.
+//   pref:<name>               -> the pref value directly (scalar or object)
+//   hidden:<id>               -> id string (no native field; ignored)
+// ---------------------------------------------------------------------------
+
+/// Counts of what a production import actually mapped into `AppData`.
+#[allow(dead_code)] // prefs_found is part of the report API (probe/callers)
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ImportReport {
+    pub profiles: usize,
+    pub vocab_words: usize,
+    pub texts: usize,
+    pub prefs_found: bool,
+}
+
+/// One parsed production record (envelope unwrapped, tombstones removed).
+struct ParsedRecord {
+    key: String,
+    kind: String,
+    data: Value,
+    updated_ms: u128,
+}
+
+const RECORD_DIRS: [&str; 6] = ["profiles", "vocab", "texts", "prefs", "hidden", "books"];
+
+/// Import the production Tauri store rooted at `dir`.
+///
+/// `dir` may be the production data dir (containing `records/v1/...`) or the
+/// `records/v1` folder itself. Read-only: nothing under `dir` is written.
+/// Missing per-kind subdirectories are treated as empty (production does the
+/// same; real stores, for instance, may have no `hidden/` folder), while a
+/// missing root layout is an error. Individual malformed files are skipped.
+pub fn import_production(dir: &Path) -> Result<(AppData, ImportReport), String> {
+    let root = resolve_records_root(dir)?;
+    let records = collect_records(&root);
+
+    let mut data = AppData::default();
+    // lang -> (translationSourceLanguage, dictionaryUrl) from profile prefs,
+    // needed to canonicalize vocab keys of the "other" profile.
+    let mut profile_prefs: BTreeMap<String, (String, String)> = BTreeMap::new();
+
+    // Profiles first so vocab records land in pre-existing profiles.
+    for record in records.values().filter(|r| r.kind == "profile") {
+        let Some(lang) = record.key.strip_prefix("profile:") else {
+            continue;
+        };
+        if lang.is_empty() {
+            continue;
+        }
+        let name = ystr(&record.data, "name");
+        let name = if name.trim().is_empty() {
+            first_nonempty(&record.data, &["title", "label"])
+        } else {
+            name
+        };
+        let mut profile = Profile::new(lang, if name.trim().is_empty() { lang } else { &name });
+        if let Some(days) = yget(&record.data, "reviewsByDay") {
+            if let Value::Mapping(days) = days {
+                for (day, count) in days {
+                    if let (Some(day), Some(count)) = (day.as_str(), yi64(count)) {
+                        profile.reviews_by_day.insert(day.to_string(), count);
+                    }
+                }
+            }
+        }
+        if let Some(prefs) = yget(&record.data, "preferences") {
+            profile_prefs.insert(
+                lang.to_string(),
+                (
+                    ystr(prefs, "translationSourceLanguage"),
+                    ystr(prefs, "dictionaryUrl"),
+                ),
+            );
+        }
+        data.profiles.insert(lang.to_string(), profile);
+    }
+
+    // Vocabulary records into the profile named by the record key.
+    for record in records.values().filter(|r| r.kind == "vocab") {
+        let Some(rest) = record.key.strip_prefix("vocab:") else {
+            continue;
+        };
+        let (lang, suffix) = match rest.split_once(':') {
+            Some((lang, suffix)) => (lang, suffix),
+            None => (rest, ""),
+        };
+        if lang.is_empty() {
+            continue;
+        }
+        let word_field = ystr(&record.data, "word");
+        let identity = if word_field.trim().is_empty() {
+            suffix
+        } else {
+            &word_field
+        };
+        let effective_lang = if lang == "other" {
+            profile_prefs
+                .get("other")
+                .map(|(source, _)| source.as_str())
+                .filter(|source| !source.trim().is_empty())
+                .unwrap_or("other")
+        } else {
+            lang
+        };
+        let computed = crate::tokenizer::vocabulary_word_key(identity, effective_lang);
+        let map_key = if computed.trim().is_empty() {
+            suffix.to_string()
+        } else {
+            computed
+        };
+        if map_key.is_empty() {
+            continue;
+        }
+        let entry = map_word_entry(&record.data, identity);
+        let profile = data
+            .profiles
+            .entry(lang.to_string())
+            .or_insert_with(|| Profile::new(lang, lang));
+        match profile.vocab.get(&map_key) {
+            // Two on-disk records canonicalizing to one key (alias pairs):
+            // keep the one with the later updatedAt.
+            Some(existing)
+                if !existing.updated_at.is_empty()
+                    && entry.updated_at.as_str() < existing.updated_at.as_str() =>
+            {
+                continue;
+            }
+            _ => {
+                profile.vocab.insert(map_key, entry);
+            }
+        }
+    }
+
+    // Texts and books become TextDocs. Book images are NOT imported (the
+    // native model has no image assets); image-only books keep empty content.
+    let mut texts: BTreeMap<(String, String), (u128, TextDoc)> = BTreeMap::new();
+    for record in records
+        .values()
+        .filter(|r| r.kind == "text" || r.kind == "book")
+    {
+        let Some(doc) = map_text_doc(record) else {
+            continue;
+        };
+        let slot = texts.entry((doc.kind.clone(), doc.id.clone()));
+        match slot {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert((record.updated_ms, doc));
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                if record.updated_ms >= slot.get().0 {
+                    slot.insert((record.updated_ms, doc));
+                }
+            }
+        }
+    }
+    let mut text_docs: Vec<TextDoc> = texts.into_values().map(|(_, doc)| doc).collect();
+    text_docs.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.title.cmp(&b.title)));
+    data.texts = text_docs;
+
+    // Preferences: one pref record per key, value is the record payload.
+    // Overlay the recognized subset onto AppData::default() prefs so absent
+    // keys keep native defaults (theme/locale included).
+    let mut prefs_applied = false;
+    let mut dictionary_from_pref = false;
+    for record in records.values().filter(|r| r.kind == "pref") {
+        let Some(name) = record.key.strip_prefix("pref:") else {
+            continue;
+        };
+        let value = &record.data;
+        let applied = match name {
+            "theme" => match yvalue_str(value).and_then(|s| map_theme(&s)) {
+                Some(theme) => {
+                    data.prefs.theme = theme;
+                    true
+                }
+                None => false,
+            },
+            "locale" => match nonempty_str(value) {
+                Some(s) => {
+                    data.prefs.locale = s;
+                    true
+                }
+                None => false,
+            },
+            "learningLanguage" => match nonempty_str(value) {
+                Some(s) => {
+                    data.prefs.learning_language = s;
+                    true
+                }
+                None => false,
+            },
+            "readerFontSize" => match yf64(value).filter(|n| *n > 0.0) {
+                Some(n) => {
+                    data.prefs.reader_font_size = n as f32;
+                    true
+                }
+                None => false,
+            },
+            "srsAlgorithm" => match nonempty_str(value) {
+                Some(s) => {
+                    data.prefs.srs_algorithm = s;
+                    true
+                }
+                None => false,
+            },
+            "autoAddLearningOnly" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.auto_add_learning_only = b;
+                    true
+                }
+                None => false,
+            },
+            "hideKnownIgnored" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.hide_known_ignored = b;
+                    true
+                }
+                None => false,
+            },
+            // Production spells this highlightNewTokens; accept both.
+            "highlightNewTokens" | "highlightNew" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.highlight_new = b;
+                    true
+                }
+                None => false,
+            },
+            "dictionaryUrl" => match nonempty_str(value) {
+                Some(s) => {
+                    data.prefs.dictionary_url = s;
+                    dictionary_from_pref = true;
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        };
+        prefs_applied |= applied;
+    }
+    if !dictionary_from_pref {
+        if let Some((_, url)) = profile_prefs.get(&data.prefs.learning_language) {
+            if !url.trim().is_empty() {
+                let url = url.clone();
+                data.prefs.dictionary_url = url;
+                prefs_applied = true;
+            }
+        }
+    }
+
+    if data.profiles.is_empty() && data.texts.is_empty() {
+        return Err(format!(
+            "no records found in {}: expected a production records/v1 store \
+             (profiles/vocab/texts/prefs/hidden/books)",
+            root.display()
+        ));
+    }
+
+    let report = ImportReport {
+        profiles: data.profiles.len(),
+        vocab_words: data.profiles.values().map(|p| p.vocab.len()).sum(),
+        texts: data.texts.len(),
+        prefs_found: prefs_applied,
+    };
+    Ok((data, report))
+}
+
+fn resolve_records_root(dir: &Path) -> Result<PathBuf, String> {
+    if !dir.exists() {
+        return Err(format!(
+            "production data directory not found: {} (expected {} under it)",
+            dir.display(),
+            dir.join("records").join("v1").display()
+        ));
+    }
+    let nested = dir.join("records").join("v1");
+    if nested.is_dir() {
+        return Ok(nested);
+    }
+    // Tolerate being handed the records/v1 folder itself.
+    if RECORD_DIRS.iter().any(|name| dir.join(name).is_dir()) {
+        return Ok(dir.to_path_buf());
+    }
+    Err(format!(
+        "{} is not a production data directory: expected {} \
+         (records/v1 with profiles/vocab/texts/prefs/hidden/books), \
+         or the records/v1 folder itself",
+        dir.display(),
+        nested.display()
+    ))
+}
+
+/// Walk the per-kind directories, parse every record file, and dedupe by
+/// record key (yaml > yml > json > .bak, later updatedAt wins ties).
+fn collect_records(root: &Path) -> BTreeMap<String, ParsedRecord> {
+    // (priority by extension, record)
+    let mut best: BTreeMap<String, (u8, ParsedRecord)> = BTreeMap::new();
+    let mut candidates: Vec<(PathBuf, u8, bool)> = Vec::new();
+    for name in RECORD_DIRS {
+        let dir = root.join(name);
+        if !dir.is_dir() {
+            continue;
+        }
+        // books/ is flat hash-named records in records/v1, but the transfer
+        // layout nests books/<id>/book.yaml (+ records/) one level down.
+        collect_candidates(&dir, name == "books", &mut candidates);
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, priority, is_book_file) in candidates {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_yaml_ng::from_str::<Value>(&text) else {
+            continue;
+        };
+        for record in records_from_value(&value, is_book_file) {
+            match best.get(&record.key) {
+                Some((existing_priority, existing))
+                    if *existing_priority > priority
+                        || (*existing_priority == priority
+                            && existing.updated_ms > record.updated_ms) => {}
+                _ => {
+                    best.insert(record.key.clone(), (priority, record));
+                }
+            }
+        }
+    }
+    best.into_values()
+        .map(|(_, record)| record)
+        .map(|r| (r.key.clone(), r))
+        .collect()
+}
+
+/// Gather record-file candidates under `dir` (recursively when `recursive`).
+/// Mirrors production io.rs: skip *.sync-conflict-* files, and accept a .bak
+/// recovery file only when no primary sibling exists.
+fn collect_candidates(dir: &Path, recursive: bool, out: &mut Vec<(PathBuf, u8, bool)>) {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.path());
+        for entry in entries {
+            let path = entry.path();
+            if path.is_dir() {
+                if recursive {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if file_name.contains(".sync-conflict-") {
+                continue;
+            }
+            // Files under books/<id>/images/ etc. are filtered by extension
+            // below; book.yaml wrappers are the nested case we care about.
+            let (priority, is_bak) = match path.extension().and_then(|e| e.to_str()) {
+                Some("yaml") => (3, false),
+                Some("yml") => (2, false),
+                Some("json") => (1, false),
+                Some("bak") => (0, true),
+                _ => continue,
+            };
+            if is_bak {
+                let stem = path.with_extension("");
+                let has_primary = ["yaml", "yml", "json"]
+                    .iter()
+                    .any(|ext| stem.with_extension(ext).exists());
+                if has_primary {
+                    continue;
+                }
+            }
+            out.push((path, priority, recursive));
+        }
+    }
+}
+
+/// Unwrap one parsed YAML document into zero or more live records.
+/// Handles the SyncRecord envelope, the transfer `book.yaml` wrapper
+/// (`{records: [<envelope>, ...]}`), and — for book files only — a bare
+/// book payload with no envelope.
+fn records_from_value(value: &Value, bare_payload_ok: bool) -> Vec<ParsedRecord> {
+    if let Some(record) = parse_envelope(value) {
+        return vec![record];
+    }
+    if let Some(records) = yget(value, "records") {
+        if let Value::Sequence(items) = records {
+            let mut out = Vec::new();
+            for item in items {
+                out.extend(records_from_value(item, bare_payload_ok));
+            }
+            return out;
+        }
+    }
+    if bare_payload_ok && yget(value, "id").is_some() {
+        let id = ystr(value, "id");
+        let lang = first_nonempty(value, &["lang", "language"]);
+        let key = if lang.is_empty() {
+            format!("book::{id}")
+        } else {
+            format!("book:{lang}:{id}")
+        };
+        if !id.trim().is_empty() {
+            return vec![ParsedRecord {
+                key,
+                kind: "book".to_string(),
+                data: value.clone(),
+                updated_ms: 0,
+            }];
+        }
+    }
+    Vec::new()
+}
+
+fn parse_envelope(value: &Value) -> Option<ParsedRecord> {
+    let key = ystr(value, "key");
+    if key.trim().is_empty() {
+        return None;
+    }
+    // Skip newer/older unsupported layouts instead of misreading them.
+    if let Some(format) = yget(value, "format") {
+        if yi64(format) != Some(1) {
+            return None;
+        }
+    }
+    if let Some(schema) = yget(value, "schemaVersion") {
+        match yi64(schema) {
+            Some(1..=2) => {}
+            Some(_) => return None,
+            None => {}
+        }
+    }
+    let kind = ystr(value, "kind");
+    let kind = if kind.trim().is_empty() {
+        key.split(':').next().unwrap_or("record").to_string()
+    } else {
+        kind
+    };
+    // Tombstone: deletedAt present and non-null.
+    if let Some(deleted) = yget(value, "deletedAt") {
+        if !matches!(deleted, Value::Null) && yvalue_str(deleted).is_none_or(|s| !s.is_empty()) {
+            return None;
+        }
+        if matches!(deleted, Value::Number(_)) {
+            return None;
+        }
+    }
+    let data = yget(value, "data")?.clone();
+    if matches!(data, Value::Null) {
+        return None;
+    }
+    // Canonical-alias retirement stubs (data._wordHunterCanonicalAlias).
+    if yget(&data, "_wordHunterCanonicalAlias").is_some() {
+        return None;
+    }
+    let updated_ms = yget(value, "updatedAt")
+        .and_then(|v| match v {
+            Value::String(s) => s.trim().parse::<u128>().ok(),
+            Value::Number(n) => n
+                .as_u64()
+                .map(u128::from)
+                .or_else(|| n.as_i64().map(|i| i.max(0) as u128)),
+            _ => None,
+        })
+        .unwrap_or(0);
+    Some(ParsedRecord {
+        key,
+        kind,
+        data,
+        updated_ms,
+    })
+}
+
+fn map_word_entry(data: &Value, identity_fallback: &str) -> WordEntry {
+    let mut entry = WordEntry::default();
+    let word = ystr(data, "word");
+    entry.word = if word.trim().is_empty() {
+        identity_fallback.to_string()
+    } else {
+        word
+    };
+    entry.status = VocabStatus::from_str_lossy(&ystr(data, "status"));
+    entry.translation = ystr(data, "translation");
+    entry.note = ystr(data, "note");
+    // Production stores example sentences as `examples: [String]`; the native
+    // model keeps a single example string.
+    let example = match yget(data, "examples") {
+        Some(Value::Sequence(items)) => items.first().and_then(|item| match item {
+            Value::String(s) => Some(s.clone()),
+            other => {
+                let text = ystr(other, "text");
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(text)
+                }
+            }
+        }),
+        _ => None,
+    };
+    entry.example = example.unwrap_or_else(|| ystr(data, "example"));
+    entry.context = ystr(data, "context");
+    entry.source_title = first_nonempty(data, &["sourceTitle", "source_title", "textTitle"]);
+    if let Some(v) = yget(data, "repetition").and_then(yi64) {
+        entry.repetition = v;
+    }
+    if let Some(v) = yget(data, "interval").and_then(yi64) {
+        entry.interval = v;
+    }
+    if let Some(v) = yget(data, "efactor").and_then(yf64) {
+        entry.efactor = v;
+    }
+    if let Some(v) = yget(data, "stability").and_then(yf64) {
+        entry.stability = v;
+    }
+    if let Some(v) = yget(data, "difficulty").and_then(yf64) {
+        entry.difficulty = v;
+    }
+    let next_date = first_nonempty(data, &["nextDate", "next_date"]);
+    if !next_date.is_empty() {
+        // Native SRS compares dates as YYYY-MM-DD; trim any time part.
+        entry.next_date = if next_date.len() > 10 && next_date.as_bytes().get(10) == Some(&b'T') {
+            next_date[..10].to_string()
+        } else {
+            next_date
+        };
+    }
+    let last_reviewed = first_nonempty(data, &["lastReviewedAt", "last_reviewed_at"]);
+    if !last_reviewed.is_empty() {
+        entry.last_reviewed_at = last_reviewed;
+    }
+    let added = first_nonempty(data, &["addedAt", "added_at"]);
+    if !added.is_empty() {
+        entry.added_at = added;
+    }
+    let updated = first_nonempty(data, &["updatedAt", "updated_at"]);
+    if !updated.is_empty() {
+        entry.updated_at = updated;
+    }
+    entry.learning_started_at = first_nonempty(data, &["learningStartedAt", "learning_started_at"]);
+    let algorithm = first_nonempty(data, &["srsAlgorithm", "srs_algorithm"]);
+    if !algorithm.is_empty() {
+        entry.srs_algorithm = algorithm;
+    }
+    entry
+}
+
+fn map_text_doc(record: &ParsedRecord) -> Option<TextDoc> {
+    let data = &record.data;
+    let mut id = ystr(data, "id");
+    if id.trim().is_empty() {
+        id = record_id_suffix(&record.key, &record.kind);
+    }
+    if id.trim().is_empty() {
+        return None;
+    }
+    let title = ystr(data, "title");
+    let created_at = {
+        let created = first_nonempty(data, &["createdAt", "created_at"]);
+        if created.is_empty() {
+            millis_to_iso(record.updated_ms)
+        } else {
+            created
+        }
+    };
+    let updated = first_nonempty(data, &["updatedAt", "updated_at"]);
+    let updated_at = if updated.is_empty() {
+        created_at.clone()
+    } else {
+        updated
+    };
+    Some(TextDoc {
+        id: id.clone(),
+        title: if title.trim().is_empty() { id } else { title },
+        author: ystr(data, "author"),
+        language: first_nonempty(data, &["lang", "language"]),
+        level: ystr(data, "level"),
+        content: extract_content(data),
+        kind: if record.kind == "book" {
+            "book".to_string()
+        } else {
+            "imported".to_string()
+        },
+        created_at,
+        updated_at,
+        position_chars: extract_position_chars(data),
+    })
+}
+
+fn record_id_suffix(key: &str, kind: &str) -> String {
+    if kind == "book" {
+        // book:<lang>:<id>
+        let mut parts = key.splitn(3, ':');
+        let _ = parts.next();
+        let _ = parts.next();
+        parts.next().unwrap_or_default().to_string()
+    } else {
+        key.strip_prefix("text:")
+            .unwrap_or(key)
+            .trim_start_matches("text:")
+            .to_string()
+    }
+}
+
+/// Body text lives under `text` in production (WhText), `content` in some
+/// payloads; OCR books may only carry per-page `pdfOcrPages[].text`.
+fn extract_content(data: &Value) -> String {
+    let text = ystr(data, "text");
+    if !text.is_empty() {
+        return text;
+    }
+    let content = ystr(data, "content");
+    if !content.is_empty() {
+        return content;
+    }
+    for key in ["pdfOcrPages", "pages"] {
+        if let Some(Value::Sequence(pages)) = yget(data, key) {
+            let parts: Vec<String> = pages
+                .iter()
+                .filter_map(|page| match page {
+                    Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                    other => {
+                        let text = first_nonempty(other, &["text", "content"]);
+                        if text.is_empty() {
+                            None
+                        } else {
+                            Some(text)
+                        }
+                    }
+                })
+                .collect();
+            if !parts.is_empty() {
+                return parts.join("\n\n");
+            }
+        }
+    }
+    String::new()
+}
+
+fn extract_position_chars(data: &Value) -> usize {
+    for key in [
+        "positionChars",
+        "position_chars",
+        "charIndex",
+        "characterOffset",
+    ] {
+        if let Some(v) = yget(data, key) {
+            if let Some(n) = yi64(v) {
+                if n >= 0 {
+                    return n as usize;
+                }
+            }
+        }
+    }
+    if let Some(position) = yget(data, "position") {
+        if let Some(n) = yi64(position) {
+            if n >= 0 {
+                return n as usize;
+            }
+        }
+        if let Some(n) = first_nonempty(position, &["chars", "char", "characterOffset"])
+            .parse::<usize>()
+            .ok()
+        {
+            return n;
+        }
+    }
+    0
+}
+
+/// Production theme names -> native ones (see app::theme_names). Returns
+/// None for names with no native equivalent, keeping the native default.
+fn map_theme(name: &str) -> Option<String> {
+    match name.trim() {
+        "familiar" => Some("familiar".to_string()),
+        "alternative-familiar" | "alt" => Some("alt".to_string()),
+        "classic-light" => Some("classic-light".to_string()),
+        "classic-dark" => Some("classic-dark".to_string()),
+        "pixel" => Some("pixel".to_string()),
+        // classic-auto follows the OS scheme in production; the native app
+        // has no auto variant, so default to the classic light tokens.
+        "classic-auto" => Some("classic-light".to_string()),
+        _ => None,
+    }
+}
+
+fn millis_to_iso(ms: u128) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    let secs = (ms / 1000) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        days_to_iso(days),
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+// --- serde_yaml_ng::Value helpers ------------------------------------------
+
+fn yget<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    match value {
+        Value::Mapping(map) => map
+            .iter()
+            .find(|(k, _)| matches!(k, Value::String(s) if s == key))
+            .map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+fn ystr(value: &Value, key: &str) -> String {
+    yget(value, key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn first_nonempty(value: &Value, keys: &[&str]) -> String {
+    for key in keys {
+        let found = ystr(value, key);
+        if !found.trim().is_empty() {
+            return found;
+        }
+    }
+    String::new()
+}
+
+/// The scalar itself as a string (numbers rendered, strings cloned).
+fn yvalue_str(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn nonempty_str(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn yi64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| n.as_f64().map(|f| f as i64)),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn yf64(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn ybool(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
 }

@@ -16,23 +16,27 @@ use std::collections::HashMap;
 pub enum View {
     Library,
     Reader,
+    Translator,
+    Discover,
     Vocabulary,
     Flashcards,
     Graphs,
-    Translator,
+    Export,
     Settings,
     Help,
 }
 
 impl View {
-    pub fn all() -> [View; 8] {
+    pub fn all() -> [View; 10] {
         [
             View::Library,
             View::Reader,
+            View::Translator,
+            View::Discover,
             View::Vocabulary,
             View::Flashcards,
             View::Graphs,
-            View::Translator,
+            View::Export,
             View::Settings,
             View::Help,
         ]
@@ -42,10 +46,12 @@ impl View {
         match self {
             View::Library => "nav.library",
             View::Reader => "nav.reader",
+            View::Translator => "nav.translator",
+            View::Discover => "nav.discover",
             View::Vocabulary => "nav.vocabulary",
             View::Flashcards => "nav.flashcards",
             View::Graphs => "nav.graphs",
-            View::Translator => "nav.translator",
+            View::Export => "nav.export",
             View::Settings => "nav.settings",
             View::Help => "nav.help",
         }
@@ -56,10 +62,12 @@ impl View {
         match self {
             View::Library => "CATALOGUE",
             View::Reader => "READING",
+            View::Translator => "TRANSLATOR",
+            View::Discover => "DISCOVER",
             View::Vocabulary => "VOCABULARY",
             View::Flashcards => "REVIEW",
             View::Graphs => "PROGRESS",
-            View::Translator => "TRANSLATOR",
+            View::Export => "EXPORT",
             View::Settings => "SETTINGS",
             View::Help => "HELP",
         }
@@ -69,10 +77,12 @@ impl View {
         match self {
             View::Library => "Alt+B",
             View::Reader => "Alt+R",
+            View::Translator => "Alt+T",
+            View::Discover => "Alt+D",
             View::Vocabulary => "Alt+V",
             View::Flashcards => "Alt+F",
             View::Graphs => "Alt+G",
-            View::Translator => "Alt+T",
+            View::Export => "Alt+Y",
             View::Settings => "Alt+S",
             View::Help => "Alt+?",
         }
@@ -230,23 +240,18 @@ fn apply_theme(ctx: &egui::Context, theme: &str) {
     visuals.selection.stroke = egui::Stroke::new(1.0, t.accent);
 
     let line_stroke = egui::Stroke::new(1.0, t.line);
-    let widget = |fill: egui::Color32, weak: egui::Color32, fg: egui::Color32| {
-        egui::style::WidgetVisuals {
+    let widget =
+        |fill: egui::Color32, weak: egui::Color32, fg: egui::Color32| egui::style::WidgetVisuals {
             bg_fill: fill,
             weak_bg_fill: weak,
             bg_stroke: line_stroke,
             fg_stroke: egui::Stroke::new(1.0, fg),
             corner_radius: corner,
             expansion: 0.0,
-        }
-    };
+        };
     visuals.widgets.noninteractive = widget(t.panel, t.panel_strong, t.ink);
     visuals.widgets.inactive = widget(t.panel_strong, t.panel, t.ink);
-    visuals.widgets.hovered = widget(
-        t.accent.gamma_multiply(0.30),
-        t.panel_strong,
-        t.ink,
-    );
+    visuals.widgets.hovered = widget(t.accent.gamma_multiply(0.30), t.panel_strong, t.ink);
     visuals.widgets.active = widget(t.accent, t.accent, t.accent_ink);
     visuals.widgets.open = widget(t.panel_strong, t.panel_strong, t.ink);
 
@@ -404,6 +409,10 @@ impl WordHunterApp {
             self.view = View::Graphs;
         } else if pressed(egui::Key::T) {
             self.view = View::Translator;
+        } else if pressed(egui::Key::D) {
+            self.view = View::Discover;
+        } else if pressed(egui::Key::Y) {
+            self.view = View::Export;
         } else if pressed(egui::Key::S) {
             self.view = View::Settings;
         }
@@ -412,20 +421,12 @@ impl WordHunterApp {
 
 /// Minimal line icons drawn with the painter (production uses Lucide icons;
 /// these stand-ins keep the same visual weight without an icon font).
-fn paint_nav_icon(
-    painter: &egui::Painter,
-    center: egui::Pos2,
-    view: View,
-    color: egui::Color32,
-) {
+fn paint_nav_icon(painter: &egui::Painter, center: egui::Pos2, view: View, color: egui::Color32) {
     let stroke = egui::Stroke::new(1.5, color);
     let r = egui::CornerRadius::same(2);
     let rect = |x1: f32, y1: f32, x2: f32, y2: f32| {
         painter.rect_stroke(
-            egui::Rect::from_min_max(
-                center + egui::vec2(x1, y1),
-                center + egui::vec2(x2, y2),
-            ),
+            egui::Rect::from_min_max(center + egui::vec2(x1, y1), center + egui::vec2(x2, y2)),
             r,
             stroke,
             egui::StrokeKind::Inside,
@@ -476,6 +477,20 @@ fn paint_nav_icon(
                     color,
                 );
             }
+        }
+        View::Discover => {
+            // Magnifying glass.
+            painter.circle_stroke(center + egui::vec2(-2.0, -2.0), 5.5, stroke);
+            line(egui::vec2(2.0, 2.0), egui::vec2(7.5, 7.5));
+        }
+        View::Export => {
+            // Arrow leaving a tray (share/export).
+            line(egui::vec2(0.0, 4.0), egui::vec2(0.0, -7.0));
+            line(egui::vec2(-4.0, -3.0), egui::vec2(0.0, -7.0));
+            line(egui::vec2(4.0, -3.0), egui::vec2(0.0, -7.0));
+            line(egui::vec2(-8.0, 2.0), egui::vec2(-8.0, 8.0));
+            line(egui::vec2(-8.0, 8.0), egui::vec2(8.0, 8.0));
+            line(egui::vec2(8.0, 8.0), egui::vec2(8.0, 2.0));
         }
         View::Settings => {
             // Gear: ring with spokes.
@@ -589,127 +604,117 @@ impl eframe::App for WordHunterApp {
 
         // ---- Left sidebar (desktop column; hamburger drawer when compact) ----
         if !compact || self.sidebar_open {
-        egui::Panel::left("sidebar")
-            .default_size(212.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(tokens.sidebar_bg)
-                    .inner_margin(egui::Margin::same(12)),
-            )
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new(self.t("app.title"))
-                            .strong()
-                            .size(17.0)
-                            .color(tokens.sidebar_ink),
-                    );
-                    ui.add_space(6.0);
-                    // Language row: native (interface lang) -> learning lang.
-                    ui.horizontal(|ui| {
-                        let lang = self.current_lang();
-                        let (flag_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(22.0, 15.0),
-                            egui::Sense::hover(),
-                        );
-                        paint_flag(ui.painter(), flag_rect, &self.data.prefs.locale);
+            egui::Panel::left("sidebar")
+                .default_size(212.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(tokens.sidebar_bg)
+                        .inner_margin(egui::Margin::same(12)),
+                )
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new("→")
-                                .small()
-                                .color(tokens.muted),
-                        );
-                        let (flag_rect2, _) = ui.allocate_exact_size(
-                            egui::vec2(22.0, 15.0),
-                            egui::Sense::hover(),
-                        );
-                        paint_flag(ui.painter(), flag_rect2, &lang);
-                        let codes: Vec<String> =
-                            self.data.profiles.keys().cloned().collect();
-                        egui::ComboBox::from_id_salt("lang")
-                            .selected_text(lang.clone())
-                            .show_ui(ui, |ui| {
-                                for code in &codes {
-                                    if ui
-                                        .selectable_label(&lang == code, code.clone())
-                                        .clicked()
-                                    {
-                                        self.data.prefs.learning_language =
-                                            code.clone();
-                                        self.save();
-                                    }
-                                }
-                            });
-                    });
-                    ui.add_space(14.0);
-                    for view in View::all() {
-                        let selected = self.view == view;
-                        let (rect, response) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 36.0),
-                            egui::Sense::click(),
-                        );
-                        let painter = ui.painter().clone();
-                        if selected {
-                            painter.rect_filled(
-                                rect,
-                                egui::CornerRadius::same(6),
-                                tokens.sidebar_active,
-                            );
-                            painter.rect_stroke(
-                                rect,
-                                egui::CornerRadius::same(6),
-                                egui::Stroke::new(1.0, tokens.accent),
-                                egui::StrokeKind::Inside,
-                            );
-                        } else if response.hovered() {
-                            painter.rect_filled(
-                                rect,
-                                egui::CornerRadius::same(6),
-                                tokens.sidebar_active.gamma_multiply(0.45),
-                            );
-                        }
-                        paint_nav_icon(
-                            &painter,
-                            rect.min + egui::vec2(20.0, 18.0),
-                            view,
-                            tokens.sidebar_ink,
-                        );
-                        painter.text(
-                            rect.min + egui::vec2(42.0, 18.0),
-                            egui::Align2::LEFT_CENTER,
-                            self.t(view.i18n_key()),
-                            egui::FontId::proportional(15.0),
-                            tokens.sidebar_ink,
-                        );
-                        painter.text(
-                            rect.right_center() - egui::vec2(4.0, 0.0),
-                            egui::Align2::RIGHT_CENTER,
-                            view.shortcut(),
-                            egui::FontId::proportional(10.0),
-                            tokens.muted,
-                        );
-                        if response.clicked() {
-                            self.view = view;
-                        }
-                        ui.add_space(3.0);
-                    }
-
-                    // Theme cycle pinned to the sidebar bottom.
-                    let remaining = ui.available_height();
-                    if remaining > 48.0 {
-                        ui.add_space(remaining - 42.0);
-                    }
-                    if ui
-                        .button(
-                            egui::RichText::new(format!("Theme: {}", self.data.prefs.theme))
+                            egui::RichText::new(self.t("app.title"))
+                                .strong()
+                                .size(17.0)
                                 .color(tokens.sidebar_ink),
-                        )
-                        .clicked()
-                    {
-                        self.cycle_theme();
-                    }
+                        );
+                        ui.add_space(6.0);
+                        // Language row: native (interface lang) -> learning lang.
+                        ui.horizontal(|ui| {
+                            let lang = self.current_lang();
+                            let (flag_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(22.0, 15.0), egui::Sense::hover());
+                            paint_flag(ui.painter(), flag_rect, &self.data.prefs.locale);
+                            ui.label(egui::RichText::new("→").small().color(tokens.muted));
+                            let (flag_rect2, _) = ui
+                                .allocate_exact_size(egui::vec2(22.0, 15.0), egui::Sense::hover());
+                            paint_flag(ui.painter(), flag_rect2, &lang);
+                            let codes: Vec<String> = self.data.profiles.keys().cloned().collect();
+                            egui::ComboBox::from_id_salt("lang")
+                                .selected_text(lang.clone())
+                                .show_ui(ui, |ui| {
+                                    for code in &codes {
+                                        if ui
+                                            .selectable_label(&lang == code, code.clone())
+                                            .clicked()
+                                        {
+                                            self.data.prefs.learning_language = code.clone();
+                                            self.save();
+                                        }
+                                    }
+                                });
+                        });
+                        ui.add_space(14.0);
+                        for view in View::all() {
+                            let selected = self.view == view;
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 36.0),
+                                egui::Sense::click(),
+                            );
+                            let painter = ui.painter().clone();
+                            if selected {
+                                painter.rect_filled(
+                                    rect,
+                                    egui::CornerRadius::same(6),
+                                    tokens.sidebar_active,
+                                );
+                                painter.rect_stroke(
+                                    rect,
+                                    egui::CornerRadius::same(6),
+                                    egui::Stroke::new(1.0, tokens.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            } else if response.hovered() {
+                                painter.rect_filled(
+                                    rect,
+                                    egui::CornerRadius::same(6),
+                                    tokens.sidebar_active.gamma_multiply(0.45),
+                                );
+                            }
+                            paint_nav_icon(
+                                &painter,
+                                rect.min + egui::vec2(20.0, 18.0),
+                                view,
+                                tokens.sidebar_ink,
+                            );
+                            painter.text(
+                                rect.min + egui::vec2(42.0, 18.0),
+                                egui::Align2::LEFT_CENTER,
+                                self.t(view.i18n_key()),
+                                egui::FontId::proportional(15.0),
+                                tokens.sidebar_ink,
+                            );
+                            painter.text(
+                                rect.right_center() - egui::vec2(4.0, 0.0),
+                                egui::Align2::RIGHT_CENTER,
+                                view.shortcut(),
+                                egui::FontId::proportional(10.0),
+                                tokens.muted,
+                            );
+                            if response.clicked() {
+                                self.view = view;
+                            }
+                            ui.add_space(3.0);
+                        }
+
+                        // Theme cycle pinned to the sidebar bottom.
+                        let remaining = ui.available_height();
+                        if remaining > 48.0 {
+                            ui.add_space(remaining - 42.0);
+                        }
+                        if ui
+                            .button(
+                                egui::RichText::new(format!("Theme: {}", self.data.prefs.theme))
+                                    .color(tokens.sidebar_ink),
+                            )
+                            .clicked()
+                        {
+                            self.cycle_theme();
+                        }
+                    });
                 });
-            });
         }
 
         // Compact (Pocket) layout navigates via the hamburger drawer in
@@ -718,27 +723,26 @@ impl eframe::App for WordHunterApp {
 
         // ---- Bottom status bar (desktop layout only) ----
         if !compact {
-        egui::Panel::bottom("statusbar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(status) = &self.status {
-                    ui.label(egui::RichText::new(status.clone()).color(tokens.muted));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let texts = self.data.texts.len();
-                    let words = self.data.profile().map(|p| p.vocab.len()).unwrap_or(0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} texts · {} words · {} due",
-                            texts,
-                            words,
-                            self.due_count()
-                        ))
-                        .color(tokens.muted),
-                    );
+            egui::Panel::bottom("statusbar").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(status) = &self.status {
+                        ui.label(egui::RichText::new(status.clone()).color(tokens.muted));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let texts = self.data.texts.len();
+                        let words = self.data.profile().map(|p| p.vocab.len()).unwrap_or(0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} texts · {} words · {} due",
+                                texts,
+                                words,
+                                self.due_count()
+                            ))
+                            .color(tokens.muted),
+                        );
+                    });
                 });
             });
-        });
-
         }
 
         // ---- Main column: page header + active view ----
@@ -752,16 +756,10 @@ impl eframe::App for WordHunterApp {
                 ui.horizontal(|ui| {
                     if compact {
                         // Hamburger (production Pocket top-left button).
-                        let (rect, response) = ui.allocate_exact_size(
-                            egui::vec2(36.0, 36.0),
-                            egui::Sense::click(),
-                        );
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
                         let p = ui.painter().clone();
-                        p.rect_filled(
-                            rect,
-                            egui::CornerRadius::same(6),
-                            tokens.accent,
-                        );
+                        p.rect_filled(rect, egui::CornerRadius::same(6), tokens.accent);
                         for dy in [-6.0, 0.0, 6.0] {
                             p.line_segment(
                                 [
@@ -811,10 +809,12 @@ impl eframe::App for WordHunterApp {
                 match self.view {
                     View::Library => crate::views::library::show(self, ui),
                     View::Reader => crate::views::reader::show(self, ui),
+                    View::Translator => crate::views::translator::show(self, ui),
+                    View::Discover => crate::views::discover::show(self, ui),
                     View::Vocabulary => crate::views::vocab::show(self, ui),
                     View::Flashcards => crate::views::flashcards::show(self, ui),
                     View::Graphs => crate::views::graphs::show(self, ui),
-                    View::Translator => crate::views::translator::show(self, ui),
+                    View::Export => crate::views::export::show(self, ui),
                     View::Settings => crate::views::settings::show(self, ui),
                     View::Help => crate::views::help::show(self, ui),
                 }
