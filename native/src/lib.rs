@@ -3,6 +3,7 @@ mod app;
 pub mod import_formats;
 mod model;
 mod srs;
+pub mod starter_books;
 mod store;
 mod svg_assets;
 mod tokenizer;

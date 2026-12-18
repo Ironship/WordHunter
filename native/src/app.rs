@@ -780,7 +780,11 @@ impl WordHunterApp {
         });
         let strings = load_strings(&data.prefs.locale);
         let show_onboarding = cfg!(target_os = "android") && !data.prefs.language_onboarding_done;
-        let selected_text_id = data.texts.first().map(|t| t.id.clone());
+        let selected_text_id = data.texts.first().map(|t| t.id.clone()).or_else(|| {
+            crate::starter_books::for_lang(&data.current_lang())
+                .first()
+                .map(|b| b.id.clone())
+        });
         let mut app = WordHunterApp {
             data,
             store,
@@ -1563,13 +1567,7 @@ impl eframe::App for WordHunterApp {
         // Track the last-read text per language (production
         // `lastReadTextIds`); saves once per change.
         if let Some(id) = self.selected_text_id.clone() {
-            let lang = self.data.text(&id).map(|text| {
-                if text.language.trim().is_empty() {
-                    self.data.prefs.learning_language.clone()
-                } else {
-                    text.language.clone()
-                }
-            });
+            let lang = self.data.text_language_hint(&id);
             if let Some(lang) = lang {
                 if self.data.prefs.last_read_text_ids.get(&lang) != Some(&id) {
                     self.data.prefs.last_read_text_ids.insert(lang, id);

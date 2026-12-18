@@ -346,6 +346,17 @@ fn parse_records_dir(
                 .collect();
             profile.archived_book_ids.extend(fresh);
         }
+        if let Some(Value::Sequence(ids)) = yget(&record.data, "hiddenBuiltInBooks") {
+            let fresh: Vec<String> = ids
+                .iter()
+                .filter_map(|id| id.as_str())
+                .filter(|id| {
+                    !id.is_empty() && !profile.hidden_built_in_books.iter().any(|x| x == *id)
+                })
+                .map(|id| id.to_string())
+                .collect();
+            profile.hidden_built_in_books.extend(fresh);
+        }
         if let Some(prefs) = yget(&record.data, "preferences") {
             profile_prefs.insert(
                 lang.to_string(),
@@ -449,6 +460,22 @@ fn parse_records_dir(
     let mut tts_highlight_version: Option<i64> = None;
     let mut dictionary_from_pref = false;
     let mut dictionary_mode_from_pref = false;
+    for record in records.values().filter(|r| r.kind == "hidden") {
+        if let Some(rest) = record.key.strip_prefix("hidden:") {
+            if let Some((lang, book_id)) = rest.split_once(':') {
+                if !lang.is_empty() && !book_id.is_empty() {
+                    let profile = data
+                        .profiles
+                        .entry(lang.to_string())
+                        .or_insert_with(|| Profile::new(lang, lang));
+                    if !profile.hidden_built_in_books.iter().any(|x| x == book_id) {
+                        profile.hidden_built_in_books.push(book_id.to_string());
+                    }
+                }
+            }
+        }
+    }
+
     for record in records.values().filter(|r| r.kind == "pref") {
         let Some(name) = record.key.strip_prefix("pref:") else {
             continue;
@@ -1740,6 +1767,12 @@ fn profile_export_payload(profile: &Profile, dictionary_url: &str, dictionary_mo
         .map(|id| Value::String(id.clone()))
         .collect();
     payload.insert("archivedBookIds".into(), Value::Sequence(archived));
+    let hidden: Vec<Value> = profile
+        .hidden_built_in_books
+        .iter()
+        .map(|id| Value::String(id.clone()))
+        .collect();
+    payload.insert("hiddenBuiltInBooks".into(), Value::Sequence(hidden));
     Value::Mapping(payload)
 }
 

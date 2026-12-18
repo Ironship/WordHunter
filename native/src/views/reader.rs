@@ -2050,18 +2050,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // itself only reads local data and defers mutations to a click action.
     #[allow(unused_variables)] // `source_path` is only read by the desktop page header.
     let (title, author, content, saved_position, text_language, text_kind, source_path) = {
-        let Some(text) = app.data.text(&text_id) else {
+        let Some(text) = app.data.resolve_text(&text_id) else {
             show_no_text_hint(app, ui);
             return;
         };
         (
-            text.title.clone(),
-            text.author.clone(),
-            text.content.clone(),
+            text.title,
+            text.author,
+            text.content,
             text.position_chars,
-            text.language.clone(),
-            text.kind.clone(),
-            text.source_path.clone(),
+            text.language,
+            text.kind,
+            text.source_path,
         )
     };
     let theme_tokens = crate::app::tokens_for(&app.data.prefs.theme);
@@ -3229,12 +3229,28 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // actions above.
     let nav_step_action = std::cell::Cell::<Option<i32>>::new(None);
     let text_switch_to = std::cell::Cell::<Option<String>>::new(None);
-    let text_options: Vec<(String, String)> = app
-        .data
-        .texts
-        .iter()
-        .map(|t| (t.id.clone(), t.title.clone()))
-        .collect();
+    let text_options: Vec<(String, String)> = {
+        let cur_lang = app.current_lang();
+        let hidden: std::collections::HashSet<&str> = app
+            .data
+            .profile()
+            .map(|p| p.hidden_built_in_books.iter().map(|s| s.as_str()).collect())
+            .unwrap_or_default();
+        let mut opts: Vec<(String, String)> = crate::starter_books::for_lang(&cur_lang)
+            .into_iter()
+            .filter(|b| !hidden.contains(b.id.as_str()))
+            .map(|b| (b.id.clone(), b.title.clone()))
+            .collect();
+        for t in &app.data.texts {
+            if t.language.trim().is_empty() || t.language.eq_ignore_ascii_case(&cur_lang) {
+                opts.push((t.id.clone(), t.title.clone()));
+            }
+        }
+        if !opts.iter().any(|(id, _)| id == &text_id) {
+            opts.push((text_id.clone(), title.clone()));
+        }
+        opts
+    };
     let current_title = if title.is_empty() {
         app.t("reader.title")
     } else {
@@ -5279,9 +5295,7 @@ fn apply_reader_page(
         app.reader.nav_scroll_para = Some(p_idx);
         let pos = paragraph_char_offsets[p_idx] + tokenized[p_idx][t_idx].char_start;
         app.reader.position_chars = pos;
-        if let Some(doc) = app.data.text_mut(text_id) {
-            doc.position_chars = pos;
-        }
+        app.data.update_text_position(text_id, pos);
     }
     app.save();
 }
@@ -5677,9 +5691,8 @@ fn select_word(
         }
     }
 
-    if let Some(text) = app.data.text_mut(text_id) {
-        text.position_chars = click.paragraph_char_offset;
-    }
+    app.data
+        .update_text_position(text_id, click.paragraph_char_offset);
     app.save();
     app.set_status(format!("Selected: {}", click.token));
 }

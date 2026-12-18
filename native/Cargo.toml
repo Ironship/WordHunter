@@ -35,6 +35,9 @@ roxmltree = "0.20"
 jni = "0.22"
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
 
+[build-dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
 [target.'cfg(not(target_os = "android"))'.dependencies]
 eframe = { version = "0", default-features = false, features = ["clipboard"] }
 rfd = { version = "0.15", default-features = false, features = ["gtk3"] }

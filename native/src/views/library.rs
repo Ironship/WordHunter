@@ -3,9 +3,23 @@
 use crate::app::{View, WordHunterApp};
 use crate::model::{now_iso, TextDoc, VocabStatus, WordEntry};
 use eframe::egui;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::{mpsc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy)]
+struct CachedCardStats {
+    words: usize,
+    unique_words: usize,
+    known_count: usize,
+    learning_count: usize,
+    new_count: usize,
+    known_pct: usize,
+    learning_pct: usize,
+    new_pct: usize,
+}
 
 /// UI state that must survive frames. The views cannot add fields to
 /// `WordHunterApp`, so per-view state lives here (single-threaded GUI).
@@ -14,10 +28,18 @@ struct LibraryState {
     search: String,
     new_title: String,
     new_author: String,
+    new_tags: String,
     new_language: String,
     new_level: String,
     lang_initialized: bool,
     new_content: String,
+    import_type: String,
+    mobile_import_open: bool,
+    mobile_filters_open: bool,
+    move_open: bool,
+    move_id: Option<String>,
+    move_target_lang: String,
+    stats_cache: HashMap<(String, u64), CachedCardStats>,
     youtube_url: String,
     confirming_delete: Option<String>,
     /// In-flight WoW post-import auto-translation batch (key -> translation).
@@ -88,6 +110,7 @@ struct RowData {
     level: String,
     cover_url: String,
     kind: String,
+    is_builtin: bool,
     description: String,
     words: usize,
     unique_words: usize,
@@ -1747,34 +1770,232 @@ fn import_picked_file(app: &mut WordHunterApp, path: &Path) {
     }
 }
 
+fn paint_segmented_bar(
+    ui: &mut egui::Ui,
+    known_pct: usize,
+    learning_pct: usize,
+    tokens: &crate::app::ThemeTokens,
+) {
+    let w = ui.available_width().max(40.0);
+    let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(w, 5.0), egui::Sense::hover());
+    let p = ui.painter();
+    let r = egui::CornerRadius::same(3);
+    p.rect_filled(bar_rect, r, tokens.panel_strong);
+    let known_w = (w * (known_pct.min(100) as f32 / 100.0)).round();
+    if known_w > 0.0 {
+        let known_rect = egui::Rect::from_min_size(bar_rect.min, egui::vec2(known_w, 5.0));
+        p.rect_filled(known_rect, r, tokens.green);
+    }
+    let learn_w =
+        (w * (learning_pct.min(100usize.saturating_sub(known_pct)) as f32 / 100.0)).round();
+    if learn_w > 0.0 {
+        let learn_rect = egui::Rect::from_min_size(
+            egui::pos2(bar_rect.left() + known_w, bar_rect.top()),
+            egui::vec2(learn_w, 5.0),
+        );
+        p.rect_filled(learn_rect, r, tokens.blue);
+    }
+}
+
+fn show_move_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
+    let (open, target_id, mut target_lang) = {
+        let st = state_lock();
+        (
+            st.move_open,
+            st.move_id.clone(),
+            st.move_target_lang.clone(),
+        )
+    };
+    if !open {
+        return;
+    }
+    let Some(book_id) = target_id else {
+        state_lock().move_open = false;
+        return;
+    };
+    let book_lang = app
+        .data
+        .text(&book_id)
+        .map(|d| {
+            if d.language.trim().is_empty() {
+                app.current_lang()
+            } else {
+                d.language.clone()
+            }
+        })
+        .unwrap_or_else(|| app.current_lang());
+    let book_title = app
+        .data
+        .text(&book_id)
+        .map(|d| d.title.clone())
+        .unwrap_or_default();
+    let choices: Vec<&str> = crate::app::LEARNING_LANGUAGES
+        .iter()
+        .copied()
+        .filter(|code| *code != book_lang.as_str())
+        .collect();
+    if !choices.iter().any(|c| *c == target_lang.as_str()) {
+        target_lang = choices.first().copied().unwrap_or("en").to_string();
+    }
+    let tokens = crate::app::tokens_for(&app.data.prefs.theme);
+    let mut keep_open = true;
+    let mut do_move = false;
+    let mut do_cancel = false;
+    egui::Window::new(tr(app, "moveBook.title", "Move Book"))
+        .open(&mut keep_open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(340.0)
+        .show(ui.ctx(), |ui| {
+            ui.set_width(316.0);
+            if !book_title.is_empty() {
+                ui.label(egui::RichText::new(book_title).strong().color(tokens.ink));
+                ui.add_space(4.0);
+            }
+            ui.label(
+                egui::RichText::new(tr(
+                    app,
+                    "moveBook.hint",
+                    "Select the target language profile for this book:",
+                ))
+                .color(tokens.muted),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let (flag_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(22.0, 15.0), egui::Sense::hover());
+                crate::app::paint_flag(ui.painter(), flag_rect, &target_lang);
+                egui::ComboBox::from_id_salt("move-book-target-lang")
+                    .selected_text(crate::app::locale_display_name(&target_lang))
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for code in &choices {
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(
+                                    egui::vec2(20.0, 14.0),
+                                    egui::Sense::hover(),
+                                );
+                                crate::app::paint_flag(ui.painter(), r, code);
+                                if ui
+                                    .selectable_label(
+                                        target_lang == *code,
+                                        crate::app::locale_display_name(code),
+                                    )
+                                    .clicked()
+                                {
+                                    target_lang = (*code).to_string();
+                                }
+                            });
+                        }
+                    });
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button(tr(app, "moveBook.cancel", "Cancel")).clicked() {
+                    do_cancel = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(tr(app, "moveBook.confirm", "Move"))
+                                    .strong()
+                                    .color(tokens.accent_ink),
+                            )
+                            .fill(tokens.accent),
+                        )
+                        .clicked()
+                    {
+                        do_move = true;
+                    }
+                });
+            });
+        });
+    {
+        let mut st = state_lock();
+        st.move_target_lang = target_lang.clone();
+        if !keep_open || do_cancel {
+            st.move_open = false;
+            st.move_id = None;
+            return;
+        }
+    }
+    if do_move {
+        if let Some(old_profile) = app.data.profiles.get_mut(&book_lang) {
+            old_profile.archived_book_ids.retain(|id| id != &book_id);
+        }
+        app.data
+            .ensure_profile(&target_lang, crate::app::locale_display_name(&target_lang));
+        if let Some(doc) = app.data.text_mut(&book_id) {
+            doc.language = target_lang.clone();
+            doc.updated_at = now_iso();
+        }
+        if app.selected_text_id.as_deref() == Some(book_id.as_str()) {
+            app.selected_text_id = None;
+        }
+        {
+            let mut st = state_lock();
+            st.move_open = false;
+            st.move_id = None;
+        }
+        app.save();
+        app.set_status(format!(
+            "Moved book to {}.",
+            crate::app::locale_display_name(&target_lang)
+        ));
+    }
+}
+
 /// YouTube requests for `show()` to apply (the file-import handler runs
 /// inline here, as before).
 fn show_import_card(
     app: &mut WordHunterApp,
     ui: &mut egui::Ui,
     tokens: &crate::app::ThemeTokens,
+    show_close: bool,
 ) -> (
-    Option<(String, String, String, String, String)>,
+    Option<(String, String, String, String, String, String)>,
     Option<String>,
+    bool,
 ) {
-    let mut add_request: Option<(String, String, String, String, String)> = None;
+    let mut add_request: Option<(String, String, String, String, String, String)> = None;
     let mut youtube_request: Option<String> = None;
+    let mut close_clicked = false;
+    let mut imported_file_ok = false;
 
-    ui.label(
-        egui::RichText::new("CUSTOM TEXT")
-            .small()
-            .strong()
-            .font(crate::app::heading_font(24.0, &app.data.prefs.theme))
-            .color(tokens.muted),
-    );
-    ui.label(
-        egui::RichText::new("Import")
-            .size(24.0)
-            .strong()
-            .font(crate::app::heading_font(24.0, &app.data.prefs.theme))
-            .color(tokens.ink),
-    );
-    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new("CUSTOM TEXT")
+                    .size(11.0)
+                    .strong()
+                    .color(tokens.muted),
+            );
+            ui.label(
+                egui::RichText::new("Import")
+                    .size(22.0)
+                    .strong()
+                    .font(crate::app::heading_font(22.0, &app.data.prefs.theme))
+                    .color(tokens.ink),
+            );
+        });
+        if show_close {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("×").size(18.0).color(tokens.ink))
+                            .min_size(egui::vec2(32.0, 32.0))
+                            .fill(tokens.panel_strong)
+                            .stroke(egui::Stroke::new(1.0, tokens.line)),
+                    )
+                    .clicked()
+                {
+                    close_clicked = true;
+                }
+            });
+        }
+    });
+    ui.add_space(10.0);
 
     // Android SAF picker outcome (launched from the import button below):
     // copy the granted URI into files/imports and import it like desktop.
@@ -1782,163 +2003,274 @@ fn show_import_card(
     if let Some(outcome) = crate::android_jni::poll_document_picker_for("library-import") {
         match outcome {
             Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
-                Ok(path) => import_picked_file(app, &path),
+                Ok(path) => {
+                    import_picked_file(app, &path);
+                    imported_file_ok = true;
+                }
                 Err(e) => app.set_status(e),
             },
             Err(_) => {} // cancelled: silent, like the desktop dialog
         }
     }
 
-    // --- Import file (full-width outlined, production file button) ----------
-    if ui
-        .add(
-            egui::Button::new(
-                egui::RichText::new(tr(app, "import.fileLabel", "Import file…")).color(tokens.ink),
-            )
-            .fill(egui::Color32::TRANSPARENT)
-            .stroke(egui::Stroke::new(1.0, tokens.line))
-            .min_size(egui::vec2(ui.available_width(), 38.0)),
-        )
-        .clicked()
-    {
-        #[cfg(not(target_os = "android"))]
-        {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Text", &["txt", "md"])
-                .add_filter("EPUB", &["epub"])
-                .add_filter("PDF", &["pdf"])
-                .add_filter("Subtitles", &["srt", "vtt"])
-                .add_filter("Images (OCR)", &["jpg", "jpeg", "png", "webp"])
-                .add_filter("Ebooks", &["mobi", "azw", "azw3"])
-                .add_filter("WordHunterWoW SavedVariables", &["lua"])
-                .pick_file()
-            {
-                import_picked_file(app, &path);
-            }
-        }
-        #[cfg(target_os = "android")]
-        {
-            if !crate::android_jni::open_document_picker_for("library-import", "*/*") {
-                app.set_status("Could not open the file picker.");
-            }
-        }
-    }
-    ui.add_space(10.0);
-
-    // --- Paste-to-add fields + YouTube row -----------------------------------
-    {
+    let import_type = {
         let mut st = state_lock();
-        let field_label = |ui: &mut egui::Ui, text: String| {
-            ui.label(egui::RichText::new(text).small().color(tokens.muted));
+        if st.import_type.is_empty() {
+            st.import_type = "files".to_string();
+        }
+        let mut current = st.import_type.clone();
+        ui.label(
+            egui::RichText::new(tr(app, "import.typeLabel", "Import type"))
+                .small()
+                .strong()
+                .color(tokens.muted),
+        );
+        ui.add_space(2.0);
+        let type_label = match current.as_str() {
+            "youtube" => "Import YouTube captions",
+            "wow" => "Import WordHunterWoW (.lua)",
+            _ => "Import books / texts",
         };
-        field_label(ui, tr(app, "import.title", "Title"));
-        ui.add(
-            egui::TextEdit::singleline(&mut st.new_title)
-                .hint_text(tr(app, "import.titlePlaceholder", "e.g. Lesson 1"))
-                .desired_width(ui.available_width()),
-        );
-        field_label(ui, tr(app, "import.author", "Author (optional)"));
-        ui.add(
-            egui::TextEdit::singleline(&mut st.new_author)
-                .hint_text(tr(app, "import.authorPlaceholder", "e.g. Heinrich Böll"))
-                .desired_width(ui.available_width()),
-        );
-        field_label(ui, "Language".to_string());
-        ui.add(
-            egui::TextEdit::singleline(&mut st.new_language)
-                .hint_text("de, en, fr…")
-                .desired_width(ui.available_width()),
-        );
-        field_label(ui, "Level (optional)".to_string());
-        ui.add(
-            egui::TextEdit::singleline(&mut st.new_level)
-                .hint_text("A1, B1…")
-                .desired_width(ui.available_width()),
-        );
-        field_label(ui, tr(app, "import.text", "Text"));
-        ui.add(
-            egui::TextEdit::multiline(&mut st.new_content)
-                .hint_text(tr(
-                    app,
-                    "import.textPlaceholder",
-                    "Paste text or load a file above…",
-                ))
-                .desired_rows(6)
-                .desired_width(ui.available_width()),
-        );
-        ui.add_space(4.0);
-        field_label(ui, "YouTube URL".to_string());
-        ui.add(
-            egui::TextEdit::singleline(&mut st.youtube_url)
-                .hint_text("https://www.youtube.com/watch?v=…")
-                .desired_width(ui.available_width()),
-        );
-        let youtube_busy = st.youtube_loading || st.youtube_listing;
-        let youtube_label = if st.youtube_listing {
-            "Fetching caption tracks…"
-        } else if st.youtube_loading {
-            "Fetching captions…"
-        } else {
-            "Import YouTube captions"
-        };
-        if ui
-            .add_enabled(
-                !youtube_busy,
-                egui::Button::new(egui::RichText::new(youtube_label).color(tokens.ink))
+        egui::ComboBox::from_id_salt("library-import-type")
+            .selected_text(type_label)
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for (val, label) in [
+                    ("files", "Import books / texts"),
+                    ("youtube", "Import YouTube captions"),
+                    ("wow", "Import WordHunterWoW (.lua)"),
+                ] {
+                    if ui.selectable_label(current == val, label).clicked() {
+                        current = val.to_string();
+                    }
+                }
+            });
+        st.import_type = current.clone();
+        current
+    };
+    ui.add_space(8.0);
+
+    match import_type.as_str() {
+        "youtube" => {
+            let mut st = state_lock();
+            ui.label(
+                egui::RichText::new("YouTube URL")
+                    .small()
+                    .color(tokens.muted),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut st.youtube_url)
+                    .hint_text("https://www.youtube.com/watch?v=…")
+                    .desired_width(ui.available_width()),
+            );
+            ui.add_space(8.0);
+            let youtube_busy = st.youtube_loading || st.youtube_listing;
+            let youtube_label = if st.youtube_listing {
+                "Fetching caption tracks…"
+            } else if st.youtube_loading {
+                "Fetching captions…"
+            } else {
+                "Import YouTube captions"
+            };
+            if ui
+                .add_enabled(
+                    !youtube_busy,
+                    egui::Button::new(
+                        egui::RichText::new(youtube_label)
+                            .strong()
+                            .color(tokens.accent_ink),
+                    )
+                    .fill(tokens.accent)
+                    .min_size(egui::vec2(ui.available_width(), 38.0)),
+                )
+                .clicked()
+            {
+                youtube_request = Some(st.youtube_url.clone());
+            }
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "Paste a YouTube video URL to fetch available caption tracks into your library.",
+                )
+                .small()
+                .color(tokens.muted),
+            );
+        }
+        "wow" => {
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new("Import WordHunterWoW (.lua)").color(tokens.ink),
+                    )
                     .fill(egui::Color32::TRANSPARENT)
                     .stroke(egui::Stroke::new(1.0, tokens.line))
                     .min_size(egui::vec2(ui.available_width(), 38.0)),
-            )
-            .clicked()
-        {
-            youtube_request = Some(st.youtube_url.clone());
-        }
-        ui.add_space(8.0);
-        if ui
-            .add(
-                egui::Button::new(
-                    egui::RichText::new(tr(app, "import.submit", "Add to library"))
-                        .strong()
-                        .color(tokens.accent_ink),
                 )
-                .fill(tokens.accent)
-                .min_size(egui::vec2(ui.available_width(), 38.0)),
-            )
-            .clicked()
-        {
-            add_request = Some((
-                st.new_title.clone(),
-                st.new_author.clone(),
-                st.new_language.clone(),
-                st.new_content.clone(),
-                st.new_level.clone(),
-            ));
+                .clicked()
+            {
+                #[cfg(not(target_os = "android"))]
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("WordHunterWoW SavedVariables", &["lua"])
+                        .pick_file()
+                    {
+                        import_picked_file(app, &path);
+                        imported_file_ok = true;
+                    }
+                }
+                #[cfg(target_os = "android")]
+                {
+                    if !crate::android_jni::open_document_picker_for("library-import", "*/*") {
+                        app.set_status("Could not open the file picker.");
+                    }
+                }
+            }
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "Imports vocabulary entries from WordHunterWoW SavedVariables into your German profile.",
+                )
+                .small()
+                .color(tokens.muted),
+            );
+        }
+        _ => {
+            // --- Import books / texts button ---
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(tr(app, "import.fileLabel", "Import books / texts"))
+                            .color(tokens.ink),
+                    )
+                    .fill(tokens.panel_strong)
+                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                    .min_size(egui::vec2(ui.available_width(), 38.0)),
+                )
+                .clicked()
+            {
+                #[cfg(not(target_os = "android"))]
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Text", &["txt", "md"])
+                        .add_filter("EPUB", &["epub"])
+                        .add_filter("PDF", &["pdf"])
+                        .add_filter("Subtitles", &["srt", "vtt"])
+                        .add_filter("Images (OCR)", &["jpg", "jpeg", "png", "webp"])
+                        .add_filter("Ebooks", &["mobi", "azw", "azw3"])
+                        .add_filter("WordHunterWoW SavedVariables", &["lua"])
+                        .pick_file()
+                    {
+                        import_picked_file(app, &path);
+                        imported_file_ok = true;
+                    }
+                }
+                #[cfg(target_os = "android")]
+                {
+                    if !crate::android_jni::open_document_picker_for("library-import", "*/*") {
+                        app.set_status("Could not open the file picker.");
+                    }
+                }
+            }
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "UTF-8 text, subtitles, .epub, PDFs, and desktop OCR for .jpg, .jpeg, .png, and .webp are supported. MOBI/AZW works when Calibre (ebook-convert) is installed.",
+                )
+                .small()
+                .color(tokens.muted),
+            );
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(tokens.panel_strong.gamma_multiply(0.85))
+                .stroke(egui::Stroke::new(1.0, tokens.line))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "OCR supports Chinese, English, Japanese, Latin, East Slavic and Greek scripts via tesseract/pdftoppm or the PaddleOCR runner.",
+                        )
+                        .small()
+                        .color(tokens.ink),
+                    );
+                });
+            ui.add_space(10.0);
+
+            // --- Paste-to-add fields ---
+            let mut st = state_lock();
+            let active_lang = app.current_lang();
+            let field_label = |ui: &mut egui::Ui, text: String| {
+                ui.label(egui::RichText::new(text).small().color(tokens.muted));
+            };
+            field_label(ui, tr(app, "import.title", "Title"));
+            ui.add(
+                egui::TextEdit::singleline(&mut st.new_title)
+                    .hint_text(tr(app, "import.titlePlaceholder", "e.g. Lesson 1"))
+                    .desired_width(ui.available_width()),
+            );
+            ui.add_space(4.0);
+            field_label(ui, tr(app, "import.author", "Author (optional)"));
+            ui.add(
+                egui::TextEdit::singleline(&mut st.new_author)
+                    .hint_text(tr(app, "import.authorPlaceholder", "e.g. Heinrich Böll"))
+                    .desired_width(ui.available_width()),
+            );
+            ui.add_space(4.0);
+            field_label(ui, tr(app, "import.tags", "Tags (optional)"));
+            ui.add(
+                egui::TextEdit::singleline(&mut st.new_tags)
+                    .hint_text("e.g. Favorites, Grammar, Vocabulary")
+                    .desired_width(ui.available_width()),
+            );
+            ui.add_space(4.0);
+            field_label(ui, tr(app, "import.level", "Level (optional)"));
+            ui.add(
+                egui::TextEdit::singleline(&mut st.new_level)
+                    .hint_text("A1, B1…")
+                    .desired_width(ui.available_width()),
+            );
+            ui.add_space(4.0);
+            field_label(ui, tr(app, "import.text", "Text"));
+            ui.add(
+                egui::TextEdit::multiline(&mut st.new_content)
+                    .hint_text(tr(
+                        app,
+                        "import.textPlaceholder",
+                        "Paste text or load a file above…",
+                    ))
+                    .desired_rows(5)
+                    .desired_width(ui.available_width()),
+            );
+            ui.add_space(10.0);
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(tr(app, "import.submit", "Add to library"))
+                            .strong()
+                            .color(tokens.accent_ink),
+                    )
+                    .fill(tokens.accent)
+                    .min_size(egui::vec2(ui.available_width(), 40.0)),
+                )
+                .clicked()
+            {
+                add_request = Some((
+                    st.new_title.clone(),
+                    st.new_author.clone(),
+                    active_lang,
+                    st.new_content.clone(),
+                    st.new_level.clone(),
+                    st.new_tags.clone(),
+                ));
+            }
         }
     }
 
-    ui.add_space(10.0);
-    ui.label(
-        egui::RichText::new("UTF-8 text, subtitles, .epub, PDFs, images (OCR) and WordHunterWoW (.lua) are supported.")
-            .small()
-            .color(tokens.muted),
-    );
-    ui.add_space(8.0);
-    egui::Frame::new()
-        .fill(tokens.panel_strong)
-        .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(
-                    "Bundled OCR models cover this language (Chinese, English, Japanese, \
-                     Latin, East Slavic and Greek scripts) for scanned PDFs and images.",
-                )
-                .small()
-                .color(tokens.ink),
-            );
-        });
-
-    (add_request, youtube_request)
+    (
+        add_request,
+        youtube_request,
+        close_clicked || imported_file_ok,
+    )
 }
 
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
@@ -1956,39 +2288,27 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
     show_youtube_picker(app, ui);
     show_edit_book_window(app, ui);
+    show_move_book_window(app, ui);
 
-    // --- Summary totals (header card) ----------------------------------------
-    let today = crate::model::today_iso();
-    let (total_words, due_count) = match app.data.profile() {
-        Some(profile) => (
-            profile.vocab.len(),
-            profile
-                .vocab
-                .values()
-                .filter(|w| {
-                    w.status != VocabStatus::Known
-                        && w.status != VocabStatus::Ignored
-                        && w.next_date.as_str() <= today.as_str()
-                })
-                .count(),
-        ),
-        None => (0, 0),
-    };
-    let total_texts = app.data.texts.len();
+    let current_lang = app.current_lang();
+    let algo = app.data.prefs.word_detection_algorithm.clone();
 
-    // --- Import language field initialization --------------------------------
-    {
-        let mut st = state_lock();
-        if !st.lang_initialized {
-            if st.new_language.trim().is_empty() {
-                let lang = app.current_lang();
-                st.new_language = lang;
+    // Hash the active profile's vocab statuses once per frame so card stats
+    // are cached and starter books are not re-tokenized on every repaint.
+    let vocab_sig: u64 = {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        current_lang.hash(&mut hasher);
+        algo.hash(&mut hasher);
+        if let Some(profile) = app.data.profiles.get(&current_lang) {
+            for (k, v) in &profile.vocab {
+                k.hash(&mut hasher);
+                v.status.as_str().hash(&mut hasher);
             }
-            st.lang_initialized = true;
         }
-    }
+        hasher.finish()
+    };
 
-    // --- Text rows (filtered + per-card stats) --------------------------------
+    // --- Text rows (built-in starter books first, then user texts) ---------
     let (query, level_filter, archive_filter, sort_key, sort_reverse) = {
         let st = state_lock();
         (
@@ -2004,95 +2324,194 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .profile()
         .map(|p| p.archived_book_ids.iter().cloned().collect())
         .unwrap_or_default();
+    let hidden_builtin_ids: std::collections::HashSet<String> = app
+        .data
+        .profile()
+        .map(|p| p.hidden_built_in_books.iter().cloned().collect())
+        .unwrap_or_default();
     let untitled = tr(app, "library.untitled", "Untitled");
     let empty_msg = tr(app, "library.empty", "No texts match.");
-    let mut rows: Vec<RowData> = app
-        .data
-        .texts
-        .iter()
-        .filter(|t| {
-            // Production filters (library.ts): archive status (default
-            // "active"), level ("all" or empty level matches), then the
-            // normalized search query over title/author/level/blurb.
-            let is_archived = archived_ids.contains(&t.id);
-            let archive = if archive_filter.is_empty() {
-                "active"
-            } else {
-                archive_filter.as_str()
-            };
+
+    let compute_stats = |id: &str,
+                         language: &str,
+                         content: &str,
+                         st: &mut LibraryState|
+     -> CachedCardStats {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        vocab_sig.hash(&mut h);
+        content.len().hash(&mut h);
+        if let Some(head) = content.as_bytes().get(..32) {
+            head.hash(&mut h);
+        }
+        let sig = h.finish();
+        let cache_key = (id.to_string(), sig);
+        if let Some(hit) = st.stats_cache.get(&cache_key) {
+            return *hit;
+        }
+        let profile = app.data.profiles.get(language);
+        let mut unique: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let (mut occurrences, mut known, mut learning) = (0usize, 0usize, 0usize);
+        crate::tokenizer::for_each_token(content, language, Some(algo.as_str()), |kind, token| {
+            if kind != crate::tokenizer::TokenKind::Word {
+                return;
+            }
+            occurrences += 1;
+            let key = crate::tokenizer::vocabulary_word_key(token, language);
+            match profile.and_then(|p| p.vocab.get(&key)).map(|e| e.status) {
+                Some(VocabStatus::Known | VocabStatus::Ignored) => known += 1,
+                Some(VocabStatus::Learning) => learning += 1,
+                _ => {}
+            }
+            unique.insert(key);
+        });
+        let (known_pct, learning_pct, new_pct) = if occurrences == 0 {
+            (0, 0, 0)
+        } else {
+            let known_pct = known * 100 / occurrences;
+            let learning_pct = learning * 100 / occurrences;
+            (
+                known_pct,
+                learning_pct,
+                100usize.saturating_sub(known_pct + learning_pct),
+            )
+        };
+        let stats = CachedCardStats {
+            words: occurrences,
+            unique_words: unique.len(),
+            known_count: known,
+            learning_count: learning,
+            new_count: occurrences.saturating_sub(known + learning),
+            known_pct,
+            learning_pct,
+            new_pct,
+        };
+        if st.stats_cache.len() > 256 {
+            st.stats_cache.clear();
+        }
+        st.stats_cache.insert(cache_key, stats);
+        stats
+    };
+
+    let mut rows: Vec<RowData> = Vec::new();
+    let archive = if archive_filter.is_empty() {
+        "active"
+    } else {
+        archive_filter.as_str()
+    };
+    let level_want = if level_filter.is_empty() {
+        "all"
+    } else {
+        level_filter.as_str()
+    };
+    {
+        let mut st = state_lock();
+        // 1. Visible built-in starter books for the active learning language.
+        for meta in crate::starter_books::for_lang(&current_lang) {
+            if hidden_builtin_ids.contains(&meta.id) {
+                continue;
+            }
+            let is_archived = archived_ids.contains(&meta.id);
             if archive == "active" && is_archived {
-                return false;
+                continue;
             }
             if archive == "archived" && !is_archived {
-                return false;
+                continue;
             }
-            let level = if level_filter.is_empty() {
-                "all"
+            if level_want != "all" && !meta.level.is_empty() && meta.level != level_want {
+                continue;
+            }
+            let matched_query = query.is_empty()
+                || meta.title.to_lowercase().contains(&query)
+                || meta.author.to_lowercase().contains(&query)
+                || meta.level.to_lowercase().contains(&query)
+                || meta.blurb.to_lowercase().contains(&query);
+            if !matched_query {
+                continue;
+            }
+            let text_owned = crate::starter_books::text_for(&meta.id).unwrap_or_default();
+            let stats = compute_stats(&meta.id, &meta.lang, &text_owned, &mut st);
+            let pos = app
+                .data
+                .prefs
+                .builtin_positions
+                .get(&meta.id)
+                .copied()
+                .unwrap_or(0);
+            let chars = text_owned.chars().count();
+            let progress_pct = if chars == 0 {
+                0
             } else {
-                level_filter.as_str()
+                (pos * 100 / chars).min(100)
             };
-            if level != "all" && !t.level.is_empty() && t.level != level {
-                return false;
+            let cover_url = if meta.cover_path.trim().is_empty() {
+                String::new()
+            } else {
+                format!("builtin-svg:{}", meta.cover_path)
+            };
+            rows.push(RowData {
+                id: meta.id.clone(),
+                title: meta.title.clone(),
+                author: meta.author.clone(),
+                level: meta.level.clone(),
+                cover_url,
+                kind: "builtin".to_string(),
+                is_builtin: true,
+                description: meta.blurb.clone(),
+                words: stats.words,
+                unique_words: stats.unique_words,
+                known_pct: stats.known_pct,
+                learning_pct: stats.learning_pct,
+                new_pct: stats.new_pct,
+                known_count: stats.known_count,
+                learning_count: stats.learning_count,
+                new_count: stats.new_count,
+                year: 0,
+                archived: is_archived,
+                progress_pct,
+            });
+        }
+        // 2. User texts belonging to the active learning language.
+        for t in &app.data.texts {
+            if !t.language.trim().is_empty() && !t.language.eq_ignore_ascii_case(&current_lang) {
+                continue;
             }
-            query.is_empty()
+            let is_archived = archived_ids.contains(&t.id);
+            if archive == "active" && is_archived {
+                continue;
+            }
+            if archive == "archived" && !is_archived {
+                continue;
+            }
+            if level_want != "all" && !t.level.is_empty() && t.level != level_want {
+                continue;
+            }
+            let matched_query = query.is_empty()
                 || t.title.to_lowercase().contains(&query)
                 || t.author.to_lowercase().contains(&query)
                 || t.level.to_lowercase().contains(&query)
                 || t.content.to_lowercase().contains(&query)
-        })
-        .map(|t| {
+                || t.tags.iter().any(|tag| tag.to_lowercase().contains(&query));
+            if !matched_query {
+                continue;
+            }
             let chars = t.content.chars().count();
             let progress_pct = if chars == 0 {
                 0
             } else {
                 (t.position_chars * 100 / chars).min(100)
             };
-            // Description: first ~160 chars, whitespace collapsed.
             let truncated: String = t.content.chars().take(160).collect();
             let mut description = truncated.split_whitespace().collect::<Vec<_>>().join(" ");
             if chars > 160 && !description.is_empty() {
                 description.push('…');
             }
-            // Unique words + status percentages, production `getTextStats`
-            // semantics: tokenizer-based (CJK texts without spaces segment
-            // correctly — `split_whitespace` collapsed them to a handful of
-            // "words"), percentages over token OCCURRENCES, unique = distinct
-            // normalized keys. Classified against the profile of the text's
-            // own language (no profile => everything counts as new).
-            let profile = app.data.profiles.get(&t.language);
-            let mut unique: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let (mut occurrences, mut known, mut learning) = (0usize, 0usize, 0usize);
-            crate::tokenizer::for_each_token(
-                &t.content,
-                &t.language,
-                Some(app.data.prefs.word_detection_algorithm.as_str()),
-                |kind, token| {
-                    if kind != crate::tokenizer::TokenKind::Word {
-                        return;
-                    }
-                    occurrences += 1;
-                    let key = crate::tokenizer::vocabulary_word_key(token, &t.language);
-                    match profile.and_then(|p| p.vocab.get(&key)).map(|e| e.status) {
-                        Some(VocabStatus::Known | VocabStatus::Ignored) => known += 1,
-                        Some(VocabStatus::Learning) => learning += 1,
-                        _ => {}
-                    }
-                    unique.insert(key);
-                },
-            );
-            let unique_words = unique.len();
-            let (known_pct, learning_pct, new_pct) = if occurrences == 0 {
-                (0, 0, 0)
+            let t_lang = if t.language.trim().is_empty() {
+                current_lang.as_str()
             } else {
-                let known_pct = known * 100 / occurrences;
-                let learning_pct = learning * 100 / occurrences;
-                (
-                    known_pct,
-                    learning_pct,
-                    100usize.saturating_sub(known_pct + learning_pct),
-                )
+                t.language.as_str()
             };
-            RowData {
+            let stats = compute_stats(&t.id, t_lang, &t.content, &mut st);
+            rows.push(RowData {
                 id: t.id.clone(),
                 title: if t.title.trim().is_empty() {
                     untitled.clone()
@@ -2103,15 +2522,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 level: t.level.clone(),
                 cover_url: t.cover_url.clone(),
                 kind: t.kind.clone(),
+                is_builtin: false,
                 description,
-                words: occurrences,
-                unique_words,
-                known_pct,
-                learning_pct,
-                new_pct,
-                known_count: known,
-                learning_count: learning,
-                new_count: occurrences.saturating_sub(known + learning),
+                words: stats.words,
+                unique_words: stats.unique_words,
+                known_pct: stats.known_pct,
+                learning_pct: stats.learning_pct,
+                new_pct: stats.new_pct,
+                known_count: stats.known_count,
+                learning_count: stats.learning_count,
+                new_count: stats.new_count,
                 year: t
                     .created_at
                     .chars()
@@ -2119,11 +2539,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .collect::<String>()
                     .parse::<i64>()
                     .unwrap_or(0),
-                archived: archived_ids.contains(&t.id),
+                archived: is_archived,
                 progress_pct,
-            }
-        })
-        .collect();
+            });
+        }
+    }
 
     // Production sort (`getSortValue`): stat keys are descending by
     // default (negated values), year ascending, title/author lexical;
@@ -2154,9 +2574,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     });
 
-    // --- Import column (right on desktop widths, bottom sheet when compact) --
-    // Shown first so the panel carves its space out of the view rect (the
-    // reader's Panel::top/right pattern); the books column uses the rest.
+    // --- Import column (right on desktop; on-demand modal when compact) -----
     let compact = ui.available_width() < 700.0;
     let import_card_frame = egui::Frame::new()
         .fill(tokens.panel)
@@ -2165,27 +2583,58 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .inner_margin(egui::Margin::same(16))
         .outer_margin(egui::Margin::same(8));
     let (add_request, youtube_request) = if compact {
-        egui::Panel::bottom("library-import")
-            .default_size(360.0)
-            .min_size(240.0)
-            .resizable(true)
-            .frame(
-                egui::Frame::new()
-                    .fill(tokens.bg)
-                    .inner_margin(egui::Margin::same(0)),
-            )
-            .show(ui, |ui| {
-                import_card_frame
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("library-import-scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| show_import_card(app, ui, &tokens))
-                            .inner
-                    })
-                    .inner
-            })
-            .inner
+        let mobile_open = state_lock().mobile_import_open;
+        if mobile_open {
+            let mut add_req = None;
+            let mut yt_req = None;
+            let mut close_modal = false;
+            let screen = ui.ctx().content_rect();
+            egui::Window::new("library-import-modal")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .movable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .fixed_size(egui::vec2(
+                    (screen.width() - 24.0).max(280.0),
+                    (screen.height() - 48.0).max(320.0),
+                ))
+                .frame(
+                    egui::Frame::new()
+                        .fill(tokens.panel)
+                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::same(16)),
+                )
+                .show(ui.ctx(), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("library-import-mobile-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let (a, y, c) = show_import_card(app, ui, &tokens, true);
+                            add_req = a;
+                            yt_req = y;
+                            close_modal = c;
+                        });
+                });
+            if close_modal || add_req.is_some() || yt_req.is_some() {
+                state_lock().mobile_import_open = false;
+            }
+            (add_req, yt_req)
+        } else {
+            // Still poll Android SAF picker even if the sheet was dismissed.
+            #[cfg(target_os = "android")]
+            if let Some(outcome) = crate::android_jni::poll_document_picker_for("library-import") {
+                match outcome {
+                    Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
+                        Ok(path) => import_picked_file(app, &path),
+                        Err(e) => app.set_status(e),
+                    },
+                    Err(_) => {}
+                }
+            }
+            (None, None)
+        }
     } else {
         egui::Panel::right("library-import")
             .default_size(crate::model::clamp_library_sidebar_width(
@@ -2203,7 +2652,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         egui::ScrollArea::vertical()
                             .id_salt("library-import-scroll")
                             .auto_shrink([false, false])
-                            .show(ui, |ui| show_import_card(app, ui, &tokens))
+                            .show(ui, |ui| {
+                                let (a, y, _) = show_import_card(app, ui, &tokens, false);
+                                (a, y)
+                            })
                             .inner
                     })
                     .inner
@@ -2211,10 +2663,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .inner
     };
 
-    if let Some((title, author, language, content, level)) = add_request {
+    if let Some((title, author, language, content, level, tags_raw)) = add_request {
         if content.trim().is_empty() {
             app.set_status(tr(app, "toast.emptyFields", "Fill in the title and text."));
         } else {
+            let parsed_tags = crate::model::parse_tag_list_str(&tags_raw);
             add_text(
                 app,
                 &title,
@@ -2228,11 +2681,21 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 Vec::new(),
                 "",
             );
+            if !parsed_tags.is_empty() {
+                if let Some(id) = app.selected_text_id.clone() {
+                    if let Some(doc) = app.data.text_mut(&id) {
+                        doc.tags = parsed_tags;
+                    }
+                    app.save();
+                }
+            }
             let mut st = state_lock();
             st.new_title.clear();
             st.new_author.clear();
+            st.new_tags.clear();
+            st.new_level.clear();
             st.new_content.clear();
-            // Keep the language field for the next entry.
+            st.mobile_import_open = false;
         }
     }
 
@@ -2252,7 +2715,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     }
 
-    // --- Books header card -----------------------------------------------------
+    // --- Books header card (matches pc-library.png & pocket-library.png) ----
     ui.add_space(4.0);
     {
         let mut st = state_lock();
@@ -2267,7 +2730,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new("OFFLINE CATALOG")
-                                .small()
+                                .size(11.0)
                                 .strong()
                                 .color(tokens.muted),
                         );
@@ -2280,85 +2743,98 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         );
                     });
                 };
-                // Below ~640px inside the header frame (effective
-                // ~672px of catalog width, conservative: the frame
-                // eats 32px of margins) the desktop right-to-left
-                // control group overflows the card on the left
-                // (seen at 1024px windows); stack like Pocket.
-                let stacked_header = compact || ui.available_width() < 640.0;
-                if stacked_header {
-                    // Pocket: stack controls under the title. The desktop
-                    // right-to-left group is wider than a phone screen and
-                    // paints over the title / off the left edge.
-                    ui.vertical(|ui| {
-                        title_block(ui);
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{total_texts} texts · {total_words} words · {due_count} due"
-                                ))
-                                .color(tokens.muted),
-                            );
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("Review due").color(tokens.accent),
-                                    )
-                                    .fill(egui::Color32::TRANSPARENT)
-                                    .stroke(egui::Stroke::new(1.0, tokens.accent)),
-                                )
-                                .clicked()
-                            {
-                                app.goto(View::Flashcards);
-                            }
-                            ui.add(
-                                egui::TextEdit::singleline(&mut st.search)
-                                    .hint_text(tr(
-                                        app,
-                                        "library.searchPlaceholder",
-                                        "Search title, author, text…",
-                                    ))
-                                    .desired_width(ui.available_width().min(220.0)),
-                            );
-                        });
-                    });
-                } else {
-                    ui.horizontal_wrapped(|ui| {
+                if compact {
+                    ui.horizontal(|ui| {
                         title_block(ui);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            // Right-to-left: search ends up rightmost.
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(tr(app, "library.import", "Import"))
+                                            .color(tokens.ink),
+                                    )
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                                    .min_size(egui::vec2(72.0, 34.0)),
+                                )
+                                .clicked()
+                            {
+                                st.mobile_import_open = true;
+                            }
+                            let chevron = if st.mobile_filters_open { "⌃" } else { "⌄" };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(chevron).size(16.0).color(tokens.ink),
+                                    )
+                                    .corner_radius(egui::CornerRadius::same(17))
+                                    .min_size(egui::vec2(34.0, 34.0))
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::new(1.0, tokens.line)),
+                                )
+                                .on_hover_text("Filters")
+                                .clicked()
+                            {
+                                st.mobile_filters_open = !st.mobile_filters_open;
+                            }
+                        });
+                    });
+                    if st.mobile_filters_open {
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut st.search)
+                                .hint_text(tr(
+                                    app,
+                                    "library.searchPlaceholder",
+                                    "Kafka, Goethe, B1…",
+                                ))
+                                .desired_width(ui.available_width()),
+                        );
+                        library_filter_row(ui, app, &tokens, &mut st);
+                    }
+                } else {
+                    let stacked_header = ui.available_width() < 760.0;
+                    if stacked_header {
+                        ui.vertical(|ui| {
+                            title_block(ui);
+                            ui.add_space(6.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut st.search)
                                     .hint_text(tr(
                                         app,
                                         "library.searchPlaceholder",
-                                        "Search title, author, text…",
+                                        "Kafka, Goethe, B1…",
                                     ))
-                                    .desired_width(220.0),
+                                    .desired_width(ui.available_width().min(260.0)),
                             );
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("Review due").color(tokens.accent),
-                                    )
-                                    .fill(egui::Color32::TRANSPARENT)
-                                    .stroke(egui::Stroke::new(1.0, tokens.accent)),
-                                )
-                                .clicked()
-                            {
-                                app.goto(View::Flashcards);
-                            }
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{total_texts} texts · {total_words} words · {due_count} due"
-                                ))
-                                .color(tokens.muted),
-                            );
+                            library_filter_row(ui, app, &tokens, &mut st);
                         });
-                    });
+                    } else {
+                        ui.horizontal(|ui| {
+                            title_block(ui);
+                            ui.add_space(14.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(app, "library.search", "Search"))
+                                        .small()
+                                        .strong()
+                                        .color(tokens.muted),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut st.search)
+                                        .hint_text(tr(
+                                            app,
+                                            "library.searchPlaceholder",
+                                            "Kafka, Goethe, B1…",
+                                        ))
+                                        .desired_width(150.0),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            library_filter_row(ui, app, &tokens, &mut st);
+                        });
+                    }
                 }
-                library_filter_row(ui, app, &tokens, &mut st);
             });
     }
     ui.add_space(12.0);
@@ -2406,13 +2882,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         let delete_clicked = std::cell::Cell::new(false);
                         let archive_clicked = std::cell::Cell::new(false);
                         let edit_clicked = std::cell::Cell::new(false);
+                        let move_clicked = std::cell::Cell::new(false);
                         let confirm_clicked = std::cell::Cell::new(false);
                         let cancel_clicked = std::cell::Cell::new(false);
-                        // Card frame mirroring the production book cards (panel fill,
-                        // hairline border, rounded corners). The columns child
-                        // bounds this to the column width; no allocate wrapper
-                        // (its left-to-right layout pushed the footer beside
-                        // the text and overflowed the column).
                         egui::Frame::new()
                             .fill(tokens.panel)
                             .stroke(egui::Stroke::new(1.0, tokens.line))
@@ -2421,56 +2893,33 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             .show(ui, |ui| {
                                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                                 ui.horizontal(|ui| {
-                                    // Generated cover placeholder (production built-in books
-                                    // have real covers; user texts get a tinted initial tile).
-                                    if !compact {
-                                        let (cover_rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(76.0, 104.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        let hash = row.id.bytes().fold(0u32, |a, b| {
-                                            a.wrapping_mul(31).wrapping_add(b as u32)
-                                        });
-                                        let base = egui::Color32::from_rgb(
-                                            70 + (hash % 120) as u8,
-                                            90 + ((hash >> 8) % 110) as u8,
-                                            120 + ((hash >> 16) % 110) as u8,
-                                        )
-                                        .gamma_multiply(0.85);
-                                        let p = ui.painter().clone();
-                                        p.rect_filled(
-                                            cover_rect,
-                                            egui::CornerRadius::same(4),
-                                            base,
-                                        );
-                                        let bottom = egui::Rect::from_min_max(
-                                            cover_rect.left_bottom() + egui::vec2(0.0, -18.0),
-                                            cover_rect.right_bottom(),
-                                        );
-                                        p.rect_filled(
-                                            bottom,
-                                            egui::CornerRadius::same(4),
-                                            base.gamma_multiply(0.55),
-                                        );
-                                        let initial =
-                                            row.title.chars().next().unwrap_or('?').to_string();
-                                        p.text(
-                                            cover_rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            initial,
-                                            egui::FontId::proportional(28.0),
-                                            egui::Color32::WHITE,
-                                        );
-                                        if app.data.prefs.show_covers
-                                            && !row.cover_url.trim().is_empty()
+                                    // Show cover thumbnail only when enabled and present
+                                    // (no fake rainbow initial box for text-only entries).
+                                    let has_cover = app.data.prefs.show_covers
+                                        && !row.cover_url.trim().is_empty();
+                                    if has_cover {
+                                        let cover_size = if compact {
+                                            egui::vec2(68.0, 100.0)
+                                        } else {
+                                            egui::vec2(84.0, 126.0)
+                                        };
+                                        let (cover_rect, _) = ui
+                                            .allocate_exact_size(cover_size, egui::Sense::hover());
+                                        if let Some(svg_path) =
+                                            row.cover_url.strip_prefix("builtin-svg:")
                                         {
-                                            // Cover image painted into exactly the tile
-                                            // rect (cover-crop fit; the letter tile
-                                            // stays as the loading/failure fallback).
-                                            // Painting into the reserved rect — rather
-                                            // than allocating the image in a child Ui —
-                                            // keeps it inside the tile instead of
-                                            // overflowing over neighbouring cards.
+                                            if let Some(svg_bytes) =
+                                                crate::starter_books::cover_svg_bytes(svg_path)
+                                            {
+                                                crate::svg_assets::paint_svg_cover(
+                                                    ui.ctx(),
+                                                    ui.painter(),
+                                                    cover_rect,
+                                                    svg_path,
+                                                    &svg_bytes,
+                                                );
+                                            }
+                                        } else {
                                             crate::views::flashcards::paint_cover_image(
                                                 ui,
                                                 &row.cover_url,
@@ -2481,13 +2930,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     }
                                     ui.vertical(|ui| {
                                         if !row.level.trim().is_empty() {
-                                            ui.label(
-                                                egui::RichText::new(row.level.clone())
-                                                    .small()
-                                                    .strong()
-                                                    .color(tokens.accent)
-                                                    .background_color(tokens.panel_strong),
-                                            );
+                                            egui::Frame::new()
+                                                .fill(tokens.panel_strong)
+                                                .stroke(egui::Stroke::new(1.0, tokens.line))
+                                                .corner_radius(egui::CornerRadius::same(4))
+                                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(row.level.clone())
+                                                            .size(11.0)
+                                                            .strong()
+                                                            .color(tokens.ink),
+                                                    );
+                                                });
                                             ui.add_space(4.0);
                                         }
                                         ui.label(
@@ -2571,46 +3026,57 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     tokens.muted,
                                                 );
                                             });
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "{} word occurrences · {} unique words",
-                                                    row.words, row.unique_words
-                                                ))
-                                                .small()
-                                                .color(tokens.muted),
-                                            );
                                             ui.add_space(4.0);
-                                            ui.add(
-                                                egui::ProgressBar::new(
-                                                    row.progress_pct as f32 / 100.0,
-                                                )
-                                                .desired_width(ui.available_width())
-                                                .fill(tokens.accent),
+                                            ui.separator();
+                                            ui.add_space(2.0);
+                                            ui.horizontal(|ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(format_count(
+                                                            row.words,
+                                                            stat_locale,
+                                                        ))
+                                                        .strong()
+                                                        .color(tokens.ink),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new("word occurrences")
+                                                            .small()
+                                                            .color(tokens.muted),
+                                                    );
+                                                });
+                                                ui.add_space(16.0);
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(format_count(
+                                                            row.unique_words,
+                                                            stat_locale,
+                                                        ))
+                                                        .strong()
+                                                        .color(tokens.ink),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new("unique words")
+                                                            .small()
+                                                            .color(tokens.muted),
+                                                    );
+                                                });
+                                            });
+                                            ui.add_space(4.0);
+                                            paint_segmented_bar(
+                                                ui,
+                                                row.known_pct,
+                                                row.learning_pct,
+                                                &tokens,
                                             );
                                         }
                                     });
                                 });
-                                ui.add_space(8.0);
-                                // Footer: full-width-ish Read + overflow menu
-                                // (or the two-step delete confirm while armed).
-                                ui.horizontal_wrapped(|ui| {
-                                    let reserved = if armed { 190.0 } else { 48.0 };
-                                    let read_width = (ui.available_width() - reserved).max(90.0);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Read")
-                                                    .strong()
-                                                    .color(tokens.accent_ink),
-                                            )
-                                            .fill(tokens.accent)
-                                            .min_size(egui::vec2(read_width, 38.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        open_clicked.set(true);
-                                    }
+                                ui.add_space(10.0);
+                                // Footer: Read button + overflow menu strictly on ONE row.
+                                ui.horizontal(|ui| {
                                     if armed {
+                                        let half = ((ui.available_width() - 8.0) / 2.0).max(80.0);
                                         if ui
                                             .add(
                                                 egui::Button::new(
@@ -2619,9 +3085,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         "library.removeConfirmButton",
                                                         "Confirm delete?",
                                                     ))
-                                                    .color(egui::Color32::RED),
+                                                    .color(tokens.red),
                                                 )
-                                                .min_size(egui::vec2(140.0, 38.0)),
+                                                .min_size(egui::vec2(half, 38.0)),
                                             )
                                             .clicked()
                                         {
@@ -2634,24 +3100,49 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     "library.moveCancel",
                                                     "Cancel",
                                                 ))
-                                                .min_size(egui::vec2(80.0, 38.0)),
+                                                .min_size(egui::vec2(half, 38.0)),
                                             )
                                             .clicked()
                                         {
                                             cancel_clicked.set(true);
                                         }
                                     } else {
-                                        ui.menu_button(
-                                            egui::RichText::new("...").color(tokens.muted),
-                                            |ui| {
-                                                let archive_label = if row.archived {
-                                                    tr(app, "library.unarchiveBook", "Unarchive")
-                                                } else {
-                                                    tr(app, "library.archiveBook", "Archive")
-                                                };
-                                                if ui.button(archive_label).clicked() {
-                                                    archive_clicked.set(true);
-                                                }
+                                        let read_width = (ui.available_width() - 48.0).max(90.0);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("▶  Read")
+                                                        .strong()
+                                                        .color(tokens.accent_ink),
+                                                )
+                                                .fill(tokens.accent)
+                                                .min_size(egui::vec2(read_width, 38.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            open_clicked.set(true);
+                                        }
+                                        let menu_resp = ui.add(
+                                            egui::Button::new(
+                                                egui::RichText::new("⋯")
+                                                    .size(18.0)
+                                                    .color(tokens.muted),
+                                            )
+                                            .fill(egui::Color32::TRANSPARENT)
+                                            .stroke(egui::Stroke::NONE)
+                                            .min_size(egui::vec2(38.0, 38.0)),
+                                        );
+                                        egui::Popup::menu(&menu_resp).show(|ui| {
+                                            ui.set_min_width(140.0);
+                                            let archive_label = if row.archived {
+                                                tr(app, "library.unarchiveBook", "Unarchive")
+                                            } else {
+                                                tr(app, "library.archiveBook", "Archive")
+                                            };
+                                            if ui.button(archive_label).clicked() {
+                                                archive_clicked.set(true);
+                                            }
+                                            if !row.is_builtin {
                                                 if ui
                                                     .button(tr(app, "editBook.title", "Edit book"))
                                                     .clicked()
@@ -2659,16 +3150,30 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     edit_clicked.set(true);
                                                 }
                                                 if ui
-                                                    .button(
-                                                        egui::RichText::new("Delete")
-                                                            .color(tokens.red),
-                                                    )
+                                                    .button(tr(
+                                                        app,
+                                                        "library.moveBook",
+                                                        "Move book…",
+                                                    ))
                                                     .clicked()
                                                 {
-                                                    delete_clicked.set(true);
+                                                    move_clicked.set(true);
                                                 }
-                                            },
-                                        );
+                                            }
+                                            if ui
+                                                .button(
+                                                    egui::RichText::new(if row.is_builtin {
+                                                        "Hide book"
+                                                    } else {
+                                                        "Delete"
+                                                    })
+                                                    .color(tokens.red),
+                                                )
+                                                .clicked()
+                                            {
+                                                delete_clicked.set(true);
+                                            }
+                                        });
                                     }
                                 });
                             });
@@ -2678,10 +3183,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             app.goto(View::Reader);
                         } else if edit_clicked.get() {
                             open_edit_book(app, &row.id);
+                        } else if move_clicked.get() {
+                            let mut st = state_lock();
+                            st.move_open = true;
+                            st.move_id = Some(row.id.clone());
+                            st.move_target_lang.clear();
                         } else if confirm_clicked.get() {
                             let was_selected =
                                 app.selected_text_id.as_deref() == Some(row.id.as_str());
-                            app.data.remove_text(&row.id);
+                            if row.is_builtin {
+                                let profile = app.data.profile_mut();
+                                if !profile.hidden_built_in_books.iter().any(|id| id == &row.id) {
+                                    profile.hidden_built_in_books.push(row.id.clone());
+                                }
+                            } else {
+                                app.data.remove_text(&row.id);
+                            }
                             if was_selected {
                                 app.selected_text_id = None;
                             }
@@ -2692,7 +3209,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 }
                             }
                             app.save();
-                            app.set_status(tr(app, "toast.textRemoved", "Text removed."));
+                            app.set_status(tr(
+                                app,
+                                "toast.textRemoved",
+                                if row.is_builtin {
+                                    "Built-in book hidden (restore in Settings)."
+                                } else {
+                                    "Text removed."
+                                },
+                            ));
                         } else if archive_clicked.get() {
                             let now_archived = !row.archived;
                             let profile = app.data.profile_mut();

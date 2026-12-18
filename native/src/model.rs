@@ -651,6 +651,10 @@ pub struct Profile {
     /// the library's default "Active" status filter.
     #[serde(default)]
     pub archived_book_ids: Vec<String>,
+    /// Built-in starter book ids hidden by the user (production
+    /// `profile.hiddenBuiltInBooks`).
+    #[serde(default)]
+    pub hidden_built_in_books: Vec<String>,
 }
 
 impl Profile {
@@ -661,6 +665,7 @@ impl Profile {
             vocab: BTreeMap::new(),
             reviews_by_day: BTreeMap::new(),
             archived_book_ids: Vec::new(),
+            hidden_built_in_books: Vec::new(),
         }
     }
 }
@@ -1173,6 +1178,10 @@ pub struct Prefs {
     /// `argosAsDict`, default off). Preserved; native has no Argos UI.
     #[serde(default)]
     pub argos_as_dict: bool,
+    /// Saved reading position (char offset) per built-in starter book id,
+    /// avoiding duplicating bundled book text into `state.yaml`.
+    #[serde(default)]
+    pub builtin_positions: BTreeMap<String, usize>,
 }
 
 /// One row of the selected-word panel customization (production
@@ -1514,6 +1523,7 @@ impl Default for Prefs {
             words_per_page: default_words_per_page(),
             offline_translator: false,
             argos_as_dict: false,
+            builtin_positions: BTreeMap::new(),
         }
     }
 }
@@ -1636,185 +1646,51 @@ impl AppData {
     pub fn remove_text(&mut self, id: &str) {
         self.texts.retain(|t| t.id != id);
     }
+
+    pub fn is_builtin_text(id: &str) -> bool {
+        crate::starter_books::find(id).is_some()
+    }
+
+    /// Resolve a user text or a bundled starter book by id.
+    pub fn resolve_text(&self, id: &str) -> Option<TextDoc> {
+        if let Some(doc) = self.text(id) {
+            return Some(doc.clone());
+        }
+        let pos = self.prefs.builtin_positions.get(id).copied().unwrap_or(0);
+        crate::starter_books::as_text_doc(id, pos)
+    }
+
+    /// Update the reading position for either a user text or a built-in book.
+    pub fn update_text_position(&mut self, id: &str, position_chars: usize) {
+        if let Some(doc) = self.text_mut(id) {
+            doc.position_chars = position_chars;
+        } else if Self::is_builtin_text(id) {
+            self.prefs
+                .builtin_positions
+                .insert(id.to_string(), position_chars);
+        }
+    }
+
+    /// Language code of a user text or built-in book without decompressing text.
+    pub fn text_language_hint(&self, id: &str) -> Option<String> {
+        if let Some(doc) = self.text(id) {
+            return Some(if doc.language.trim().is_empty() {
+                self.current_lang()
+            } else {
+                doc.language.clone()
+            });
+        }
+        crate::starter_books::find(id).map(|meta| meta.lang.clone())
+    }
 }
 
-/// Demo data so the experiment is usable on first launch without any import.
+/// Clean initial state for first launch: profiles are created on demand, and
+/// Library shows the bundled "Word Hunter Originals" starter books for the
+/// selected learning language.
 pub fn seed_data() -> AppData {
     let mut data = AppData::default();
-    data.ensure_profile("de", "German");
+    let default_lang = data.current_lang();
+    data.ensure_profile(&default_lang, "German");
     data.ensure_profile("en", "English");
-    data.ensure_profile("ja", "Japanese");
-
-    let sample = "Guten Morgen! Lisa steht früh auf, weil sie gern zu Fuß zur Arbeit geht. \
-Der Weg durch den Park ist schön: Die Vögel singen, die Sonne scheint, und irgendwo \
-duftet es nach frischem Brot. Lisa kauft unterwegs eine Zeitung und trinkt einen Kaffee. \
-Heute hat sie ein wichtiges Gespräch mit ihrer Chefin. Sie fühlt sich ruhig, denn sie \
-hat gut geschlafen und alles vorbereitet. Am Abend möchte sie ihre Freunde besuchen \
-und gemeinsam kochen. Morgen fährt sie mit dem Zug zu ihrer Schwester nach Hamburg. \
-Die Fahrt dauert drei Stunden, aber die Landschaft ist wunderschön. Sie freut sich \
-schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
-
-    let sample_ja = "猫は私の友達です。毎日、猫と一緒に過ごします。猫は魚が好きで、 \
-窓のそばでよく眠ります。私も本を読むことが好きです。静かな部屋で、 \
-お茶を飲みながら本を読むと、時間がゆっくり流れます。週末は図書館へ行って、 \
-新しい本を借ります。";
-
-    data.texts.push(TextDoc {
-        id: "seed-ja-1".to_string(),
-        title: "猫と本 (Demo)".to_string(),
-        author: "Word Hunter seed".to_string(),
-        language: "ja".to_string(),
-        level: String::new(),
-        tags: Vec::new(),
-        cover_url: String::new(),
-        content: sample_ja.to_string(),
-        source_path: String::new(),
-        kind: "demo".to_string(),
-        created_at: now_iso(),
-        updated_at: now_iso(),
-        position_chars: 0,
-        pdf_ocr_pages: Vec::new(),
-        pdf_ocr_engine: String::new(),
-    });
-
-    if let Some(profile) = data.profiles.get_mut("ja") {
-        let today = today_iso();
-        let yesterday = add_days_iso(-1);
-        let mut add_ja =
-            |word: &str, status: VocabStatus, translation: &str, example: &str, next_date: &str| {
-                let mut entry = WordEntry {
-                    word: word.to_string(),
-                    status,
-                    translation: translation.to_string(),
-                    example: example.to_string(),
-                    next_date: next_date.to_string(),
-                    added_at: now_iso(),
-                    updated_at: now_iso(),
-                    ..WordEntry::default()
-                };
-                if status == VocabStatus::Learning {
-                    entry.learning_started_at = yesterday.clone();
-                    entry.repetition = 1;
-                    entry.interval = 1;
-                }
-                profile.vocab.insert(word.to_string(), entry);
-            };
-        add_ja(
-            "猫",
-            VocabStatus::Learning,
-            "cat",
-            "猫は窓のそばでよく眠ります。",
-            &today,
-        );
-        add_ja(
-            "好き",
-            VocabStatus::Learning,
-            "to like",
-            "猫は魚が好きです。",
-            &today,
-        );
-        add_ja(
-            "本",
-            VocabStatus::Known,
-            "book",
-            "私も本を読むことが好きです。",
-            &add_days_iso(12),
-        );
-        add_ja(
-            "友達",
-            VocabStatus::New,
-            "friend",
-            "猫は私の友達です。",
-            &today,
-        );
-        profile.reviews_by_day.insert(yesterday, 3);
-        profile.reviews_by_day.insert(today.clone(), 1);
-    }
-
-    data.texts.push(TextDoc {
-        id: "seed-de-1".to_string(),
-        title: "Ein schöner Morgen (Demo)".to_string(),
-        author: "Word Hunter seed".to_string(),
-        language: "de".to_string(),
-        level: "A1".to_string(),
-        tags: Vec::new(),
-        cover_url: String::new(),
-        content: sample.to_string(),
-        source_path: String::new(),
-        kind: "demo".to_string(),
-        created_at: now_iso(),
-        updated_at: now_iso(),
-        position_chars: 0,
-        pdf_ocr_pages: Vec::new(),
-        pdf_ocr_engine: String::new(),
-    });
-
-    if let Some(profile) = data.profiles.get_mut("de") {
-        let today = today_iso();
-        let yesterday = add_days_iso(-1);
-        let mut add = |word: &str,
-                       status: VocabStatus,
-                       translation: &str,
-                       example: &str,
-                       next_date: &str,
-                       repetition: i64,
-                       interval: i64| {
-            let mut entry = WordEntry {
-                word: word.to_string(),
-                status,
-                translation: translation.to_string(),
-                example: example.to_string(),
-                next_date: next_date.to_string(),
-                repetition,
-                interval,
-                added_at: now_iso(),
-                updated_at: now_iso(),
-                ..WordEntry::default()
-            };
-            if status == VocabStatus::Learning {
-                entry.learning_started_at = yesterday.clone();
-            }
-            profile.vocab.insert(word.to_string(), entry);
-        };
-        add(
-            "morgen",
-            VocabStatus::Learning,
-            "morning / tomorrow",
-            "Guten Morgen! Lisa steht früh auf, weil sie gern zu Fuß zur Arbeit geht.",
-            &today,
-            1,
-            1,
-        );
-        add(
-            "schön",
-            VocabStatus::Learning,
-            "beautiful",
-            "Der Weg durch den Park ist schön: Die Vögel singen, die Sonne scheint.",
-            &today,
-            2,
-            6,
-        );
-        add(
-            "freut",
-            VocabStatus::New,
-            "is pleased / looks forward",
-            "Sie freut sich schon auf das Wiedersehen und auf lange Gespräche.",
-            &today,
-            0,
-            0,
-        );
-        add(
-            "gespräch",
-            VocabStatus::Known,
-            "conversation",
-            "Heute hat sie ein wichtiges Gespräch mit ihrer Chefin.",
-            &add_days_iso(9),
-            3,
-            16,
-        );
-        profile.reviews_by_day.insert(yesterday, 4);
-        profile.reviews_by_day.insert(today.clone(), 2);
-    }
-
     data
 }
