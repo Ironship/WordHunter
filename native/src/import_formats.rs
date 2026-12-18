@@ -5,7 +5,7 @@
 //!
 //! Mirrors the production implementations in `src-tauri` (`ebook/`,
 //! `subtitles.rs`, `youtube_captions.rs`, `pdf_text_layer.rs`, `pdf_ocr/`)
-//! with simplifications noted where they occur: no cover/author extraction,
+//! with simplifications noted where they occur: no author extraction,
 //! no page-image/word-box overlays from OCR, no yt-dlp timeout machinery and
 //! no watch-page scraping for YouTube. Desktop OCR prefers the system
 //! tesseract + pdftoppm pair and otherwise falls back to the production
@@ -32,6 +32,14 @@ use zip::ZipArchive;
 /// sorted by filename with a numeric-aware (natural) key. Limitation: the
 /// fallback order is only as good as the producer's filenames.
 pub fn epub_text(path: &Path) -> Result<String, String> {
+    epub_text_and_cover(path).map(|(text, _cover)| text)
+}
+
+/// Like [`epub_text`], also extracting the cover image as a `data:` URL
+/// when the EPUB declares one (production `cover_data_url` rules; see
+/// [`epub_cover_data_url`]). Cover failures yield `None`, never an error,
+/// mirroring production's `unwrap_or_default` at its call site.
+pub fn epub_text_and_cover(path: &Path) -> Result<(String, Option<String>), String> {
     let file = File::open(path).map_err(|e| format!("Could not open EPUB file: {e}"))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("Invalid EPUB file: {e}"))?;
 
@@ -74,7 +82,159 @@ pub fn epub_text(path: &Path) -> Result<String, String> {
     if chapters.is_empty() {
         return Err("No readable text found in EPUB".to_string());
     }
-    Ok(chapters.join("\n\n"))
+    let cover = epub_cover_data_url(&mut archive);
+    Ok((chapters.join("\n\n"), cover))
+}
+
+/// Production cover size cap (`read_zip_bytes(..., 1_500_000, ...)` in
+/// `cover_data_url`): covers larger than this are skipped, not fatal.
+const EPUB_COVER_MAX_BYTES: u64 = 1_500_000;
+
+struct EpubManifestItem {
+    id: String,
+    href: String,
+    media_type: String,
+    properties: String,
+}
+
+/// Extract the EPUB cover as a `data:` URL, following production's
+/// `cover_data_url` (`src-tauri/src/ebook/epub.rs`) exactly:
+///
+/// 1. The OPF `<meta name="cover" content="id">` (name matched
+///    case-insensitively) resolved through the manifest by id.
+/// 2. Otherwise the first manifest item (in manifest order here;
+///    production scans a hash map) whose `properties` contain
+///    `cover-image`, or whose media type starts with `image/` and whose
+///    id or href (lowercased) contains `cover`.
+///
+/// The href is resolved against the OPF directory with the same
+/// escape-the-root guard as production's `epub_href`, the entry is capped
+/// at 1.5 MB, and the content type is the manifest media type when it
+/// starts with `image/`, else guessed from the path extension (mirroring
+/// `mime_guess::from_path`, falling back to `application/octet-stream`).
+/// Any failure yields `None`.
+fn epub_cover_data_url(archive: &mut ZipArchive<File>) -> Option<String> {
+    let container = read_zip_text(archive, "META-INF/container.xml")?;
+    let container_doc = roxmltree::Document::parse(&container).ok()?;
+    let rootfile = container_doc
+        .descendants()
+        .find(|node| node.has_tag_name("rootfile"))
+        .and_then(|node| node.attribute("full-path"))
+        .filter(|path| !path.trim().is_empty())?;
+    let rootfile_path = normalize_zip_path("", rootfile)?;
+    let opf = read_zip_text(archive, &rootfile_path)?;
+    let opf_doc = roxmltree::Document::parse(&opf).ok()?;
+    let opf_dir = rootfile_path
+        .rsplit_once('/')
+        .map(|(parent, _)| parent.to_string())
+        .unwrap_or_default();
+
+    let cover_id = opf_doc
+        .descendants()
+        .find(|node| {
+            node.has_tag_name("meta")
+                && node
+                    .attribute("name")
+                    .is_some_and(|name| name.eq_ignore_ascii_case("cover"))
+        })
+        .and_then(|node| node.attribute("content"))
+        .map(ToString::to_string);
+
+    let mut items: Vec<EpubManifestItem> = Vec::new();
+    for node in opf_doc.descendants().filter(|node| node.is_element()) {
+        if node.has_tag_name("item") {
+            if let (Some(id), Some(href)) = (node.attribute("id"), node.attribute("href")) {
+                items.push(EpubManifestItem {
+                    id: id.to_string(),
+                    href: href.to_string(),
+                    media_type: node.attribute("media-type").unwrap_or("").to_string(),
+                    properties: node.attribute("properties").unwrap_or("").to_string(),
+                });
+            }
+        }
+    }
+
+    let item = cover_id
+        .as_deref()
+        .and_then(|id| items.iter().find(|item| item.id == id))
+        .or_else(|| {
+            items.iter().find(|item| {
+                item.properties.contains("cover-image")
+                    || (item.media_type.starts_with("image/")
+                        && (item.id.to_ascii_lowercase().contains("cover")
+                            || item.href.to_ascii_lowercase().contains("cover")))
+            })
+        })?;
+    let cover_path = normalize_zip_path(opf_dir.as_str(), &item.href)?;
+    let mut entry = archive.by_name(&cover_path).ok()?;
+    if entry.size() > EPUB_COVER_MAX_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    entry
+        .by_ref()
+        .take(EPUB_COVER_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > EPUB_COVER_MAX_BYTES {
+        return None;
+    }
+    let content_type = if item.media_type.starts_with("image/") {
+        item.media_type.clone()
+    } else {
+        mime_from_path(&cover_path).to_string()
+    };
+    Some(format!(
+        "data:{content_type};base64,{}",
+        base64_encode(&bytes)
+    ))
+}
+
+/// Extension-based MIME guess for cover entries whose manifest media type
+/// is not an `image/*` type (the subset `mime_guess` would return for
+/// cover-like extensions, plus production's octet-stream fallback).
+fn mime_from_path(path: &str) -> &'static str {
+    let extension = path
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        "tif" | "tiff" => "image/tiff",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Standard-alphabet base64 encoding with padding (no new dependency).
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(triple >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(triple >> 6) as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[triple as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn is_html_path(name: &str) -> bool {
@@ -1190,6 +1350,13 @@ const CALIBRE_NOT_FOUND: &str = "MOBI/AZW import requires Calibre \
 /// this build's own EPUB extractor. Desktop only.
 #[cfg(not(target_os = "android"))]
 pub fn mobi_text(path: &Path) -> Result<String, String> {
+    mobi_text_and_cover(path).map(|(text, _cover)| text)
+}
+
+/// Like [`mobi_text`], also extracting the converted EPUB's cover as a
+/// `data:` URL (Calibre carries the MOBI/AZW cover into the EPUB).
+#[cfg(not(target_os = "android"))]
+pub fn mobi_text_and_cover(path: &Path) -> Result<(String, Option<String>), String> {
     let tmp = make_temp_dir("mobi")?;
     let result = mobi_text_inner(path, &tmp);
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1200,6 +1367,13 @@ pub fn mobi_text(path: &Path) -> Result<String, String> {
 /// way to provide.
 #[cfg(target_os = "android")]
 pub fn mobi_text(_path: &Path) -> Result<String, String> {
+    Err("MOBI/AZW import is desktop-only in this build.".to_string())
+}
+
+/// MOBI/AZW conversion needs a Calibre subprocess the Android build has no
+/// way to provide.
+#[cfg(target_os = "android")]
+pub fn mobi_text_and_cover(_path: &Path) -> Result<(String, Option<String>), String> {
     Err("MOBI/AZW import is desktop-only in this build.".to_string())
 }
 
@@ -1229,7 +1403,7 @@ fn ebook_convert_candidates() -> Vec<std::ffi::OsString> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn mobi_text_inner(path: &Path, tmp: &Path) -> Result<String, String> {
+fn mobi_text_inner(path: &Path, tmp: &Path) -> Result<(String, Option<String>), String> {
     let target = tmp.join("converted.epub");
     for bin in ebook_convert_candidates() {
         let mut command = Command::new(&bin);
@@ -1243,7 +1417,7 @@ fn mobi_text_inner(path: &Path, tmp: &Path) -> Result<String, String> {
         if !output.status.success() {
             return Err(tool_failure("ebook-convert", &output));
         }
-        return epub_text(&target);
+        return epub_text_and_cover(&target);
     }
     Err(CALIBRE_NOT_FOUND.to_string())
 }

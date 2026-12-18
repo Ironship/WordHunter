@@ -97,9 +97,10 @@ impl MediaWikiSource {
 }
 
 /// One Wikipedia/Wikinews search result (production `mapPage` in
-/// `searchMediaWiki`): `id` is the profile-less `mediaWikiBookId` and
-/// `summary` is `extract[..200] + "..."`. Cover thumbnails are not fetched
-/// in native (placeholder tiles are drawn instead).
+/// `searchMediaWiki`): `id` is the profile-less `mediaWikiBookId`,
+/// `summary` is `extract[..200] + "..."` and `cover_url` is the
+/// `thumbnail.source` URL from the `pageimages` prop (production
+/// `coverDataUrl`), stored onto the added `TextDoc`.
 #[derive(Debug, Clone)]
 struct MediaWikiBook {
     id: String,
@@ -108,6 +109,7 @@ struct MediaWikiBook {
     title: String,
     source: MediaWikiSource,
     summary: String,
+    cover_url: String,
 }
 
 #[derive(Deserialize)]
@@ -132,6 +134,14 @@ struct MediaWikiRawPage {
     extract: Option<String>,
     #[serde(default)]
     index: Option<i64>,
+    #[serde(default)]
+    thumbnail: Option<MediaWikiThumbnail>,
+}
+
+#[derive(Deserialize)]
+struct MediaWikiThumbnail {
+    #[serde(default)]
+    source: Option<String>,
 }
 
 enum SearchOutcome {
@@ -364,6 +374,21 @@ fn mediawiki_article_text_url(source: MediaWikiSource, api_lang: &str, page_id: 
     )
 }
 
+/// Cover URL for a Gutendex result (production `views/discover.ts` /
+/// `book-actions/sources.ts`): the `image/jpeg` format when present,
+/// else the Gutenberg cache cover URL.
+fn gutendex_cover_url(book: &GutendexBook) -> String {
+    if let Some(url) = book.formats.get("image/jpeg") {
+        if !url.trim().is_empty() {
+            return url.clone();
+        }
+    }
+    format!(
+        "https://www.gutenberg.org/cache/epub/{}/pg{}.cover.medium.jpg",
+        book.id, book.id
+    )
+}
+
 fn pick_text_url(book: &GutendexBook) -> String {
     if let Some(url) = book.formats.get("text/plain; charset=utf-8") {
         return url.clone();
@@ -391,9 +416,12 @@ fn author_names(book: &GutendexBook) -> String {
         .join(", ")
 }
 
-/// Generated cover placeholder tile (64×88): tinted gradient block + book
-/// initial, hashed from the Gutendex id like the library view covers.
-fn draw_cover_tile(ui: &mut egui::Ui, seed: &str, title: &str) {
+/// Cover tile (64×88): a real cover image clipped to the tile when
+/// `cover_url` is non-empty (via the shared flashcards image helper),
+/// over the generated placeholder (tinted gradient block + book
+/// initial, hashed from the id like the library view covers) as the
+/// loading/failure fallback.
+fn draw_cover_tile(ui: &mut egui::Ui, seed: &str, title: &str, cover_url: &str) {
     let (cover_rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 88.0), egui::Sense::hover());
     let hash = seed
         .bytes()
@@ -423,6 +451,15 @@ fn draw_cover_tile(ui: &mut egui::Ui, seed: &str, title: &str) {
         egui::FontId::proportional(24.0),
         egui::Color32::WHITE,
     );
+    if !cover_url.trim().is_empty() {
+        let mut cover_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(cover_rect)
+                .layout(egui::Layout::top_down(egui::Align::Center)),
+        );
+        cover_ui.set_clip_rect(cover_rect);
+        crate::views::flashcards::show_word_image(&mut cover_ui, cover_url, 64.0);
+    }
 }
 
 fn first_author(book: &GutendexBook) -> String {
@@ -482,6 +519,11 @@ fn fetch_mediawiki_search(
                 }
                 _ => String::new(),
             };
+            let cover_url = p
+                .thumbnail
+                .and_then(|thumbnail| thumbnail.source)
+                .filter(|source| !source.trim().is_empty())
+                .unwrap_or_default();
             MediaWikiBook {
                 id: mediawiki_book_id(source, &api_lang, &mw_id, ""),
                 mw_id,
@@ -489,6 +531,7 @@ fn fetch_mediawiki_search(
                 title: p.title.unwrap_or_default(),
                 source,
                 summary,
+                cover_url,
             }
         })
         .collect::<Vec<_>>();
@@ -743,6 +786,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     state_lock().status = tr(app, "discover.added", "In library");
                 } else {
                     let title = book.title.clone();
+                    let cover_url = gutendex_cover_url(&book);
                     let now = now_iso();
                     app.data.ensure_profile(&lang, &lang);
                     app.data.texts.push(TextDoc {
@@ -751,6 +795,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         author: first_author(&book),
                         language: lang,
                         level: String::new(),
+                        cover_url,
                         content,
                         kind: "gutenberg".to_string(),
                         created_at: now.clone(),
@@ -795,6 +840,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         author: source_name.clone(),
                         language: learning_language,
                         level: "custom".to_string(),
+                        cover_url: book.cover_url.clone(),
                         content,
                         kind: source_name,
                         created_at: now.clone(),
@@ -1095,7 +1141,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                draw_cover_tile(ui, &book.id, &book.title);
+                                draw_cover_tile(ui, &book.id, &book.title, &book.cover_url);
                                 ui.add_space(12.0);
                                 ui.vertical(|ui| {
                                     ui.label(
@@ -1199,7 +1245,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            draw_cover_tile(ui, &gutendex_id, &book.title);
+                            draw_cover_tile(
+                                ui,
+                                &gutendex_id,
+                                &book.title,
+                                &gutendex_cover_url(book),
+                            );
                             ui.add_space(12.0);
                             ui.vertical(|ui| {
                                 ui.label(

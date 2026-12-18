@@ -1,6 +1,8 @@
 [package]
 name = "wordhunter-native"
-version = "0.1.0"
+# Tracks the production app version (src-tauri/tauri.conf.json) so the
+# in-app update checker compares against the right baseline.
+version = "1.2.0-rc.1"
 description = "Word Hunter native egui experiment (no WebView, no TypeScript/CSS/HTML)"
 authors = ["Ironship"]
 edition = "2021"

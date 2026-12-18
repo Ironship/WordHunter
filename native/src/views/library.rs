@@ -46,6 +46,7 @@ struct RowData {
     title: String,
     author: String,
     level: String,
+    cover_url: String,
     kind: String,
     description: String,
     words: usize,
@@ -64,6 +65,7 @@ fn add_text(
     content: &str,
     kind: &str,
     level: &str,
+    cover_url: &str,
 ) {
     let lang = {
         let lang = language.trim();
@@ -96,6 +98,7 @@ fn add_text(
         author: author.trim().to_string(),
         language: lang,
         level: level.trim().to_string(),
+        cover_url: cover_url.to_string(),
         content: content.to_string(),
         kind: kind.to_string(),
         created_at: now.clone(),
@@ -519,28 +522,45 @@ fn show_import_card(
                     // Same language `add_text` below gives the new TextDoc, so
                     // OCR (PDF fallback / images) recognizes in that language.
                     let lang = app.current_lang();
-                    let content: Result<String, String> = match extension.as_str() {
-                        "epub" => crate::import_formats::epub_text(&path),
-                        // Text layer first; scanned PDFs fall back to OCR here.
-                        "pdf" => crate::import_formats::pdf_text_or_ocr(&path, &lang),
-                        "jpg" | "jpeg" | "png" | "webp" => {
-                            crate::import_formats::image_ocr_text(&path, &lang)
-                        }
-                        "mobi" | "azw" | "azw3" => crate::import_formats::mobi_text(&path),
-                        "srt" | "vtt" => crate::import_formats::subtitle_text(&path),
-                        _ => std::fs::read_to_string(&path)
-                            .map_err(|e| format!("Could not import file: {e}")),
-                    };
-                    match content {
-                        Ok(content) if content.trim().is_empty() => {
+                    let imported: Result<(String, Option<String>), String> =
+                        match extension.as_str() {
+                            "epub" => crate::import_formats::epub_text_and_cover(&path),
+                            // Text layer first; scanned PDFs fall back to OCR here.
+                            "pdf" => crate::import_formats::pdf_text_or_ocr(&path, &lang)
+                                .map(|text| (text, None)),
+                            "jpg" | "jpeg" | "png" | "webp" => {
+                                crate::import_formats::image_ocr_text(&path, &lang)
+                                    .map(|text| (text, None))
+                            }
+                            "mobi" | "azw" | "azw3" => {
+                                crate::import_formats::mobi_text_and_cover(&path)
+                            }
+                            "srt" | "vtt" => {
+                                crate::import_formats::subtitle_text(&path).map(|text| (text, None))
+                            }
+                            _ => std::fs::read_to_string(&path)
+                                .map(|text| (text, None))
+                                .map_err(|e| format!("Could not import file: {e}")),
+                        };
+                    match imported {
+                        Ok((content, _cover)) if content.trim().is_empty() => {
                             app.set_status("Imported file is empty.");
                         }
-                        Ok(content) => {
+                        Ok((content, cover)) => {
                             let title = path
                                 .file_stem()
                                 .map(|s| s.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| "Untitled".to_string());
-                            add_text(app, &title, "", &lang, &content, "file", "");
+                            add_text(
+                                app,
+                                &title,
+                                "",
+                                &lang,
+                                &content,
+                                "file",
+                                "",
+                                cover.as_deref().unwrap_or(""),
+                            );
                         }
                         Err(e) => {
                             app.set_status(e);
@@ -761,6 +781,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 },
                 author: t.author.clone(),
                 level: t.level.clone(),
+                cover_url: t.cover_url.clone(),
                 kind: t.kind.clone(),
                 description,
                 words: t.content.split_whitespace().count(),
@@ -830,7 +851,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         if content.trim().is_empty() {
             app.set_status(tr(app, "toast.emptyFields", "Fill in the title and text."));
         } else {
-            add_text(app, &title, &author, &language, &content, "paste", &level);
+            add_text(
+                app, &title, &author, &language, &content, "paste", &level, "",
+            );
             let mut st = state_lock();
             st.new_title.clear();
             st.new_author.clear();
@@ -868,7 +891,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             title.trim().to_string()
                         };
                         let lang = app.current_lang();
-                        add_text(app, &title, "", &lang, &text, "youtube", "");
+                        add_text(app, &title, "", &lang, &text, "youtube", "", "");
                         let mut st = state_lock();
                         st.youtube_url.clear();
                     }
@@ -1007,7 +1030,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             ui.columns(num_columns, |columns| {
                 for col_offset in 0..num_columns {
                     let ui = &mut columns[col_offset];
-                    for (index, row) in rows
+                    for (_index, row) in rows
                         .iter()
                         .enumerate()
                         .filter(|(i, _)| i % num_columns == col_offset)
@@ -1076,6 +1099,26 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             egui::FontId::proportional(28.0),
                                             egui::Color32::WHITE,
                                         );
+                                        if !row.cover_url.trim().is_empty() {
+                                            // Cover image over the letter tile (the tile
+                                            // stays as the loading/failure fallback): the
+                                            // shared flashcards helper fetches + decodes on
+                                            // its worker thread and renders nothing until
+                                            // the texture is ready. A child Ui scoped to
+                                            // the tile rect keeps the image clipped to it
+                                            // without disturbing the card layout.
+                                            let mut cover_ui = ui.new_child(
+                                                egui::UiBuilder::new().max_rect(cover_rect).layout(
+                                                    egui::Layout::top_down(egui::Align::Center),
+                                                ),
+                                            );
+                                            cover_ui.set_clip_rect(cover_rect);
+                                            crate::views::flashcards::show_word_image(
+                                                &mut cover_ui,
+                                                &row.cover_url,
+                                                76.0,
+                                            );
+                                        }
                                         ui.add_space(12.0);
                                     }
                                     ui.vertical(|ui| {

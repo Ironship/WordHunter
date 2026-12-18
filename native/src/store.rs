@@ -796,6 +796,11 @@ fn text_export_payload(text: &TextDoc) -> Value {
     if !text.level.is_empty() {
         payload.insert("level".into(), text.level.clone().into());
     }
+    if text.cover_url.starts_with("data:") {
+        payload.insert("coverDataUrl".into(), text.cover_url.clone().into());
+    } else if !text.cover_url.is_empty() {
+        payload.insert("coverUrl".into(), text.cover_url.clone().into());
+    }
     if !text.created_at.is_empty() {
         payload.insert("createdAt".into(), text.created_at.clone().into());
     }
@@ -1331,6 +1336,7 @@ fn map_text_doc(record: &ParsedRecord) -> Option<TextDoc> {
         author: ystr(data, "author"),
         language: first_nonempty(data, &["lang", "language"]),
         level: ystr(data, "level"),
+        cover_url: first_nonempty(data, &["coverDataUrl", "coverUrl"]),
         content: extract_content(data),
         kind: if record.kind == "book" {
             "book".to_string()

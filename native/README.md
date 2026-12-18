@@ -230,7 +230,7 @@ and production-format ZIPs can be exchanged (see Export / Settings rows).
 | Feature | Native status | Notes |
 | --- | --- | --- |
 | Library — paste, .txt/.md import | Implemented | Paste-to-add form, file import via `rfd`, search and delete (`views/library.rs`). |
-| Library — EPUB import | Implemented | `import_formats::epub_text` (ZIP/OPF/spine via the `zip` crate). No cover/author extraction. |
+| Library — EPUB import | Implemented | `import_formats::epub_text` (ZIP/OPF/spine via the `zip` crate) with production-rule cover extraction (OPF meta/manifest cover-image → data URL, 1.5 MB cap; MOBI via Calibre-converted EPUB likewise). No author extraction. Covers also come from Gutenberg (`image/jpeg`) and Wikipedia/Wikinews thumbnails in Discover, and round-trip in production ZIPs (`coverDataUrl`/`coverUrl`). |
 | Library — PDF text layer | Implemented | Embedded text via `pdf-extract` (`pdf_text`); no text layer gives a dedicated error before OCR fallback. |
 | Library — scanned PDF / image OCR | Desktop-only | JPG/PNG/WebP images and scanned PDFs: prefers system `tesseract` + `pdftoppm`, otherwise falls back to a found production PaddleOCR runner binary (`wordhunter-paddleocr`, env `WORDHUNTER_PADDLEOCR_RUNNER` or next to the exe / in `src-tauri/ocr-runtime/bin/`). Android stubs return a desktop-only error. No OCR page-image/word-box overlays. |
 | Library — MOBI/AZW/AZW3 | Desktop-only | Via Calibre `ebook-convert` (`WORDHUNTER_EBOOK_CONVERT` or on PATH) converted to EPUB, then the EPUB extractor. Android stub returns a desktop-only error. |
@@ -315,8 +315,9 @@ Consolidated from the sections above (the "Live probes" subsection under
   only through the explicit directory import (Settings), production ZIP
   import, and production ZIP export; the native ZIP and words-YAML formats
   are native-only/current-profile-only respectively, and production ZIP
-  transfer carries word image URLs and articles but no image assets
-  themselves. Anki TSV exports learning words only, with the article
+  transfer carries word image URLs, articles and book cover URLs/data
+  URLs but no other image assets themselves. Anki TSV exports learning
+  words only, with the article
   column filled from `entry.article` when set.
 - The "Scope of the oneshot" section above predates the current tree: its
   "Not in scope" list (OCR/PDF, EPUB/MOBI/subtitles/YouTube, Gutenberg,

@@ -216,6 +216,10 @@ pub struct TextDoc {
     /// Optional CEFR level badge (e.g. "A1"), mirrors the production library.
     #[serde(default)]
     pub level: String,
+    /// Cover image: `data:` URL for extracted covers or http(s) URL for
+    /// catalog covers.
+    #[serde(default)]
+    pub cover_url: String,
     #[serde(default)]
     pub content: String,
     #[serde(default)]
@@ -600,6 +604,7 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
         author: "Word Hunter seed".to_string(),
         language: "ja".to_string(),
         level: String::new(),
+        cover_url: String::new(),
         content: sample_ja.to_string(),
         kind: "demo".to_string(),
         created_at: now_iso(),
@@ -667,6 +672,7 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
         author: "Word Hunter seed".to_string(),
         language: "de".to_string(),
         level: "A1".to_string(),
+        cover_url: String::new(),
         content: sample.to_string(),
         kind: "demo".to_string(),
         created_at: now_iso(),
