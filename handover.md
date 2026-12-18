@@ -1,7 +1,7 @@
 # WordHunter — Native (Rust/egui) Migration Handover
 
-> Written 2026-12-18 for a successor AI model taking over the migration.
-> Branch: `feat/egui-native-oneshot` (66 commits ahead of `main`, HEAD `50d5161`).
+> Written 2026-12-18 (updated 2026-12-19) for a successor AI model taking over the migration.
+> Branch: `feat/egui-native-oneshot` (73 commits ahead of `main`, HEAD is the commit updating this file).
 > The user speaks Polish — answer in Polish. This document is in English for the model.
 
 ## 0. TL;DR
@@ -66,14 +66,20 @@ real GUI with screenshots and synthetic clicks, compare against the running Taur
 **Shell & Library** — sidebar navigation (Alt+B/R/T/D/V/F/G/Y/S/?), Dell-first window placement
 (§8), Library cards with tokenizer-accurate stats (CJK-safe), Level/Status/Sort+reverse filters,
 archive/unarchive, card-stats mode + covers prefs, card menu with Edit-book dialog (title/author/
-tags/CEFR/cover upload 1.5 MB cap, text read-only for non-custom kinds), Delete two-step confirm.
+tags/CEFR/cover upload 1.5 MB cap, text read-only for non-custom kinds, **B/I format buttons**,
+**words · chars counter**, and **clipboard paste-image authoring** via `Event::PasteImage` with
+desktop `eframe` `clipboard` feature — inserts `\n[IMG:<name>]\n` into Text with 16 MB cap and
+pastes as cover when no text field is focused; writes to both native data dir and live mirror),
+Delete two-step confirm.
 
 **Reader** — word selection + customizable word panel (items/order via `selectedWordPanelItems`),
 status buttons, in-text review (production semantics: masked prompt, ≤3 completed guesses persisted
 in `inTextReviewCompletedGuesses`, Show answer, 1–5 grades, "Review recorded.", `r` toggle),
 AI explanations streaming via shared SSE worker (`app.rs::ai_explain_worker`, production prompts,
 Append/Replace/Cancel note dialog, auto-trigger pref, `Ctrl+E`), bookmarks (production shape incl.
-`wordIndex`/`anchorOffset`; inline ribbons painted on tokens), Ctrl+F find, word pagination
+`wordIndex`/`anchorOffset`; inline ribbons painted on tokens, **scrollable colored bookmark tabs
+row** between toolbar and body with page badges/labels/jump incl. PDF page flip, and **OCR-overlay
+bookmark ribbons** painted directly over bookmarked OCR word boxes), Ctrl+F find, word pagination
 (`wordsPerPage`, PageUp/PageDown), format markers (**bold** true-bold fonts, *italic* Georgia
 Italic for serif), `[IMG:name]` inline images with async decode cache, PDF page images with
 zoom (150×zoom DPI, Ctrl+wheel) and overlay/text view modes, OCR word overlays (clickable,
@@ -88,7 +94,9 @@ repetitions, added-over-time, day-of-week, mature-vs-young, FSRS scatter) + AI s
 
 **Discover** — Gutenberg (Gutendex, CEFR topic filter) + MediaWiki/Wikipedia search,
 single download, **bulk-add** (checkboxes, Select all/Clear/Add selected, sequential queue,
-skipped accounting, toasts). Live bulk download not yet E2E-verified (§10).
+skipped accounting, toasts). **Live bulk-add E2E verified on Wikipedia** (Select all → Add selected →
+`Added 9 books. Skipped 1 (already in library).`, persisted in `state.yaml`); Gutendex remains
+blocked externally (§10).
 
 **Translator** — providers (Google/DeepL/LM Studio with production locality + model guards and
 180 s timeout, Argos/offline toggles mapped), region-preserving language codes (EN-GB, ZH-HANT…).
@@ -105,16 +113,19 @@ dictionary mode, AI endpoint/model/key + `aiExplanationsEnabled` (one-shot migra
 disabled hides rows but preserves credentials), `uiScale`, `wordDetectionAlgorithm`, etc.
 
 **Android** — full app runs (aarch64 APK via cargo-apk, minSdk 24). JNI bridge (`android_jni.rs`):
-`ACTION_VIEW` intents (scheme allowlist https/http/market/mailto) used by reader dictionary/YouGlish
-and translator links; PDF page rasterization via platform `PdfRenderer` (8 Mpx cap) replacing the old
-desktop-only stub + the PDF page header is enabled on Android too. Both verified on the x86_64
-emulator (ARM translation). **File import works via SAF picker**: manifest activity is a custom
-`NativeActivity` subclass (`com.wordhunter.app.MainActivity`, source in `native/android-picker/`)
-that records picker results in a static field; Rust polls it, copies the granted URI into
-`<files>/imports/<display name>`, and imports through the exact desktop dispatch — **the dex must
-be injected into every APK** (`scripts/inject-picker-dex.ps1`, §5/§7), otherwise the app crashes
-on launch with ClassNotFound. Remaining gaps: other picker sites (Export ZIP import, cover upload,
-reader image picker) still use desktop dialogs; Android TTS does not exist natively (`synthesize` stubs).
+`ACTION_VIEW` intents (scheme allowlist https/http/market/mailto); PDF page rasterization via
+platform `PdfRenderer` (8 Mpx cap) + PDF page header + **un-gated OCR overlay/correction**;
+**platform `TextToSpeech` in `MainActivity.java`** (`speakTts`/`stopTts`/`isTtsSpeaking`/`isTtsReady`,
+verified `ready=true` and `speak_tts_android ok` on emulator across Reader/Vocab/Flashcards);
+**tagged SAF file pickers (`ACTION_OPEN_DOCUMENT` & `ACTION_CREATE_DOCUMENT`)** across ALL sites:
+Library import (`library-import`), Edit Book cover upload (`edit-cover`), Export/Import view (all
+7 buttons: native ZIP, production ZIP, words YAML, Anki TSV import/export via `export-save` /
+`export-import-*`), and Reader/Flashcards word image local upload (`reader-word-image` /
+`flashcards-word-image`, 16 MB cap + 1024 px JPEG q85 downscale). `android_main` also sets
+`TMPDIR` to `<internal_data>/tmp` (and `import_production_zip` uses `<data_dir>/tmp` on Android)
+so ZIP extraction never hits unwritable `/data/local/tmp`. **The dex must be injected into every
+APK** (`scripts/inject-picker-dex.ps1`, now passing all `*.class` files to `d8 --min-api 24`),
+otherwise the app crashes on launch with ClassNotFound.
 
 ## 4. Data formats & interoperability (critical — don't break)
 
@@ -125,7 +136,9 @@ reader image picker) still use desktop dialogs; Android TTS does not exist nativ
   device secrets (`pref:*apikey` suffix rule at ZIP call sites) and ZIP import drops them
   (`parse_records_dir(dir, drop_device_secrets)`).
 - Book images: `<data_dir>/books/<sanitized-id>/images/<name>` (`store::book_image_path`,
-  `sanitize_book_asset_id` port). ZIP import copies them in; export includes them.
+  `sanitize_book_asset_id` port). ZIP import/export carry them, `Store::write_book_image` writes
+  to both native data dir and live mirror (`WORDHUNTER_NATIVE_RECORDS_DIR`), `Store::load`/`save`
+  sync `books/*/images/*` both ways, and `book_image_texture` falls back to the live mirror dir.
 - Bookmarks: production camelCase shape exported (`id`, `page`, `scrollTop`, `wordIndex`,
   `anchorOffset`, …); native `offset` is internal-only, defaults from `anchorOffset` on import.
   Custom Deserialize accepts legacy numbers, native objects, production objects.
@@ -242,12 +255,17 @@ only *called* on Android). Seeded in `android_main` from `AndroidApp::vm_as_ptr(
 
 | | Native egui | Tauri original |
 |---|---|---|
-| Binary | 16,994,304 B (single exe) | portable 41,277,440 B; installed = 7 processes |
+| Binary | 17,325,568 B (single exe; Android release APK 6,676,894 B) | portable 41,277,440 B; installed = 7 processes |
 | Launch → window | 575/903/1217 ms (median 903) | launch→port 3301/4103 ms |
 | Idle memory | ~114 MB RSS, one process | ΣWorkingSet 676 MB / ΣPrivate 660 MB (main 169 + WebView2 tree) |
 | Idle CPU | 0.00 s per 10 s | — |
 
-Save round-trip at 1,017 records (Tauri): 222/529 ms. Native save timing at that scale not yet measured.
+Save round-trip at 1,017 records (Tauri release portable): 222 ms warm / 529 ms cold.
+Native release store at 1,017 vocab records + 5 texts (`state.yaml` 622,950 B,
+`docs/performance-native-1000.json`): `Store::save` (`state.yaml` only) **17.35 ms warm / 18.51 ms
+cold** (~13× faster warm, ~29× faster cold), `Store::load` **31.68 ms warm / 39.45 ms cold**;
+opt-in live mirror (`WORDHUNTER_NATIVE_RECORDS_DIR`) **1,169.95 ms initial / 7,252.25 ms warm**
+(rewrites all ~1,000+ hash-named YAML files every save).
 
 ## 10. Known blockers (exterior, not code)
 
@@ -258,15 +276,15 @@ Save round-trip at 1,017 records (Tauri): 222/529 ms. Native save timing at that
 
 ## 11. Deferred / next steps (prioritized)
 
-1. **Retry live bulk-add E2E** when Gutendex recovers: Discover → search → Select all → Add selected →
-   expect toast `Added N books.` / `…with skipped`. Do it when the user pauses mouse activity.
-2. ~~Android SAF file picker~~ **Done** (Library import; PDF rendering verified in the Reader UI on
-   Android). Remaining picker sites on Android: Export ZIP import, cover upload, reader image picker.
-3. Paste-image authoring in the book-edit dialog (`[IMG:…]` insertion, production 16 MB cap) and
-   live-mirror writing of book images (ZIP paths already done).
-4. Bookmarks tabs row + OCR-overlay bookmark ribbons (inline ribbons in text body are done).
-5. Android TTS (currently stubbed silent) if parity demands it; native save timing at 1,017 records.
-6. Keep clippy at baseline (46 warnings) and `cargo fmt` clean; commit per feature, push branch.
+1. **Retry Gutenberg live bulk-add E2E** when Gutendex recovers from timeouts/503s (Wikipedia
+   live bulk-add E2E is already verified: `Added 9 books. Skipped 1 (already in library).`).
+2. **Optimize live-mirror saves** (`write_live_records_tree`): dirty-record tracking instead of
+   rewriting all ~1,000+ YAML files per save (~7.25 s warm vs 17.35 ms `state.yaml`-only).
+3. ~~Paste-image authoring + live-mirror book images~~ **Done** (`610c870`).
+4. ~~Bookmarks tabs row + OCR-overlay bookmark ribbons~~ **Done** (`3998e07`).
+5. ~~Android SAF pickers (all sites) + Android native TTS + `TMPDIR` fix~~ **Done** (`7e190fb`).
+6. ~~Native save timing at 1,017 records~~ **Done** (`0c8c1ee`, `docs/performance-native-1000.json`).
+7. Keep clippy at baseline (46 warnings) and `cargo fmt` clean; commit per feature, push branch.
 
 ## 12. Working style expected by the user
 
