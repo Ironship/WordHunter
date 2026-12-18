@@ -130,7 +130,7 @@ fn epub_creator(archive: &mut ZipArchive<File>) -> String {
 
 /// Production cover size cap (`read_zip_bytes(..., 1_500_000, ...)` in
 /// `cover_data_url`): covers larger than this are skipped, not fatal.
-const EPUB_COVER_MAX_BYTES: u64 = 1_500_000;
+pub(crate) const EPUB_COVER_MAX_BYTES: u64 = 1_500_000;
 
 struct EpubManifestItem {
     id: String,
@@ -235,7 +235,7 @@ fn epub_cover_data_url(archive: &mut ZipArchive<File>) -> Option<String> {
 /// Extension-based MIME guess for cover entries whose manifest media type
 /// is not an `image/*` type (the subset `mime_guess` would return for
 /// cover-like extensions, plus production's octet-stream fallback).
-fn mime_from_path(path: &str) -> &'static str {
+pub(crate) fn mime_from_path(path: &str) -> &'static str {
     let extension = path
         .rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_lowercase())
@@ -255,7 +255,7 @@ fn mime_from_path(path: &str) -> &'static str {
 }
 
 /// Standard-alphabet base64 encoding with padding (no new dependency).
-fn base64_encode(data: &[u8]) -> String {
+pub(crate) fn base64_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {

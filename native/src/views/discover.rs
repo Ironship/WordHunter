@@ -1097,6 +1097,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         // Production stores discovered books as
                         // level "custom" regardless of the CEFR filter.
                         level: "custom".to_string(),
+                        tags: Vec::new(),
                         cover_url,
                         content,
                         kind: "gutenberg".to_string(),
@@ -1145,6 +1146,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         author: source_name.clone(),
                         language: learning_language,
                         level: "custom".to_string(),
+                        tags: Vec::new(),
                         cover_url: book.cover_url.clone(),
                         content,
                         kind: source_name,

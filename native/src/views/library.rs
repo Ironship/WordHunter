@@ -39,6 +39,20 @@ struct LibraryState {
     youtube_picker_url: String,
     youtube_picker_info: Option<crate::import_formats::YtVideoInfo>,
     youtube_picker_selected: usize,
+    /// Edit-book dialog drafts (production `edit-modal.ts`): fields
+    /// are cloned from the TextDoc on open; `edit_original` is the
+    /// joined snapshot used for dirty checks on close.
+    edit_open: bool,
+    edit_id: Option<String>,
+    edit_title: String,
+    edit_author: String,
+    edit_tags: String,
+    edit_level: String,
+    edit_cover: String,
+    edit_text: String,
+    edit_text_readonly: bool,
+    edit_original: String,
+    edit_confirm_close: bool,
     /// Header filters (production `state.filters.library*`): level
     /// ("all" | A1..C2), archive status ("active" | "archived" | "all")
     /// and sort key + reverse toggle.
@@ -135,6 +149,7 @@ fn add_text(
         author: author.trim().to_string(),
         language: lang,
         level: level.trim().to_string(),
+        tags: Vec::new(),
         cover_url: cover_url.to_string(),
         content: content.to_string(),
         source_path: source_path.to_string(),
@@ -635,6 +650,306 @@ fn show_youtube_picker(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let mut st = state_lock();
         st.youtube_picker_open = false;
         st.youtube_picker_info = None;
+    }
+}
+
+/// Join the edit-dialog drafts into the dirty-check snapshot
+/// (production edit-modal.ts snapshot-on-open semantics).
+fn edit_snapshot(
+    title: &str,
+    author: &str,
+    tags: &str,
+    level: &str,
+    cover: &str,
+    text: &str,
+) -> String {
+    [title, author, tags, level, cover, text].join("\u{1f}")
+}
+
+/// Open the edit-book dialog for `id` (production `openEditBookModal`):
+/// drafts cloned from the TextDoc; the text field is read-only for
+/// OCR texts and downloaded books (gutenberg/mediawiki/book kinds),
+/// matching production's custom-text-only textarea rule.
+fn open_edit_book(app: &mut WordHunterApp, id: &str) {
+    let Some(doc) = app.data.text(id) else {
+        return;
+    };
+    let readonly_text = !doc.pdf_ocr_pages.is_empty()
+        || matches!(
+            doc.kind.as_str(),
+            "gutenberg" | "Wikipedia" | "Wikinews" | "book"
+        );
+    let tags_joined = crate::model::clean_tag_list(&doc.tags).join(", ");
+    let original = edit_snapshot(
+        &doc.title,
+        &doc.author,
+        &tags_joined,
+        &doc.level,
+        &doc.cover_url,
+        &doc.content,
+    );
+    let mut st = state_lock();
+    st.edit_open = true;
+    st.edit_id = Some(id.to_string());
+    st.edit_title = doc.title.clone();
+    st.edit_author = doc.author.clone();
+    st.edit_tags = tags_joined;
+    st.edit_level = doc.level.clone();
+    st.edit_cover = doc.cover_url.clone();
+    st.edit_text = doc.content.clone();
+    st.edit_text_readonly = readonly_text;
+    st.edit_original = original;
+    st.edit_confirm_close = false;
+}
+
+/// Edit-book dialog (production `edit-modal.ts`): title (required),
+/// author, tags, level, cover (preview/upload/remove), and the text
+/// body for editable custom texts. Save validation mirrors
+/// production; closing dirty asks for Discard/Keep first.
+fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
+    let (
+        open,
+        edit_id,
+        mut title,
+        mut author,
+        mut tags,
+        mut level,
+        mut cover,
+        mut text,
+        readonly_text,
+        original,
+        confirm_close,
+    ) = {
+        let st = state_lock();
+        (
+            st.edit_open,
+            st.edit_id.clone(),
+            st.edit_title.clone(),
+            st.edit_author.clone(),
+            st.edit_tags.clone(),
+            st.edit_level.clone(),
+            st.edit_cover.clone(),
+            st.edit_text.clone(),
+            st.edit_text_readonly,
+            st.edit_original.clone(),
+            st.edit_confirm_close,
+        )
+    };
+    if !open {
+        return;
+    }
+    let Some(edit_id) = edit_id else { return };
+    let tokens = crate::app::tokens_for(&app.data.prefs.theme);
+    let mut new_open = true;
+    let mut save_clicked = false;
+    let mut cancel_clicked = false;
+    let mut discard_clicked = false;
+    let mut keep_clicked = false;
+    let mut upload_clicked = false;
+    let mut remove_cover_clicked = false;
+    let window_pos = ui.ctx().content_rect().center() - egui::vec2(250.0, 330.0);
+    egui::Window::new(tr(app, "editBook.title", "Edit book"))
+        .open(&mut new_open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(480.0)
+        .default_pos(window_pos)
+        .show(ui.ctx(), |ui| {
+            ui.set_width(460.0);
+            egui::ScrollArea::vertical()
+                .id_salt("edit-book-scroll")
+                .max_height(560.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.label(tr(app, "editBook.titleLabel", "Title"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut title)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(tr(app, "editBook.titleLabel", "Title")),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(tr(app, "editBook.authorLabel", "Author"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut author)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(tr(app, "editBook.authorLabel", "Author")),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(tr(app, "editBook.tagsLabel", "Tags"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut tags)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("tag1, tag2"),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(tr(app, "editBook.levelLabel", "Level"));
+                    let mut picked_level: Option<String> = None;
+                    egui::ComboBox::from_id_salt("edit-book-level")
+                        .selected_text(if level.is_empty() {
+                            tr(app, "discover.levelAny", "Any")
+                        } else {
+                            level.clone()
+                        })
+                        .show_ui(ui, |ui| {
+                            for option in ["", "A1", "A2", "B1", "B2", "C1", "C2"] {
+                                let label = if option.is_empty() {
+                                    tr(app, "discover.levelAny", "Any")
+                                } else {
+                                    option.to_string()
+                                };
+                                if ui.selectable_label(level == option, label).clicked() {
+                                    picked_level = Some(option.to_string());
+                                }
+                            }
+                        });
+                    if let Some(picked) = picked_level {
+                        level = picked;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(tr(app, "editBook.coverLabel", "Cover"));
+                    if !cover.is_empty() {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(120.0, 160.0), egui::Sense::hover());
+                        crate::views::flashcards::paint_cover_image(ui, &cover, rect);
+                        if ui
+                            .button(tr(app, "editBook.deleteCover", "Remove cover"))
+                            .clicked()
+                        {
+                            remove_cover_clicked = true;
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new(tr(app, "editBook.coverLabel", "Cover"))
+                                .small()
+                                .color(tokens.muted),
+                        );
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        if ui
+                            .button(tr(app, "editBook.changeCover", "Change cover"))
+                            .clicked()
+                        {
+                            upload_clicked = true;
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.label(tr(app, "editBook.textLabel", "Text"));
+                    ui.add_enabled_ui(!readonly_text, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(10),
+                        );
+                    });
+                });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(tr(app, "editBook.cancel", "Cancel")).clicked() {
+                    cancel_clicked = true;
+                }
+                if ui
+                    .button(egui::RichText::new(tr(app, "editBook.save", "Save")).strong())
+                    .clicked()
+                {
+                    save_clicked = true;
+                }
+            });
+            if confirm_close {
+                ui.add_space(6.0);
+                ui.label("Discard unsaved changes?");
+                ui.horizontal(|ui| {
+                    if ui.button("Discard").clicked() {
+                        discard_clicked = true;
+                    }
+                    if ui.button("Keep editing").clicked() {
+                        keep_clicked = true;
+                    }
+                });
+            }
+        });
+    // Cover upload (desktop): read the picked image as a data URL,
+    // capped like production's 1.5 MB cover limit.
+    #[cfg(not(target_os = "android"))]
+    if upload_clicked {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Cover image", &["jpg", "jpeg", "png", "webp", "gif"])
+            .pick_file()
+        {
+            match std::fs::read(&path) {
+                Ok(bytes)
+                    if (bytes.len() as u64) <= crate::import_formats::EPUB_COVER_MAX_BYTES =>
+                {
+                    let path_str = path.to_string_lossy();
+                    cover = format!(
+                        "data:{};base64,{}",
+                        crate::import_formats::mime_from_path(&path_str),
+                        crate::import_formats::base64_encode(&bytes)
+                    );
+                }
+                _ => {
+                    app.set_status(tr(
+                        app,
+                        "toast.coverTooBig",
+                        "Cover is too large (max ~1.5 MB).",
+                    ));
+                }
+            }
+        }
+    }
+    if remove_cover_clicked {
+        cover = String::new();
+    }
+    let dirty = edit_snapshot(&title, &author, &tags, &level, &cover, &text) != original;
+    // Persist drafts back to the session state for the next frame.
+    {
+        let mut st = state_lock();
+        st.edit_title = title.clone();
+        st.edit_author = author.clone();
+        st.edit_tags = tags.clone();
+        st.edit_level = level.clone();
+        st.edit_cover = cover.clone();
+        st.edit_text = text.clone();
+    }
+    if save_clicked {
+        if title.trim().is_empty() || (!readonly_text && text.trim().is_empty()) {
+            app.set_status(tr(app, "toast.emptyFields", "Fill in the title and text."));
+        } else {
+            let was_selected = app.selected_text_id.as_deref() == Some(edit_id.as_str());
+            if let Some(doc) = app.data.text_mut(&edit_id) {
+                doc.title = title.trim().to_string();
+                doc.author = author.trim().to_string();
+                doc.tags = crate::model::parse_tag_list_str(&tags);
+                doc.level = level.clone();
+                doc.cover_url = cover.clone();
+                if !readonly_text {
+                    doc.content = text.trim().to_string();
+                    let max_pos = doc.content.chars().count();
+                    if doc.position_chars > max_pos {
+                        doc.position_chars = max_pos;
+                    }
+                }
+                doc.updated_at = now_iso();
+            }
+            if was_selected {
+                app.selected_word_key = None;
+                app.reader.nav_ordinal = None;
+                app.reader.review_revealed_for = None;
+            }
+            app.save();
+            state_lock().edit_open = false;
+            app.set_status(tr(app, "toast.bookUpdated", "Book updated."));
+        }
+    } else if discard_clicked {
+        state_lock().edit_open = false;
+    } else if keep_clicked {
+        state_lock().edit_confirm_close = false;
+    } else if cancel_clicked || !new_open {
+        if dirty && !confirm_close {
+            state_lock().edit_confirm_close = true;
+        } else {
+            state_lock().edit_open = false;
+        }
     }
 }
 
@@ -1351,6 +1666,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         ui.ctx().request_repaint_after_secs(0.25);
     }
     show_youtube_picker(app, ui);
+    show_edit_book_window(app, ui);
 
     // --- Summary totals (header card) ----------------------------------------
     let today = crate::model::today_iso();
@@ -1800,6 +2116,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         let open_clicked = std::cell::Cell::new(false);
                         let delete_clicked = std::cell::Cell::new(false);
                         let archive_clicked = std::cell::Cell::new(false);
+                        let edit_clicked = std::cell::Cell::new(false);
                         let confirm_clicked = std::cell::Cell::new(false);
                         let cancel_clicked = std::cell::Cell::new(false);
                         // Card frame mirroring the production book cards (panel fill,
@@ -2047,6 +2364,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     archive_clicked.set(true);
                                                 }
                                                 if ui
+                                                    .button(tr(app, "editBook.title", "Edit book"))
+                                                    .clicked()
+                                                {
+                                                    edit_clicked.set(true);
+                                                }
+                                                if ui
                                                     .button(
                                                         egui::RichText::new("Delete")
                                                             .color(tokens.red),
@@ -2064,6 +2387,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         if open_clicked.get() {
                             app.selected_text_id = Some(row.id.clone());
                             app.goto(View::Reader);
+                        } else if edit_clicked.get() {
+                            open_edit_book(app, &row.id);
                         } else if confirm_clicked.get() {
                             let was_selected =
                                 app.selected_text_id.as_deref() == Some(row.id.as_str());

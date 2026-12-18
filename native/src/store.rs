@@ -1726,6 +1726,13 @@ fn text_export_payload(text: &TextDoc) -> Value {
     if !text.level.is_empty() {
         payload.insert("level".into(), text.level.clone().into());
     }
+    if !text.tags.is_empty() {
+        let tags: Vec<Value> = crate::model::clean_tag_list(&text.tags)
+            .iter()
+            .map(|tag| tag.clone().into())
+            .collect();
+        payload.insert("tags".into(), Value::Sequence(tags));
+    }
     if text.cover_url.starts_with("data:") {
         payload.insert("coverDataUrl".into(), text.cover_url.clone().into());
     } else if !text.cover_url.is_empty() {
@@ -2740,6 +2747,17 @@ fn map_text_doc(record: &ParsedRecord) -> Option<TextDoc> {
         author: ystr(data, "author"),
         language: first_nonempty(data, &["lang", "language"]),
         level: ystr(data, "level"),
+        tags: match yget(data, "tags") {
+            Some(Value::Sequence(items)) => {
+                let raw: Vec<String> = items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                    .collect();
+                crate::model::clean_tag_list(&raw)
+            }
+            Some(Value::String(s)) => crate::model::parse_tag_list_str(s),
+            _ => Vec::new(),
+        },
         cover_url: first_nonempty(data, &["coverDataUrl", "coverUrl"]),
         content,
         // Local-only PDF source path (native model); production records

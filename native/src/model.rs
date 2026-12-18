@@ -216,6 +216,9 @@ pub struct TextDoc {
     /// Optional CEFR level badge (e.g. "A1"), mirrors the production library.
     #[serde(default)]
     pub level: String,
+    /// Free-form tags (production `tags`, edited via the book dialog).
+    #[serde(default)]
+    pub tags: Vec<String>,
     /// Cover image: `data:` URL for extracted covers or http(s) URL for
     /// catalog covers.
     #[serde(default)]
@@ -701,6 +704,33 @@ pub fn next_bookmark_color(current: &str) -> String {
 /// 160 chars) *without* the "Bookmark {n}" fallback substitution: the
 /// native `b` toggle stores an empty label and the menu TextEdit shows
 /// the text snippet as its hint instead.
+/// Production `parseTagList` (utils.ts): trim + collapse whitespace
+/// per tag, drop empties, case-insensitive dedupe keeping the first
+/// spelling. Accepts both the comma-joined edit-dialog form and an
+/// already-split list (production records store arrays).
+pub fn clean_tag_list(items: &[String]) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut tags: Vec<String> = Vec::new();
+    for raw in items {
+        let tag: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if tag.is_empty() {
+            continue;
+        }
+        let key = tag.to_lowercase();
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        tags.push(tag);
+    }
+    tags
+}
+
+pub fn parse_tag_list_str(value: &str) -> Vec<String> {
+    let parts: Vec<String> = value.split(',').map(|s| s.to_string()).collect();
+    clean_tag_list(&parts)
+}
+
 pub fn clean_bookmark_label(label: &str) -> String {
     let collapsed = label.split_whitespace().collect::<Vec<_>>().join(" ");
     collapsed.chars().take(160).collect()
@@ -1635,6 +1665,7 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
         author: "Word Hunter seed".to_string(),
         language: "ja".to_string(),
         level: String::new(),
+        tags: Vec::new(),
         cover_url: String::new(),
         content: sample_ja.to_string(),
         source_path: String::new(),
@@ -1706,6 +1737,7 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
         author: "Word Hunter seed".to_string(),
         language: "de".to_string(),
         level: "A1".to_string(),
+        tags: Vec::new(),
         cover_url: String::new(),
         content: sample.to_string(),
         source_path: String::new(),
