@@ -386,6 +386,36 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 }
             });
+            label_row(
+                ui,
+                tokens,
+                &app.t("settings.statusSoundVolume").replace(
+                    "{n}",
+                    &format!(
+                        "{}",
+                        (app.data.prefs.status_sound_volume * 100.0).round() as i32
+                    ),
+                ),
+                |ui| {
+                    let enabled = app.data.prefs.status_sounds_enabled;
+                    let mut volume = app.data.prefs.status_sound_volume;
+                    let response = ui.add_enabled(
+                        enabled,
+                        egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false),
+                    );
+                    if response.changed() {
+                        // Production slider steps by 5% and previews the
+                        // "new" motif on change while sounds are enabled.
+                        let stepped = (volume * 20.0).round() / 20.0;
+                        app.data.prefs.status_sound_volume = stepped;
+                        crate::tts::set_status_sound_volume(stepped);
+                        app.save();
+                        if enabled && stepped > 0.0 {
+                            crate::tts::play_status_sound(VocabStatus::New);
+                        }
+                    }
+                },
+            );
             muted_note(ui, tokens, app.t("settings.statusSoundsHint"));
         },
     );

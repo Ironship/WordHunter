@@ -4,18 +4,25 @@
 //! Mirrors production (`src/web/js/discover/gutendex.ts` +
 //! `src/web/js/views/discover.ts`): `GET https://gutendex.com/books/` with
 //! `search`, `languages` (production always passes the current learning
-//! language, `effectiveLearningLanguage(...).split("-")[0]`) and `page=1`
-//! parameters; production also defaults to `sort=popular` ("top" books when
-//! the query is empty). Book text comes from the formats map
-//! (`text/plain; charset=utf-8`, else any `text/plain*` key), falling back
-//! to the Gutenberg cache URL as in production `book-actions/sources.ts`.
+//! language, `effectiveLearningLanguage(...).split("-")[0]`) and `page`
+//! parameters. The sort select carries production's options (default
+//! `popular`; Gutendex `sort` param mapping in `search_url`, with the
+//! author-year sorts reordered client-side). Book text comes from the
+//! formats map (`text/plain; charset=utf-8`, else any `text/plain*` key),
+//! falling back to the Gutenberg cache URL as in production
+//! `book-actions/sources.ts`.
 //!
 //! The wiki sources port `src/web/js/discover/mediawiki.ts`
 //! (`searchMediaWiki`) and article import from
 //! `src/web/js/book-actions/sources.ts` (`mediaWikiArticleTextUrl`,
-//! `mediaWikiBookId`). Native has no sort/pagination controls, so wiki
-//! searches always use page 1 with the production default sort; an empty
-//! wiki query therefore hits the production `generator=random` branch.
+//! `mediaWikiBookId`). The sort select is disabled for Wikipedia
+//! (production rule); for Wikinews its value passes through the same
+//! `mediawiki_search_url` sort branches, so an empty wiki query hits the
+//! production `generator=random` branch unless the sort is `newest`.
+//!
+//! Pagination is a native "Load more" button (production uses Prev/Next
+//! page replacement): the next Gutendex page / MediaWiki offset page is
+//! appended, deduped by book/page id preserving order.
 //!
 //! Network work runs on a background `std::thread` per request; results are
 //! handed back over an `mpsc` channel stored in the view state and polled
@@ -25,7 +32,7 @@ use crate::app::{tokens_for, View, WordHunterApp};
 use crate::model::{now_iso, TextDoc};
 use eframe::egui;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::sync::mpsc::Receiver;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -34,11 +41,20 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 /// native experiment adds the whole text to the library, so cap it).
 const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 const GUTENDEX_URL: &str = "https://gutendex.com/books/";
+/// Gutendex's fixed page size (no `page_size` param is sent); a full page
+/// means another page may follow.
+const GUTENDEX_PAGE_SIZE: usize = 32;
+/// MediaWiki `gsrlimit`/`grclimit`/`grnlimit` in `mediawiki_search_url`.
+const MEDIAWIKI_PAGE_SIZE: usize = 10;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct GutendexAuthor {
     #[serde(default)]
     name: String,
+    /// Only used by the client-side author-year sorts (production
+    /// `yearOf` in `gutendex.ts`).
+    #[serde(default)]
+    birth_year: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -63,6 +79,9 @@ struct GutendexResponse {
     results: Vec<GutendexBook>,
     #[serde(default)]
     count: Option<usize>,
+    /// Next-page URL (null on the last page) — production's `next`.
+    #[serde(default)]
+    next: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -71,6 +90,64 @@ enum DiscoverSource {
     Gutenberg,
     Wikipedia,
     Wikinews,
+}
+
+/// Production `#discover-sort` options (`index.html`, default `popular`).
+/// Author-year sorts map to Gutendex `sort=popular` plus a client-side
+/// reorder of the current page (production `gutendex.ts`); every value
+/// passes through to the MediaWiki sort branches unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DiscoverSort {
+    #[default]
+    Popular,
+    Ascending,
+    Descending,
+    YearAsc,
+    YearDesc,
+}
+
+impl DiscoverSort {
+    const ALL: [DiscoverSort; 5] = [
+        DiscoverSort::Popular,
+        DiscoverSort::Ascending,
+        DiscoverSort::Descending,
+        DiscoverSort::YearAsc,
+        DiscoverSort::YearDesc,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            DiscoverSort::Popular => "popular",
+            DiscoverSort::Ascending => "ascending",
+            DiscoverSort::Descending => "descending",
+            DiscoverSort::YearAsc => "year-asc",
+            DiscoverSort::YearDesc => "year-desc",
+        }
+    }
+
+    /// Gutendex `sort` param (production `apiSort`): author-year sorts
+    /// request `popular` and reorder the page client-side instead.
+    fn gutendex_api_sort(self) -> &'static str {
+        match self {
+            DiscoverSort::YearAsc | DiscoverSort::YearDesc => "popular",
+            other => other.as_str(),
+        }
+    }
+
+    fn is_year(self) -> bool {
+        matches!(self, DiscoverSort::YearAsc | DiscoverSort::YearDesc)
+    }
+
+    /// `(i18n key, fallback)` for the sort label (`en.json` `discover.sort*`).
+    fn label(self) -> (&'static str, &'static str) {
+        match self {
+            DiscoverSort::Popular => ("discover.sortPopular", "Popular"),
+            DiscoverSort::Ascending => ("discover.sortAsc", "Oldest ID"),
+            DiscoverSort::Descending => ("discover.sortDesc", "Newest ID"),
+            DiscoverSort::YearAsc => ("discover.sortYearAsc", "Author year ↑"),
+            DiscoverSort::YearDesc => ("discover.sortYearDesc", "Author year ↓"),
+        }
+    }
 }
 
 /// Production `MediaWikiSource` (`discover/mediawiki.ts`).
@@ -122,6 +199,16 @@ struct MediaWikiQuery {
 struct MediaWikiResponse {
     #[serde(default)]
     query: Option<MediaWikiQuery>,
+    /// Continuation state: `grccontinue` (recentchanges generator) is the
+    /// token the next page needs; search-generator paging uses offsets.
+    #[serde(default, rename = "continue")]
+    cont: Option<MediaWikiContinue>,
+}
+
+#[derive(Deserialize)]
+struct MediaWikiContinue {
+    #[serde(default)]
+    grccontinue: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -148,10 +235,14 @@ enum SearchOutcome {
     Gutendex {
         count: usize,
         results: Vec<GutendexBook>,
+        page: u32,
+        has_more: bool,
     },
     MediaWiki {
-        count: usize,
         results: Vec<MediaWikiBook>,
+        page: u32,
+        has_more: bool,
+        continue_token: Option<String>,
     },
 }
 
@@ -173,6 +264,7 @@ enum DownloadOutcome {
 struct DiscoverState {
     query: String,
     source: DiscoverSource,
+    sort: DiscoverSort,
     results: Vec<GutendexBook>,
     mw_results: Vec<MediaWikiBook>,
     mw_results_source: Option<MediaWikiSource>,
@@ -180,10 +272,28 @@ struct DiscoverState {
     mw_searched: bool,
     search_is_mediawiki: bool,
     status: String,
+    /// Last fetched page per source (1-based; 0 = none yet) and whether
+    /// another full page may follow ("Load more" visibility).
+    gut_page: u32,
+    mw_page: u32,
+    has_more: bool,
+    /// MediaWiki recentchanges continuation for the next page.
+    mw_continue_token: Option<String>,
+    /// The pending search is a "Load more" append (vs. a page-1 replace).
+    pending_append: bool,
     pending_search: Option<Receiver<Result<SearchOutcome, String>>>,
     pending_download: Option<Receiver<Result<DownloadOutcome, String>>>,
     downloading_id: Option<i64>,
     mw_downloading_id: Option<String>,
+}
+
+/// Reset paging (new search, source change, sort change).
+fn reset_paging(st: &mut DiscoverState) {
+    st.gut_page = 1;
+    st.mw_page = 1;
+    st.has_more = false;
+    st.mw_continue_token = None;
+    st.pending_append = false;
 }
 
 static STATE: OnceLock<Mutex<DiscoverState>> = OnceLock::new();
@@ -229,7 +339,7 @@ fn gutendex_language(app: &WordHunterApp) -> String {
         .to_lowercase()
 }
 
-fn search_url(query: &str, language: &str) -> String {
+fn search_url(query: &str, language: &str, sort: DiscoverSort, page: u32) -> String {
     let mut params: Vec<String> = Vec::new();
     let query = query.trim();
     if !query.is_empty() {
@@ -238,9 +348,10 @@ fn search_url(query: &str, language: &str) -> String {
     if !language.is_empty() {
         params.push(format!("languages={}", percent_encode(language)));
     }
-    // Production's default sort; with no query this yields the top books.
-    params.push("sort=popular".to_string());
-    params.push("page=1".to_string());
+    // Production `apiSort` (author-year sorts request `popular`); with no
+    // query the default yields the top books.
+    params.push(format!("sort={}", sort.gutendex_api_sort()));
+    params.push(format!("page={page}"));
     format!("{GUTENDEX_URL}?{}", params.join("&"))
 }
 
@@ -321,10 +432,9 @@ fn mediawiki_book_id(
     format!("mw-{profile_namespace}{}-{language}-{id}", source.as_str())
 }
 
-/// Production `searchMediaWiki` URL. Native has no sort/pagination
-/// controls, so callers pass page 1, the production default sort and no
-/// continuation token; the `newest` (recentchanges) branch is ported for
-/// parity even though no UI selects it.
+/// Production `searchMediaWiki` URL. `page` maps to `gsroffset` for the
+/// search generator; the `newest` (recentchanges) branch pages via
+/// `continue_token` (ignored on page 1, as in production).
 fn mediawiki_search_url(
     source: MediaWikiSource,
     api_lang: &str,
@@ -471,18 +581,56 @@ fn first_author(book: &GutendexBook) -> String {
         .to_string()
 }
 
+/// Production client-side author-year sort (`gutendex.ts` `yearOf`): by
+/// each book's minimum author birth year; books without one sort last in
+/// either direction.
+fn sort_by_author_year(books: &mut [GutendexBook], desc: bool) {
+    let year_of = |book: &GutendexBook| {
+        book.authors
+            .iter()
+            .filter_map(|author| author.birth_year)
+            .min()
+    };
+    books.sort_by(|a, b| match (year_of(a), year_of(b)) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(ya), Some(yb)) => {
+            if desc {
+                yb.cmp(&ya)
+            } else {
+                ya.cmp(&yb)
+            }
+        }
+    });
+}
+
 /// Runs on a background thread: GET the Gutendex search page and parse it.
 /// No explicit headers, mirroring the existing native requests (production
 /// browser fetches likewise set no User-Agent).
-fn fetch_search(url: String) -> Result<SearchOutcome, String> {
+fn fetch_search(url: String, sort: DiscoverSort, page: u32) -> Result<SearchOutcome, String> {
     let resp = ureq::get(&url).call().map_err(|e| e.to_string())?;
     let body = resp.into_string().map_err(|e| e.to_string())?;
     let parsed: GutendexResponse =
         serde_json::from_str(&body).map_err(|e| format!("Invalid Gutendex response: {e}"))?;
     let count = parsed.count.unwrap_or_else(|| parsed.results.len());
+    let GutendexResponse {
+        results: mut books,
+        next,
+        ..
+    } = parsed;
+    if sort.is_year() {
+        sort_by_author_year(&mut books, sort == DiscoverSort::YearDesc);
+    }
+    // A full page (or an explicit next URL) means more may follow — except
+    // for author-year sorts, which reorder only the current page and so
+    // disable paging entirely (production `next: false` there).
+    let has_more = !sort.is_year() && (next.is_some() || books.len() >= GUTENDEX_PAGE_SIZE);
     Ok(SearchOutcome::Gutendex {
         count,
-        results: parsed.results,
+        results: books,
+        page,
+        has_more,
     })
 }
 
@@ -492,11 +640,21 @@ fn fetch_mediawiki_search(
     url: String,
     source: MediaWikiSource,
     api_lang: String,
+    sort: DiscoverSort,
+    page: u32,
+    query_empty: bool,
 ) -> Result<SearchOutcome, String> {
     let resp = ureq::get(&url).call().map_err(|e| e.to_string())?;
     let body = resp.into_string().map_err(|e| e.to_string())?;
     let parsed: MediaWikiResponse =
         serde_json::from_str(&body).map_err(|e| format!("Invalid MediaWiki response: {e}"))?;
+    // Recentchanges continuation for the next page (empty-query `newest`).
+    let continue_token = parsed
+        .cont
+        .as_ref()
+        .and_then(|cont| cont.grccontinue.as_deref())
+        .filter(|token| !token.is_empty())
+        .map(str::to_string);
     let mut pages: Vec<MediaWikiRawPage> = parsed
         .query
         .and_then(|q| q.pages)
@@ -536,7 +694,17 @@ fn fetch_mediawiki_search(
         })
         .collect::<Vec<_>>();
     let count = results.len();
-    Ok(SearchOutcome::MediaWiki { count, results })
+    // A full page may have a next page, except the empty-query recentchanges
+    // branch which additionally needs its continuation token to advance.
+    let uses_recentchanges = query_empty && sort.as_str() == "newest";
+    let has_more =
+        count >= MEDIAWIKI_PAGE_SIZE && (!uses_recentchanges || continue_token.is_some());
+    Ok(SearchOutcome::MediaWiki {
+        results,
+        page,
+        has_more,
+        continue_token,
+    })
 }
 
 /// Runs on a background thread: download a book's plain text (capped).
@@ -604,34 +772,70 @@ fn fetch_mediawiki_text(
     })
 }
 
-fn start_search(query: String, language: String) {
-    let url = search_url(&query, &language);
+fn start_search(query: String, language: String, sort: DiscoverSort, page: u32, append: bool) {
+    let url = search_url(&query, &language, sort, page);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(fetch_search(url));
+        let _ = tx.send(fetch_search(url, sort, page));
     });
     let mut st = state_lock();
     st.pending_search = Some(rx);
     st.search_is_mediawiki = false;
-    st.results.clear();
-    st.searched = false;
+    st.pending_append = append;
+    if append {
+        // Keep the shown results and paging state; the outcome appends
+        // deduped by book id and advances the page on success.
+    } else {
+        reset_paging(&mut st);
+        st.results.clear();
+        st.searched = false;
+    }
     st.status.clear();
 }
 
-fn start_mediawiki_search(query: String, api_lang: String, source: MediaWikiSource) {
-    // Page 1, production default sort, no continuation token (see
-    // `mediawiki_search_url`); `api_lang` is already `mediaWikiLang`-derived.
-    let url = mediawiki_search_url(source, &api_lang, &query, 1, "popular", None);
+fn start_mediawiki_search(
+    query: String,
+    api_lang: String,
+    source: MediaWikiSource,
+    sort: DiscoverSort,
+    page: u32,
+    continue_token: Option<String>,
+    append: bool,
+) {
+    // `api_lang` is already `mediaWikiLang`-derived; `page` maps to the
+    // search generator's offset, recentchanges pages use the token.
+    let url = mediawiki_search_url(
+        source,
+        &api_lang,
+        &query,
+        page,
+        sort.as_str(),
+        continue_token.as_deref(),
+    );
+    let query_empty = query.trim().is_empty();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(fetch_mediawiki_search(url, source, api_lang));
+        let _ = tx.send(fetch_mediawiki_search(
+            url,
+            source,
+            api_lang,
+            sort,
+            page,
+            query_empty,
+        ));
     });
     let mut st = state_lock();
     st.pending_search = Some(rx);
     st.search_is_mediawiki = true;
-    st.mw_results.clear();
-    st.mw_results_source = Some(source);
-    st.mw_searched = false;
+    st.pending_append = append;
+    if append {
+        // Keep the shown results and paging state (see `start_search`).
+    } else {
+        reset_paging(&mut st);
+        st.mw_results.clear();
+        st.mw_results_source = Some(source);
+        st.mw_searched = false;
+    }
     st.status.clear();
 }
 
@@ -670,31 +874,88 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
     if let Some(rx) = search_rx {
         match rx.try_recv() {
             Ok(Ok(outcome)) => {
-                let count = match &outcome {
-                    SearchOutcome::Gutendex { count, .. } => *count,
-                    SearchOutcome::MediaWiki { count, .. } => *count,
-                };
                 let mut st = state_lock();
-                match outcome {
-                    SearchOutcome::Gutendex { results, .. } => {
-                        st.results = results;
+                let append = st.pending_append;
+                st.pending_append = false;
+                let display_count = match outcome {
+                    SearchOutcome::Gutendex {
+                        count,
+                        results: fresh,
+                        page,
+                        has_more,
+                    } => {
+                        if append {
+                            // Append deduped by Gutendex id, order preserved.
+                            let mut seen: HashSet<i64> =
+                                st.results.iter().map(|book| book.id).collect();
+                            for book in fresh {
+                                if seen.insert(book.id) {
+                                    st.results.push(book);
+                                }
+                            }
+                        } else {
+                            st.results = fresh;
+                        }
+                        st.gut_page = page;
+                        st.has_more = has_more;
                         st.searched = true;
+                        count
                     }
-                    SearchOutcome::MediaWiki { results, .. } => {
-                        st.mw_results = results;
+                    SearchOutcome::MediaWiki {
+                        results: fresh,
+                        page,
+                        has_more,
+                        continue_token,
+                        ..
+                    } => {
+                        if append {
+                            // Append deduped by MediaWiki page id.
+                            let mut seen: HashSet<String> = st
+                                .mw_results
+                                .iter()
+                                .map(|book| {
+                                    if book.mw_id.is_empty() {
+                                        book.id.clone()
+                                    } else {
+                                        book.mw_id.clone()
+                                    }
+                                })
+                                .collect();
+                            for book in fresh {
+                                let key = if book.mw_id.is_empty() {
+                                    book.id.clone()
+                                } else {
+                                    book.mw_id.clone()
+                                };
+                                if seen.insert(key) {
+                                    st.mw_results.push(book);
+                                }
+                            }
+                        } else {
+                            st.mw_results = fresh;
+                        }
+                        st.mw_page = page;
+                        st.has_more = has_more;
+                        st.mw_continue_token = continue_token;
                         st.mw_searched = true;
+                        st.mw_results.len()
                     }
-                }
+                };
                 let query = st.query.trim().to_string();
+                let (sort_key, sort_fallback) = st.sort.label();
+                let sort_label = tr(app, sort_key, sort_fallback).to_lowercase();
                 st.status = if query.is_empty() {
-                    format!("{count} · (popular)")
+                    format!("{display_count} · ({sort_label})")
                 } else {
-                    format!("{count} · „{query}”")
+                    format!("{display_count} · „{query}”")
                 };
             }
             Ok(Err(e)) => {
                 let mut st = state_lock();
-                if st.search_is_mediawiki {
+                if st.pending_append {
+                    // A failed "Load more" keeps the shown results.
+                    st.pending_append = false;
+                } else if st.search_is_mediawiki {
                     st.mw_results.clear();
                     st.mw_searched = true;
                 } else {
@@ -711,6 +972,7 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 let mut st = state_lock();
+                st.pending_append = false;
                 if st.search_is_mediawiki {
                     st.mw_searched = true;
                 } else {
@@ -772,6 +1034,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         };
         if missing {
             st.source = DiscoverSource::Gutenberg;
+            reset_paging(&mut st);
         }
     }
     let active_source = state_lock().source;
@@ -897,6 +1160,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             ui.add_space(8.0);
             {
                 let mut clicked_source: Option<DiscoverSource> = None;
+                // Sort select (production `#discover-sort`): disabled for
+                // Wikipedia only; its value passes through for Wikinews.
+                let current_sort = state_lock().sort;
+                let picked_sort = std::cell::Cell::new(None::<DiscoverSort>);
                 ui.horizontal(|ui| {
                     if ui
                         .selectable_label(
@@ -930,9 +1197,51 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             clicked_source = Some(source.discover());
                         }
                     }
+                    ui.add_space(8.0);
+                    ui.label(tr(app, "discover.sort", "Sort"));
+                    ui.add_enabled_ui(
+                        active_source != DiscoverSource::Wikipedia,
+                        |ui| {
+                            let (key, fallback) = current_sort.label();
+                            egui::ComboBox::from_id_salt("discover-sort")
+                                .selected_text(tr(app, key, fallback))
+                                .show_ui(ui, |ui| {
+                                    for option in DiscoverSort::ALL {
+                                        let (opt_key, opt_fallback) = option.label();
+                                        if ui
+                                            .selectable_label(
+                                                current_sort == option,
+                                                tr(app, opt_key, opt_fallback),
+                                            )
+                                            .clicked()
+                                        {
+                                            picked_sort.set(Some(option));
+                                        }
+                                    }
+                                });
+                        },
+                    );
                 });
+                // Production source/sort changes reset to page 1 and search.
                 if let Some(source) = clicked_source {
-                    state_lock().source = source;
+                    if source != active_source {
+                        {
+                            let mut st = state_lock();
+                            st.source = source;
+                            reset_paging(&mut st);
+                        }
+                        search_clicked = true;
+                    }
+                }
+                if let Some(sort) = picked_sort.take() {
+                    if sort != current_sort {
+                        {
+                            let mut st = state_lock();
+                            st.sort = sort;
+                            reset_paging(&mut st);
+                        }
+                        search_clicked = true;
+                    }
                 }
             }
             match active_source {
@@ -1054,24 +1363,36 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         });
     if search_clicked {
-        let (query, source) = {
+        let (query, source, sort) = {
             let st = state_lock();
-            (st.query.clone(), st.source)
+            (st.query.clone(), st.source, st.sort)
         };
         match source {
-            DiscoverSource::Gutenberg => start_search(query, language.clone()),
-            DiscoverSource::Wikipedia => {
-                start_mediawiki_search(query, wiki_api_lang.clone(), MediaWikiSource::Wikipedia)
-            }
-            DiscoverSource::Wikinews => {
-                start_mediawiki_search(query, wiki_api_lang.clone(), MediaWikiSource::Wikinews)
-            }
+            DiscoverSource::Gutenberg => start_search(query, language.clone(), sort, 1, false),
+            DiscoverSource::Wikipedia => start_mediawiki_search(
+                query,
+                wiki_api_lang.clone(),
+                MediaWikiSource::Wikipedia,
+                sort,
+                1,
+                None,
+                false,
+            ),
+            DiscoverSource::Wikinews => start_mediawiki_search(
+                query,
+                wiki_api_lang.clone(),
+                MediaWikiSource::Wikinews,
+                sort,
+                1,
+                None,
+                false,
+            ),
         }
     }
     ui.add_space(10.0);
 
     // --- Results -------------------------------------------------------------
-    let (current_source, results, searched, mw_results, mw_searched, mw_results_source) = {
+    let (current_source, results, searched, mw_results, mw_searched, mw_results_source, has_more) = {
         let st = state_lock();
         (
             st.source,
@@ -1080,6 +1401,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             st.mw_results.clone(),
             st.mw_searched,
             st.mw_results_source,
+            st.has_more,
         )
     };
     let downloading_id = state_lock().downloading_id;
@@ -1088,6 +1410,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     let mut download_request: Option<GutendexBook> = None;
     let mut mw_download_request: Option<(MediaWikiBook, String)> = None;
+    let mut load_more_clicked = false;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -1215,6 +1538,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         });
                     ui.add_space(10.0);
                 }
+                if has_more {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !is_searching,
+                                egui::Button::new(tr(app, "discover.loadMore", "Load more")),
+                            )
+                            .clicked()
+                        {
+                            load_more_clicked = true;
+                        }
+                    });
+                }
                 return;
             }
             if results.is_empty() {
@@ -1318,8 +1654,61 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     });
                 ui.add_space(10.0);
             }
+            if has_more {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !is_searching,
+                            egui::Button::new(tr(app, "discover.loadMore", "Load more")),
+                        )
+                        .clicked()
+                    {
+                        load_more_clicked = true;
+                    }
+                });
+            }
         });
 
+    if load_more_clicked {
+        let (query, source, sort, gut_page, mw_page, mw_token) = {
+            let st = state_lock();
+            (
+                st.query.clone(),
+                st.source,
+                st.sort,
+                st.gut_page,
+                st.mw_page,
+                st.mw_continue_token.clone(),
+            )
+        };
+        match source {
+            DiscoverSource::Gutenberg => start_search(
+                query,
+                language.clone(),
+                sort,
+                gut_page.saturating_add(1),
+                true,
+            ),
+            DiscoverSource::Wikipedia => start_mediawiki_search(
+                query,
+                wiki_api_lang.clone(),
+                MediaWikiSource::Wikipedia,
+                sort,
+                mw_page.saturating_add(1),
+                mw_token,
+                true,
+            ),
+            DiscoverSource::Wikinews => start_mediawiki_search(
+                query,
+                wiki_api_lang.clone(),
+                MediaWikiSource::Wikinews,
+                sort,
+                mw_page.saturating_add(1),
+                mw_token,
+                true,
+            ),
+        }
+    }
     if let Some(book) = download_request {
         start_download(book);
     }

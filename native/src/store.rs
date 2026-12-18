@@ -421,6 +421,13 @@ fn parse_records_dir(dir: &Path) -> Result<(AppData, ImportReport), String> {
                 }
                 None => false,
             },
+            "statusSoundVolume" => match yf64(value) {
+                Some(n) => {
+                    data.prefs.status_sound_volume = (n as f32).clamp(0.0, 1.0);
+                    true
+                }
+                None => false,
+            },
             "disableUpdateCheck" => match ybool(value) {
                 Some(b) => {
                     data.prefs.disable_update_check = b;
@@ -841,6 +848,10 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
             prefs.language_onboarding_done.into(),
         ),
         ("statusSoundsEnabled", prefs.status_sounds_enabled.into()),
+        (
+            "statusSoundVolume",
+            f64::from(prefs.status_sound_volume.clamp(0.0, 1.0)).into(),
+        ),
         ("disableUpdateCheck", prefs.disable_update_check.into()),
         ("skippedVersion", prefs.skipped_version.clone().into()),
         ("privacyChoiceMade", prefs.privacy_choice_made.into()),

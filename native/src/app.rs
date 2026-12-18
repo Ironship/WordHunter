@@ -1223,6 +1223,7 @@ impl eframe::App for WordHunterApp {
         apply_theme(&ctx, &theme);
         let tokens = tokens_for(&theme);
         self.poll_update_check(&ctx);
+        crate::tts::set_status_sound_volume(self.data.prefs.status_sound_volume);
         self.handle_shortcuts(&ctx);
         // Compact (Pocket-like) layout below this width: hamburger drawer
         // overlay instead of the desktop sidebar.

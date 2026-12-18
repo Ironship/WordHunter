@@ -4,7 +4,7 @@ use crate::app::{View, WordHunterApp};
 use crate::model::{now_iso, TextDoc, VocabStatus, WordEntry};
 use eframe::egui;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{mpsc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// UI state that must survive frames. The views cannot add fields to
@@ -20,6 +20,8 @@ struct LibraryState {
     new_content: String,
     youtube_url: String,
     confirming_delete: Option<String>,
+    /// In-flight WoW post-import auto-translation batch (key -> translation).
+    wow_translate_rx: Option<mpsc::Receiver<Vec<(String, String)>>>,
 }
 
 static STATE: OnceLock<Mutex<LibraryState>> = OnceLock::new();
@@ -117,6 +119,10 @@ fn add_text(
     app.goto(View::Reader);
 }
 
+/// Cap for the post-import auto-translation batch (production translates
+/// every collected entry; native bounds the background work).
+const WOW_AUTO_TRANSLATE_CAP: usize = 50;
+
 /// Import a WordHunterWoW SavedVariables (.lua) file: vocabulary rows merged
 /// into the current (German-only, as in production) profile following
 /// `mergeWordHunterWowEntry` in `wow-addon-format.ts`. Existing entries keep
@@ -185,6 +191,10 @@ fn import_wow_addon(app: &mut WordHunterApp, path: &Path) {
     }
 
     let mut changed = 0usize;
+    // Post-import auto-translation candidates (production
+    // `translationKeys`): changed/new entries still lacking a translation.
+    let mut translate_candidates: Vec<(String, String)> = Vec::new();
+    let mut translate_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for row in &rows {
         let canonical = crate::tokenizer::vocabulary_word_key(&row.word, "de");
         if canonical.is_empty() {
@@ -269,8 +279,26 @@ fn import_wow_addon(app: &mut WordHunterApp, path: &Path) {
             }
         }
 
-        if format!("{entry:?}") != before {
+        let row_changed = format!("{entry:?}") != before;
+        if row_changed {
             changed += 1;
+        }
+        // Production collects every non-ignored entry without a translation
+        // after the merge; ignored entries stay untranslated.
+        if (row_changed || !existed)
+            && entry.status != VocabStatus::Ignored
+            && entry.translation.trim().is_empty()
+            && translate_candidates.len() < WOW_AUTO_TRANSLATE_CAP
+            && translate_seen.insert(key.clone())
+        {
+            let word = if entry.word.trim().is_empty() {
+                row.word.clone()
+            } else {
+                entry.word.clone()
+            };
+            if !word.trim().is_empty() {
+                translate_candidates.push((key.clone(), word));
+            }
         }
     }
     app.save();
@@ -282,6 +310,103 @@ fn import_wow_addon(app: &mut WordHunterApp, path: &Path) {
         )
         .replace("{count}", &changed.to_string()),
     );
+    start_wow_auto_translate(app, translate_candidates);
+}
+
+/// Spawn the WoW post-import auto-translation batch: one background thread
+/// translating each candidate (de -> prefs locale) sequentially via
+/// `reader::translate_text`, mirroring `translator.rs`'s thread+mpsc
+/// pattern. Gated on `auto_translate_words` (production
+/// `maybeAutoTranslateWord`) and the DeepL-without-key provider gate
+/// (reader parity); per-word failures are skipped silently.
+fn start_wow_auto_translate(app: &WordHunterApp, candidates: Vec<(String, String)>) {
+    if candidates.is_empty() || !app.data.prefs.auto_translate_words {
+        return;
+    }
+    if app
+        .data
+        .prefs
+        .translation_provider
+        .trim()
+        .eq_ignore_ascii_case("deepl")
+        && app.data.prefs.deepl_api_key.trim().is_empty()
+    {
+        return;
+    }
+    if state_lock().wow_translate_rx.is_some() {
+        return;
+    }
+    let provider = app.data.prefs.translation_provider.clone();
+    let deepl_key = app.data.prefs.deepl_api_key.clone();
+    let lm_endpoint = app.data.prefs.lmstudio_endpoint.clone();
+    let lm_model = app.data.prefs.lmstudio_model.clone();
+    let target = app.data.prefs.locale.clone();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut done: Vec<(String, String)> = Vec::new();
+        for (key, word) in candidates {
+            if let Ok(translated) = crate::views::reader::translate_text(
+                &provider,
+                &deepl_key,
+                &lm_endpoint,
+                &lm_model,
+                &word,
+                "de",
+                &target,
+            ) {
+                // Production accepts only a non-empty result differing
+                // from the display word.
+                let translated = translated.trim().to_string();
+                if !translated.is_empty() && translated != word.trim() {
+                    done.push((key, translated));
+                }
+            }
+        }
+        let _ = tx.send(done);
+    });
+    state_lock().wow_translate_rx = Some(rx);
+}
+
+/// Poll the WoW auto-translation batch (called from `show()`); applies
+/// results to entries in the de profile that are still untranslated and
+/// saves once. Returns whether a batch is still pending.
+fn poll_wow_auto_translate(app: &mut WordHunterApp) -> bool {
+    let Some(rx) = state_lock().wow_translate_rx.take() else {
+        return false;
+    };
+    match rx.try_recv() {
+        Ok(results) => {
+            let mut applied = 0usize;
+            if let Some(profile) = app.data.profiles.get_mut("de") {
+                for (key, translation) in results {
+                    if let Some(entry) = profile.vocab.get_mut(&key) {
+                        if entry.translation.trim().is_empty() && !translation.trim().is_empty() {
+                            entry.translation = translation;
+                            entry.updated_at = now_iso();
+                            applied += 1;
+                        }
+                    }
+                }
+            }
+            if applied > 0 {
+                app.save();
+                app.set_status(
+                    tr(
+                        app,
+                        "toast.wowAutoTranslated",
+                        "Auto-translated {count} words from the WordHunterWoW import.",
+                    )
+                    .replace("{count}", &applied.to_string()),
+                );
+            }
+            false
+        }
+        Err(mpsc::TryRecvError::Empty) => {
+            state_lock().wow_translate_rx = Some(rx);
+            true
+        }
+        Err(mpsc::TryRecvError::Disconnected) => false,
+    }
 }
 
 /// Unix seconds -> `YYYY-MM-DDTHH:MM:SSZ` (production's `unixSecondsToIso`).
@@ -524,31 +649,30 @@ fn show_import_card(
                     // Same language `add_text` below gives the new TextDoc, so
                     // OCR (PDF fallback / images) recognizes in that language.
                     let lang = app.current_lang();
-                    let imported: Result<(String, Option<String>), String> =
+                    let imported: Result<(String, Option<String>, String), String> =
                         match extension.as_str() {
                             "epub" => crate::import_formats::epub_text_and_cover(&path),
                             // Text layer first; scanned PDFs fall back to OCR here.
                             "pdf" => crate::import_formats::pdf_text_or_ocr(&path, &lang)
-                                .map(|text| (text, None)),
+                                .map(|text| (text, None, String::new())),
                             "jpg" | "jpeg" | "png" | "webp" => {
                                 crate::import_formats::image_ocr_text(&path, &lang)
-                                    .map(|text| (text, None))
+                                    .map(|text| (text, None, String::new()))
                             }
                             "mobi" | "azw" | "azw3" => {
                                 crate::import_formats::mobi_text_and_cover(&path)
                             }
-                            "srt" | "vtt" => {
-                                crate::import_formats::subtitle_text(&path).map(|text| (text, None))
-                            }
+                            "srt" | "vtt" => crate::import_formats::subtitle_text(&path)
+                                .map(|text| (text, None, String::new())),
                             _ => std::fs::read_to_string(&path)
-                                .map(|text| (text, None))
+                                .map(|text| (text, None, String::new()))
                                 .map_err(|e| format!("Could not import file: {e}")),
                         };
                     match imported {
-                        Ok((content, _cover)) if content.trim().is_empty() => {
+                        Ok((content, _cover, _author)) if content.trim().is_empty() => {
                             app.set_status("Imported file is empty.");
                         }
-                        Ok((content, cover)) => {
+                        Ok((content, cover, author)) => {
                             let title = path
                                 .file_stem()
                                 .map(|s| s.to_string_lossy().into_owned())
@@ -560,10 +684,12 @@ fn show_import_card(
                             } else {
                                 String::new()
                             };
+                            // EPUB/MOBI carry their dc:creator here; other
+                            // formats pass "" (add_text keeps it empty).
                             add_text(
                                 app,
                                 &title,
-                                "",
+                                &author,
                                 &lang,
                                 &content,
                                 "file",
@@ -695,6 +821,11 @@ fn show_import_card(
 
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let tokens = crate::app::tokens_for(&app.data.prefs.theme);
+
+    // --- Poll WoW post-import auto-translation batch -------------------------
+    if poll_wow_auto_translate(app) {
+        ui.ctx().request_repaint();
+    }
 
     // --- Summary totals (header card) ----------------------------------------
     let today = crate::model::today_iso();

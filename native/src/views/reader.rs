@@ -115,6 +115,30 @@ pub struct ReaderState {
     /// (mirrors the find/visual per-text id guards) and cleared on text
     /// switch. `None` = follow the page of `position_chars`.
     pub pdf_page_override: Option<(String, u32)>,
+    /// OCR page-text correction dialog (production `ocr-correction.ts`,
+    /// page mode): the draft is keyed by `(text_id, page)` and only
+    /// re-initialized from the page segment when that key changes, so
+    /// typing in the multiline edit is never clobbered by a re-render.
+    /// `original` is the segment the draft started from (save is a no-op
+    /// when they are equal). Cleared on save/cancel/close.
+    pub ocr_correction_open: bool,
+    pub ocr_correction_text_id: Option<String>,
+    pub ocr_correction_page: u32,
+    pub ocr_correction_draft: String,
+    pub ocr_correction_original: String,
+    pub ocr_correction_focus_pending: bool,
+    /// Wikipedia image picker for the selected word (production word
+    /// panel `search-image` / `renderImageSearch`): up to 3 thumbnail
+    /// candidates from the shared flashcards fetcher; picking one stores
+    /// its 300px `thumbnail.source` into the snapshotted entry.
+    pub image_picker_open: bool,
+    pub image_picker_key: Option<String>,
+    pub image_picker_lang: Option<String>,
+    pub image_picker_word: String,
+    pub image_picker_candidates: Vec<String>,
+    pub image_picker_loading: bool,
+    pub image_picker_error: bool,
+    pub image_picker_receiver: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
 }
 
 /// Word-panel text fields addressable by keyboard focus shortcuts.
@@ -134,6 +158,12 @@ pub enum WordPanelField {
 /// as the word-panel edits; used for focus checks and Escape handling).
 fn find_edit_id() -> egui::Id {
     egui::Id::unique("reader-find")
+}
+
+/// Stable egui id of the OCR correction dialog's TextEdit.
+#[cfg(not(target_os = "android"))]
+fn ocr_correction_edit_id() -> egui::Id {
+    egui::Id::unique("reader-ocr-correction")
 }
 
 fn word_panel_edit_id(field: WordPanelField) -> egui::Id {
@@ -194,6 +224,20 @@ impl Default for ReaderState {
             review_revealed_for: None,
             review_advance_pending: false,
             pdf_page_override: None,
+            ocr_correction_open: false,
+            ocr_correction_text_id: None,
+            ocr_correction_page: 0,
+            ocr_correction_draft: String::new(),
+            ocr_correction_original: String::new(),
+            ocr_correction_focus_pending: false,
+            image_picker_open: false,
+            image_picker_key: None,
+            image_picker_lang: None,
+            image_picker_word: String::new(),
+            image_picker_candidates: Vec::new(),
+            image_picker_loading: false,
+            image_picker_error: false,
+            image_picker_receiver: None,
         }
     }
 }
@@ -913,6 +957,13 @@ fn show_pdf_page_header(
     content: &str,
     position_chars: usize,
     pdf_page_override: &mut Option<(String, u32)>,
+    ocr_open: &mut bool,
+    ocr_text_id: &mut Option<String>,
+    ocr_page: &mut u32,
+    ocr_draft: &mut String,
+    ocr_original: &mut String,
+    ocr_focus_pending: &mut bool,
+    correct_label: &str,
     muted: egui::Color32,
 ) {
     if source_path.trim().is_empty() {
@@ -968,9 +1019,152 @@ fn show_pdf_page_header(
             if ui.button("›").on_hover_text("Next page").clicked() {
                 *pdf_page_override = Some((text_id.to_string(), (current + 1).min(total)));
             }
+            // Correct this page's OCR text (production
+            // `pdf-ocr-correct` button): opens the correction dialog
+            // seeded with the current page segment (pages are joined
+            // with `"\n\u{C}\n"`; split on the form feed itself).
+            if ui.button(correct_label).clicked() {
+                if ocr_text_id.as_deref() != Some(text_id) || *ocr_page != current {
+                    let segments: Vec<&str> = content.split('\u{C}').collect();
+                    let index =
+                        (current.saturating_sub(1) as usize).min(segments.len().saturating_sub(1));
+                    let segment = segments.get(index).copied().unwrap_or("");
+                    *ocr_draft = segment.to_string();
+                    *ocr_original = segment.to_string();
+                    *ocr_text_id = Some(text_id.to_string());
+                    *ocr_page = current;
+                    *ocr_focus_pending = true;
+                }
+                *ocr_open = true;
+            }
         });
     });
     ui.add_space(10.0);
+}
+
+/// Reset the OCR correction dialog state (save / cancel / window ×);
+/// the draft is dropped so a later open re-seeds from the page segment.
+#[cfg(not(target_os = "android"))]
+fn clear_ocr_correction(app: &mut WordHunterApp) {
+    app.reader.ocr_correction_open = false;
+    app.reader.ocr_correction_text_id = None;
+    app.reader.ocr_correction_page = 0;
+    app.reader.ocr_correction_draft.clear();
+    app.reader.ocr_correction_original.clear();
+    app.reader.ocr_correction_focus_pending = false;
+}
+
+/// OCR page-text correction window (production `openPdfOcrCorrection`
+/// page mode; sentence mode is not ported): edits the current page's
+/// segment of the `\u{C}`-joined content. Save splices the edited
+/// segment back and persists (production trims the corrected text and
+/// allows it to be empty; the native splice keeps the edit verbatim,
+/// empty included). Cancel / × discards.
+#[cfg(not(target_os = "android"))]
+fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
+    if !app.reader.ocr_correction_open {
+        return;
+    }
+    let title = {
+        let text = app.t("reader.pdfCorrectionTitle");
+        if text == "reader.pdfCorrectionTitle" {
+            "Correct OCR text".to_string()
+        } else {
+            text
+        }
+    };
+    let hint = {
+        let text = app.t("reader.pdfCorrectionHint");
+        if text == "reader.pdfCorrectionHint" {
+            String::new()
+        } else {
+            text
+        }
+    };
+    let save_label = {
+        let text = app.t("editBook.save");
+        if text == "editBook.save" {
+            "Save".to_string()
+        } else {
+            text
+        }
+    };
+    let cancel_label = {
+        let text = app.t("editBook.cancel");
+        if text == "editBook.cancel" {
+            "Cancel".to_string()
+        } else {
+            text
+        }
+    };
+    let focus_pending = app.reader.ocr_correction_focus_pending;
+    let mut open = true;
+    let mut save_clicked = false;
+    let mut cancel_clicked = false;
+    egui::Window::new(title)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(560.0)
+        .show(ui.ctx(), |ui| {
+            ui.set_width(540.0);
+            if !hint.is_empty() {
+                ui.label(egui::RichText::new(&hint).small());
+                ui.add_space(6.0);
+            }
+            let response = ui.add(
+                egui::TextEdit::multiline(&mut app.reader.ocr_correction_draft)
+                    .id(ocr_correction_edit_id())
+                    .desired_width(540.0)
+                    .desired_rows(18),
+            );
+            if focus_pending {
+                response.request_focus();
+            }
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(&save_label).clicked() {
+                    save_clicked = true;
+                }
+                if ui.button(&cancel_label).clicked() {
+                    cancel_clicked = true;
+                }
+            });
+        });
+    app.reader.ocr_correction_focus_pending = false;
+    if save_clicked {
+        let text_id = app.reader.ocr_correction_text_id.clone();
+        let page = app.reader.ocr_correction_page;
+        let draft = app.reader.ocr_correction_draft.clone();
+        let original = app.reader.ocr_correction_original.clone();
+        clear_ocr_correction(app);
+        let mut saved = false;
+        if draft != original {
+            if let Some(text_id) = &text_id {
+                if let Some(doc) = app.data.text_mut(text_id) {
+                    let new_content = {
+                        let mut segments: Vec<&str> = doc.content.split('\u{C}').collect();
+                        if segments.is_empty() {
+                            segments.push("");
+                        }
+                        let index =
+                            (page.saturating_sub(1) as usize).min(segments.len().saturating_sub(1));
+                        segments[index] = &draft;
+                        segments.join("\u{C}")
+                    };
+                    doc.content = new_content;
+                    doc.updated_at = crate::model::now_iso();
+                    saved = true;
+                }
+            }
+        }
+        if saved {
+            app.save();
+            app.set_status("OCR correction saved.");
+        }
+    } else if cancel_clicked || !open {
+        clear_ocr_correction(app);
+    }
 }
 
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
@@ -1170,10 +1364,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     //   F3 opens the find bar (+ Shift+F3 previous, Enter in the field
     //     next) — handled OUTSIDE the guard below, like production's find
     //     input keydown, because the find field itself has focus then;
-    //   i opens Wikipedia image search for the selected word in the
-    //     browser (production fetches thumbnails in-panel and saves one
-    //     into entry.imageUrl; the native panel displays a stored
-    //     image_url but picking still happens in the browser);
+    //   i opens the Wikipedia thumbnail picker for the selected word
+    //     (production clicks the panel's search-image button, fetches
+    //     thumbnails in-panel, and saves the pick into entry.imageUrl);
     //   5 accepts the panel's smart suggestion (German separable-verb
     //     subset and article subset both applied — see smart_suggestion).
     //
@@ -1718,12 +1911,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         }
         if keys.key_i {
-            // i: search image for the selected word (production clicks
-            // the panel's [data-action="search-image"] button, which
-            // fetches Wikipedia thumbnails in-panel — see
-            // open_image_search for the native browser variant).
+            // i: open the 3-thumbnail picker for the selected word
+            // (production clicks the panel's [data-action="search-image"]
+            // button, which fetches Wikipedia thumbnails in-panel).
+            // No selected word / entry -> no-op, as before.
             if let Some(word) = selected_word_display(app, &lang, &word_positions, &tokenized) {
-                open_image_search(&word, &lang);
+                open_reader_image_picker(app, ui.ctx(), &lang, &word);
             }
         }
         if keys.key_5 && !review_digit_consumed {
@@ -1831,6 +2024,32 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         }
     }
+    // Poll the image-candidates worker (shared flashcards fetcher);
+    // candidates land in `ReaderState` for the picker window rendered
+    // at the end of `show()`.
+    if let Some(rx) = app.reader.image_picker_receiver.take() {
+        match rx.try_recv() {
+            Ok(Ok(candidates)) => {
+                app.reader.image_picker_loading = false;
+                app.reader.image_picker_candidates = candidates;
+            }
+            Ok(Err(_)) => {
+                app.reader.image_picker_loading = false;
+                app.reader.image_picker_error = true;
+                app.reader.image_picker_candidates.clear();
+                app.set_status("No image found on Wikipedia for this word.");
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                app.reader.image_picker_receiver = Some(rx);
+                ui.ctx().request_repaint_after_secs(0.25);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                app.reader.image_picker_loading = false;
+                app.reader.image_picker_error = true;
+            }
+        }
+    }
+
     // Spawn a queued auto-translation (`select_word` sets the pending key
     // for a newly created / still-empty entry) once no worker is active.
     if app.reader.translate_pending_for.is_some()
@@ -2549,15 +2768,32 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             let mut visual_positions: Vec<Option<VisualPos>> = vec![None; word_positions.len()];
             // PDF page image above the text body (desktop, PDF imports only).
             #[cfg(not(target_os = "android"))]
-            show_pdf_page_header(
-                ui,
-                &text_id,
-                &source_path,
-                &content,
-                app.reader.position_chars,
-                &mut app.reader.pdf_page_override,
-                theme_tokens.muted,
-            );
+            {
+                let correct_label = {
+                    let label = app.t("reader.pdfCorrectText");
+                    if label == "reader.pdfCorrectText" {
+                        "Correct page text".to_string()
+                    } else {
+                        label
+                    }
+                };
+                show_pdf_page_header(
+                    ui,
+                    &text_id,
+                    &source_path,
+                    &content,
+                    app.reader.position_chars,
+                    &mut app.reader.pdf_page_override,
+                    &mut app.reader.ocr_correction_open,
+                    &mut app.reader.ocr_correction_text_id,
+                    &mut app.reader.ocr_correction_page,
+                    &mut app.reader.ocr_correction_draft,
+                    &mut app.reader.ocr_correction_original,
+                    &mut app.reader.ocr_correction_focus_pending,
+                    &correct_label,
+                    theme_tokens.muted,
+                );
+            }
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -2687,6 +2923,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         app.reader.phrase_anchor = None;
         select_word(app, &text_id, &title, &lang, &click);
     }
+
+    // Modal-style windows last, so a click this frame (page-header
+    // "Correct page text", panel image button) opens them immediately.
+    #[cfg(not(target_os = "android"))]
+    show_ocr_correction_window(app, ui);
+    show_reader_image_picker(app, ui);
 }
 
 fn show_no_text_hint(app: &mut WordHunterApp, ui: &mut egui::Ui) {
@@ -3533,7 +3775,7 @@ fn show_word_panel(
     let mut speak_requested = false;
     let mut delete_requested = false;
     let mut dictionary_url_to_open: Option<String> = None;
-    let mut image_url_to_open: Option<String> = None;
+    let mut image_picker_request_word: Option<String> = None;
     let mut apply_suggestion_word: Option<String> = None;
     let mut article_suggestion_to_apply: Option<(String, String)> = None;
     let mut ai_explain_request: Option<(String, String)> = None;
@@ -3690,7 +3932,7 @@ fn show_word_panel(
                         .stroke(egui::Stroke::new(1.0, tokens.line))
                         .min_size(egui::vec2(38.0, 38.0)),
                 )
-                .on_hover_text("Search image (I)");
+                .on_hover_text("Add image (I)");
             paint_panel_action_icon(
                 ui.painter(),
                 image_response.rect,
@@ -3698,7 +3940,7 @@ fn show_word_panel(
                 tokens.ink,
             );
             if image_response.clicked() {
-                image_url_to_open = Some(image_search_url(&entry.word, lang));
+                image_picker_request_word = Some(entry.word.clone());
             }
             let delete_response = ui
                 .add(
@@ -4071,8 +4313,8 @@ fn show_word_panel(
     if let Some(url) = dictionary_url_to_open {
         open_url(&url);
     }
-    if let Some(url) = image_url_to_open {
-        open_url(&url);
+    if let Some(word) = image_picker_request_word {
+        open_reader_image_picker(app, ui.ctx(), lang, &word);
     }
 }
 
@@ -4268,86 +4510,119 @@ fn bookmark_snippet(content: &str, offset: usize) -> String {
     snippet
 }
 
-/// Wikipedia edition for image search, mirroring production
-/// image-search.ts: the learning language's edition, Ancient Greek
-/// (`grc`) searched on the Greek (`el`) edition, English fallback when
-/// the language has no Wikipedia of its own.
-fn wiki_edition(lang: &str) -> String {
-    let base = lang
-        .to_lowercase()
-        .split(['-', '_'])
-        .next()
-        .unwrap_or("")
-        .to_string();
-    let known = matches!(
-        base.as_str(),
-        "en" | "de"
-            | "es"
-            | "fr"
-            | "it"
-            | "pl"
-            | "pt"
-            | "nl"
-            | "sv"
-            | "da"
-            | "fi"
-            | "no"
-            | "cs"
-            | "sk"
-            | "hu"
-            | "ro"
-            | "bg"
-            | "uk"
-            | "ru"
-            | "sr"
-            | "hr"
-            | "sl"
-            | "et"
-            | "lv"
-            | "lt"
-            | "el"
-            | "tr"
-            | "ar"
-            | "fa"
-            | "he"
-            | "hi"
-            | "bn"
-            | "ur"
-            | "id"
-            | "vi"
-            | "ja"
-            | "zh"
-            | "ko"
-    );
-    if base == "grc" {
-        "el".to_string()
-    } else if known {
-        base
-    } else {
-        "en".to_string()
+/// Reset the reader image picker (Cancel / window × / after a pick);
+/// dropping the receiver discards a still-in-flight candidates fetch.
+fn clear_reader_image_picker(app: &mut WordHunterApp) {
+    app.reader.image_picker_open = false;
+    app.reader.image_picker_loading = false;
+    app.reader.image_picker_error = false;
+    app.reader.image_picker_receiver = None;
+    app.reader.image_picker_candidates.clear();
+    app.reader.image_picker_key = None;
+    app.reader.image_picker_lang = None;
+    app.reader.image_picker_word.clear();
+}
+
+/// Open the 3-thumbnail picker for the selected word (production word
+/// panel `search-image` button / `i` key -> `renderImageSearch`): spawns
+/// the shared Wikipedia candidates fetch on a worker thread. No-op when
+/// no word is selected or a fetch is already in flight.
+fn open_reader_image_picker(app: &mut WordHunterApp, ctx: &egui::Context, lang: &str, word: &str) {
+    let Some(key) = app.selected_word_key.clone() else {
+        return;
+    };
+    let word = word.trim();
+    if word.is_empty() || app.reader.image_picker_loading {
+        return;
     }
+    let (tx, rx) = mpsc::channel();
+    app.reader.image_picker_receiver = Some(rx);
+    app.reader.image_picker_loading = true;
+    app.reader.image_picker_error = false;
+    app.reader.image_picker_candidates.clear();
+    app.reader.image_picker_key = Some(key);
+    app.reader.image_picker_lang = Some(lang.to_string());
+    app.reader.image_picker_word = word.to_string();
+    app.reader.image_picker_open = true;
+    let pick_word = word.to_string();
+    let pick_lang = lang.to_string();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::views::flashcards::fetch_wikipedia_image_candidates(
+            &pick_word, &pick_lang,
+        ));
+    });
+    ctx.request_repaint_after_secs(0.25);
 }
 
-/// Browser image-search URL for a word: the edition's MediaSearch page.
-/// Production (image-search.ts `renderImageSearch`) instead fetches
-/// `https://{edition}.wikipedia.org/w/api.php?action=query&generator=
-/// search&gsrsearch={word}&gsrlimit=10&prop=pageimages&format=json&
-/// pithumbsize=300&origin=*` with fetch/ureq, renders up to 3
-/// thumbnails plus an upload card in the word panel, and saving one
-/// stores its URL via setWordImage into entry.imageUrl. The native
-/// panel now displays `entry.image_url` (via the flashcards helper),
-/// but the reader's 'i' action still opens MediaSearch in the browser
-/// instead of an in-panel pick (deviation, see report).
-fn image_search_url(word: &str, lang: &str) -> String {
-    format!(
-        "https://{}.wikipedia.org/wiki/Special:MediaSearch?search={}&type=image",
-        wiki_edition(lang),
-        percent_encode(word)
-    )
-}
-
-fn open_image_search(word: &str, lang: &str) {
-    open_url(&image_search_url(word, lang));
+/// Reader image-picker window: picking a tile stores its 300px
+/// `thumbnail.source` into the snapshotted entry (production
+/// `setWordImage`), persists, and closes.
+fn show_reader_image_picker(app: &mut WordHunterApp, ui: &mut egui::Ui) {
+    if !app.reader.image_picker_open {
+        return;
+    }
+    let title = {
+        let text = app.t("vocab.addImage");
+        if text == "vocab.addImage" {
+            "Add image".to_string()
+        } else {
+            text
+        }
+    };
+    let cancel_label = {
+        let text = app.t("editBook.cancel");
+        if text == "editBook.cancel" {
+            "Cancel".to_string()
+        } else {
+            text
+        }
+    };
+    let loading = app.reader.image_picker_loading;
+    let error = app.reader.image_picker_error;
+    let candidates = app.reader.image_picker_candidates.clone();
+    let pick_key = app.reader.image_picker_key.clone();
+    let pick_lang = app.reader.image_picker_lang.clone();
+    let outcome = crate::views::flashcards::show_image_picker_window(
+        ui.ctx(),
+        &mut app.reader.image_picker_open,
+        &title,
+        &cancel_label,
+        loading,
+        error,
+        &candidates,
+    );
+    match outcome {
+        crate::views::flashcards::ImagePickerOutcome::Pick(url) => {
+            clear_reader_image_picker(app);
+            let mut applied: Option<String> = None;
+            if let (Some(key), Some(pick_lang)) = (&pick_key, &pick_lang) {
+                if let Some(entry) = app
+                    .data
+                    .profiles
+                    .get_mut(pick_lang)
+                    .and_then(|profile| profile.vocab.get_mut(key))
+                {
+                    entry.image_url = url;
+                    entry.updated_at = crate::model::now_iso();
+                    applied = Some(if entry.word.is_empty() {
+                        key.clone()
+                    } else {
+                        entry.word.clone()
+                    });
+                }
+            }
+            if let Some(word_display) = applied {
+                app.save();
+                app.set_status(format!("Image added for {word_display}."));
+            }
+        }
+        crate::views::flashcards::ImagePickerOutcome::Cancel => clear_reader_image_picker(app),
+        crate::views::flashcards::ImagePickerOutcome::None => {
+            if !app.reader.image_picker_open {
+                clear_reader_image_picker(app);
+            }
+        }
+    }
 }
 
 /// Display word for the i action: the selected entry's word when an

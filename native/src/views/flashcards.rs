@@ -27,6 +27,17 @@ pub struct FlashcardState {
     pub reverse: bool,
     /// Optional shuffled order of queue keys (empty = queue order).
     pub order: Vec<String>,
+    /// Wikipedia image picker ("Add image", production `renderImageSearch`):
+    /// the worker resolves up to 3 thumbnail URLs into `candidates`; the
+    /// key/lang/word snapshot keeps a late reply aimed at the right entry.
+    pub image_picker_open: bool,
+    pub image_picker_key: Option<String>,
+    pub image_picker_lang: Option<String>,
+    pub image_picker_word: String,
+    pub image_picker_candidates: Vec<String>,
+    pub image_picker_loading: bool,
+    pub image_picker_error: bool,
+    pub image_picker_receiver: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
 }
 
 /// One xorshift64* step; used as a tiny shuffle RNG (no `rand` dependency).
@@ -358,13 +369,19 @@ fn fetch_and_decode_image(url: &str) -> Option<DecodedImage> {
     })
 }
 
-/// Show the image at `url` sized to at most `max_width` (height follows
-/// the aspect ratio), fetching + decoding on a worker thread the first
-/// time. Returns false (renders nothing) while loading or on failure.
-/// Used by the flashcard card and the reader word panel.
-pub(crate) fn show_word_image(ui: &mut egui::Ui, url: &str, max_width: f32) -> bool {
+/// Show the image at `url` sized to at most `max_width` x `max_height`
+/// (aspect ratio preserved), fetching + decoding on a worker thread the
+/// first time. Returns the image response (its rect is the displayed
+/// image) or None while loading / on failure.
+fn show_word_image_sized(
+    ui: &mut egui::Ui,
+    url: &str,
+    max_width: f32,
+    max_height: f32,
+    sense: egui::Sense,
+) -> Option<egui::Response> {
     if url.is_empty() {
-        return false;
+        return None;
     }
     let texture = {
         let mut cache = image_cache()
@@ -425,11 +442,11 @@ pub(crate) fn show_word_image(ui: &mut egui::Ui, url: &str, max_width: f32) -> b
         }
     };
     let Some(texture) = texture else {
-        return false;
+        return None;
     };
     let size = texture.resolution_vec2();
     if size.x <= 0.0 || size.y <= 0.0 {
-        return false;
+        return None;
     }
     let avail_w = ui.available_width();
     let max_w = if avail_w > 0.0 {
@@ -437,33 +454,30 @@ pub(crate) fn show_word_image(ui: &mut egui::Ui, url: &str, max_width: f32) -> b
     } else {
         max_width
     };
-    let scale = (max_w / size.x).min(480.0 / size.y).min(1.0);
+    let scale = (max_w / size.x).min(max_height / size.y).min(1.0);
     let sized = egui::load::SizedTexture::new(texture.id(), size);
-    ui.add(egui::Image::new(sized).fit_to_exact_size(egui::vec2(size.x * scale, size.y * scale)));
-    true
+    Some(
+        ui.add(
+            egui::Image::new(sized)
+                .fit_to_exact_size(egui::vec2(size.x * scale, size.y * scale))
+                .sense(sense),
+        ),
+    )
 }
 
-/// In-flight Wikipedia pick ("Add image"): the worker resolves the
-/// first thumbnail URL and reports `(key, lang, url)` back.
-struct ImagePickState {
-    loading: bool,
-    receiver: Option<mpsc::Receiver<Result<(String, String, String), String>>>,
-}
-
-fn image_pick_state() -> &'static Mutex<ImagePickState> {
-    static STATE: OnceLock<Mutex<ImagePickState>> = OnceLock::new();
-    STATE.get_or_init(|| {
-        Mutex::new(ImagePickState {
-            loading: false,
-            receiver: None,
-        })
-    })
+/// Show the image at `url` sized to at most `max_width` (height follows
+/// the aspect ratio, capped at 480px), fetching + decoding on a worker
+/// thread the first time. Returns false (renders nothing) while loading
+/// or on failure. Used by the flashcard card and the reader word panel.
+pub(crate) fn show_word_image(ui: &mut egui::Ui, url: &str, max_width: f32) -> bool {
+    show_word_image_sized(ui, url, max_width, 480.0, egui::Sense::hover()).is_some()
 }
 
 /// Production `renderImageSearch` query for one Wikipedia edition:
 /// `generator=search` + `prop=pageimages` + 300px thumbnails; returns
-/// the first page's `thumbnail.source` in search ranking order.
-fn search_wikipedia_thumbnail(edition: &str, word: &str) -> Result<Option<String>, String> {
+/// up to 3 pages' `thumbnail.source` in search ranking order (production
+/// fetches `gsrlimit=10`, keeps the first 3 with a thumbnail).
+fn search_wikipedia_thumbnails(edition: &str, word: &str) -> Result<Vec<String>, String> {
     let url = format!(
         "https://{edition}.wikipedia.org/w/api.php?action=query&generator=search\
          &gsrsearch={}&gsrlimit=10&prop=pageimages&format=json&pithumbsize=300&origin=*",
@@ -481,7 +495,7 @@ fn search_wikipedia_thumbnail(edition: &str, word: &str) -> Result<Option<String
         .map_err(|e| e.to_string())?;
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let Some(pages) = value.pointer("/query/pages").and_then(|p| p.as_object()) else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let mut candidates: Vec<(i64, String)> = Vec::new();
     for page in pages.values() {
@@ -496,28 +510,124 @@ fn search_wikipedia_thumbnail(edition: &str, word: &str) -> Result<Option<String
         }
     }
     candidates.sort_by_key(|(rank, _)| *rank);
-    Ok(candidates.into_iter().next().map(|(_, source)| source))
+    Ok(candidates
+        .into_iter()
+        .take(3)
+        .map(|(_, source)| source)
+        .collect())
 }
 
-/// First Wikipedia thumbnail for `word`; on a fetch error retries on
-/// the English edition, exactly like production's `renderImageSearch`.
-fn fetch_first_wikipedia_image(word: &str, lang: &str) -> Result<String, String> {
+/// Up to 3 Wikipedia thumbnail candidates for `word` (300px
+/// `thumbnail.source` URLs, in search ranking order); on a fetch error
+/// retries on the English edition, exactly like production's
+/// `renderImageSearch`. Empty means no page had a thumbnail. Shared by
+/// the flashcard picker and the reader word-panel picker.
+pub(crate) fn fetch_wikipedia_image_candidates(
+    word: &str,
+    lang: &str,
+) -> Result<Vec<String>, String> {
     let edition = wiki_edition(lang);
-    match search_wikipedia_thumbnail(&edition, word) {
-        Ok(Some(url)) => Ok(url),
-        Ok(None) => Err("no image found".to_string()),
+    match search_wikipedia_thumbnails(&edition, word) {
+        Ok(candidates) => Ok(candidates),
         Err(error) => {
             if edition == "en" {
                 Err(error)
             } else {
-                match search_wikipedia_thumbnail("en", word) {
-                    Ok(Some(url)) => Ok(url),
-                    Ok(None) => Err("no image found".to_string()),
+                match search_wikipedia_thumbnails("en", word) {
+                    Ok(candidates) => Ok(candidates),
                     Err(_) => Err(error),
                 }
             }
         }
     }
+}
+
+/// One frame of the shared 3-thumbnail picker window (production
+/// `imageSuggestionHtml` tiles): spinner while the candidates fetch is
+/// in flight, up to 3 clickable thumbnail tiles (~140px) plus Cancel.
+pub(crate) enum ImagePickerOutcome {
+    None,
+    Cancel,
+    Pick(String),
+}
+
+pub(crate) fn show_image_picker_window(
+    ctx: &egui::Context,
+    open: &mut bool,
+    title: &str,
+    cancel_label: &str,
+    loading: bool,
+    error: bool,
+    candidates: &[String],
+) -> ImagePickerOutcome {
+    if !*open {
+        return ImagePickerOutcome::None;
+    }
+    let mut outcome = ImagePickerOutcome::None;
+    egui::Window::new(title.to_string())
+        .open(open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(520.0)
+        .show(ctx, |ui| {
+            if loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Searching…");
+                });
+            } else if error {
+                ui.label("Search error.");
+            } else if candidates.is_empty() {
+                ui.label("No images found on Wikipedia.");
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    for (index, url) in candidates.iter().enumerate() {
+                        let mut picked = false;
+                        ui.vertical(|ui| {
+                            ui.set_width(150.0);
+                            match show_word_image_sized(ui, url, 140.0, 140.0, egui::Sense::click())
+                            {
+                                Some(response) => {
+                                    picked = response.clicked();
+                                }
+                                None => {
+                                    // Texture still fetching: keep the tile
+                                    // height so the Select button doesn't jump.
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(140.0, 80.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "…",
+                                        egui::FontId::proportional(20.0),
+                                        ui.visuals().weak_text_color(),
+                                    );
+                                }
+                            }
+                            if ui
+                                .button(format!("Select {}", index + 1))
+                                .on_hover_text("Click to save")
+                                .clicked()
+                            {
+                                picked = true;
+                            }
+                        });
+                        if picked {
+                            outcome = ImagePickerOutcome::Pick(url.clone());
+                        }
+                    }
+                });
+            }
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(cancel_label).clicked() {
+                    outcome = ImagePickerOutcome::Cancel;
+                }
+            });
+        });
+    outcome
 }
 
 /// Background flashcard AI explanation (production `review-ai.ts`
@@ -542,6 +652,19 @@ fn flashcard_ai_state() -> &'static Mutex<FlashcardAiState> {
             receiver: None,
         })
     })
+}
+
+/// Reset the flashcard image picker (Cancel / window × / after a pick);
+/// dropping the receiver discards a still-in-flight candidates fetch.
+fn clear_flashcard_image_picker(app: &mut WordHunterApp) {
+    app.flashcards.image_picker_open = false;
+    app.flashcards.image_picker_loading = false;
+    app.flashcards.image_picker_error = false;
+    app.flashcards.image_picker_receiver = None;
+    app.flashcards.image_picker_candidates.clear();
+    app.flashcards.image_picker_key = None;
+    app.flashcards.image_picker_lang = None;
+    app.flashcards.image_picker_word.clear();
 }
 
 /// `app.t(key)` with a literal fallback when the key is missing.
@@ -611,59 +734,40 @@ fn show_column(
     let mut toggle_clicked = false;
     let mut speak_request: Option<(String, String)> = None;
     let mut add_image_clicked = false;
+    let mut remove_image_clicked = false;
     let mut ai_explain_clicked = false;
     let lang = app.current_lang();
 
-    // Poll the Wikipedia image-pick worker: a found thumbnail URL is
-    // stored into the entry (production `setWordImage` stores the
-    // 300px `thumbnail.source`) and persisted.
+    // Poll the Wikipedia image-candidates worker: candidates land in
+    // `FlashcardState` for the picker window rendered at the end of this
+    // view; picking a tile there stores its 300px `thumbnail.source`
+    // (production `setWordImage`) and persists.
     {
-        let mut applied_image: Option<String> = None;
         let mut pick_failed = false;
-        {
-            let mut state = image_pick_state()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(rx) = state.receiver.take() {
-                match rx.try_recv() {
-                    Ok(Ok((key, pick_lang, url))) => {
-                        state.loading = false;
-                        if let Some(entry) = app
-                            .data
-                            .profiles
-                            .get_mut(&pick_lang)
-                            .and_then(|profile| profile.vocab.get_mut(&key))
-                        {
-                            if entry.image_url.is_empty() {
-                                entry.image_url = url.clone();
-                                entry.updated_at = now_iso();
-                                applied_image = Some(if entry.word.is_empty() {
-                                    key.clone()
-                                } else {
-                                    entry.word.clone()
-                                });
-                            }
-                        }
-                    }
-                    Ok(Err(_)) => {
-                        state.loading = false;
-                        pick_failed = true;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        state.receiver = Some(rx);
-                        ui.ctx().request_repaint_after_secs(0.25);
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        state.loading = false;
-                        pick_failed = true;
-                    }
+        if let Some(rx) = app.flashcards.image_picker_receiver.take() {
+            match rx.try_recv() {
+                Ok(Ok(candidates)) => {
+                    app.flashcards.image_picker_loading = false;
+                    app.flashcards.image_picker_candidates = candidates;
+                }
+                Ok(Err(_)) => {
+                    app.flashcards.image_picker_loading = false;
+                    app.flashcards.image_picker_error = true;
+                    app.flashcards.image_picker_candidates.clear();
+                    pick_failed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    app.flashcards.image_picker_receiver = Some(rx);
+                    ui.ctx().request_repaint_after_secs(0.25);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    app.flashcards.image_picker_loading = false;
+                    app.flashcards.image_picker_error = true;
+                    pick_failed = true;
                 }
             }
         }
-        if let Some(word_display) = applied_image {
-            app.save();
-            app.set_status(format!("Image added for {word_display}."));
-        } else if pick_failed {
+        if pick_failed {
             app.set_status("No image found on Wikipedia for this word.");
         }
     }
@@ -974,15 +1078,12 @@ fn show_column(
                                     // button that searches Wikipedia.
                                     if entry.image_url.is_empty() {
                                         ui.add_space(8.0);
-                                        let pick_loading = image_pick_state()
-                                            .lock()
-                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                            .loading;
                                         let add_label =
                                             tr(app, "vocab.addImage", "Add image");
                                         if ui
                                             .add_enabled(
-                                                !pick_loading,
+                                                !app.flashcards.image_picker_loading
+                                                    && !app.flashcards.image_picker_open,
                                                 egui::Button::new(add_label),
                                             )
                                             .clicked()
@@ -991,7 +1092,37 @@ fn show_column(
                                         }
                                     } else {
                                         ui.add_space(8.0);
-                                        show_word_image(ui, &entry.image_url, 320.0);
+                                        if let Some(response) = show_word_image_sized(
+                                            ui,
+                                            &entry.image_url,
+                                            320.0,
+                                            480.0,
+                                            egui::Sense::hover(),
+                                        ) {
+                                            // Production thumb × (top-right over
+                                            // the image): clears `image_url`.
+                                            let remove_rect = egui::Rect::from_min_size(
+                                                egui::pos2(
+                                                    response.rect.max.x - 26.0,
+                                                    response.rect.min.y + 2.0,
+                                                ),
+                                                egui::vec2(24.0, 24.0),
+                                            );
+                                            if ui
+                                                .put(
+                                                    remove_rect,
+                                                    egui::Button::new("×").small(),
+                                                )
+                                                .on_hover_text(tr(
+                                                    app,
+                                                    "reader.removeImage",
+                                                    "Remove image",
+                                                ))
+                                                .clicked()
+                                            {
+                                                remove_image_clicked = true;
+                                            }
+                                        }
                                     }
 
                                     // Reveal lives in the controls row below
@@ -1125,28 +1256,52 @@ fn show_column(
                         }
                     }
 
-                    // "Add image": search Wikipedia for the headword's
-                    // first thumbnail on a worker thread (production
-                    // renders up to 3 picks; native takes the first and
-                    // stores its thumbnail URL like `setWordImage`).
-                    if add_image_clicked {
-                        let mut state = image_pick_state()
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if !state.loading {
-                            let (tx, rx) = mpsc::channel();
-                            state.receiver = Some(rx);
-                            state.loading = true;
-                            let pick_key = current_key.clone();
-                            let pick_lang = lang.clone();
-                            let pick_word = word.clone();
-                            std::thread::spawn(move || {
-                                let result = fetch_first_wikipedia_image(&pick_word, &pick_lang)
-                                    .map(|url| (pick_key, pick_lang, url));
-                                let _ = tx.send(result);
-                            });
-                            ui.ctx().request_repaint_after_secs(0.25);
+                    // Thumb ×: clear the stored image (production
+                    // `removeWordImage` deletes `imageUrl`).
+                    if remove_image_clicked {
+                        let mut removed = false;
+                        if let Some(target) = app
+                            .data
+                            .profiles
+                            .get_mut(&lang)
+                            .and_then(|profile| profile.vocab.get_mut(&current_key))
+                        {
+                            if !target.image_url.is_empty() {
+                                target.image_url.clear();
+                                target.updated_at = now_iso();
+                                removed = true;
+                            }
                         }
+                        if removed {
+                            app.save();
+                            app.set_status(format!("Image removed for {word}."));
+                        }
+                    }
+
+                    // "Add image": open the picker window and search
+                    // Wikipedia for up to 3 thumbnails on a worker thread
+                    // (production `renderImageSearch`; the picked tile's
+                    // URL is stored like `setWordImage`).
+                    if add_image_clicked
+                        && !app.flashcards.image_picker_loading
+                        && !app.flashcards.image_picker_open
+                    {
+                        let (tx, rx) = mpsc::channel();
+                        app.flashcards.image_picker_receiver = Some(rx);
+                        app.flashcards.image_picker_loading = true;
+                        app.flashcards.image_picker_error = false;
+                        app.flashcards.image_picker_candidates.clear();
+                        app.flashcards.image_picker_key = Some(current_key.clone());
+                        app.flashcards.image_picker_lang = Some(lang.clone());
+                        app.flashcards.image_picker_word = word.clone();
+                        app.flashcards.image_picker_open = true;
+                        let pick_word = word.clone();
+                        let pick_lang = lang.clone();
+                        std::thread::spawn(move || {
+                            let _ =
+                                tx.send(fetch_wikipedia_image_candidates(&pick_word, &pick_lang));
+                        });
+                        ui.ctx().request_repaint_after_secs(0.25);
                     }
 
                     // "Explain with AI" (production `review-ai.ts`):
@@ -1407,6 +1562,61 @@ fn show_column(
         {
             let _ = (word, speak_lang);
             app.set_status("TTS is desktop-only");
+        }
+    }
+
+    // Image picker window (rendered last so an "Add image" click this
+    // frame opens it immediately): picking a tile stores its thumbnail
+    // URL into the snapshotted entry, like production `setWordImage`.
+    if app.flashcards.image_picker_open {
+        let title = tr(app, "vocab.addImage", "Add image");
+        let cancel_label = tr(app, "editBook.cancel", "Cancel");
+        let loading = app.flashcards.image_picker_loading;
+        let error = app.flashcards.image_picker_error;
+        let candidates = app.flashcards.image_picker_candidates.clone();
+        let pick_key = app.flashcards.image_picker_key.clone();
+        let pick_lang = app.flashcards.image_picker_lang.clone();
+        let outcome = show_image_picker_window(
+            ui.ctx(),
+            &mut app.flashcards.image_picker_open,
+            &title,
+            &cancel_label,
+            loading,
+            error,
+            &candidates,
+        );
+        match outcome {
+            ImagePickerOutcome::Pick(url) => {
+                clear_flashcard_image_picker(app);
+                let mut applied: Option<String> = None;
+                if let (Some(key), Some(pick_lang)) = (&pick_key, &pick_lang) {
+                    if let Some(entry) = app
+                        .data
+                        .profiles
+                        .get_mut(pick_lang)
+                        .and_then(|profile| profile.vocab.get_mut(key))
+                    {
+                        entry.image_url = url;
+                        entry.updated_at = now_iso();
+                        applied = Some(if entry.word.is_empty() {
+                            key.clone()
+                        } else {
+                            entry.word.clone()
+                        });
+                    }
+                }
+                if let Some(word_display) = applied {
+                    app.save();
+                    app.set_status(format!("Image added for {word_display}."));
+                }
+            }
+            ImagePickerOutcome::Cancel => clear_flashcard_image_picker(app),
+            ImagePickerOutcome::None => {
+                // Window × closed it (`.open` flipped the flag).
+                if !app.flashcards.image_picker_open {
+                    clear_flashcard_image_picker(app);
+                }
+            }
         }
     }
 }

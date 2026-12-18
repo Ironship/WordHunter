@@ -357,14 +357,29 @@ fn grade_tone(quality: i32) -> Option<&'static [ToneSpec]> {
     Some(tones)
 }
 
+/// Current feedback-sound volume 0..=1 (production `statusSoundVolume`,
+/// default 0.55), synced from prefs by the app shell.
+static STATUS_SOUND_VOLUME_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0.55f32.to_bits());
+
+/// Clamp + store the feedback-sound volume used by the status/grade tones.
+pub fn set_status_sound_volume(volume: f32) {
+    let clamped = volume.clamp(0.0, 1.0);
+    STATUS_SOUND_VOLUME_BITS.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn status_sound_volume() -> f32 {
+    f32::from_bits(STATUS_SOUND_VOLUME_BITS.load(std::sync::atomic::Ordering::Relaxed))
+        .clamp(0.0, 1.0)
+}
+
 /// Mix `tones` into a short 16-bit PCM WAV in memory: 18 ms attack per
 /// tone, linear decay to silence at the tone end (production fades each
-/// oscillator out over its duration), at the production default level
-/// (volume 0.55 × master gain 0.18 ≈ 0.1).
+/// oscillator out over its duration), at volume × master gain 0.18.
 #[cfg(not(target_os = "android"))]
 fn render_tones_wav(tones: &[ToneSpec]) -> Vec<u8> {
     const SAMPLE_RATE: u32 = 44_100;
-    const AMPLITUDE: f32 = 0.1;
+    let amplitude = status_sound_volume() * 0.18;
     const ATTACK_SECONDS: f32 = 0.018;
 
     let total_seconds: f32 = tones
@@ -387,7 +402,7 @@ fn render_tones_wav(tones: &[ToneSpec]) -> Vec<u8> {
             };
             let attack = (t / ATTACK_SECONDS).min(1.0);
             let decay = ((tone.duration - t) / tone.duration).max(0.0);
-            *out += wave * attack * decay * AMPLITUDE;
+            *out += wave * attack * decay * amplitude;
         }
     }
 

@@ -5,8 +5,8 @@
 //!
 //! Mirrors the production implementations in `src-tauri` (`ebook/`,
 //! `subtitles.rs`, `youtube_captions.rs`, `pdf_text_layer.rs`, `pdf_ocr/`)
-//! with simplifications noted where they occur: no author extraction,
-//! no page-image/word-box overlays from OCR, no yt-dlp timeout machinery and
+//! with simplifications noted where they occur: no page-image/word-box
+//! overlays from OCR, no yt-dlp timeout machinery and
 //! no watch-page scraping for YouTube. Desktop OCR prefers the system
 //! tesseract + pdftoppm pair and otherwise falls back to the production
 //! PaddleOCR runner binary (`wordhunter-paddleocr`) when one is found.
@@ -32,14 +32,16 @@ use zip::ZipArchive;
 /// sorted by filename with a numeric-aware (natural) key. Limitation: the
 /// fallback order is only as good as the producer's filenames.
 pub fn epub_text(path: &Path) -> Result<String, String> {
-    epub_text_and_cover(path).map(|(text, _cover)| text)
+    epub_text_and_cover(path).map(|(text, _cover, _author)| text)
 }
 
 /// Like [`epub_text`], also extracting the cover image as a `data:` URL
 /// when the EPUB declares one (production `cover_data_url` rules; see
-/// [`epub_cover_data_url`]). Cover failures yield `None`, never an error,
+/// [`epub_cover_data_url`]) and the first `dc:creator` from the OPF
+/// metadata (production `find_xml_text(opf, "creator")`; empty when the
+/// EPUB declares none). Cover failures yield `None`, never an error,
 /// mirroring production's `unwrap_or_default` at its call site.
-pub fn epub_text_and_cover(path: &Path) -> Result<(String, Option<String>), String> {
+pub fn epub_text_and_cover(path: &Path) -> Result<(String, Option<String>, String), String> {
     let file = File::open(path).map_err(|e| format!("Could not open EPUB file: {e}"))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("Invalid EPUB file: {e}"))?;
 
@@ -83,7 +85,45 @@ pub fn epub_text_and_cover(path: &Path) -> Result<(String, Option<String>), Stri
         return Err("No readable text found in EPUB".to_string());
     }
     let cover = epub_cover_data_url(&mut archive);
-    Ok((chapters.join("\n\n"), cover))
+    let author = epub_creator(&mut archive);
+    Ok((chapters.join("\n\n"), cover, author))
+}
+
+/// First non-empty `dc:creator` text in the OPF metadata (production
+/// `find_xml_text(&opf_doc, "creator")`), or empty when the container/OPF
+/// cannot be followed or declares no creator. Failures are never fatal.
+fn epub_creator(archive: &mut ZipArchive<File>) -> String {
+    let Some(container) = read_zip_text(archive, "META-INF/container.xml") else {
+        return String::new();
+    };
+    let Ok(container_doc) = roxmltree::Document::parse(&container) else {
+        return String::new();
+    };
+    let Some(rootfile) = container_doc
+        .descendants()
+        .find(|node| node.has_tag_name("rootfile"))
+        .and_then(|node| node.attribute("full-path"))
+        .filter(|path| !path.trim().is_empty())
+    else {
+        return String::new();
+    };
+    let Some(rootfile_path) = normalize_zip_path("", rootfile) else {
+        return String::new();
+    };
+    let Some(opf) = read_zip_text(archive, &rootfile_path) else {
+        return String::new();
+    };
+    let Ok(opf_doc) = roxmltree::Document::parse(&opf) else {
+        return String::new();
+    };
+    opf_doc
+        .descendants()
+        .find(|node| node.has_tag_name("creator") && node.text().is_some())
+        .and_then(|node| node.text())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Production cover size cap (`read_zip_bytes(..., 1_500_000, ...)` in
@@ -1431,13 +1471,14 @@ const CALIBRE_NOT_FOUND: &str = "MOBI/AZW import requires Calibre \
 /// this build's own EPUB extractor. Desktop only.
 #[cfg(not(target_os = "android"))]
 pub fn mobi_text(path: &Path) -> Result<String, String> {
-    mobi_text_and_cover(path).map(|(text, _cover)| text)
+    mobi_text_and_cover(path).map(|(text, _cover, _author)| text)
 }
 
 /// Like [`mobi_text`], also extracting the converted EPUB's cover as a
-/// `data:` URL (Calibre carries the MOBI/AZW cover into the EPUB).
+/// `data:` URL and its first `dc:creator` (Calibre carries both the
+/// MOBI/AZW cover and metadata into the EPUB).
 #[cfg(not(target_os = "android"))]
-pub fn mobi_text_and_cover(path: &Path) -> Result<(String, Option<String>), String> {
+pub fn mobi_text_and_cover(path: &Path) -> Result<(String, Option<String>, String), String> {
     let tmp = make_temp_dir("mobi")?;
     let result = mobi_text_inner(path, &tmp);
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1454,7 +1495,7 @@ pub fn mobi_text(_path: &Path) -> Result<String, String> {
 /// MOBI/AZW conversion needs a Calibre subprocess the Android build has no
 /// way to provide.
 #[cfg(target_os = "android")]
-pub fn mobi_text_and_cover(_path: &Path) -> Result<(String, Option<String>), String> {
+pub fn mobi_text_and_cover(_path: &Path) -> Result<(String, Option<String>, String), String> {
     Err("MOBI/AZW import is desktop-only in this build.".to_string())
 }
 
@@ -1484,7 +1525,7 @@ fn ebook_convert_candidates() -> Vec<std::ffi::OsString> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn mobi_text_inner(path: &Path, tmp: &Path) -> Result<(String, Option<String>), String> {
+fn mobi_text_inner(path: &Path, tmp: &Path) -> Result<(String, Option<String>, String), String> {
     let target = tmp.join("converted.epub");
     for bin in ebook_convert_candidates() {
         let mut command = Command::new(&bin);

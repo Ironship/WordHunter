@@ -230,15 +230,15 @@ and production-format ZIPs can be exchanged (see Export / Settings rows).
 | Feature | Native status | Notes |
 | --- | --- | --- |
 | Library — paste, .txt/.md import | Implemented | Paste-to-add form, file import via `rfd`, search and delete (`views/library.rs`). |
-| Library — EPUB import | Implemented | `import_formats::epub_text` (ZIP/OPF/spine via the `zip` crate) with production-rule cover extraction (OPF meta/manifest cover-image → data URL, 1.5 MB cap; MOBI via Calibre-converted EPUB likewise). No author extraction. Covers also come from Gutenberg (`image/jpeg`) and Wikipedia/Wikinews thumbnails in Discover, and round-trip in production ZIPs (`coverDataUrl`/`coverUrl`). |
+| Library — EPUB import | Implemented | `import_formats::epub_text` (ZIP/OPF/spine via the `zip` crate) with production-rule cover extraction (OPF meta/manifest cover-image → data URL, 1.5 MB cap; MOBI via Calibre-converted EPUB likewise) and first-supercreator author extraction. Covers also come from Gutenberg (`image/jpeg`) and Wikipedia/Wikinews thumbnails in Discover, and round-trip in production ZIPs (`coverDataUrl`/`coverUrl`). |
 | Library — PDF text layer | Implemented | Per-page embedded text via `pdf-extract` (`pdf_text`, pages joined with form feeds); no text layer gives a dedicated error before OCR fallback. The desktop reader shows the source PDF page image (rendered via `pdftoppm`) above the text for PDF-imported books, with prev/next page buttons. |
 | Library — scanned PDF / image OCR | Desktop-only | JPG/PNG/WebP images and scanned PDFs: prefers system `tesseract` + `pdftoppm`, otherwise falls back to a found production PaddleOCR runner binary (`wordhunter-paddleocr`, env `WORDHUNTER_PADDLEOCR_RUNNER` or next to the exe / in `src-tauri/ocr-runtime/bin/`). Android stubs return a desktop-only error. No OCR page-image/word-box overlays. |
 | Library — MOBI/AZW/AZW3 | Desktop-only | Via Calibre `ebook-convert` (`WORDHUNTER_EBOOK_CONVERT` or on PATH) converted to EPUB, then the EPUB extractor. Android stub returns a desktop-only error. |
 | Library — subtitles SRT/VTT | Implemented | `import_formats::subtitle_text`. Reachable through the file dialog, which is desktop-only on Android (see Android Pocket row). |
 | Library — YouTube captions | Desktop-only | Via external `yt-dlp` (`WORDHUNTER_YTDLP`), run synchronously (the UI freezes while it downloads). Android stub returns a desktop-only error. No watch-page scraping, no yt-dlp timeout machinery. |
-| Library — WoW addon import | Implemented (desktop file dialog) | `.lua` SavedVariables export (`WordHunterWoWExport = "WHWn|…"`, V1–V3) parsed in `import_formats::wow_addon_entries` and merged into the `de` profile with production's resolve/merge rules (status/timestamp clocks, quest sentence as example); 8 MiB cap, strict validation aborts the whole import. Post-import auto-translation of missing translations is not ported (reader's translate worker is not reusable from the library). |
-| Library — Gutenberg Discover | Implemented | `View::Discover`: Gutendex search by query + current learning language, download plain text and add to the library (8 MB cap). |
-| Library — Wikipedia/Wikinews Discover | Implemented | MediaWiki sources in the same Discover view (toggle next to Gutenberg): production `mediawiki.ts` search/article-text requests ported verbatim, production `mw-{profile}-{source}-{apiLang}-{pageId}` book ids, dedup against the library, article plain text added as a book. No pagination/sort UI (same limitation as Gutendex here). |
+| Library — WoW addon import | Implemented (desktop file dialog) | `.lua` SavedVariables export (`WordHunterWoWExport = "WHWn|…"`, V1–V3) parsed in `import_formats::wow_addon_entries` and merged into the `de` profile with production's resolve/merge rules (status/timestamp clocks, quest sentence as example); 8 MiB cap, strict validation aborts the whole import. After import, missing translations of changed/new entries are auto-translated in the background via the configured provider (capped at 50 entries; production translates uncapped). |
+| Library — Gutenberg Discover | Implemented | `View::Discover`: Gutendex search by query + current learning language, production sort values (`popular`/`ascending`/`descending` pass through, `year-asc`/`year-desc` reorder client-side by author birth year), append-style Load more pagination, download plain text and add to the library (8 MB cap). |
+| Library — Wikipedia/Wikinews Discover | Implemented | MediaWiki sources in the same Discover view (toggle next to Gutenberg): production `mediawiki.ts` search/article-text requests ported verbatim, production `mw-{profile}-{source}-{apiLang}-{pageId}` book ids, dedup against the library, article plain text added as a book. Sort select follows production (disabled for Wikipedia, enabled for Wikinews via the ported gsrsort branches); Load more appends deduped pages. |
 | Reader — highlighting by status | Implemented | Learning words amber-underlined; New words red-underlined when the `highlight_new` preference is on; Known plain; Ignored dimmed; known/ignored can be dimmed instead of hidden; selected word gets accent background/underline (`views/reader.rs`). |
 | Reader — word panel | Implemented | Clickable words open the panel with status, translation/note/example editing and dictionary/context actions. |
 | Reader — in-text grading | Implemented | Due words show Again/Hard/Good/Easy grade buttons (labelled 1/3/4/5) in the panel; in-text review mode grades due words inline with keyboard 1–5. No separate show-answer reveal step (see Known limitations). |
@@ -331,10 +331,12 @@ Consolidated from the sections above (the "Live probes" subsection under
   Edge TTS/read-along, AI explainer, ZIP transfer, Android packaging) has
   since landed per the feature table — read that paragraph as history.
 - Reader gaps: word images exist (`image_url`, shown in the reader
-  panel and on flashcards; picked as the first Wikipedia thumbnail or
-  entered as a URL, and clearable via the vocab editor — but the reader
-  `i` key still opens browser MediaSearch instead of an in-panel picker).
-  The production in-panel show-answer reveal flow is only partly mirrored
+  panel and on flashcards; picked from a 3-thumbnail Wikipedia picker —
+  `i` key in the reader, Add image on flashcards — or entered as a URL,
+  removable via the card × or the vocab editor). PDF page text can be
+  corrected per page from the reader, but production's sentence-mode
+  correction and word-geometry reconciliation are not ported. The
+  production in-panel show-answer reveal flow is only partly mirrored
   (in-text review grading exists via panel buttons/keys, but there is no
   separate reveal step). Smart suggestions (German article / separable
   verbs) are ported, and accepting an article suggestion now stores it.

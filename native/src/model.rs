@@ -448,6 +448,10 @@ pub struct Prefs {
     /// gates the startup update check exactly like production.
     #[serde(default)]
     pub privacy_choice_made: bool,
+    /// Feedback-sound volume 0..=1 (production `statusSoundVolume`,
+    /// slider 0–100% in steps of 5). Stored raw; clamped at use.
+    #[serde(default = "default_sound_volume")]
+    pub status_sound_volume: f32,
 }
 
 fn default_anki_statuses() -> Vec<String> {
@@ -481,6 +485,9 @@ fn default_pref_algorithm() -> String {
 fn default_true() -> bool {
     true
 }
+fn default_sound_volume() -> f32 {
+    0.55
+}
 
 impl Default for Prefs {
     fn default() -> Self {
@@ -510,6 +517,7 @@ impl Default for Prefs {
             disable_update_check: false,
             skipped_version: String::new(),
             privacy_choice_made: false,
+            status_sound_volume: default_sound_volume(),
         }
     }
 }
