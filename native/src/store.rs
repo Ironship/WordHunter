@@ -43,7 +43,14 @@ impl Store {
         if let Some(records_dir) = &self.records_dir {
             if let Ok(root) = resolve_records_root(records_dir) {
                 if records_dir_has_record_files(&root) {
-                    return load_records_dir(records_dir);
+                    let loaded = load_records_dir(records_dir)?;
+                    if let Some(native_data_dir) = self.path.parent() {
+                        let live_data_dir = live_data_dir_from_records_dir(records_dir);
+                        if live_data_dir != native_data_dir {
+                            sync_book_images_dir(&live_data_dir, native_data_dir);
+                        }
+                    }
+                    return Ok(loaded);
                 }
             }
         }
@@ -81,8 +88,47 @@ impl Store {
                     records_dir.display()
                 ));
             }
+            if let Some(native_data_dir) = self.path.parent() {
+                let live_data_dir = live_data_dir_from_records_dir(records_dir);
+                if live_data_dir != native_data_dir {
+                    sync_book_images_dir(native_data_dir, &live_data_dir);
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Persist one book inline image (`[IMG:<img_name>]`) under the native
+    /// data dir and, when the live production-records mirror is enabled,
+    /// mirror it to `<live_data_dir>/books/<id>/images/<img_name>`.
+    pub fn write_book_image(
+        &self,
+        book_id: &str,
+        img_name: &str,
+        bytes: &[u8],
+    ) -> Result<PathBuf, String> {
+        let Some(native_data_dir) = self.path.parent() else {
+            return Err("Native data directory is unavailable.".to_string());
+        };
+        let Some(dest) = book_image_path(native_data_dir, book_id, img_name) else {
+            return Err("Invalid book image path.".to_string());
+        };
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+        if let Some(records_dir) = &self.records_dir {
+            let live_data_dir = live_data_dir_from_records_dir(records_dir);
+            if live_data_dir != native_data_dir {
+                if let Some(mirror_dest) = book_image_path(&live_data_dir, book_id, img_name) {
+                    if let Some(parent) = mirror_dest.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    std::fs::write(&mirror_dest, bytes).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(dest)
     }
 }
 
@@ -1478,6 +1524,91 @@ pub fn book_image_path(data_dir: &Path, book: &str, img: &str) -> Option<PathBuf
     let book = sanitize_book_asset_id(book)?;
     let img = sanitize_book_asset_id(img)?;
     Some(data_dir.join("books").join(book).join("images").join(img))
+}
+
+/// Derive the production data root (parent of `records/v1` and `books/`)
+/// from a configured `WORDHUNTER_NATIVE_RECORDS_DIR`.
+pub fn live_data_dir_from_records_dir(records_dir: &Path) -> PathBuf {
+    let root = live_records_root(records_dir);
+    if root.file_name().and_then(|n| n.to_str()) == Some("v1") {
+        if let Some(records) = root.parent() {
+            if records.file_name().and_then(|n| n.to_str()) == Some("records") {
+                if let Some(data_dir) = records.parent() {
+                    return data_dir.to_path_buf();
+                }
+            }
+        }
+    } else if root.file_name().and_then(|n| n.to_str()) == Some("records") {
+        if let Some(data_dir) = root.parent() {
+            return data_dir.to_path_buf();
+        }
+    }
+    records_dir.to_path_buf()
+}
+
+/// Best-effort sync of `<src_data_dir>/books/*/images/*` into
+/// `<dst_data_dir>/books/*/images/*`, skipping files whose destination
+/// already exists with matching byte length and mtime >= source.
+fn sync_book_images_dir(src_data_dir: &Path, dst_data_dir: &Path) {
+    let books_root = src_data_dir.join("books");
+    let Ok(book_entries) = std::fs::read_dir(&books_root) else {
+        return;
+    };
+    let mut synced = 0usize;
+    for book_entry in book_entries.flatten() {
+        let Ok(book_meta) = book_entry.metadata() else {
+            continue;
+        };
+        if !book_meta.is_dir() {
+            continue;
+        }
+        let Some(book_raw) = book_entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(book_id) = sanitize_book_asset_id(&book_raw) else {
+            continue;
+        };
+        let images_dir = book_entry.path().join("images");
+        let Ok(image_entries) = std::fs::read_dir(&images_dir) else {
+            continue;
+        };
+        for image_entry in image_entries.flatten() {
+            if synced >= 10_000 {
+                return;
+            }
+            let Ok(src_meta) = image_entry.metadata() else {
+                continue;
+            };
+            if !src_meta.is_file() || src_meta.len() > MAX_BOOK_IMAGE_BYTES {
+                continue;
+            }
+            let Some(name_raw) = image_entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(name) = sanitize_book_asset_id(&name_raw) else {
+                continue;
+            };
+            let Some(dst_path) = book_image_path(dst_data_dir, &book_id, &name) else {
+                continue;
+            };
+            if let Ok(dst_meta) = std::fs::metadata(&dst_path) {
+                let up_to_date = match (src_meta.modified(), dst_meta.modified()) {
+                    (Ok(sm), Ok(dm)) => dst_meta.len() == src_meta.len() && dm >= sm,
+                    _ => dst_meta.len() == src_meta.len(),
+                };
+                if up_to_date {
+                    continue;
+                }
+            }
+            if let Some(parent) = dst_path.parent() {
+                if std::fs::create_dir_all(parent).is_ok()
+                    && std::fs::copy(image_entry.path(), &dst_path).is_ok()
+                {
+                    synced += 1;
+                }
+            }
+        }
+    }
 }
 
 /// Copy `books/<id>/images/<file>` entries out of an extracted

@@ -370,10 +370,10 @@ pub fn install_system_fonts(ctx: &egui::Context) {
 
 /// Windows monitor lookup for the default window placement: find the
 /// monitor whose EDID instance id / description matches the preferred
-/// needle (by default Acer, EDID manufacturer code `ACR`) and center the
+/// needle (by default Dell, EDID manufacturer code `DEL`) and center the
 /// window in its work area. Override the needle with
-/// `WORDHUNTER_NATIVE_MONITOR` (case-insensitive substring, e.g. `SAM` for
-/// Samsung, `DELD0D9` for a specific Dell) or disable the placement with
+/// `WORDHUNTER_NATIVE_MONITOR` (case-insensitive substring, e.g. `ACR` for
+/// Acer, `SAM` for Samsung) or disable the placement with
 /// `WORDHUNTER_NATIVE_NO_PREFERRED_MONITOR=1`. Without a match the OS
 /// default placement is kept. Desktop Windows only; other platforms are
 /// unchanged.
@@ -526,7 +526,8 @@ mod preferred_monitor {
         }
         let needles = match std::env::var("WORDHUNTER_NATIVE_MONITOR") {
             Ok(v) if !v.trim().is_empty() => vec![v.trim().to_lowercase()],
-            _ => vec!["acr".to_string(), "acer".to_string()],
+            // Default (user preference, 2026-12-18): Dell, EDID code `DEL`.
+            _ => vec!["del".to_string(), "dell".to_string()],
         };
         let mut search = Search {
             needles,

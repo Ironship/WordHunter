@@ -26,7 +26,7 @@ Verify by running existing tests, cargo/clippy, and GUI runs instead.
 | `src-tauri/` | Production Rust backend (reference implementation for most features) |
 | `src/web/` | Production TypeScript frontend (reference for GUI behavior, locales in `src/web/i18n/*.json`) |
 | `native/` | The native egui app (this migration) |
-| `native/src/lib.rs` | App entry, fonts, window placement (Acer-first), `android_main` + JNI seeding |
+| `native/src/lib.rs` | App entry, fonts, window placement (Dell-first), `android_main` + JNI seeding |
 | `native/src/main.rs` | Desktop binary entry |
 | `native/src/app.rs` | Shell (sidebar/header), theme, shared AI SSE worker, view routing |
 | `native/src/model.rs` | Data model: `Prefs`, `TextDoc`, `WordEntry`, bookmarks, colors |
@@ -63,7 +63,7 @@ real GUI with screenshots and synthetic clicks, compare against the running Taur
 
 ## 3. What is implemented (parity checklist)
 
-**Shell & Library** — sidebar navigation (Alt+B/R/T/D/V/F/G/Y/S/?), Acer-first window placement
+**Shell & Library** — sidebar navigation (Alt+B/R/T/D/V/F/G/Y/S/?), Dell-first window placement
 (§8), Library cards with tokenizer-accurate stats (CJK-safe), Level/Status/Sort+reverse filters,
 archive/unarchive, card-stats mode + covers prefs, card menu with Edit-book dialog (title/author/
 tags/CEFR/cover upload 1.5 MB cap, text read-only for non-custom kinds), Delete two-step confirm.
@@ -137,7 +137,7 @@ reader image picker) still use desktop dialogs; Android TTS does not exist nativ
 
 Desktop (Windows, repo root):
 ```powershell
-cargo run --manifest-path native/Cargo.toml            # debug GUI (opens on Acer monitor)
+cargo run --manifest-path native/Cargo.toml            # debug GUI (opens on Dell monitor)
 cargo build --release --manifest-path native/Cargo.toml # release exe
 cargo check --manifest-path native/Cargo.toml --lib     # fast check
 cargo clippy --manifest-path native/Cargo.toml --lib    # baseline: 46 warnings, 0 errors — stay warning-neutral
@@ -220,14 +220,16 @@ only *called* on Android). Seeded in `android_main` from `AndroidApp::vm_as_ptr(
 ## 8. Environment & egui quirks (the user has 3 monitors!)
 
 - Monitors (all 96 dpi): **Samsung** DISPLAY3 primary (0,0)-(2048,1152) — user's work screen,
-  keep the native app OFF it; **Acer** DISPLAY1 (-1920,0)-(0,1080) — native app's home
-  (default placement centered on the monitor whose EDID contains `ACR`; overrides
-  `WORDHUNTER_NATIVE_MONITOR=<substring>`, `WORDHUNTER_NATIVE_NO_PREFERRED_MONITOR=1`);
-  **Dell** DISPLAY2 above Acer.
+  keep the native app OFF it; **Dell** DISPLAY2 (-1923,-1080)-(-3,0) — native app's home
+  (default placement centered on the monitor whose EDID contains `DEL`; user preference since
+  2026-12-18, previously Acer/`ACR`; overrides `WORDHUNTER_NATIVE_MONITOR=<substring>`,
+  `WORDHUNTER_NATIVE_NO_PREFERRED_MONITOR=1`); **Acer** DISPLAY1 (-1920,0)-(0,1080) below Dell.
+  Note: per-monitor DPI scaling differs (synthetic clicks via desktop_util needed physical coords
+  on Acer but miss on Dell — prefer keyboard shortcuts there).
 - The installed Tauri original lives at `C:\Program Files\Word Hunter\word-hunter-rustified.exe`
-  and remembers its own position (Samsung). Side-by-side = native on Acer + original on Samsung.
+  and remembers its own position (Samsung). Side-by-side = native on Dell + original on Samsung.
 - **One GUI-driving actor at a time**: the user physically uses Samsung/Dell (mouse/keyboard steal
-  focus). Native window captures via PrintWindow are immune; clicks on the Acer window mostly work
+  focus). Native window captures via PrintWindow are immune; clicks on the native window mostly work
   but race with the user's physical mouse. Prefer keyboard shortcuts and pixel-scanned coordinates.
 - egui quirks already worked around (don't re-break): unique `id_salt` per ScrollArea; allocations
   in Frames/ScrollAreas can overshoot width (content-width feedback — use width-derived columns);

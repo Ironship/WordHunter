@@ -762,21 +762,21 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.label(tr(app, "editBook.titleLabel", "Title"));
-                    ui.add(
+                    let title_response = ui.add(
                         egui::TextEdit::singleline(&mut title)
                             .desired_width(f32::INFINITY)
                             .hint_text(tr(app, "editBook.titleLabel", "Title")),
                     );
                     ui.add_space(6.0);
                     ui.label(tr(app, "editBook.authorLabel", "Author"));
-                    ui.add(
+                    let author_response = ui.add(
                         egui::TextEdit::singleline(&mut author)
                             .desired_width(f32::INFINITY)
                             .hint_text(tr(app, "editBook.authorLabel", "Author")),
                     );
                     ui.add_space(6.0);
                     ui.label(tr(app, "editBook.tagsLabel", "Tags"));
-                    ui.add(
+                    let tags_response = ui.add(
                         egui::TextEdit::singleline(&mut tags)
                             .desired_width(f32::INFINITY)
                             .hint_text("tag1, tag2"),
@@ -834,14 +834,99 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     }
                     ui.add_space(6.0);
-                    ui.label(tr(app, "editBook.textLabel", "Text"));
-                    ui.add_enabled_ui(!readonly_text, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut text)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(10),
+                    ui.label(tr(
+                        app,
+                        "editBook.textLabel",
+                        "Text (You can paste images with Ctrl+V)",
+                    ));
+                    let mut fmt_marker: Option<&'static str> = None;
+                    if !readonly_text {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("B").strong().color(tokens.ink),
+                                    )
+                                    .fill(tokens.panel_strong),
+                                )
+                                .on_hover_text(tr(app, "editBook.formatBold", "Bold (**text**)"))
+                                .clicked()
+                            {
+                                fmt_marker = Some("**");
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("I").italics().color(tokens.ink),
+                                    )
+                                    .fill(tokens.panel_strong),
+                                )
+                                .on_hover_text(tr(app, "editBook.formatItalic", "Italic (*text*)"))
+                                .clicked()
+                            {
+                                fmt_marker = Some("*");
+                            }
+                        });
+                    }
+                    let text_response = ui
+                        .add_enabled_ui(!readonly_text, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut text)
+                                    .id_salt("edit-book-text")
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(10),
+                            )
+                        })
+                        .inner;
+                    if let Some(marker) = fmt_marker {
+                        wrap_edit_book_selection(ui.ctx(), text_response.id, &mut text, marker);
+                        text_response.request_focus();
+                    }
+                    if !readonly_text {
+                        let word_count = text.split_whitespace().count();
+                        let char_count = text.chars().count();
+                        ui.label(
+                            egui::RichText::new(format!("{word_count} · {char_count}"))
+                                .small()
+                                .color(tokens.muted),
                         );
-                    });
+                    }
+                    // Clipboard image paste (desktop; production
+                    // pasteImageToEditBook + document-level cover
+                    // paste): into the text body at the cursor, or as
+                    // cover when no text field is focused.
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        // egui-winit turns Ctrl+V into Event::Paste /
+                        // Event::PasteImage (the V key event never
+                        // reaches egui), so image pastes arrive here.
+                        let paste_image = ui.ctx().input(|i| {
+                            i.events.iter().find_map(|e| match e {
+                                egui::Event::PasteImage(img) => Some(img.clone()),
+                                _ => None,
+                            })
+                        });
+                        if let Some(image) = paste_image {
+                            if let Some(png) = clipboard_png_bytes(&image) {
+                                if text_response.has_focus() && !readonly_text {
+                                    paste_image_into_edit_text(
+                                        app,
+                                        ui.ctx(),
+                                        &edit_id,
+                                        text_response.id,
+                                        &mut text,
+                                        &png,
+                                    );
+                                } else if !text_response.has_focus()
+                                    && !title_response.has_focus()
+                                    && !author_response.has_focus()
+                                    && !tags_response.has_focus()
+                                {
+                                    paste_image_as_cover(app, &mut cover, &png);
+                                }
+                            }
+                        }
+                    }
                 });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -849,7 +934,11 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     cancel_clicked = true;
                 }
                 if ui
-                    .button(egui::RichText::new(tr(app, "editBook.save", "Save")).strong())
+                    .button(
+                        egui::RichText::new(tr(app, "editBook.save", "Save"))
+                            .strong()
+                            .color(tokens.ink),
+                    )
                     .clicked()
                 {
                     save_clicked = true;
@@ -950,6 +1039,163 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         } else {
             state_lock().edit_open = false;
         }
+    }
+}
+
+/// Encode a pasted clipboard image (`Event::PasteImage` payload)
+/// to PNG bytes. Production stores the clipboard file as-is; the
+/// native clipboard path only exposes decoded pixels, so we
+/// re-encode as PNG (any format decodes back via the image crate).
+#[cfg(not(target_os = "android"))]
+fn clipboard_png_bytes(image: &egui::ColorImage) -> Option<Vec<u8>> {
+    let [width, height] = image.resolution();
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for pixel in image.pixels() {
+        rgba.extend_from_slice(&pixel.to_srgba_unmultiplied());
+    }
+    let rgba = image::RgbaImage::from_raw(
+        u32::try_from(width).ok()?,
+        u32::try_from(height).ok()?,
+        rgba,
+    )?;
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(png)
+}
+
+fn char_to_byte_index(text: &str, char_idx: usize) -> usize {
+    text.char_indices()
+        .nth(char_idx)
+        .map(|(byte, _)| byte)
+        .unwrap_or_else(|| text.len())
+}
+
+/// Mirror production `wrapEditBookSelection` (`edit-modal.ts`):
+/// wrap/unwrap the current selection in `**` or `*`, or insert an
+/// empty pair and place the cursor inside when nothing is selected.
+fn wrap_edit_book_selection(
+    ctx: &egui::Context,
+    text_id: egui::Id,
+    text: &mut String,
+    marker: &str,
+) {
+    let mut state = egui::TextEdit::load_state(ctx, text_id).unwrap_or_default();
+    let char_len = text.chars().count();
+    let (start_char, end_char) = match state.cursor.char_range() {
+        Some(range) => {
+            let sorted = range.as_sorted_char_range();
+            (sorted.start.0.min(char_len), sorted.end.0.min(char_len))
+        }
+        None => (char_len, char_len),
+    };
+    let marker_chars = marker.chars().count();
+    let byte_start = char_to_byte_index(text, start_char);
+    let byte_end = char_to_byte_index(text, end_char);
+    let wrapped_before = start_char >= marker_chars
+        && text[char_to_byte_index(text, start_char - marker_chars)..byte_start] == *marker;
+    let wrapped_after = end_char + marker_chars <= char_len
+        && text[byte_end..char_to_byte_index(text, end_char + marker_chars)] == *marker;
+    let new_range = if wrapped_before && wrapped_after {
+        let after_end = char_to_byte_index(text, end_char + marker_chars);
+        let before_start = char_to_byte_index(text, start_char - marker_chars);
+        let inner = text[byte_start..byte_end].to_string();
+        text.replace_range(before_start..after_end, &inner);
+        (start_char - marker_chars, end_char - marker_chars)
+    } else if start_char != end_char {
+        let inner = text[byte_start..byte_end].to_string();
+        let replacement = format!("{marker}{inner}{marker}");
+        text.replace_range(byte_start..byte_end, &replacement);
+        (start_char + marker_chars, end_char + marker_chars)
+    } else {
+        let replacement = format!("{marker}{marker}");
+        text.replace_range(byte_start..byte_end, &replacement);
+        (start_char + marker_chars, start_char + marker_chars)
+    };
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(new_range.0),
+            egui::text::CCursor::new(new_range.1),
+        )));
+    egui::TextEdit::store_state(ctx, text_id, state);
+}
+
+/// Paste-image into the edit text body (production
+/// `pasteImageToEditBook`): stores under `books/<id>/images/` (and
+/// mirrors when `WORDHUNTER_NATIVE_RECORDS_DIR` is enabled) and
+/// inserts `\n[IMG:<name>]\n` at the cursor, replacing the selection.
+/// Oversize (>16 MB encoded) shows the import-failed toast.
+#[cfg(not(target_os = "android"))]
+fn paste_image_into_edit_text(
+    app: &mut WordHunterApp,
+    ctx: &egui::Context,
+    edit_id: &str,
+    text_id: egui::Id,
+    text: &mut String,
+    bytes: &[u8],
+) {
+    let failed = |app: &mut WordHunterApp| {
+        app.set_status(tr(app, "toast.importFailed", "Import failed."));
+    };
+    if bytes.len() > 16 * 1024 * 1024 {
+        failed(app);
+        return;
+    }
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let img_name = format!("img_{millis}.png");
+    if app
+        .store
+        .write_book_image(edit_id, &img_name, bytes)
+        .is_err()
+    {
+        failed(app);
+        return;
+    }
+    let mut state = egui::TextEdit::load_state(ctx, text_id).unwrap_or_default();
+    let (start_char, end_char) = match state.cursor.char_range() {
+        Some(range) => {
+            let sorted = range.as_sorted_char_range();
+            (sorted.start.0, sorted.end.0)
+        }
+        None => {
+            let n = text.chars().count();
+            (n, n)
+        }
+    };
+    let inserted = format!("\n[IMG:{img_name}]\n");
+    let byte_start = char_to_byte_index(text, start_char);
+    let byte_end = char_to_byte_index(text, end_char);
+    text.replace_range(byte_start..byte_end, &inserted);
+    let new_pos = start_char + inserted.chars().count();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(new_pos),
+        )));
+    egui::TextEdit::store_state(ctx, text_id, state);
+}
+
+/// Paste-image as the book cover (production document-level paste
+/// into the open edit dialog): same 1.5 MB data-URL cap as upload.
+#[cfg(not(target_os = "android"))]
+fn paste_image_as_cover(app: &mut WordHunterApp, cover: &mut String, bytes: &[u8]) {
+    if bytes.len() as u64 <= crate::import_formats::EPUB_COVER_MAX_BYTES {
+        *cover = format!(
+            "data:{};base64,{}",
+            crate::import_formats::mime_from_path("cover.png"),
+            crate::import_formats::base64_encode(bytes)
+        );
+    } else {
+        app.set_status(tr(
+            app,
+            "toast.coverTooBig",
+            "Cover is too large (max ~1.5 MB).",
+        ));
     }
 }
 
