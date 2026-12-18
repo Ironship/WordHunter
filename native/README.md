@@ -240,7 +240,7 @@ and production-format ZIPs can be exchanged (see Export / Settings rows).
 | Library — paste, .txt/.md import | Implemented | Paste-to-add form, file import via `rfd`, search and delete (`views/library.rs`). |
 | Library — EPUB import | Implemented | `import_formats::epub_text` (ZIP/OPF/spine via the `zip` crate) with production-rule cover extraction (OPF meta/manifest cover-image → data URL, 1.5 MB cap; MOBI via Calibre-converted EPUB likewise) and first-supercreator author extraction. Covers also come from Gutenberg (`image/jpeg`) and Wikipedia/Wikinews thumbnails in Discover, and round-trip in production ZIPs (`coverDataUrl`/`coverUrl`). |
 | Library — PDF text layer | Implemented | Per-page embedded text via `pdf-extract` (`pdf_text`, pages joined with form feeds); no text layer gives a dedicated error before OCR fallback. The desktop reader shows the source PDF page image (rendered via `pdftoppm`) above the text for PDF-imported books, with prev/next page buttons. |
-| Library — scanned PDF / image OCR | Desktop-only | JPG/PNG/WebP images and scanned PDFs: prefers system `tesseract` + `pdftoppm`, otherwise falls back to a found production PaddleOCR runner binary (`wordhunter-paddleocr`, env `WORDHUNTER_PADDLEOCR_RUNNER` or next to the exe / in `src-tauri/ocr-runtime/bin/`). Android stubs return a desktop-only error. No OCR page-image/word-box overlays. |
+| Library — scanned PDF / image OCR | Desktop-only | JPG/PNG/WebP images and scanned PDFs: prefers system `tesseract` + `pdftoppm`, otherwise falls back to a found production PaddleOCR runner binary (`wordhunter-paddleocr`, env `WORDHUNTER_PADDLEOCR_RUNNER` or next to the exe / in `src-tauri/ocr-runtime/bin/`). Android stubs return a desktop-only error. Word boxes are captured per page (Paddle JSON `words`/`lines` or tesseract TSV), stored on the book (`pdfOcrPages` + `pdfOcrEngine`, mapped both ways in production ZIPs/records), and painted as clickable overlays on the reader's page image; OCR corrections reconcile the boxes to the corrected text (LCS-anchored merge/split, production `reconcilePdfPageWords`). Overlay pages derived from a PDF's own text layer are not generated on direct import (they are picked up from production imports). |
 | Library — MOBI/AZW/AZW3 | Desktop-only | Via Calibre `ebook-convert` (`WORDHUNTER_EBOOK_CONVERT` or on PATH) converted to EPUB, then the EPUB extractor. Android stub returns a desktop-only error. |
 | Library — subtitles SRT/VTT | Implemented | `import_formats::subtitle_text`. Reachable through the file dialog, which is desktop-only on Android (see Android Pocket row). |
 | Library — YouTube captions | Desktop-only | Two-stage via external `yt-dlp` (`WORDHUNTER_YTDLP`) on worker threads (UI stays responsive): list tracks with `yt-dlp -J` (60 s budget; manual tracks first, then automatic, deduped like production), pick one in a dialog (a lone track downloads directly), then download it with `--sub-langs <code>` + `--write-subs`/`--write-auto-subs` under the production 110 s budget. The created book takes title/author/thumbnail from yt-dlp. Android stub returns a desktop-only error. No watch-page scraping. |
@@ -347,7 +347,9 @@ Consolidated from the sections above (the "Live probes" subsection under
   corrected per page and per sentence from the reader (sentence button
   in the PDF page header with a word selected, or double-clicking a PDF
   word; production's fallback sentence-boundary scan ported), but
-  word-geometry reconciliation for corrected OCR words is not ported. The
+  word-geometry reconciliation for corrected OCR words is ported
+  (boxes are captured at import, painted as clickable overlays, and
+  LCS-reconciled to the corrected page text on correction saves). The
   production in-panel show-answer flow is mirrored (masked prompt with
   Show answer/Enter reveal, read-only revealed translation, numeric 1–5
   grades with legend, "Review recorded." state, and the
@@ -367,10 +369,10 @@ Consolidated from the sections above (the "Live probes" subsection under
   110 s budget, so the UI stays responsive).
   On Android these, the `rfd` file dialogs (hence Library file import and
   Export save/open dialogs) and TTS return desktop-only errors/stubs.
-  Import simplifications vs production: no OCR page-image/word-box
-  overlays, no watch-page scraping for YouTube (track listing and
-  download go through yt-dlp `-J` instead), Discover downloads capped
-  at 8 MB.
+  Import simplifications vs production: no watch-page scraping for
+  YouTube (track listing and download go through yt-dlp `-J` instead),
+  no text-layer overlay-page generation on direct PDF import, Discover
+  downloads capped at 8 MB.
 - TTS needs network access to the Edge TTS service and is desktop-only.
   "Live probes" below recorded rodio failing on the WebM/Opus audio that
   `edge-tts-rust` 0.1.7 then defaulted to; current `tts.rs` forces MP3

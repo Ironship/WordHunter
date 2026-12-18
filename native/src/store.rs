@@ -1,7 +1,10 @@
 //! Single-file YAML persistence for the experiment, with an opt-in live
 //! production-records mirror (see `WORDHUNTER_NATIVE_RECORDS_DIR` below).
 
-use crate::model::{days_to_iso, seed_data, AppData, Profile, TextDoc, VocabStatus, WordEntry};
+use crate::model::{
+    days_to_iso, seed_data, AppData, OcrWordBox, PdfOcrPage, Profile, TextDoc, VocabStatus,
+    WordEntry,
+};
 use serde_yaml_ng::{Mapping, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -963,6 +966,24 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
     ]
 }
 
+fn ocr_boxes_payload(boxes: &[OcrWordBox]) -> Vec<Value> {
+    boxes
+        .iter()
+        .map(|box_| {
+            let mut payload = Mapping::new();
+            payload.insert("text".into(), box_.text.clone().into());
+            payload.insert("x".into(), box_.x.into());
+            payload.insert("y".into(), box_.y.into());
+            payload.insert("width".into(), box_.width.into());
+            payload.insert("height".into(), box_.height.into());
+            if let Some(confidence) = box_.confidence {
+                payload.insert("confidence".into(), confidence.into());
+            }
+            Value::Mapping(payload)
+        })
+        .collect()
+}
+
 /// WhText payload for one native text (`text`/`content`, `lang`/`language`;
 /// `level` only when non-empty, per the export recipe).
 fn text_export_payload(text: &TextDoc) -> Value {
@@ -988,6 +1009,40 @@ fn text_export_payload(text: &TextDoc) -> Value {
     }
     if text.position_chars > 0 {
         payload.insert("positionChars".into(), text.position_chars.into());
+    }
+    if !text.pdf_ocr_pages.is_empty() {
+        let pages: Vec<Value> = text
+            .pdf_ocr_pages
+            .iter()
+            .map(|page| {
+                let mut payload = Mapping::new();
+                if !page.image_name.is_empty() {
+                    payload.insert("imageName".into(), page.image_name.clone().into());
+                }
+                payload.insert("width".into(), page.width.into());
+                payload.insert("height".into(), page.height.into());
+                payload.insert("text".into(), page.text.clone().into());
+                if let Some(corrected) = &page.corrected_text {
+                    payload.insert("correctedText".into(), corrected.clone().into());
+                }
+                payload.insert(
+                    "words".into(),
+                    Value::Sequence(ocr_boxes_payload(&page.words)),
+                );
+                payload.insert(
+                    "lines".into(),
+                    Value::Sequence(ocr_boxes_payload(&page.lines)),
+                );
+                if !page.bounds_version.is_empty() {
+                    payload.insert("boundsVersion".into(), page.bounds_version.clone().into());
+                }
+                Value::Mapping(payload)
+            })
+            .collect();
+        payload.insert("pdfOcrPages".into(), Value::Sequence(pages));
+    }
+    if !text.pdf_ocr_engine.is_empty() {
+        payload.insert("pdfOcrEngine".into(), text.pdf_ocr_engine.clone().into());
     }
     Value::Mapping(payload)
 }
@@ -1926,6 +1981,25 @@ fn map_text_doc(record: &ParsedRecord) -> Option<TextDoc> {
     } else {
         updated
     };
+    let pdf_ocr_pages = parse_pdf_ocr_pages(data);
+    // With OCR pages present, rebuild the content from their effective
+    // texts joined by form feeds so the native reader's page
+    // segmentation (form-feed based) aligns with `pdfOcrPages`
+    // (production joins pages with "\n\n" instead).
+    let content = if pdf_ocr_pages.is_empty() {
+        extract_content(data)
+    } else {
+        let joined = pdf_ocr_pages
+            .iter()
+            .map(PdfOcrPage::effective_text)
+            .collect::<Vec<_>>()
+            .join("\n\u{C}\n");
+        if joined.trim().is_empty() {
+            extract_content(data)
+        } else {
+            joined
+        }
+    };
     Some(TextDoc {
         id: id.clone(),
         title: if title.trim().is_empty() { id } else { title },
@@ -1933,7 +2007,7 @@ fn map_text_doc(record: &ParsedRecord) -> Option<TextDoc> {
         language: first_nonempty(data, &["lang", "language"]),
         level: ystr(data, "level"),
         cover_url: first_nonempty(data, &["coverDataUrl", "coverUrl"]),
-        content: extract_content(data),
+        content,
         // Local-only PDF source path (native model); production records
         // carry no such path, so imported texts start without one.
         source_path: String::new(),
@@ -1945,6 +2019,8 @@ fn map_text_doc(record: &ParsedRecord) -> Option<TextDoc> {
         created_at,
         updated_at,
         position_chars: extract_position_chars(data),
+        pdf_ocr_pages,
+        pdf_ocr_engine: ystr(data, "pdfOcrEngine"),
     })
 }
 
@@ -1996,6 +2072,69 @@ fn extract_content(data: &Value) -> String {
         }
     }
     String::new()
+}
+
+/// Production `pdfOcrPages` (or `pages`) payload → native OCR pages.
+/// Word/line entries may be objects (`{text,x,y,width,height,
+/// confidence}`) or bare strings; `correctedText` presence (even
+/// empty) is preserved via `Option`.
+fn parse_pdf_ocr_pages(data: &Value) -> Vec<PdfOcrPage> {
+    let pages = yget(data, "pdfOcrPages")
+        .or_else(|| yget(data, "pages"))
+        .and_then(|value| match value {
+            Value::Sequence(pages) => Some(pages),
+            _ => None,
+        });
+    let Some(pages) = pages else {
+        return Vec::new();
+    };
+    pages
+        .iter()
+        .map(|page| PdfOcrPage {
+            image_name: ystr(page, "imageName"),
+            width: yget(page, "width").and_then(yf64).unwrap_or(0.0),
+            height: yget(page, "height").and_then(yf64).unwrap_or(0.0),
+            text: first_nonempty(page, &["text", "content"]),
+            corrected_text: match yget(page, "correctedText") {
+                Some(Value::String(text)) => Some(text.clone()),
+                _ => None,
+            },
+            words: parse_ocr_boxes(page, "words"),
+            lines: parse_ocr_boxes(page, "lines"),
+            bounds_version: ystr(page, "boundsVersion"),
+        })
+        .collect()
+}
+
+fn parse_ocr_boxes(page: &Value, key: &str) -> Vec<OcrWordBox> {
+    let Some(Value::Sequence(items)) = yget(page, key) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Value::String(text) if !text.trim().is_empty() => Some(OcrWordBox {
+                text: text.clone(),
+                ..OcrWordBox::default()
+            }),
+            Value::Mapping(_) => {
+                let text = ystr(item, "text");
+                if text.trim().is_empty() {
+                    None
+                } else {
+                    Some(OcrWordBox {
+                        text,
+                        x: yget(item, "x").and_then(yf64).unwrap_or(0.0),
+                        y: yget(item, "y").and_then(yf64).unwrap_or(0.0),
+                        width: yget(item, "width").and_then(yf64).unwrap_or(0.0),
+                        height: yget(item, "height").and_then(yf64).unwrap_or(0.0),
+                        confidence: yget(item, "confidence").and_then(yf64),
+                    })
+                }
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn extract_position_chars(data: &Value) -> usize {

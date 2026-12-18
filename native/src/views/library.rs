@@ -101,6 +101,8 @@ fn add_text(
     level: &str,
     cover_url: &str,
     source_path: &str,
+    pdf_ocr_pages: Vec<crate::model::PdfOcrPage>,
+    pdf_ocr_engine: &str,
 ) {
     let lang = {
         let lang = language.trim();
@@ -140,6 +142,8 @@ fn add_text(
         created_at: now.clone(),
         updated_at: now,
         position_chars: 0,
+        pdf_ocr_pages,
+        pdf_ocr_engine: pdf_ocr_engine.to_string(),
     });
     app.selected_text_id = Some(id);
     app.save();
@@ -666,7 +670,17 @@ fn poll_youtube_captions(app: &mut WordHunterApp) -> bool {
                 };
                 let lang = app.current_lang();
                 add_text(
-                    app, &title, &author, &lang, &text, "youtube", "", &cover, "",
+                    app,
+                    &title,
+                    &author,
+                    &lang,
+                    &text,
+                    "youtube",
+                    "",
+                    &cover,
+                    "",
+                    Vec::new(),
+                    "",
                 );
                 state_lock().youtube_url.clear();
             }
@@ -1049,6 +1063,18 @@ fn stat_label(
 /// The import form card content (right column on desktop widths, bottom
 /// sheet on compact widths): heading, file-import button, paste fields,
 /// YouTube URL row and the submit button. Returns the pending add-text /
+/// File-import outcome: `(content, cover, author, ocr_pages, ocr_engine)`.
+type FileImportResult = Result<
+    (
+        String,
+        Option<String>,
+        String,
+        Vec<crate::model::PdfOcrPage>,
+        String,
+    ),
+    String,
+>;
+
 /// YouTube requests for `show()` to apply (the file-import handler runs
 /// inline here, as before).
 fn show_import_card(
@@ -1113,30 +1139,40 @@ fn show_import_card(
                     // Same language `add_text` below gives the new TextDoc, so
                     // OCR (PDF fallback / images) recognizes in that language.
                     let lang = app.current_lang();
-                    let imported: Result<(String, Option<String>, String), String> =
-                        match extension.as_str() {
-                            "epub" => crate::import_formats::epub_text_and_cover(&path),
-                            // Text layer first; scanned PDFs fall back to OCR here.
-                            "pdf" => crate::import_formats::pdf_text_or_ocr(&path, &lang)
-                                .map(|text| (text, None, String::new())),
-                            "jpg" | "jpeg" | "png" | "webp" => {
-                                crate::import_formats::image_ocr_text(&path, &lang)
-                                    .map(|text| (text, None, String::new()))
-                            }
-                            "mobi" | "azw" | "azw3" => {
-                                crate::import_formats::mobi_text_and_cover(&path)
-                            }
-                            "srt" | "vtt" => crate::import_formats::subtitle_text(&path)
-                                .map(|text| (text, None, String::new())),
-                            _ => std::fs::read_to_string(&path)
-                                .map(|text| (text, None, String::new()))
-                                .map_err(|e| format!("Could not import file: {e}")),
-                        };
+                    let imported: FileImportResult = match extension.as_str() {
+                        "epub" => crate::import_formats::epub_text_and_cover(&path).map(
+                            |(text, cover, author)| {
+                                (text, cover, author, Vec::new(), String::new())
+                            },
+                        ),
+                        // Text layer first; scanned PDFs fall back to OCR
+                        // (with per-page word boxes) here.
+                        "pdf" => crate::import_formats::pdf_import(&path, &lang).map(
+                            |(text, pages, engine)| (text, None, String::new(), pages, engine),
+                        ),
+                        "jpg" | "jpeg" | "png" | "webp" => crate::import_formats::image_ocr_import(
+                            &path, &lang,
+                        )
+                        .map(|(text, pages, engine)| (text, None, String::new(), pages, engine)),
+                        "mobi" | "azw" | "azw3" => crate::import_formats::mobi_text_and_cover(
+                            &path,
+                        )
+                        .map(|(text, cover, author)| {
+                            (text, cover, author, Vec::new(), String::new())
+                        }),
+                        "srt" | "vtt" => crate::import_formats::subtitle_text(&path)
+                            .map(|text| (text, None, String::new(), Vec::new(), String::new())),
+                        _ => std::fs::read_to_string(&path)
+                            .map(|text| (text, None, String::new(), Vec::new(), String::new()))
+                            .map_err(|e| format!("Could not import file: {e}")),
+                    };
                     match imported {
-                        Ok((content, _cover, _author)) if content.trim().is_empty() => {
+                        Ok((content, _cover, _author, _pages, _engine))
+                            if content.trim().is_empty() =>
+                        {
                             app.set_status("Imported file is empty.");
                         }
-                        Ok((content, cover, author)) => {
+                        Ok((content, cover, author, ocr_pages, ocr_engine)) => {
                             let title = path
                                 .file_stem()
                                 .map(|s| s.to_string_lossy().into_owned())
@@ -1160,6 +1196,8 @@ fn show_import_card(
                                 "",
                                 cover.as_deref().unwrap_or(""),
                                 &source_path,
+                                ocr_pages,
+                                &ocr_engine,
                             );
                         }
                         Err(e) => {
@@ -1564,7 +1602,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             app.set_status(tr(app, "toast.emptyFields", "Fill in the title and text."));
         } else {
             add_text(
-                app, &title, &author, &language, &content, "paste", &level, "", "",
+                app,
+                &title,
+                &author,
+                &language,
+                &content,
+                "paste",
+                &level,
+                "",
+                "",
+                Vec::new(),
+                "",
             );
             let mut st = state_lock();
             st.new_title.clear();

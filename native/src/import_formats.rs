@@ -5,12 +5,13 @@
 //!
 //! Mirrors the production implementations in `src-tauri` (`ebook/`,
 //! `subtitles.rs`, `youtube_captions.rs`, `pdf_text_layer.rs`, `pdf_ocr/`)
-//! with simplifications noted where they occur: no page-image/word-box
-//! overlays from OCR and
-//! no watch-page scraping for YouTube. Desktop OCR prefers the system
-//! tesseract + pdftoppm pair and otherwise falls back to the production
-//! PaddleOCR runner binary (`wordhunter-paddleocr`) when one is found.
+//! with simplifications noted where they occur: no watch-page scraping
+//! for YouTube. Desktop OCR prefers the system tesseract + pdftoppm
+//! pair and otherwise falls back to the production PaddleOCR runner
+//! binary (`wordhunter-paddleocr`) when one is found; both paths capture
+//! per-page word boxes (`PdfOcrPage`) for the reader overlay.
 
+use crate::model::{OcrWordBox, PdfOcrPage};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
@@ -780,6 +781,17 @@ fn no_text_layer_error() -> String {
     NO_TEXT_LAYER_ERROR.to_string()
 }
 
+/// Text layer first (no OCR pages), OCR fallback with word-box pages
+/// when the PDF has no text layer. Returns
+/// `(content, pdf_ocr_pages, pdf_ocr_engine)`.
+pub fn pdf_import(path: &Path, lang: &str) -> Result<(String, Vec<PdfOcrPage>, String), String> {
+    match pdf_text(path) {
+        Ok(text) => Ok((text, Vec::new(), String::new())),
+        Err(e) if e == NO_TEXT_LAYER_ERROR => pdf_ocr_import(path, lang),
+        Err(e) => Err(e),
+    }
+}
+
 /// Text layer first; when the PDF has none, fall back to OCR (desktop only,
 /// see [`pdf_ocr_text`]). Other extraction errors are returned unchanged.
 pub fn pdf_text_or_ocr(path: &Path, lang: &str) -> Result<String, String> {
@@ -807,8 +819,8 @@ pub fn pdf_text_or_ocr(path: &Path, lang: &str) -> Result<String, String> {
 // (env `WORDHUNTER_PADDLEOCR_RUNNER`, next to the executable under
 // `ocr-runtime/bin/`, or in this repo's `src-tauri/ocr-runtime/bin/`) and
 // speaks the identical protocol to it. Simplifications vs production: no
-// job state/cancellation/deadlines, no page-image or word-box overlays —
-// only the joined page texts are kept.
+// job state/cancellation/deadlines; per-page word boxes are captured
+// (Paddle JSON words/lines, tesseract TSV) for the reader overlay.
 
 #[cfg(not(target_os = "android"))]
 const OCR_TOOLS_NOT_FOUND: &str = "OCR tools not found: install poppler-utils \
@@ -823,16 +835,80 @@ const OCR_TOOLS_NOT_FOUND: &str = "OCR tools not found: install poppler-utils \
 /// it for both tools). Errors with [`OCR_TOOLS_NOT_FOUND`] when neither
 /// is available.
 #[cfg(not(target_os = "android"))]
-pub fn pdf_ocr_text(path: &Path, lang: &str) -> Result<String, String> {
+pub fn pdf_ocr_import(
+    path: &Path,
+    lang: &str,
+) -> Result<(String, Vec<PdfOcrPage>, String), String> {
     if tesseract_available() && pdftoppm_available() {
-        return tesseract_pdf_text(path, lang);
-    }
-    if let Some(runner) = find_paddle_runner() {
-        let text = run_paddle_runner(&runner, path, 0, lang)?;
+        let pages = tesseract_pdf_pages(path, lang)?;
+        let text = pages
+            .iter()
+            .map(|page| page.text.clone())
+            .collect::<Vec<_>>()
+            .join(PDF_PAGE_SEPARATOR);
         if text.trim().is_empty() {
             return Err("OCR did not find readable text in this PDF".to_string());
         }
-        return Ok(text);
+        return Ok((text, pages, "tesseract".to_string()));
+    }
+    if let Some(runner) = find_paddle_runner() {
+        let pages = run_paddle_runner(&runner, path, 0, lang)?;
+        let text = pages
+            .iter()
+            .map(|page| page.text.clone())
+            .collect::<Vec<_>>()
+            .join(PDF_PAGE_SEPARATOR);
+        if text.trim().is_empty() {
+            return Err("OCR did not find readable text in this PDF".to_string());
+        }
+        return Ok((text, pages, "paddleocr".to_string()));
+    }
+    Err(OCR_TOOLS_NOT_FOUND.to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn pdf_ocr_text(path: &Path, lang: &str) -> Result<String, String> {
+    pdf_ocr_import(path, lang).map(|(text, _pages, _engine)| text)
+}
+
+/// OCR a single image (JPG/PNG/WebP) to plain text plus its word-box
+/// page. Desktop only; see [`pdf_ocr_text`] for the tool chain.
+#[cfg(not(target_os = "android"))]
+pub fn image_ocr_import(
+    path: &Path,
+    lang: &str,
+) -> Result<(String, Vec<PdfOcrPage>, String), String> {
+    if tesseract_available() {
+        let bin = tesseract_bin();
+        let text = tesseract_image_text(&bin, path, lang)?;
+        let (words, width, height) =
+            tesseract_image_geometry(&bin, path, lang).unwrap_or_else(|| (Vec::new(), 0.0, 0.0));
+        let page = PdfOcrPage {
+            image_name: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            width,
+            height,
+            text: text.clone(),
+            corrected_text: None,
+            words,
+            lines: Vec::new(),
+            bounds_version: String::new(),
+        };
+        return Ok((text, vec![page], "tesseract".to_string()));
+    }
+    if let Some(runner) = find_paddle_runner() {
+        let pages = run_paddle_runner(&runner, path, 1, lang)?;
+        let text = pages
+            .iter()
+            .map(|page| page.text.clone())
+            .collect::<Vec<_>>()
+            .join(PDF_PAGE_SEPARATOR);
+        if text.trim().is_empty() {
+            return Err("OCR did not find readable text in this image".to_string());
+        }
+        return Ok((text, pages, "paddleocr".to_string()));
     }
     Err(OCR_TOOLS_NOT_FOUND.to_string())
 }
@@ -841,22 +917,30 @@ pub fn pdf_ocr_text(path: &Path, lang: &str) -> Result<String, String> {
 /// [`pdf_ocr_text`] for the tool chain.
 #[cfg(not(target_os = "android"))]
 pub fn image_ocr_text(path: &Path, lang: &str) -> Result<String, String> {
-    if tesseract_available() {
-        return tesseract_image_text(&tesseract_bin(), path, lang);
-    }
-    if let Some(runner) = find_paddle_runner() {
-        let text = run_paddle_runner(&runner, path, 1, lang)?;
-        if text.trim().is_empty() {
-            return Err("OCR did not find readable text in this image".to_string());
-        }
-        return Ok(text);
-    }
-    Err(OCR_TOOLS_NOT_FOUND.to_string())
+    image_ocr_import(path, lang).map(|(text, _pages, _engine)| text)
+}
+
+/// OCR needs external desktop binaries the Android build cannot provide.
+#[cfg(target_os = "android")]
+pub fn pdf_ocr_import(
+    _path: &Path,
+    _lang: &str,
+) -> Result<(String, Vec<PdfOcrPage>, String), String> {
+    Err("OCR is desktop-only in this build.".to_string())
 }
 
 /// OCR needs external desktop binaries the Android build cannot provide.
 #[cfg(target_os = "android")]
 pub fn pdf_ocr_text(_path: &Path, _lang: &str) -> Result<String, String> {
+    Err("OCR is desktop-only in this build.".to_string())
+}
+
+/// OCR needs external desktop binaries the Android build cannot provide.
+#[cfg(target_os = "android")]
+pub fn image_ocr_import(
+    _path: &Path,
+    _lang: &str,
+) -> Result<(String, Vec<PdfOcrPage>, String), String> {
     Err("OCR is desktop-only in this build.".to_string())
 }
 
@@ -1108,15 +1192,19 @@ fn tesseract_once(
 }
 
 #[cfg(not(target_os = "android"))]
-fn tesseract_pdf_text(path: &Path, lang: &str) -> Result<String, String> {
+fn tesseract_pdf_pages(path: &Path, lang: &str) -> Result<Vec<PdfOcrPage>, String> {
     let tmp = make_temp_dir("ocr-pdf")?;
-    let result = tesseract_pdf_text_inner(path, &tmp, lang);
+    let result = tesseract_pdf_pages_inner(path, &tmp, lang);
     let _ = std::fs::remove_dir_all(&tmp);
     result
 }
 
 #[cfg(not(target_os = "android"))]
-fn tesseract_pdf_text_inner(path: &Path, tmp: &Path, lang: &str) -> Result<String, String> {
+fn tesseract_pdf_pages_inner(
+    path: &Path,
+    tmp: &Path,
+    lang: &str,
+) -> Result<Vec<PdfOcrPage>, String> {
     let prefix = tmp.join("page");
     let mut command = Command::new(pdftoppm_bin());
     command
@@ -1153,23 +1241,142 @@ fn tesseract_pdf_text_inner(path: &Path, tmp: &Path, lang: &str) -> Result<Strin
     }
 
     let bin = tesseract_bin();
-    let mut texts = Vec::new();
-    for page in &pages {
-        match tesseract_image_text(&bin, page, lang) {
-            Ok(text) => texts.push(text),
+    let mut ocr_pages = Vec::new();
+    for page_path in &pages {
+        let text = match tesseract_image_text(&bin, page_path, lang) {
+            Ok(text) => text,
             // A blank page is not a failed import; keep an empty entry so
             // later pages keep their PDF page numbers.
-            Err(e) if e == "OCR did not find readable text in this image" => {
-                texts.push(String::new())
-            }
+            Err(e) if e == "OCR did not find readable text in this image" => String::new(),
             Err(e) => return Err(e),
-        }
+        };
+        let (words, width, height) = tesseract_image_geometry(&bin, page_path, lang)
+            .unwrap_or_else(|| (Vec::new(), 0.0, 0.0));
+        ocr_pages.push(PdfOcrPage {
+            image_name: String::new(),
+            width,
+            height,
+            text,
+            corrected_text: None,
+            words,
+            lines: Vec::new(),
+            bounds_version: String::new(),
+        });
     }
-    let text = texts.join(PDF_PAGE_SEPARATOR);
-    if text.trim().is_empty() {
+    if ocr_pages.iter().all(|page| page.text.trim().is_empty()) {
         return Err("OCR did not find readable text in this PDF".to_string());
     }
-    Ok(text)
+    Ok(ocr_pages)
+}
+
+/// Word boxes for one image via tesseract TSV output (level-5 word
+/// rows), plus PNG pixel dimensions when readable. Best-effort: any
+/// failure yields `None` and the plain-text import still stands.
+#[cfg(not(target_os = "android"))]
+fn tesseract_image_geometry(
+    bin: &std::ffi::OsStr,
+    path: &Path,
+    lang: &str,
+) -> Option<(Vec<OcrWordBox>, f64, f64)> {
+    let code = tesseract_lang(&ocr_lang_base(lang));
+    let words = tesseract_tsv_once(bin, path, Some(code))
+        .or_else(|failure| {
+            if failure.language_load_failure {
+                tesseract_tsv_once(bin, path, None)
+            } else {
+                Err(failure)
+            }
+        })
+        .ok()?;
+    let (width, height) = png_size(path).unwrap_or((0.0, 0.0));
+    Some((words, width, height))
+}
+
+#[cfg(not(target_os = "android"))]
+fn tesseract_tsv_once(
+    bin: &std::ffi::OsStr,
+    path: &Path,
+    lang_code: Option<&str>,
+) -> Result<Vec<OcrWordBox>, TesseractFailure> {
+    let mut command = Command::new(bin);
+    command
+        .arg(path)
+        .arg("stdout")
+        .arg("--psm")
+        .arg("6")
+        .arg("tsv");
+    if let Some(code) = lang_code {
+        command.arg("-l").arg(code);
+    }
+    command.stdin(Stdio::null());
+    no_window(&mut command);
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(TesseractFailure {
+                message: OCR_TOOLS_NOT_FOUND.to_string(),
+                language_load_failure: false,
+            });
+        }
+        Err(e) => {
+            return Err(TesseractFailure {
+                message: format!("Could not start tesseract: {e}"),
+                language_load_failure: false,
+            });
+        }
+    };
+    if !output.status.success() {
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let language_load_failure = combined.contains("Failed loading language")
+            || combined.contains("Error opening data file")
+            || combined.contains("specified language");
+        return Err(TesseractFailure {
+            message: tool_failure("tesseract", &output),
+            language_load_failure,
+        });
+    }
+    // TSV columns: level, page_num, block_num, par_num, line_num,
+    // word_num, left, top, width, height, conf, text.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut words = Vec::new();
+    for line in stdout.lines().skip(1) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 12 || cols[0] != "5" {
+            continue;
+        }
+        let text = cols[11].trim();
+        if text.is_empty() {
+            continue;
+        }
+        let num = |index: usize| cols[index].parse::<f64>().unwrap_or(0.0);
+        let conf = cols[10].parse::<f64>().unwrap_or(-1.0);
+        words.push(OcrWordBox {
+            text: text.to_string(),
+            x: num(6),
+            y: num(7),
+            width: num(8),
+            height: num(9),
+            confidence: (conf >= 0.0).then(|| conf / 100.0),
+        });
+    }
+    Ok(words)
+}
+
+/// `(width, height)` from a PNG file's IHDR chunk; `None` otherwise.
+#[cfg(not(target_os = "android"))]
+fn png_size(path: &Path) -> Option<(f64, f64)> {
+    let mut header = [0u8; 24];
+    File::open(path).ok()?.read_exact(&mut header).ok()?;
+    if header[..8] != [137, 80, 78, 71, 13, 10, 26, 10] || &header[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(header[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(header[20..24].try_into().ok()?);
+    (width > 0 && height > 0).then_some((f64::from(width), f64::from(height)))
 }
 
 /// Effective OCR language base: `WORDHUNTER_OCR_LANG` (trimmed, non-empty)
@@ -1318,7 +1525,7 @@ fn run_paddle_runner(
     input: &Path,
     max_pages: u64,
     lang: &str,
-) -> Result<String, String> {
+) -> Result<Vec<PdfOcrPage>, String> {
     let tmp = make_temp_dir("paddleocr")?;
     let result = run_paddle_runner_inner(runner, input, max_pages, lang, &tmp);
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1332,7 +1539,7 @@ fn run_paddle_runner_inner(
     max_pages: u64,
     lang: &str,
     tmp: &Path,
-) -> Result<String, String> {
+) -> Result<Vec<PdfOcrPage>, String> {
     let pages_dir = tmp.join("pages");
     std::fs::create_dir_all(&pages_dir).map_err(|e| e.to_string())?;
     let json_path = tmp.join("ocr.json");
@@ -1393,16 +1600,18 @@ fn run_paddle_runner_inner(
                 None => error,
             });
         }
-        return paddle_runner_text(&json_path);
+        return paddle_runner_pages(&json_path);
     }
     Err(accelerated_error.unwrap_or_else(|| OCR_TOOLS_NOT_FOUND.to_string()))
 }
 
-/// Joined page texts from the runner's JSON, extracting each page's text the
-/// way production's `extract_page_text` does (`text`, else joined `words`,
-/// else joined `lines`).
+/// Per-page OCR records from the runner's JSON: page text (extracted
+/// the way production's `extract_page_text` does: `text`, else joined
+/// `words`, else joined `lines`), page size, and word/line boxes.
+/// Empty pages keep an entry so page numbers stay aligned with
+/// [`PDF_PAGE_SEPARATOR`] positions in the joined text.
 #[cfg(not(target_os = "android"))]
-fn paddle_runner_text(json_path: &Path) -> Result<String, String> {
+fn paddle_runner_pages(json_path: &Path) -> Result<Vec<PdfOcrPage>, String> {
     let raw = std::fs::read_to_string(json_path)
         .map_err(|e| format!("PaddleOCR runner did not write OCR JSON: {e}"))?;
     let output: serde_json::Value = serde_json::from_str(&raw)
@@ -1411,13 +1620,77 @@ fn paddle_runner_text(json_path: &Path) -> Result<String, String> {
         .get("pages")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "PaddleOCR runner did not return a pages array".to_string())?;
-    // Keep empty entries (and no overall trim) so PDF page numbers stay
-    // aligned with `PDF_PAGE_SEPARATOR` positions in the joined text.
-    let mut texts = Vec::new();
-    for page in pages {
-        texts.push(paddle_page_text(page));
-    }
-    Ok(texts.join(PDF_PAGE_SEPARATOR))
+    Ok(pages
+        .iter()
+        .map(|page| PdfOcrPage {
+            image_name: page
+                .get("imageName")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            width: page
+                .get("width")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0),
+            height: page
+                .get("height")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0),
+            text: paddle_page_text(page),
+            corrected_text: None,
+            words: paddle_boxes(page.get("words")),
+            lines: paddle_boxes(page.get("lines")),
+            bounds_version: page
+                .get("boundsVersion")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        })
+        .collect())
+}
+
+/// Word/line boxes from one runner JSON array: objects carry
+/// `text/x/y/width/height/confidence`; bare strings become text-only
+/// boxes (zero rect, skipped by the overlay painter but still counted
+/// as source words for reconciliation anchors).
+#[cfg(not(target_os = "android"))]
+fn paddle_boxes(value: Option<&serde_json::Value>) -> Vec<OcrWordBox> {
+    let Some(serde_json::Value::Array(items)) = value else {
+        return Vec::new();
+    };
+    let num = |item: &serde_json::Value, key: &str| {
+        item.get(key)
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0)
+    };
+    items
+        .iter()
+        .filter_map(|item| match item {
+            serde_json::Value::String(text) if !text.trim().is_empty() => Some(OcrWordBox {
+                text: text.clone(),
+                ..OcrWordBox::default()
+            }),
+            serde_json::Value::Object(_) => {
+                let text = item
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if text.trim().is_empty() {
+                    None
+                } else {
+                    Some(OcrWordBox {
+                        text: text.to_string(),
+                        x: num(item, "x"),
+                        y: num(item, "y"),
+                        width: num(item, "width"),
+                        height: num(item, "height"),
+                        confidence: item.get("confidence").and_then(serde_json::Value::as_f64),
+                    })
+                }
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(not(target_os = "android"))]

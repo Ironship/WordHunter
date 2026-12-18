@@ -973,6 +973,201 @@ fn pdf_page_texture(ui: &egui::Ui, key: &PdfPageKey) -> Option<egui::TextureHand
     }
 }
 
+/// One reconciled OCR word box scaled for painting over the page
+/// image (production `.pdf-ocr-word` buttons).
+#[derive(Debug, Clone)]
+struct OcrOverlayWord {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    status: Option<VocabStatus>,
+    selected: bool,
+}
+
+/// Reconciled word boxes for one OCR page, in page-image pixels.
+#[derive(Debug, Clone)]
+struct OcrOverlayPage {
+    page_width: f64,
+    page_height: f64,
+    /// Legacy pdf-text-layer bounds need the production y/height
+    /// correction when painted (see `pdfOcrRect` in production).
+    legacy_bounds: bool,
+    words: Vec<OcrOverlayWord>,
+}
+
+/// Target words of a page text for OCR reconciliation (production
+/// `tokenizedWords` in `pdf-page-text.ts`): word token texts with any
+/// trailing punctuation attached, plus each word's char start.
+fn ocr_target_words(text: &str, lang: &str) -> Vec<(String, usize)> {
+    let mut words: Vec<(String, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    let mut pending: Option<(String, usize)> = None;
+    tokenizer::for_each_token(text, lang, Some("modern"), |kind, token| {
+        let display_len = if kind == TokenKind::Image {
+            format!("[IMG:{token}]").chars().count()
+        } else {
+            token.chars().count()
+        };
+        match kind {
+            TokenKind::Word => {
+                if let Some(done) = pending.take() {
+                    words.push(done);
+                }
+                pending = Some((token.to_string(), cursor));
+            }
+            TokenKind::Text => {
+                if let Some((word, start)) = pending.take() {
+                    let punctuation: String = token
+                        .chars()
+                        .take_while(|c| !c.is_alphanumeric() && !c.is_whitespace())
+                        .collect();
+                    words.push((format!("{word}{punctuation}"), start));
+                }
+            }
+            TokenKind::Image => {
+                if let Some(done) = pending.take() {
+                    words.push(done);
+                }
+            }
+        }
+        cursor += display_len;
+    });
+    if let Some(done) = pending.take() {
+        words.push(done);
+    }
+    words
+}
+
+/// Build the overlay boxes for the reader's current PDF page from the
+/// stored OCR page (source words reconciled to the effective page
+/// text). `None` when the book has no OCR page data for it.
+#[cfg(not(target_os = "android"))]
+fn build_ocr_overlay(
+    app: &WordHunterApp,
+    text_id: &str,
+    content: &str,
+    lang: &str,
+    source_path: &str,
+) -> Option<OcrOverlayPage> {
+    if source_path.trim().is_empty() {
+        return None;
+    }
+    let total = pdf_total_pages(content);
+    let current = match &app.reader.pdf_page_override {
+        Some((id, page)) if id == text_id => (*page).clamp(1, total),
+        _ => page_of_position(content, app.reader.position_chars).clamp(1, total),
+    };
+    let doc = app.data.text(text_id)?;
+    let page = doc.pdf_ocr_pages.get((current - 1) as usize)?;
+    let source_words = page.source_words();
+    if source_words.is_empty() {
+        return None;
+    }
+    let segment = content
+        .split('\u{C}')
+        .nth((current - 1) as usize)
+        .unwrap_or("");
+    let effective = if segment.trim().is_empty() {
+        page.effective_text()
+    } else {
+        segment.to_string()
+    };
+    let targets = ocr_target_words(&effective, lang);
+    let target_texts: Vec<String> = targets.into_iter().map(|(word, _)| word).collect();
+    let reconciled = crate::model::reconcile_ocr_words(&source_words, &target_texts);
+    if reconciled.is_empty() {
+        return None;
+    }
+    let legacy_bounds = (doc.pdf_ocr_engine.contains("pdf-text-layer")
+        || doc.pdf_ocr_engine.contains("pdfium-text-layer"))
+        && page.bounds_version != "text-glyph-v2";
+    let profile = app.data.profiles.get(lang);
+    let words = reconciled
+        .iter()
+        .map(|word| {
+            let key = tokenizer::vocabulary_word_key(&word.text, lang);
+            let status = profile
+                .and_then(|profile| profile.vocab.get(&key))
+                .map(|entry| entry.status);
+            OcrOverlayWord {
+                x: word.x,
+                y: word.y,
+                width: word.width,
+                height: word.height,
+                status,
+                selected: app.selected_word_key.as_deref() == Some(key.as_str()),
+            }
+        })
+        .collect();
+    Some(OcrOverlayPage {
+        page_width: page.width,
+        page_height: page.height,
+        legacy_bounds,
+        words,
+    })
+}
+
+/// Map a clicked overlay word index (page-local, aligned with the
+/// target words of the page segment) to the document word token at
+/// that char offset and select it. Returns false when unmapped.
+#[allow(clippy::too_many_arguments)]
+fn resolve_overlay_word_click(
+    app: &mut WordHunterApp,
+    text_id: &str,
+    title: &str,
+    lang: &str,
+    content: &str,
+    page: u32,
+    word_index: usize,
+    paragraphs: &[&str],
+    paragraph_char_offsets: &[usize],
+    word_positions: &[(usize, usize)],
+    tokenized: &[Vec<TokenInfo>],
+) -> bool {
+    let segments: Vec<&str> = content.split('\u{C}').collect();
+    let index = (page.saturating_sub(1) as usize).min(segments.len().saturating_sub(1));
+    let Some(segment) = segments.get(index) else {
+        return false;
+    };
+    let page_char_start: usize = segments[..index]
+        .iter()
+        .map(|segment| segment.chars().count() + 1) // + form feed
+        .sum();
+    let targets = ocr_target_words(segment, lang);
+    let Some((_, char_start)) = targets.get(word_index) else {
+        return false;
+    };
+    let global_char = page_char_start + *char_start;
+    for (p_idx, tokens) in tokenized.iter().enumerate() {
+        let para_start = paragraph_char_offsets[p_idx];
+        for token in tokens {
+            if token.kind != TokenKind::Word {
+                continue;
+            }
+            if global_char >= para_start + token.char_start
+                && global_char < para_start + token.char_end
+            {
+                if let Some(ordinal) = token.ordinal {
+                    select_ordinal(
+                        app,
+                        text_id,
+                        title,
+                        lang,
+                        paragraphs,
+                        paragraph_char_offsets,
+                        word_positions,
+                        tokenized,
+                        ordinal,
+                    );
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Page-image header (desktop, PDF-sourced texts only): centered current
 /// page image with ‹/› override buttons and a small "Page N" caption.
 /// Renders nothing when `source_path` is empty or the file is gone.
@@ -994,13 +1189,16 @@ fn show_pdf_page_header(
     ocr_segment: &mut String,
     correct_label: &str,
     muted: egui::Color32,
-) {
+    overlay: Option<&OcrOverlayPage>,
+    overlay_clicked: &mut Option<usize>,
+    tokens: &crate::app::ThemeTokens,
+) -> u32 {
     if source_path.trim().is_empty() {
-        return;
+        return 1;
     }
     let meta = match std::fs::metadata(source_path) {
         Ok(meta) if meta.is_file() => meta,
-        _ => return,
+        _ => return 1,
     };
     let total = pdf_total_pages(content);
     let current = match pdf_page_override {
@@ -1028,10 +1226,89 @@ fn show_pdf_page_header(
                     })
                     .min(1.0);
                 let sized = egui::load::SizedTexture::new(texture.id(), size);
-                ui.add(
+                let image_response = ui.add(
                     egui::Image::new(sized)
-                        .fit_to_exact_size(egui::vec2(size.x * scale, size.y * scale)),
+                        .fit_to_exact_size(egui::vec2(size.x * scale, size.y * scale))
+                        .sense(egui::Sense::click()),
                 );
+                if let Some(overlay) = overlay {
+                    // OCR word overlay (production `.pdf-ocr-word`
+                    // buttons positioned by page-relative rects):
+                    // status-colored outlines, accent fill for the
+                    // selected word, click selects the word.
+                    let rect = image_response.rect;
+                    let page_w = if overlay.page_width > 0.0 {
+                        overlay.page_width
+                    } else {
+                        f64::from(size.x)
+                    };
+                    let page_h = if overlay.page_height > 0.0 {
+                        overlay.page_height
+                    } else {
+                        f64::from(size.y)
+                    };
+                    let mut scaled: Vec<egui::Rect> = Vec::with_capacity(overlay.words.len());
+                    for word in &overlay.words {
+                        let (mut x, mut y, mut w, mut h) =
+                            (word.x, word.y, word.width, word.height);
+                        if overlay.legacy_bounds {
+                            let font_height = (h / 1.24).max(1.0);
+                            y -= font_height * 0.82;
+                            h = font_height * 1.04;
+                        }
+                        x = x.clamp(0.0, page_w);
+                        y = y.clamp(0.0, page_h);
+                        w = w.clamp(1.0, (page_w - x).max(1.0));
+                        h = h.clamp(1.0, (page_h - y).max(1.0));
+                        let word_rect = egui::Rect::from_min_max(
+                            rect.min
+                                + egui::vec2(
+                                    (x / page_w) as f32 * rect.width(),
+                                    (y / page_h) as f32 * rect.height(),
+                                ),
+                            rect.min
+                                + egui::vec2(
+                                    ((x + w) / page_w) as f32 * rect.width(),
+                                    ((y + h) / page_h) as f32 * rect.height(),
+                                ),
+                        );
+                        scaled.push(word_rect);
+                        let color = match word.status {
+                            Some(VocabStatus::Learning) => tokens.amber,
+                            Some(VocabStatus::Known) => tokens.green,
+                            Some(VocabStatus::Ignored) => tokens.muted,
+                            _ => tokens.red,
+                        };
+                        if word.selected {
+                            ui.painter().rect_filled(
+                                word_rect,
+                                egui::CornerRadius::same(2),
+                                tokens.accent.gamma_multiply(0.35),
+                            );
+                            ui.painter().rect_stroke(
+                                word_rect,
+                                egui::CornerRadius::same(2),
+                                egui::Stroke::new(2.0, tokens.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        } else {
+                            ui.painter().rect_stroke(
+                                word_rect,
+                                egui::CornerRadius::same(2),
+                                egui::Stroke::new(1.0, color.gamma_multiply(0.75)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    }
+                    if image_response.clicked() {
+                        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                            // The last box painted wins, like DOM order.
+                            if let Some(index) = scaled.iter().rposition(|r| r.contains(pos)) {
+                                *overlay_clicked = Some(index);
+                            }
+                        }
+                    }
+                }
                 ui.add_space(6.0);
             }
         }
@@ -1071,6 +1348,7 @@ fn show_pdf_page_header(
         });
     });
     ui.add_space(10.0);
+    current
 }
 
 /// Reset the OCR correction dialog state (save / cancel / window ×);
@@ -1332,6 +1610,7 @@ fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             };
             if let (Some(text_id), Some(new_segment)) = (&text_id, &new_segment) {
                 if let Some(doc) = app.data.text_mut(text_id) {
+                    let new_segment_for_ocr = new_segment.clone();
                     let new_content = {
                         let mut segments: Vec<&str> = doc.content.split('\u{C}').collect();
                         if segments.is_empty() {
@@ -1343,6 +1622,34 @@ fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         segments.join("\u{C}")
                     };
                     doc.content = new_content;
+                    // Reconcile the page's stored OCR words to the
+                    // corrected text (production
+                    // `updatePdfOcrPageText`): words are rewritten from
+                    // the LCS-anchored reconciliation, and
+                    // correctedText is set (or cleared when the edit
+                    // restores the original OCR text).
+                    let page_index = page.saturating_sub(1) as usize;
+                    if page_index < doc.pdf_ocr_pages.len() {
+                        let language = doc.language.clone();
+                        let ocr_page = &mut doc.pdf_ocr_pages[page_index];
+                        let mut probe = ocr_page.clone();
+                        probe.corrected_text = None;
+                        let original = probe.effective_text();
+                        let corrected = new_segment_for_ocr.trim().to_string();
+                        let target_words: Vec<String> =
+                            ocr_target_words(&new_segment_for_ocr, &language)
+                                .into_iter()
+                                .map(|(word, _)| word)
+                                .collect();
+                        let source_words = ocr_page.source_words();
+                        ocr_page.words =
+                            crate::model::reconcile_ocr_words(&source_words, &target_words);
+                        ocr_page.corrected_text = if corrected == original {
+                            None
+                        } else {
+                            Some(corrected)
+                        };
+                    }
                     doc.updated_at = crate::model::now_iso();
                     saved = true;
                 }
@@ -3022,8 +3329,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // from the parent (vertical) Ui before entering the horizontal
     // row: inside it, `available_height()` reports only the row's
     // initial height and both cards would collapse to ~100px.
+    // OCR word overlay for the current PDF page (desktop only; built
+    // from the stored OCR page, reconciled to the corrected text).
+    #[cfg(not(target_os = "android"))]
+    let ocr_overlay_data = build_ocr_overlay(app, &text_id, &content, &lang, &source_path);
+    #[cfg(target_os = "android")]
+    let ocr_overlay_data: Option<OcrOverlayPage> = None;
+    let mut overlay_word_click: Option<usize> = None;
     let row_height = ui.available_height();
-    let (clicked, dblclicked) = ui
+    let (clicked, dblclicked, header_page) = ui
         .horizontal(|ui| {
             let doc_width = if desktop_panel {
                 (ui.available_width() - 312.0).max(240.0)
@@ -3043,6 +3357,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             .show(ui, |ui| {
                                 let mut clicked: Option<ClickedWord> = None;
                                 let mut dblclicked: Option<ClickedWord> = None;
+                                #[allow(unused_assignments)]
+                                let mut header_page = 1u32;
                                 // Taken out so the paragraph loop can consume it; written back
                                 // after the ScrollArea (None when the paragraph was scrolled to).
                                 let mut nav_scroll_para =
@@ -3062,7 +3378,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             label
                                         }
                                     };
-                                    show_pdf_page_header(
+                                    header_page = show_pdf_page_header(
                                         ui,
                                         &text_id,
                                         &source_path,
@@ -3079,6 +3395,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         &mut app.reader.ocr_correction_segment,
                                         &correct_label,
                                         theme_tokens.muted,
+                                        ocr_overlay_data.as_ref(),
+                                        &mut overlay_word_click,
+                                        &theme_tokens,
                                     );
                                     // Sentence correction (production
                                     // `data-pdf-correct-sentence`, enabled with an OCR word
@@ -3300,7 +3619,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 app.reader.nav_scroll_para = nav_scroll_para;
                                 app.reader.visual_positions = visual_positions;
                                 app.reader.visual_text_id = Some(text_id.clone());
-                                (clicked, dblclicked)
+                                (clicked, dblclicked, header_page)
                             })
                             .inner
                     },
@@ -3328,9 +3647,28 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         })
         .inner;
 
-    if let Some(click) = clicked {
-        app.reader.phrase_anchor = None;
-        select_word(app, &text_id, &title, &lang, &click);
+    // OCR overlay word click (page image): select the mapped word.
+    let mut overlay_handled = false;
+    if let Some(word_index) = overlay_word_click {
+        overlay_handled = resolve_overlay_word_click(
+            app,
+            &text_id,
+            &title,
+            &lang,
+            &content,
+            header_page,
+            word_index,
+            &paragraphs,
+            &paragraph_char_offsets,
+            &word_positions,
+            &tokenized,
+        );
+    }
+    if !overlay_handled {
+        if let Some(click) = clicked {
+            app.reader.phrase_anchor = None;
+            select_word(app, &text_id, &title, &lang, &click);
+        }
     }
     #[cfg(not(target_os = "android"))]
     if let Some(click) = dblclicked {

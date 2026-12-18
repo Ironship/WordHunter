@@ -235,6 +235,401 @@ pub struct TextDoc {
     /// Reading position as a character offset into `content`.
     #[serde(default)]
     pub position_chars: usize,
+    /// Per-page OCR data (production `pdfOcrPages`) for scanned-PDF /
+    /// image OCR imports and production imports: each page's size,
+    /// OCR text, corrected text, and word boxes for the reader
+    /// page-image overlay. Empty for non-OCR texts.
+    #[serde(default)]
+    pub pdf_ocr_pages: Vec<PdfOcrPage>,
+    /// OCR engine that produced `pdf_ocr_pages` (production
+    /// `pdfOcrEngine`), e.g. "paddleocr" / "tesseract".
+    #[serde(default)]
+    pub pdf_ocr_engine: String,
+}
+
+/// One OCR word (or line) box in page-image pixels (production
+/// `PdfOcrWord` in `pdf-page-text.ts`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OcrWordBox {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default)]
+    pub width: f64,
+    #[serde(default)]
+    pub height: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+}
+
+/// One scanned page's OCR record (production `PdfOcrPage`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PdfOcrPage {
+    #[serde(
+        rename = "imageName",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub image_name: String,
+    /// Page image width in pixels (0 when unknown).
+    #[serde(default)]
+    pub width: f64,
+    /// Page image height in pixels (0 when unknown).
+    #[serde(default)]
+    pub height: f64,
+    /// Raw OCR text for the page.
+    #[serde(default)]
+    pub text: String,
+    /// User-corrected page text (production `correctedText`); `None`
+    /// means never corrected (production checks property presence).
+    #[serde(
+        rename = "correctedText",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub corrected_text: Option<String>,
+    /// Source OCR word boxes.
+    #[serde(default)]
+    pub words: Vec<OcrWordBox>,
+    /// Source OCR line boxes (fallback when `words` is empty).
+    #[serde(default)]
+    pub lines: Vec<OcrWordBox>,
+    #[serde(
+        rename = "boundsVersion",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub bounds_version: String,
+}
+
+impl PdfOcrPage {
+    /// Production `effectivePdfPageText`: corrected text when present,
+    /// else the OCR text, else joined lines, else joined words.
+    pub fn effective_text(&self) -> String {
+        if let Some(corrected) = &self.corrected_text {
+            return corrected.trim().to_string();
+        }
+        let text = self.text.trim();
+        if !text.is_empty() {
+            return text.to_string();
+        }
+        let lines: Vec<&str> = self
+            .lines
+            .iter()
+            .map(|line| line.text.trim())
+            .filter(|text| !text.is_empty())
+            .collect();
+        if !lines.is_empty() {
+            return lines.join("\n");
+        }
+        self.words
+            .iter()
+            .map(|word| word.text.trim())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Production `getPdfOcrPageWords`: the stored words, or word
+    /// boxes estimated from the line boxes when there are none.
+    pub fn source_words(&self) -> Vec<OcrWordBox> {
+        let words: Vec<OcrWordBox> = self
+            .words
+            .iter()
+            .filter(|word| !word.text.trim().is_empty())
+            .cloned()
+            .collect();
+        if !words.is_empty() {
+            return words;
+        }
+        self.lines.iter().flat_map(estimate_line_words).collect()
+    }
+}
+
+/// Estimate word boxes from a line box by splitting its text on
+/// whitespace and distributing the line width proportionally to
+/// normalized word lengths (the native stand-in for production's
+/// canvas-measured `layoutPdfOcrLineWords`).
+fn estimate_line_words(line: &OcrWordBox) -> Vec<OcrWordBox> {
+    let texts: Vec<&str> = line.text.split_whitespace().collect();
+    if texts.is_empty() {
+        return Vec::new();
+    }
+    if finite_rect(line).is_none() || texts.len() == 1 {
+        return texts
+            .iter()
+            .map(|text| OcrWordBox {
+                text: (*text).to_string(),
+                ..line.clone()
+            })
+            .collect();
+    }
+    let weights: Vec<f64> = texts
+        .iter()
+        .map(|text| normalize_overlay_word(text).chars().count().max(1) as f64)
+        .collect();
+    let total: f64 = weights.iter().sum();
+    let mut offset = 0.0;
+    texts
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let width = if index + 1 == texts.len() {
+                line.width - offset
+            } else {
+                line.width * (weights[index] / total)
+            };
+            let word = OcrWordBox {
+                text: (*text).to_string(),
+                x: line.x + offset,
+                y: line.y,
+                width: width.max(0.5),
+                height: line.height,
+                confidence: line.confidence,
+            };
+            offset += width;
+            word
+        })
+        .collect()
+}
+
+/// Production `normalizedOverlayWord`: lowercase, keeping only
+/// letters, numbers, apostrophes and hyphens.
+pub fn normalize_overlay_word(value: &str) -> String {
+    value
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '\'' || *c == '\u{2019}' || *c == '-')
+        .collect()
+}
+
+fn finite_rect(word: &OcrWordBox) -> Option<(f64, f64, f64, f64)> {
+    if word.x.is_finite()
+        && word.y.is_finite()
+        && word.width.is_finite()
+        && word.height.is_finite()
+        && word.width > 0.0
+        && word.height > 0.0
+    {
+        Some((word.x, word.y, word.width, word.height))
+    } else {
+        None
+    }
+}
+
+fn merged_overlay_word(source_words: &[OcrWordBox], text: String) -> OcrWordBox {
+    let mut next = source_words.first().cloned().unwrap_or_default();
+    next.text = text;
+    let rects: Option<Vec<(f64, f64, f64, f64)>> = source_words.iter().map(finite_rect).collect();
+    if let Some(rects) = rects.filter(|rects| !rects.is_empty()) {
+        let x = rects
+            .iter()
+            .map(|rect| rect.0)
+            .fold(f64::INFINITY, f64::min);
+        let y = rects
+            .iter()
+            .map(|rect| rect.1)
+            .fold(f64::INFINITY, f64::min);
+        let right = rects
+            .iter()
+            .map(|rect| rect.0 + rect.2)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let bottom = rects
+            .iter()
+            .map(|rect| rect.1 + rect.3)
+            .fold(f64::NEG_INFINITY, f64::max);
+        next.x = x;
+        next.y = y;
+        next.width = right - x;
+        next.height = bottom - y;
+    }
+    next
+}
+
+fn split_overlay_word(source_word: &OcrWordBox, target_words: &[String]) -> Vec<OcrWordBox> {
+    let Some((x, y, width, height)) = finite_rect(source_word) else {
+        return target_words
+            .iter()
+            .map(|text| OcrWordBox {
+                text: text.clone(),
+                ..source_word.clone()
+            })
+            .collect();
+    };
+    if target_words.len() < 2 {
+        return target_words
+            .iter()
+            .map(|text| OcrWordBox {
+                text: text.clone(),
+                ..source_word.clone()
+            })
+            .collect();
+    }
+    let weights: Vec<f64> = target_words
+        .iter()
+        .map(|text| normalize_overlay_word(text).chars().count().max(1) as f64)
+        .collect();
+    let total: f64 = weights.iter().sum();
+    let mut offset = 0.0;
+    target_words
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let word_width = if index + 1 == target_words.len() {
+                width - offset
+            } else {
+                width * (weights[index] / total)
+            };
+            let word = OcrWordBox {
+                text: text.clone(),
+                x: x + offset,
+                y,
+                width: word_width.max(0.5),
+                height,
+                confidence: source_word.confidence,
+            };
+            offset += word_width;
+            word
+        })
+        .collect()
+}
+
+fn reconcile_word_span(source_words: &[OcrWordBox], target_words: &[String]) -> Vec<OcrWordBox> {
+    if target_words.is_empty() || source_words.is_empty() {
+        return Vec::new();
+    }
+    if source_words.len() == target_words.len() {
+        return target_words
+            .iter()
+            .enumerate()
+            .map(|(index, text)| OcrWordBox {
+                text: text.clone(),
+                ..source_words[index].clone()
+            })
+            .collect();
+    }
+    if target_words.len() < source_words.len() {
+        return target_words
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                let start = index * source_words.len() / target_words.len();
+                let end = ((index + 1) * source_words.len() / target_words.len()).max(start + 1);
+                merged_overlay_word(&source_words[start..end], text.clone())
+            })
+            .collect();
+    }
+    source_words
+        .iter()
+        .enumerate()
+        .flat_map(|(index, source_word)| {
+            let start = index * target_words.len() / source_words.len();
+            let end = ((index + 1) * target_words.len() / source_words.len()).max(start + 1);
+            split_overlay_word(source_word, &target_words[start..end])
+        })
+        .collect()
+}
+
+/// LCS anchor pairs between normalized source and target words
+/// (production `matchingWordAnchors`).
+fn matching_word_anchors(
+    source_words: &[OcrWordBox],
+    target_words: &[String],
+) -> Vec<(usize, usize)> {
+    let left: Vec<String> = source_words
+        .iter()
+        .map(|word| normalize_overlay_word(&word.text))
+        .collect();
+    let right: Vec<String> = target_words
+        .iter()
+        .map(|word| normalize_overlay_word(word))
+        .collect();
+    let columns = right.len() + 1;
+    let cells = (left.len() + 1) * columns;
+    if cells > 4_000_000 {
+        return Vec::new();
+    }
+    let mut lengths = vec![0u32; cells];
+    for l in (0..left.len()).rev() {
+        for r in (0..right.len()).rev() {
+            let index = l * columns + r;
+            lengths[index] = if !left[l].is_empty() && left[l] == right[r] {
+                lengths[(l + 1) * columns + r + 1] + 1
+            } else {
+                lengths[(l + 1) * columns + r].max(lengths[index + 1])
+            };
+        }
+    }
+    let mut anchors = Vec::new();
+    let (mut l, mut r) = (0usize, 0usize);
+    while l < left.len() && r < right.len() {
+        if !left[l].is_empty() && left[l] == right[r] {
+            anchors.push((l, r));
+            l += 1;
+            r += 1;
+        } else if lengths[(l + 1) * columns + r] >= lengths[l * columns + r + 1] {
+            l += 1;
+        } else {
+            r += 1;
+        }
+    }
+    anchors
+}
+
+/// Port of production `reconcilePdfPageWords`: align source OCR word
+/// boxes to the (possibly corrected) target word sequence, merging
+/// or splitting boxes between LCS anchors so every target word gets
+/// a box. `target_words` are token texts with trailing punctuation
+/// attached, as the reader's tokenizer produces them.
+pub fn reconcile_ocr_words(
+    source_words: &[OcrWordBox],
+    target_words: &[String],
+) -> Vec<OcrWordBox> {
+    let source: Vec<OcrWordBox> = source_words
+        .iter()
+        .filter(|word| !word.text.trim().is_empty())
+        .cloned()
+        .collect();
+    if source.is_empty() || target_words.is_empty() {
+        return Vec::new();
+    }
+    let anchors = matching_word_anchors(&source, target_words);
+    let mut result: Vec<OcrWordBox> = Vec::new();
+    let (mut source_start, mut target_start) = (0usize, 0usize);
+    for (source_index, target_index) in anchors
+        .into_iter()
+        .chain(std::iter::once((source.len(), target_words.len())))
+    {
+        result.extend(reconcile_word_span(
+            &source[source_start..source_index],
+            &target_words[target_start..target_index],
+        ));
+        if source_index < source.len() && target_index < target_words.len() {
+            result.push(OcrWordBox {
+                text: target_words[target_index].clone(),
+                ..source[source_index].clone()
+            });
+        }
+        source_start = source_index + 1;
+        target_start = target_index + 1;
+    }
+    result
+}
+
+impl Default for OcrWordBox {
+    fn default() -> Self {
+        OcrWordBox {
+            text: String::new(),
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            confidence: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -801,6 +1196,8 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
         created_at: now_iso(),
         updated_at: now_iso(),
         position_chars: 0,
+        pdf_ocr_pages: Vec::new(),
+        pdf_ocr_engine: String::new(),
     });
 
     if let Some(profile) = data.profiles.get_mut("ja") {
@@ -870,6 +1267,8 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
         created_at: now_iso(),
         updated_at: now_iso(),
         position_chars: 0,
+        pdf_ocr_pages: Vec::new(),
+        pdf_ocr_engine: String::new(),
     });
 
     if let Some(profile) = data.profiles.get_mut("de") {
