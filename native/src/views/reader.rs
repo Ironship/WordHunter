@@ -504,6 +504,11 @@ struct TokenInfo {
     /// plain text (production `**bold**` / `*italic*` spans).
     bold: bool,
     italic: bool,
+    /// Token range in stripped-plain char coords (galley/click
+    /// mapping); `char_start`/`char_end` above stay original-text
+    /// coords for offsets/bookmarks.
+    plain_char_start: usize,
+    plain_char_end: usize,
     /// Global WORD-token ordinal (reading order across paragraphs);
     /// `None` for non-word tokens.
     ordinal: Option<usize>,
@@ -2165,6 +2170,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         repetition,
                         bold,
                         italic,
+                        plain_char_start: plain_start,
+                        plain_char_end: plain_end,
                         ordinal,
                     });
                     char_pos += char_len;
@@ -2197,6 +2204,31 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         }
     }
+
+    // Inline bookmark indicators (production
+    // `renderInlineBookmarkIndicators`): ordinal -> first bookmark's
+    // color for this text; items without a stored wordIndex resolve
+    // through their char offset like the jump target does.
+    let bookmark_ordinals: std::collections::HashMap<usize, egui::Color32> = app
+        .data
+        .prefs
+        .reader_bookmarks
+        .get(&text_id)
+        .map(|items| {
+            let mut map: std::collections::HashMap<usize, egui::Color32> =
+                std::collections::HashMap::new();
+            for bm in items {
+                let Some(ordinal) = bm.word_index.or_else(|| {
+                    ordinal_for_char_offset(&tokenized, &paragraph_char_offsets, bm.offset)
+                }) else {
+                    continue;
+                };
+                map.entry(ordinal)
+                    .or_insert_with(|| bookmark_dot_color(&theme_tokens, &bm.color));
+            }
+            map
+        })
+        .unwrap_or_default();
 
     // Word pagination (production `computeTotalPages` +
     // `computeIndexedPageSlice`): pages slice the flat token stream
@@ -4210,7 +4242,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     ParaSegment::Text(seg_tokens) => {
                                                         let seg_start_char = seg_tokens
                                                             .first()
-                                                            .map(|t| t.char_start)
+                                                            .map(|t| t.plain_char_start)
                                                             .unwrap_or(0);
                                                         let mut job = LayoutJob {
                                                             justify: justify_text,
@@ -4308,6 +4340,81 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                 galley.clone(),
                                                                 fallback_color,
                                                             ));
+                                                            // Inline bookmark ribbons (production
+                                                            // .reader-inline-bookmark::before): a
+                                                            // small flag above the token's top-right
+                                                            // in the first bookmark's color.
+                                                            let seg_bookmarks: Vec<&TokenInfo> =
+                                                                seg_tokens
+                                                                    .iter()
+                                                                    .filter(|t| {
+                                                                        t.ordinal.map_or(false, |o| {
+                                                                            bookmark_ordinals
+                                                                                .contains_key(&o)
+                                                                        })
+                                                                    })
+                                                                    .collect();
+                                                            if !seg_bookmarks.is_empty() {
+                                                                // char index (paragraph coords) ->
+                                                                // (glyph start x, glyph end x,
+                                                                // baseline y, ascent)
+                                                                let mut glyph_runs: std::collections::HashMap<
+                                                                    usize,
+                                                                    (f32, f32, f32, f32),
+                                                                > = std::collections::HashMap::new();
+                                                                let mut ci = seg_start_char;
+                                                                for placed in &galley.rows {
+                                                                    for glyph in &placed.row.glyphs {
+                                                                        let gx = galley_pos.x
+                                                                            + placed.pos.x
+                                                                            + glyph.pos.x;
+                                                                        glyph_runs
+                                                                            .entry(ci)
+                                                                            .or_insert((
+                                                                                gx,
+                                                                                gx + glyph.advance_width,
+                                                                                galley_pos.y
+                                                                                    + placed.pos.y
+                                                                                    + glyph.pos.y,
+                                                                                glyph.font_ascent,
+                                                                            ));
+                                                                        ci += 1;
+                                                                    }
+                                                                    if placed.ends_with_newline {
+                                                                        ci += 1;
+                                                                    }
+                                                                }
+                                                                for tok in &seg_bookmarks {
+                                                                    let color = bookmark_ordinals
+                                                                        [&tok.ordinal.unwrap()];
+                                                                    let Some(&(_gx0, _gx1, baseline, ascent)) =
+                                                                        glyph_runs.get(&tok.plain_char_start) else {
+                                                                        continue;
+                                                                    };
+                                                                    let x_end = glyph_runs
+                                                                        .get(&tok.plain_char_end.saturating_sub(1))
+                                                                        .map(|g| g.1)
+                                                                        .unwrap_or(_gx1);
+                                                                    let fs = font_size;
+                                                                    let rx1 = x_end + 0.16 * fs;
+                                                                    let rx0 = rx1 - 0.48 * fs;
+                                                                    let token_top = baseline - ascent;
+                                                                    let ry0 = token_top - 0.72 * fs;
+                                                                    let ry1 = ry0 + 0.76 * fs;
+                                                                    let notch_y = ry0 + 0.74 * 0.76 * fs;
+                                                                    ui.painter().add(egui::Shape::convex_polygon(
+                                                                        vec![
+                                                                            egui::pos2(rx0, ry0),
+                                                                            egui::pos2(rx1, ry0),
+                                                                            egui::pos2(rx1, ry1),
+                                                                            egui::pos2((rx0 + rx1) / 2.0, notch_y),
+                                                                            egui::pos2(rx0, ry1),
+                                                                        ],
+                                                                        color,
+                                                                        egui::Stroke::NONE,
+                                                                    ));
+                                                                }
+                                                            }
                                                         }
 
                                                         if restore_paragraph == Some(p_idx)
@@ -4337,12 +4444,25 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                 let cursor =
                                                                     galley.cursor_from_pos(pos - galley_pos);
                                                                 let char_idx: usize = cursor.index.into();
-                                                                // Galley chars are segment-local; token
-                                                                // char_starts are paragraph-relative.
-                                                                if let Some(token) = token_at_char(
-                                                                    tokens,
-                                                                    char_idx + seg_start_char,
-                                                                ) {
+                                                                // Galley chars are segment-local plain
+                                                                // coords; match by plain ranges.
+                                                                let plain_idx = char_idx + seg_start_char;
+                                                                let found_token = seg_tokens
+                                                                    .iter()
+                                                                    .find(|t| {
+                                                                        t.kind == TokenKind::Word
+                                                                            && t.plain_char_start
+                                                                                <= plain_idx
+                                                                            && plain_idx < t.plain_char_end
+                                                                    })
+                                                                    .or_else(|| {
+                                                                        seg_tokens.iter().find(|t| {
+                                                                            t.kind == TokenKind::Word
+                                                                                && plain_idx > 0
+                                                                                && t.plain_char_end == plain_idx
+                                                                        })
+                                                                    });
+                                                                if let Some(token) = found_token {
                                                                     // Global WORD ordinal: words in previous
                                                                     // paragraphs + this token's index among the
                                                                     // WORD tokens of its own paragraph.
@@ -4671,19 +4791,6 @@ fn token_format(
     }
 }
 
-/// Find the word token containing character index `char_idx`. Falls back
-/// to a word ending exactly at `char_idx` (click on its right edge).
-fn token_at_char(tokens: &[TokenInfo], char_idx: usize) -> Option<&TokenInfo> {
-    tokens
-        .iter()
-        .find(|t| t.kind == TokenKind::Word && t.char_start <= char_idx && char_idx < t.char_end)
-        .or_else(|| {
-            tokens
-                .iter()
-                .find(|t| t.kind == TokenKind::Word && char_idx > 0 && t.char_end == char_idx)
-        })
-}
-
 fn is_sentence_terminator(c: char) -> bool {
     matches!(
         c,
@@ -4772,12 +4879,13 @@ fn record_visual_positions(
     let Some(mut next_word) = words.next() else {
         return;
     };
-    // Galley chars are slice-local under pagination; token
-    // char_starts are paragraph-relative, hence the offset seed.
+    // Galley chars are slice-local under pagination; token ranges
+    // are compared in stripped-plain coords (the galley is built
+    // from plain text), seeded by the segment's plain start.
     let mut char_idx = start_char;
     for (row_idx, placed) in galley.rows.iter().enumerate() {
         for glyph in &placed.row.glyphs {
-            while next_word.char_start <= char_idx {
+            while next_word.plain_char_start <= char_idx {
                 if let Some(ordinal) = next_word.ordinal {
                     if ordinal < out.len() {
                         out[ordinal] = Some(VisualPos {
