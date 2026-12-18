@@ -131,6 +131,13 @@ pub struct ReaderState {
     pub page: usize,
     pub page_text_id: Option<String>,
     pub page_wpp: i64,
+    /// PDF page-image zoom (production `readerPdfZoom`, session-only
+    /// here: 0.75..=3, step 0.15; not exported as a pref).
+    pub pdf_zoom: f64,
+    /// PDF view mode: "overlay" (page image + page segment only) or
+    /// "text" (clean text only, no page image); production
+    /// `readerPdfViewMode`, session-only here.
+    pub pdf_view_mode: String,
     /// OCR page-text correction dialog (production `ocr-correction.ts`,
     /// page mode): the draft is keyed by `(text_id, page)` and only
     /// re-initialized from the page segment when that key changes, so
@@ -254,6 +261,8 @@ impl Default for ReaderState {
             page: 1,
             page_text_id: None,
             page_wpp: 0,
+            pdf_zoom: 1.0,
+            pdf_view_mode: "overlay".to_string(),
             ocr_correction_open: false,
             ocr_correction_text_id: None,
             ocr_correction_page: 0,
@@ -949,9 +958,9 @@ struct PdfPageImage {
     rgba: Vec<u8>,
 }
 
-/// `(path, 1-based page, mtime nanos since epoch, file length)`
+/// `(path, 1-based page, mtime nanos since epoch, file length, dpi)`
 #[cfg(not(target_os = "android"))]
-type PdfPageKey = (String, u32, u128, u64);
+type PdfPageKey = (String, u32, u128, u64, u32);
 
 #[cfg(not(target_os = "android"))]
 #[derive(Default)]
@@ -968,8 +977,8 @@ fn pdf_page_cache() -> &'static std::sync::Mutex<PdfPageCache> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn render_and_decode_pdf_page(pdf_path: &str, page: u32) -> Option<PdfPageImage> {
-    let png = crate::import_formats::render_pdf_page_png(pdf_path, page, 150).ok()?;
+fn render_and_decode_pdf_page(pdf_path: &str, page: u32, dpi: u32) -> Option<PdfPageImage> {
+    let png = crate::import_formats::render_pdf_page_png(pdf_path, page, dpi).ok()?;
     let rgba = image::load_from_memory(&png).ok()?.to_rgba8();
     let (width, height) = (rgba.width(), rgba.height());
     Some(PdfPageImage {
@@ -1010,7 +1019,7 @@ fn pdf_page_texture(ui: &egui::Ui, key: &PdfPageKey) -> Option<egui::TextureHand
                 &decoded.rgba,
             );
             let texture = ui.ctx().load_texture(
-                format!("pdf-page:{}:{}", key.0, key.1),
+                format!("pdf-page:{}:{}:{}", key.0, key.1, key.4),
                 color_image,
                 egui::TextureOptions::default(),
             );
@@ -1034,8 +1043,9 @@ fn pdf_page_texture(ui: &egui::Ui, key: &PdfPageKey) -> Option<egui::TextureHand
                 cache.pending.insert(key.clone(), rx);
                 let path = key.0.clone();
                 let page = key.1;
+                let dpi = key.4;
                 std::thread::spawn(move || {
-                    let _ = tx.send(render_and_decode_pdf_page(&path, page));
+                    let _ = tx.send(render_and_decode_pdf_page(&path, page, dpi));
                 });
             }
             None
@@ -1238,6 +1248,31 @@ fn resolve_overlay_word_click(
     false
 }
 
+/// Production PDF zoom step/clamp (pdf-ocr-renderer.ts: step 0.15,
+/// range 0.75..=3); rounded to 0.05 steps to avoid float drift.
+#[cfg(not(target_os = "android"))]
+fn adjust_pdf_zoom(current: f64, delta: f64) -> f64 {
+    (((current + delta) * 20.0).round() / 20.0).clamp(0.75, 3.0)
+}
+
+/// Char range `[start, end)` of the 1-based PDF page segment in
+/// `content` (segments split on form feeds, production joining).
+#[cfg(not(target_os = "android"))]
+fn pdf_page_char_range(content: &str, page: u32) -> (usize, usize) {
+    let mut start = 0usize;
+    let mut current = 1u32;
+    for (idx, ch) in content.chars().enumerate() {
+        if ch == '\u{C}' {
+            if current == page {
+                return (start, idx);
+            }
+            current += 1;
+            start = idx + 1;
+        }
+    }
+    (start, content.chars().count())
+}
+
 /// Page-image header (desktop, PDF-sourced texts only): centered current
 /// page image with ‹/› override buttons and a small "Page N" caption.
 /// Renders nothing when `source_path` is empty or the file is gone.
@@ -1263,6 +1298,14 @@ fn show_pdf_page_header(
     overlay_clicked: &mut Option<usize>,
     tokens: &crate::app::ThemeTokens,
     colors: &TokenColors,
+    pdf_zoom: &mut f64,
+    pdf_view_mode: &mut String,
+    zoom_out_label: &str,
+    zoom_in_label: &str,
+    zoom_reset_label: &str,
+    show_text_label: &str,
+    show_background_label: &str,
+    view_mode_label: &str,
 ) -> u32 {
     if source_path.trim().is_empty() {
         return 1;
@@ -1282,26 +1325,55 @@ fn show_pdf_page_header(
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let key: PdfPageKey = (source_path.to_string(), current, mtime_nanos, meta.len());
+    // Render DPI follows the zoom so >100% stays crisp (150 at 100%).
+    let dpi = ((150.0 * *pdf_zoom).round() as u32).clamp(50, 600);
+    let key: PdfPageKey = (
+        source_path.to_string(),
+        current,
+        mtime_nanos,
+        meta.len(),
+        dpi,
+    );
     let texture = pdf_page_texture(ui, &key);
     ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
         if let Some(texture) = &texture {
             let size = texture.resolution_vec2();
             if size.x > 0.0 && size.y > 0.0 {
                 let avail_w = ui.available_width();
-                let scale = (380.0 / size.y)
+                let avail_h = ui.available_height();
+                let scale = ((380.0 * *pdf_zoom as f32) / size.y)
                     .min(if avail_w > 0.0 {
                         avail_w / size.x
                     } else {
                         f32::INFINITY
                     })
-                    .min(1.0);
+                    .min(if avail_h > 0.0 {
+                        avail_h / size.y
+                    } else {
+                        f32::INFINITY
+                    });
                 let sized = egui::load::SizedTexture::new(texture.id(), size);
                 let image_response = ui.add(
                     egui::Image::new(sized)
                         .fit_to_exact_size(egui::vec2(size.x * scale, size.y * scale))
                         .sense(egui::Sense::click()),
                 );
+                // Ctrl+wheel zoom over the page image (production
+                // views/reader.ts wheel handler, step ±0.15).
+                if image_response.hovered() {
+                    let wheel = ui.ctx().input(|i| {
+                        if i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.mac_cmd {
+                            i.smooth_scroll_delta.y
+                        } else {
+                            0.0
+                        }
+                    });
+                    if wheel > 0.0 {
+                        *pdf_zoom = adjust_pdf_zoom(*pdf_zoom, 0.15);
+                    } else if wheel < 0.0 {
+                        *pdf_zoom = adjust_pdf_zoom(*pdf_zoom, -0.15);
+                    }
+                }
                 if let Some(overlay) = overlay {
                     // OCR word overlay (production `.pdf-ocr-word`
                     // buttons positioned by page-relative rects):
@@ -1402,6 +1474,47 @@ fn show_pdf_page_header(
             ui.label(egui::RichText::new(caption).small().color(muted));
             if ui.button("›").on_hover_text("Next page").clicked() {
                 *pdf_page_override = Some((text_id.to_string(), (current + 1).min(total)));
+            }
+            // Zoom controls (production pdf-ocr-renderer toolbar):
+            // − / percent (reset) / + with 0.15 steps in 0.75..=3.
+            if ui
+                .add_enabled(*pdf_zoom > 0.75, egui::Button::new("−"))
+                .on_hover_text(zoom_out_label)
+                .clicked()
+            {
+                *pdf_zoom = adjust_pdf_zoom(*pdf_zoom, -0.15);
+            }
+            if ui
+                .button(format!("{:.0}%", *pdf_zoom * 100.0))
+                .on_hover_text(zoom_reset_label)
+                .clicked()
+            {
+                *pdf_zoom = 1.0;
+            }
+            if ui
+                .add_enabled(*pdf_zoom < 3.0, egui::Button::new("+"))
+                .on_hover_text(zoom_in_label)
+                .clicked()
+            {
+                *pdf_zoom = adjust_pdf_zoom(*pdf_zoom, 0.15);
+            }
+            // View-mode toggle: overlay (page image + segment) vs
+            // clean text (no image, full continuous body).
+            let mode_label = if pdf_view_mode == "overlay" {
+                show_text_label
+            } else {
+                show_background_label
+            };
+            if ui
+                .button(mode_label)
+                .on_hover_text(view_mode_label)
+                .clicked()
+            {
+                *pdf_view_mode = if pdf_view_mode == "overlay" {
+                    "text".to_string()
+                } else {
+                    "overlay".to_string()
+                };
             }
             // Correct this page's OCR text (production
             // `pdf-ocr-correct` button): opens the correction dialog
@@ -3608,6 +3721,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 let mut dblclicked: Option<ClickedWord> = None;
                                 #[allow(unused_assignments)]
                                 let mut header_page = 1u32;
+                                #[allow(unused_assignments)]
+                                let mut pdf_segment_range: Option<
+                                    (usize, usize),
+                                > = None;
                                 // Taken out so the paragraph loop can consume it; written back
                                 // after the ScrollArea (None when the paragraph was scrolled to).
                                 let mut nav_scroll_para =
@@ -3627,28 +3744,66 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             label
                                         }
                                     };
-                                    header_page = show_pdf_page_header(
-                                        ui,
-                                        &text_id,
-                                        &source_path,
-                                        &content,
-                                        app.reader.position_chars,
-                                        &mut app.reader.pdf_page_override,
-                                        &mut app.reader.ocr_correction_open,
-                                        &mut app.reader.ocr_correction_text_id,
-                                        &mut app.reader.ocr_correction_page,
-                                        &mut app.reader.ocr_correction_draft,
-                                        &mut app.reader.ocr_correction_original,
-                                        &mut app.reader.ocr_correction_focus_pending,
-                                        &mut app.reader.ocr_correction_sentence,
-                                        &mut app.reader.ocr_correction_segment,
-                                        &correct_label,
-                                        theme_tokens.muted,
-                                        ocr_overlay_data.as_ref(),
-                                        &mut overlay_word_click,
-                                        &theme_tokens,
-                                        &token_colors,
-                                    );
+                                    let zoom_out_label = app.t("reader.pdfZoomOut");
+                                    let zoom_in_label = app.t("reader.pdfZoomIn");
+                                    let zoom_reset_label = app.t("reader.pdfZoomReset");
+                                    let show_text_label = app.t("reader.pdfShowText");
+                                    let show_background_label = app.t("reader.pdfShowBackground");
+                                    let view_mode_label = app.t("reader.pdfViewModeLabel");
+                                    if app.reader.pdf_view_mode != "text" {
+                                        header_page = show_pdf_page_header(
+                                            ui,
+                                            &text_id,
+                                            &source_path,
+                                            &content,
+                                            app.reader.position_chars,
+                                            &mut app.reader.pdf_page_override,
+                                            &mut app.reader.ocr_correction_open,
+                                            &mut app.reader.ocr_correction_text_id,
+                                            &mut app.reader.ocr_correction_page,
+                                            &mut app.reader.ocr_correction_draft,
+                                            &mut app.reader.ocr_correction_original,
+                                            &mut app.reader.ocr_correction_focus_pending,
+                                            &mut app.reader.ocr_correction_sentence,
+                                            &mut app.reader.ocr_correction_segment,
+                                            &correct_label,
+                                            theme_tokens.muted,
+                                            ocr_overlay_data.as_ref(),
+                                            &mut overlay_word_click,
+                                            &theme_tokens,
+                                            &token_colors,
+                                            &mut app.reader.pdf_zoom,
+                                            &mut app.reader.pdf_view_mode,
+                                            &zoom_out_label,
+                                            &zoom_in_label,
+                                            &zoom_reset_label,
+                                            &show_text_label,
+                                            &show_background_label,
+                                            &view_mode_label,
+                                        );
+                                    } else if is_pdf_source {
+                                        // Text mode still offers the way
+                                        // back to the page background
+                                        // (production keeps the swap
+                                        // button in text mode).
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .button(&show_background_label)
+                                                .on_hover_text(&view_mode_label)
+                                                .clicked()
+                                            {
+                                                app.reader.pdf_view_mode = "overlay".to_string();
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+                                    }
+                                    // Overlay mode restricts the body
+                                    // to the current PDF page segment
+                                    // (production overlay renderer).
+                                    if app.reader.pdf_view_mode == "overlay" {
+                                        pdf_segment_range =
+                                            Some(pdf_page_char_range(&content, header_page));
+                                    }
                                     // Sentence correction (production
                                     // `data-pdf-correct-sentence`, enabled with an OCR word
                                     // selected): opens the dialog seeded with the selected
@@ -3737,12 +3892,27 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 .first()
                                                 .map(|t| t.char_start)
                                                 .unwrap_or(0);
-                                            let para_visible = !visible_tokens.is_empty()
-                                                || (tokens.is_empty()
-                                                    && ((para_start >= page_start_token
-                                                        && para_start < page_end_token)
-                                                        || (page_start_token == page_end_token
-                                                            && para_start == page_start_token)));
+                                            let para_visible = !(paragraph.chars().count() > 0
+                                                && paragraph.chars().all(|c| c == '\u{C}'))
+                                                && (!visible_tokens.is_empty()
+                                                    || (tokens.is_empty()
+                                                        && ((para_start >= page_start_token
+                                                            && para_start < page_end_token)
+                                                            || (page_start_token
+                                                                == page_end_token
+                                                                && para_start
+                                                                    == page_start_token))))
+                                                && pdf_segment_range.map_or(
+                                                    true,
+                                                    |(seg_start, seg_end)| {
+                                                        let para_char_start =
+                                                            paragraph_char_offsets[p_idx];
+                                                        let para_char_end = para_char_start
+                                                            + paragraph.chars().count();
+                                                        para_char_start < seg_end
+                                                            && para_char_end > seg_start
+                                                    },
+                                                );
                                             if !para_visible {
                                                 continue;
                                             }
