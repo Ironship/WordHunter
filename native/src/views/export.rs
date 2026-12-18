@@ -611,8 +611,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 "The production WordHunter transfer ZIP (manifest.yaml plus per-record \
                  YAML files). Importing replaces all current native data, including \
                  profiles, texts, vocabulary and preferences; book images in the \
-                 package are not imported (the native app has no image assets). \
-                 Export writes the production layout without book images.",
+                 package are imported into the local books folder. \
+                 Export writes the production layout including book images.",
             )
             .size(13.0)
             .color(tokens.muted),
@@ -648,9 +648,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         #[cfg(not(target_os = "android"))]
         {
             if let Some(path) = save_path(PRODUCTION_DEFAULT_NAME, &["zip"]) {
-                match crate::store::export_production_zip(&path, &app.data) {
+                let data_dir = app
+                    .store
+                    .path()
+                    .parent()
+                    .map(|p| p.to_path_buf());
+                match crate::store::export_production_zip(
+                    &path,
+                    &app.data,
+                    data_dir.as_deref(),
+                ) {
                     Ok(count) => app.set_status(format!(
-                        "Exported production ZIP ({count} files, book images not included) to {}",
+                        "Exported production ZIP ({count} files) to {}",
                         path.display()
                     )),
                     Err(e) => app.set_status(format!("Could not export production ZIP: {e}")),

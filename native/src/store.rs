@@ -1181,6 +1181,15 @@ pub fn import_production_zip(zip_path: &Path) -> Result<(AppData, ImportReport),
         Ok(()) => import_extracted_production(&tmp_root),
         Err(e) => Err(e),
     };
+    if result.is_ok() {
+        // Book inline images ride along in the package under
+        // books/<id>/images/; copy them into the native data dir so
+        // `[IMG:name]` tokens resolve in the reader.
+        if let Some(parent) = data_file_path().parent() {
+            let parent = parent.to_path_buf();
+            copy_imported_book_images(&tmp_root, &parent);
+        }
+    }
     let _ = std::fs::remove_dir_all(&tmp_root);
     result
 }
@@ -1210,7 +1219,11 @@ pub fn import_production_zip(zip_path: &Path) -> Result<(AppData, ImportReport),
 /// `dictionary_url`, so it is mirrored into every profile's
 /// `preferences.dictionaryUrl` and also exported as `pref:dictionaryUrl`.
 #[allow(dead_code)] // desktop-only caller (export view); unused on Android
-pub fn export_production_zip(zip_path: &Path, data: &AppData) -> Result<usize, String> {
+pub fn export_production_zip(
+    zip_path: &Path,
+    data: &AppData,
+    data_dir: Option<&Path>,
+) -> Result<usize, String> {
     // Validate book ids up front (production `sanitize_id` rules) so an
     // invalid text id fails before a partial package is written.
     for text in &data.texts {
@@ -1316,6 +1329,58 @@ pub fn export_production_zip(zip_path: &Path, data: &AppData) -> Result<usize, S
         entries += 1;
     }
 
+    // Book inline images under <data_dir>/books/<id>/images/ ride
+    // along at the same package paths production uses.
+    if let Some(dir) = data_dir {
+        use std::io::Write as _;
+        let books_root = dir.join("books");
+        if let Ok(book_dirs) = std::fs::read_dir(&books_root) {
+            let mut book_dirs: Vec<_> = book_dirs.flatten().collect();
+            book_dirs.sort_by_key(|e| e.path());
+            for book_entry in book_dirs {
+                if !book_entry.path().is_dir() {
+                    continue;
+                }
+                let Some(book_id) = book_entry.file_name().to_str().map(|s| s.to_string()) else {
+                    continue;
+                };
+                if sanitize_book_asset_id(&book_id).is_none() {
+                    continue;
+                }
+                let images_dir = book_entry.path().join("images");
+                let Ok(files) = std::fs::read_dir(&images_dir) else {
+                    continue;
+                };
+                let mut files: Vec<_> = files.flatten().collect();
+                files.sort_by_key(|e| e.path());
+                for file_entry in files {
+                    if !file_entry.path().is_file() {
+                        continue;
+                    }
+                    let Some(name) = file_entry.file_name().to_str().map(|s| s.to_string()) else {
+                        continue;
+                    };
+                    if sanitize_book_asset_id(&name).is_none() {
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(file_entry.path()) else {
+                        continue;
+                    };
+                    if bytes.len() as u64 > MAX_BOOK_IMAGE_BYTES {
+                        continue;
+                    }
+                    let options = zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated)
+                        .unix_permissions(0o600);
+                    zip.start_file(format!("books/{book_id}/images/{name}"), options)
+                        .map_err(|e| e.to_string())?;
+                    zip.write_all(&bytes).map_err(|e| e.to_string())?;
+                    entries += 1;
+                }
+            }
+        }
+    }
+
     zip.finish()
         .map_err(|e| format!("could not finish export {}: {e}", zip_path.display()))?;
     Ok(entries)
@@ -1385,6 +1450,86 @@ fn validate_export_book_id(id: &str) -> Result<(), String> {
         return Err(format!("cannot export text with invalid book id {id:?}"));
     }
     Ok(())
+}
+
+/// Production `sanitize_id` (src-tauri/src/paths.rs): a single path
+/// component with no separators/colons. Returns the id verbatim when
+/// valid (production never rewrites it, it rejects).
+pub fn sanitize_book_asset_id(id: &str) -> Option<String> {
+    if id.contains('/') || id.contains('\\') || id.contains(':') {
+        return None;
+    }
+    let name = Path::new(id).file_name()?.to_str()?;
+    if name.is_empty() || name == "." || name == ".." || name != id {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// Per-image size cap for book asset copies (production paste cap is
+/// 16 MB per inline image; native copies allow some headroom).
+pub const MAX_BOOK_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Resolve a book-inline image (`[IMG:name]` in a text) to its file
+/// under `<data_dir>/books/<book>/images/<name>`, production
+/// `book_image_path` layout minus its `safe_join` (sanitized single
+/// components cannot escape by construction).
+pub fn book_image_path(data_dir: &Path, book: &str, img: &str) -> Option<PathBuf> {
+    let book = sanitize_book_asset_id(book)?;
+    let img = sanitize_book_asset_id(img)?;
+    Some(data_dir.join("books").join(book).join("images").join(img))
+}
+
+/// Copy `books/<id>/images/<file>` entries out of an extracted
+/// transfer ZIP tree into the native data dir (best-effort: files
+/// with unsanitizable names or oversize are skipped).
+fn copy_imported_book_images(src_root: &Path, data_dir: &Path) {
+    let mut stack = vec![src_root.to_path_buf()];
+    let mut copied = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if copied >= 10_000 {
+                return;
+            }
+            let components: Vec<String> = path
+                .components()
+                .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_string()))
+                .collect();
+            if components.len() < 4 {
+                continue;
+            }
+            let n = components.len();
+            if components[n - 4] != "books" || components[n - 2] != "images" {
+                continue;
+            }
+            let (Some(book), Some(name)) = (
+                sanitize_book_asset_id(&components[n - 3]),
+                sanitize_book_asset_id(&components[n - 1]),
+            ) else {
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.len() > MAX_BOOK_IMAGE_BYTES {
+                continue;
+            }
+            let Some(dest) = book_image_path(data_dir, &book, &name) else {
+                continue;
+            };
+            if let Some(parent) = dest.parent() {
+                if std::fs::create_dir_all(parent).is_ok() && std::fs::copy(&path, &dest).is_ok() {
+                    copied += 1;
+                }
+            }
+        }
+    }
 }
 
 /// Inverse of `map_word_entry`: production vocab payload for one entry.
