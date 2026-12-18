@@ -22,4 +22,54 @@ jobs:
           ./target/release/wordhunter-native >launch.log 2>&1 &
           APP_PID=$!
           sleep 8
-          if kill -0 $APP_PID 2>/dev/null; then echo "APP_ALIVE pid=$APP_PID"; tail -n 50 launch.log || true; kill $APP_PID || true; sleep 1; else echo "APP_DIED"; cat launch.log; exit 1; fi
+          if kill -0 $APP_PID 2>/dev/null; then echo "APP_ALIVE pid=$APP_PID"; echo "APP_PID=$APP_PID" >> "$GITHUB_ENV"; tail -n 50 launch.log || true; else echo "APP_DIED"; cat launch.log; exit 1; fi
+      - name: Screenshot smoke test (Library)
+        run: |
+          sleep 3
+          screencapture -x -t png "$RUNNER_TEMP/shot-library.png" || true
+          ls -lh "$RUNNER_TEMP/shot-library.png" || true
+          sips -g pixelWidth -g pixelHeight "$RUNNER_TEMP/shot-library.png" || true
+      - name: Navigate to Reader and Settings (best effort)
+        run: |
+          osascript -e 'tell application "System Events" to keystroke "r" using option down' || true
+          sleep 2
+          screencapture -x -t png "$RUNNER_TEMP/shot-reader.png" || true
+          osascript -e 'tell application "System Events" to keystroke "s" using option down' || true
+          sleep 2
+          screencapture -x -t png "$RUNNER_TEMP/shot-settings.png" || true
+      - name: Verify screenshots are real frames
+        run: |
+          python3 - <<'PY'
+          import os, struct, sys
+          ok = True
+          for name in ("shot-library", "shot-reader", "shot-settings"):
+              path = os.path.join(os.environ["RUNNER_TEMP"], name + ".png")
+              if not os.path.isfile(path):
+                  print(f"MISSING {path}")
+                  ok = False
+                  continue
+              size = os.path.getsize(path)
+              with open(path, "rb") as fh:
+                  head = fh.read(33)
+              dims = "?"
+              if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) >= 24:
+                  w, h = struct.unpack(">II", head[16:24])
+                  dims = f"{w}x{h}"
+              print(f"{name}: {size} bytes, {dims}")
+              if size < 10000:
+                  print(f"TOO SMALL {name}")
+                  ok = False
+          sys.exit(0 if ok else 1)
+          PY
+      - name: Upload screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-gui-screenshots
+          path: ${{ runner.temp }}/shot-*.png
+          if-no-files-found: warn
+      - name: Stop app
+        if: always()
+        run: |
+          kill $APP_PID || true
+          sleep 1
+          tail -n 50 launch.log || true
