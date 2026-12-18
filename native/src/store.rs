@@ -53,7 +53,15 @@ impl Store {
             return Ok(data);
         }
         let text = std::fs::read_to_string(&self.path).map_err(|e| e.to_string())?;
-        serde_yaml_ng::from_str(&text).map_err(|e| format!("parse {}: {e}", self.path.display()))
+        let mut data: AppData = serde_yaml_ng::from_str(&text)
+            .map_err(|e| format!("parse {}: {e}", self.path.display()))?;
+        // One-shot aiExplanationsEnabled seeding: pre-field files
+        // could only express "enabled" as a non-empty endpoint.
+        if !data.prefs.ai_explanations_enabled_migrated {
+            data.prefs.ai_explanations_enabled = !data.prefs.ai_endpoint.trim().is_empty();
+            data.prefs.ai_explanations_enabled_migrated = true;
+        }
+        Ok(data)
     }
 
     pub fn save(&self, data: &AppData) -> Result<(), String> {
@@ -254,9 +262,10 @@ fn parse_records_dir(
     }
 
     let mut data = AppData::default();
-    // lang -> (translationSourceLanguage, dictionaryUrl) from profile prefs,
-    // needed to canonicalize vocab keys of the "other" profile.
-    let mut profile_prefs: BTreeMap<String, (String, String)> = BTreeMap::new();
+    // lang -> (translationSourceLanguage, dictionaryUrl, dictionaryMode)
+    // from profile prefs, needed to canonicalize vocab keys of the
+    // "other" profile and for the dictionary fallbacks below.
+    let mut profile_prefs: BTreeMap<String, (String, String, String)> = BTreeMap::new();
 
     // Profiles first so vocab records land in pre-existing profiles.
     for record in records.values().filter(|r| r.kind == "profile") {
@@ -297,6 +306,7 @@ fn parse_records_dir(
                 (
                     ystr(prefs, "translationSourceLanguage"),
                     ystr(prefs, "dictionaryUrl"),
+                    ystr(prefs, "dictionaryMode"),
                 ),
             );
         }
@@ -324,7 +334,7 @@ fn parse_records_dir(
         let effective_lang = if lang == "other" {
             profile_prefs
                 .get("other")
-                .map(|(source, _)| source.as_str())
+                .map(|(source, _, _)| source.as_str())
                 .filter(|source| !source.trim().is_empty())
                 .unwrap_or("other")
         } else {
@@ -389,10 +399,10 @@ fn parse_records_dir(
     // Overlay the recognized subset onto AppData::default() prefs so absent
     // keys keep native defaults (theme/locale included).
     let mut prefs_applied = false;
-    let mut ai_explanations_enabled: Option<bool> = None;
     let mut tts_highlight_raw: Option<bool> = None;
     let mut tts_highlight_version: Option<i64> = None;
     let mut dictionary_from_pref = false;
+    let mut dictionary_mode_from_pref = false;
     for record in records.values().filter(|r| r.kind == "pref") {
         let Some(name) = record.key.strip_prefix("pref:") else {
             continue;
@@ -673,11 +683,14 @@ fn parse_records_dir(
                 }
                 _ => false,
             },
-            // Transient only: native has no enabled flag (empty endpoint
-            // is the off switch); applied after the loop below.
+            // Real persisted flag (Option A): endpoint/model/key stay
+            // dormant while disabled; gates read the configured()
+            // helper. The migration marker is set so the one-shot
+            // YAML seed never overrides an imported value.
             "aiExplanationsEnabled" => match ybool(value) {
                 Some(b) => {
-                    ai_explanations_enabled = Some(b);
+                    data.prefs.ai_explanations_enabled = b;
+                    data.prefs.ai_explanations_enabled_migrated = true;
                     true
                 }
                 None => false,
@@ -813,6 +826,241 @@ fn parse_records_dir(
                 }
                 _ => false,
             },
+            // Group C: reader layout / colors / TTS / dictionary /
+            // offline prefs, mapped both ways (exports below).
+            "readerLineHeight" => match nonempty_str(value) {
+                Some(s) if ["compact", "normal", "loose"].contains(&s.as_str()) => {
+                    data.prefs.reader_line_height = s;
+                    true
+                }
+                _ => false,
+            },
+            "readerTextAlign" => match nonempty_str(value) {
+                Some(s) if ["left", "justify"].contains(&s.as_str()) => {
+                    data.prefs.reader_text_align = s;
+                    true
+                }
+                _ => false,
+            },
+            "readerMaxWidth" => match nonempty_str(value) {
+                Some(s) if ["narrow", "medium", "wide", "full"].contains(&s.as_str()) => {
+                    data.prefs.reader_max_width = s;
+                    true
+                }
+                _ => false,
+            },
+            "readerFocusMode" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.reader_focus_mode = b;
+                    true
+                }
+                None => false,
+            },
+            "readerWordPanelVisible" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.reader_word_panel_visible = b;
+                    true
+                }
+                None => false,
+            },
+            "readerSidebarWidth" => match yi64(value).filter(|n| *n > 0) {
+                Some(n) => {
+                    data.prefs.reader_sidebar_width = crate::model::clamp_reader_sidebar_width(n);
+                    true
+                }
+                None => false,
+            },
+            "librarySidebarWidth" => match yi64(value).filter(|n| *n > 0) {
+                Some(n) => {
+                    data.prefs.library_sidebar_width = crate::model::clamp_library_sidebar_width(n);
+                    true
+                }
+                None => false,
+            },
+            "touchControls" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.touch_controls = b;
+                    true
+                }
+                None => false,
+            },
+            "dynamicLearningColors" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.dynamic_learning_colors = b;
+                    true
+                }
+                None => false,
+            },
+            "learningColors" => match value {
+                Value::Sequence(items) => {
+                    let raw: Vec<String> = items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                        .collect();
+                    data.prefs.learning_colors = crate::model::normalize_learning_colors(&raw);
+                    true
+                }
+                _ => false,
+            },
+            "colorNew" => match nonempty_str(value).filter(|s| crate::model::is_valid_hex_color(s))
+            {
+                Some(s) => {
+                    data.prefs.color_new = s.to_lowercase();
+                    true
+                }
+                None => false,
+            },
+            "colorLearning" => {
+                match nonempty_str(value).filter(|s| crate::model::is_valid_hex_color(s)) {
+                    Some(s) => {
+                        data.prefs.color_learning = s.to_lowercase();
+                        true
+                    }
+                    None => false,
+                }
+            }
+            "colorKnown" => {
+                match nonempty_str(value).filter(|s| crate::model::is_valid_hex_color(s)) {
+                    Some(s) => {
+                        data.prefs.color_known = s.to_lowercase();
+                        true
+                    }
+                    None => false,
+                }
+            }
+            "colorIgnored" => {
+                match nonempty_str(value).filter(|s| crate::model::is_valid_hex_color(s)) {
+                    Some(s) => {
+                        data.prefs.color_ignored = s.to_lowercase();
+                        true
+                    }
+                    None => false,
+                }
+            }
+            "dictionaryMode" => match nonempty_str(value) {
+                Some(s) if ["internal", "external"].contains(&s.as_str()) => {
+                    data.prefs.dictionary_mode = s;
+                    dictionary_mode_from_pref = true;
+                    true
+                }
+                _ => false,
+            },
+            "ttsRate" => match nonempty_str(value) {
+                Some(s) if ["slow", "normal", "fast"].contains(&s.as_str()) => {
+                    data.prefs.tts_rate = s;
+                    true
+                }
+                _ => false,
+            },
+            "autoTtsOnWordFocus" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.auto_tts_on_word_focus = b;
+                    true
+                }
+                None => false,
+            },
+            "autoTtsOnFlashcardOpen" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.auto_tts_on_flashcard_open = b;
+                    true
+                }
+                None => false,
+            },
+            "useEdgeTts" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.use_edge_tts = b;
+                    true
+                }
+                None => false,
+            },
+            "wordsPerPage" => match yi64(value).filter(|n| *n > 0) {
+                Some(n) => {
+                    data.prefs.words_per_page = n;
+                    true
+                }
+                None => false,
+            },
+            "offlineTranslator" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.offline_translator = b;
+                    true
+                }
+                None => false,
+            },
+            "argosAsDict" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.argos_as_dict = b;
+                    true
+                }
+                None => false,
+            },
+            "readerBookmarks" => match value {
+                Value::Mapping(map) => {
+                    // Production shape: textId -> WhReaderBookmark[].
+                    // Native BookmarkItem's Deserialize accepts both
+                    // that shape and legacy native rows; normalize
+                    // here mirrors production load normalization
+                    // (cap 200/book, dedupe ids, clamp page/scroll).
+                    let mut bookmarks: BTreeMap<String, Vec<crate::model::BookmarkItem>> =
+                        BTreeMap::new();
+                    for (text_id, items) in map {
+                        let Some(text_id) = text_id.as_str() else {
+                            continue;
+                        };
+                        let Value::Sequence(items) = items else {
+                            continue;
+                        };
+                        let mut seen_ids: Vec<String> = Vec::new();
+                        let mut parsed_items: Vec<crate::model::BookmarkItem> = Vec::new();
+                        for item in items {
+                            let Ok(mut bm) = serde_yaml_ng::from_value::<crate::model::BookmarkItem>(
+                                item.clone(),
+                            ) else {
+                                continue;
+                            };
+                            if bm.id.trim().is_empty() || seen_ids.contains(&bm.id) {
+                                continue;
+                            }
+                            seen_ids.push(bm.id.clone());
+                            bm.label = crate::model::clean_bookmark_label(&bm.label);
+                            bm.color = crate::model::clean_bookmark_color(&bm.color).to_string();
+                            bm.page = bm.page.clamp(1, 1_000_000);
+                            bm.scroll_top = bm.scroll_top.min(1_000_000_000);
+                            bm.anchor_word = bm
+                                .anchor_word
+                                .as_ref()
+                                .map(|s| s.trim().chars().take(160).collect::<String>())
+                                .filter(|s| !s.is_empty());
+                            bm.anchor_before = bm
+                                .anchor_before
+                                .as_ref()
+                                .map(|s| s.trim().chars().take(160).collect::<String>())
+                                .filter(|s| !s.is_empty());
+                            bm.anchor_after = bm
+                                .anchor_after
+                                .as_ref()
+                                .map(|s| s.trim().chars().take(160).collect::<String>())
+                                .filter(|s| !s.is_empty());
+                            if !matches!(
+                                bm.word_algorithm.as_deref(),
+                                Some("classic") | Some("modern")
+                            ) {
+                                bm.word_algorithm = None;
+                            }
+                            parsed_items.push(bm);
+                            if parsed_items.len() >= 200 {
+                                break;
+                            }
+                        }
+                        if !parsed_items.is_empty() {
+                            bookmarks.insert(text_id.to_string(), parsed_items);
+                        }
+                    }
+                    data.prefs.reader_bookmarks = bookmarks;
+                    true
+                }
+                _ => false,
+            },
             _ => false,
         };
         prefs_applied |= applied;
@@ -828,20 +1076,20 @@ fn parse_records_dir(
         data.prefs.tts_word_highlight_default_version = 1;
         prefs_applied = true;
     }
-    // Production disables AI with aiExplanationsEnabled=false while
-    // still carrying its default endpoint; importing that endpoint
-    // verbatim would silently enable AI in native (empty endpoint is
-    // native's off switch). Clear the endpoint when disabled; model
-    // and key stay dormant so re-enabling only needs the endpoint back.
-    if ai_explanations_enabled == Some(false) {
-        data.prefs.ai_endpoint.clear();
-        prefs_applied = true;
-    }
     if !dictionary_from_pref {
-        if let Some((_, url)) = profile_prefs.get(&data.prefs.learning_language) {
+        if let Some((_, url, _)) = profile_prefs.get(&data.prefs.learning_language) {
             if !url.trim().is_empty() {
                 let url = url.clone();
                 data.prefs.dictionary_url = url;
+                prefs_applied = true;
+            }
+        }
+    }
+    if !dictionary_mode_from_pref {
+        if let Some((_, _, mode)) = profile_prefs.get(&data.prefs.learning_language) {
+            if ["internal", "external"].contains(&mode.as_str()) {
+                let mode = mode.clone();
+                data.prefs.dictionary_mode = mode;
                 prefs_applied = true;
             }
         }
@@ -1012,7 +1260,11 @@ pub fn export_production_zip(zip_path: &Path, data: &AppData) -> Result<usize, S
         let envelope = export_envelope(
             &key,
             "profile",
-            profile_export_payload(profile, &data.prefs.dictionary_url),
+            profile_export_payload(
+                profile,
+                &data.prefs.dictionary_url,
+                &data.prefs.dictionary_mode,
+            ),
             now_millis(),
         );
         write_export_zip_yaml(
@@ -1185,13 +1437,14 @@ fn vocab_export_payload(map_key: &str, entry: &WordEntry) -> Value {
 }
 
 /// Inverse of the profile branch of `import_production`.
-fn profile_export_payload(profile: &Profile, dictionary_url: &str) -> Value {
+fn profile_export_payload(profile: &Profile, dictionary_url: &str, dictionary_mode: &str) -> Value {
     let mut payload = Mapping::new();
     if !profile.name.trim().is_empty() {
         payload.insert("name".into(), profile.name.clone().into());
     }
     let mut preferences = Mapping::new();
     preferences.insert("dictionaryUrl".into(), dictionary_url.into());
+    preferences.insert("dictionaryMode".into(), dictionary_mode.into());
     payload.insert("preferences".into(), Value::Mapping(preferences));
     let mut reviews_by_day = Mapping::new();
     for (day, count) in &profile.reviews_by_day {
@@ -1224,9 +1477,7 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
                 Value::Mapping(payload)
             })
             .collect();
-    // Native has no AI enabled flag (empty endpoint is off), so the
-    // production flag is derived from the endpoint on export.
-    let ai_enabled = !prefs.ai_endpoint.trim().is_empty();
+    let ai_enabled = prefs.ai_explanations_enabled;
     // Production cannot represent "export nothing": normalize turns
     // [] into ["learning"], so coerce at the boundary (the native
     // empty selection itself is kept locally).
@@ -1238,6 +1489,67 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
             .iter()
             .map(|s| s.clone().into())
             .collect()
+    };
+    let learning_colors: Vec<Value> =
+        crate::model::normalize_learning_colors(&prefs.learning_colors)
+            .iter()
+            .map(|s| s.clone().into())
+            .collect();
+    // Production bookmark shape (WhReaderBookmark): the native-only
+    // char `offset` is not exported (anchorOffset carries it).
+    let reader_bookmarks: Value = {
+        let mut map = Mapping::new();
+        for (text_id, items) in &prefs.reader_bookmarks {
+            if items.is_empty() {
+                continue;
+            }
+            let seq: Vec<Value> = items
+                .iter()
+                .map(|bm| {
+                    let mut payload = Mapping::new();
+                    payload.insert("id".into(), bm.id.clone().into());
+                    payload.insert("label".into(), bm.label.clone().into());
+                    payload.insert(
+                        "color".into(),
+                        crate::model::clean_bookmark_color(&bm.color).into(),
+                    );
+                    payload.insert("page".into(), bm.page.max(1).into());
+                    payload.insert("scrollTop".into(), bm.scroll_top.into());
+                    payload.insert(
+                        "wordIndex".into(),
+                        bm.word_index.map(Value::from).unwrap_or(Value::Null),
+                    );
+                    payload.insert(
+                        "anchorOffset".into(),
+                        bm.anchor_offset.unwrap_or(bm.offset).into(),
+                    );
+                    if let Some(word) = &bm.anchor_word {
+                        if !word.trim().is_empty() {
+                            payload.insert("anchorWord".into(), word.clone().into());
+                        }
+                    }
+                    if let Some(before) = &bm.anchor_before {
+                        if !before.trim().is_empty() {
+                            payload.insert("anchorBefore".into(), before.clone().into());
+                        }
+                    }
+                    if let Some(after) = &bm.anchor_after {
+                        if !after.trim().is_empty() {
+                            payload.insert("anchorAfter".into(), after.clone().into());
+                        }
+                    }
+                    if let Some(algorithm) = &bm.word_algorithm {
+                        if ["classic", "modern"].contains(&algorithm.as_str()) {
+                            payload.insert("wordAlgorithm".into(), algorithm.clone().into());
+                        }
+                    }
+                    payload.insert("createdAt".into(), bm.created_at.clone().into());
+                    Value::Mapping(payload)
+                })
+                .collect();
+            map.insert(text_id.as_str().into(), Value::Sequence(seq));
+        }
+        Value::Mapping(map)
     };
     let mut records = vec![
         ("theme", theme.into()),
@@ -1337,6 +1649,46 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
             Value::Mapping(map)
         }),
         ("graphRange", prefs.graph_range.clone().into()),
+        // Group C prefs (reader layout / colors / TTS / dictionary /
+        // offline), production spellings.
+        ("readerLineHeight", prefs.reader_line_height.clone().into()),
+        ("readerTextAlign", prefs.reader_text_align.clone().into()),
+        ("readerMaxWidth", prefs.reader_max_width.clone().into()),
+        ("readerFocusMode", prefs.reader_focus_mode.into()),
+        (
+            "readerWordPanelVisible",
+            prefs.reader_word_panel_visible.into(),
+        ),
+        (
+            "readerSidebarWidth",
+            crate::model::clamp_reader_sidebar_width(prefs.reader_sidebar_width).into(),
+        ),
+        (
+            "librarySidebarWidth",
+            crate::model::clamp_library_sidebar_width(prefs.library_sidebar_width).into(),
+        ),
+        ("touchControls", prefs.touch_controls.into()),
+        (
+            "dynamicLearningColors",
+            prefs.dynamic_learning_colors.into(),
+        ),
+        ("learningColors", Value::Sequence(learning_colors)),
+        ("colorNew", prefs.color_new.clone().into()),
+        ("colorLearning", prefs.color_learning.clone().into()),
+        ("colorKnown", prefs.color_known.clone().into()),
+        ("colorIgnored", prefs.color_ignored.clone().into()),
+        ("dictionaryMode", prefs.dictionary_mode.clone().into()),
+        ("ttsRate", prefs.tts_rate.clone().into()),
+        ("autoTtsOnWordFocus", prefs.auto_tts_on_word_focus.into()),
+        (
+            "autoTtsOnFlashcardOpen",
+            prefs.auto_tts_on_flashcard_open.into(),
+        ),
+        ("useEdgeTts", prefs.use_edge_tts.into()),
+        ("wordsPerPage", prefs.words_per_page.into()),
+        ("offlineTranslator", prefs.offline_translator.into()),
+        ("argosAsDict", prefs.argos_as_dict.into()),
+        ("readerBookmarks", reader_bookmarks),
     ];
     if let Some(cache) = &prefs.ai_explanation_models_cache {
         records.push(("aiExplanationModelsCache", cache.clone()));
@@ -1533,7 +1885,11 @@ fn desired_live_records(data: &AppData, millis: u128) -> BTreeMap<String, (Strin
                 export_envelope(
                     &key,
                     "profile",
-                    profile_export_payload(profile, &data.prefs.dictionary_url),
+                    profile_export_payload(
+                        profile,
+                        &data.prefs.dictionary_url,
+                        &data.prefs.dictionary_mode,
+                    ),
                     millis,
                 ),
             ),

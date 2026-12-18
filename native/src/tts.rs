@@ -52,24 +52,55 @@ fn ticks_to_duration(ticks: u64) -> std::time::Duration {
     std::time::Duration::new(ticks / 10_000_000, ((ticks % 10_000_000) * 100) as u32)
 }
 
+/// Production ttsRate preset → Edge percent string
+/// (`src-tauri/src/tts.rs`): slow "-25%", fast "+25%", else "+0%".
+pub fn tts_rate_percent(preset: &str) -> &'static str {
+    match preset {
+        "slow" => "-25%",
+        "fast" => "+25%",
+        _ => "+0%",
+    }
+}
+
 /// Blocking synthesis of `text` spoken in `lang` to MP3 bytes. Safe to call
 /// from any thread (never from the UI thread in practice: it blocks on the
 /// network). A shared tokio runtime and Edge TTS client are created once
 /// per process and cached, with a 14s timeout like production.
 #[cfg(not(target_os = "android"))]
-pub fn synthesize(text: &str, lang: &str) -> Result<Vec<u8>, String> {
-    Ok(synthesize_full(text, lang)?.0)
+pub fn synthesize(
+    text: &str,
+    lang: &str,
+    rate_percent: &str,
+    use_edge: bool,
+) -> Result<Vec<u8>, String> {
+    Ok(synthesize_full(text, lang, rate_percent, use_edge)?.0)
 }
 
 /// Like [`synthesize`], but also returns the per-word boundary timings Edge
 /// TTS reports for the audio (in spoken order), for read-along highlighting.
 #[cfg(not(target_os = "android"))]
-pub fn synthesize_timed(text: &str, lang: &str) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
-    synthesize_full(text, lang)
+pub fn synthesize_timed(
+    text: &str,
+    lang: &str,
+    rate_percent: &str,
+    use_edge: bool,
+) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
+    synthesize_full(text, lang, rate_percent, use_edge)
 }
 
 #[cfg(not(target_os = "android"))]
-fn synthesize_full(text: &str, lang: &str) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
+fn synthesize_full(
+    text: &str,
+    lang: &str,
+    rate_percent: &str,
+    use_edge: bool,
+) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
+    // Production falls back to the local speechSynthesis when Edge
+    // TTS is off; native has no local engine, so synthesis fails
+    // (callers surface/discard the error like a synth failure).
+    if !use_edge {
+        return Err("Edge TTS is disabled in Settings.".to_string());
+    }
     use edge_tts_rust::{Boundary, EdgeTtsClient, SpeakOptions};
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
@@ -110,10 +141,11 @@ fn synthesize_full(text: &str, lang: &str) -> Result<(Vec<u8>, Vec<WordTiming>),
     let client = client()?;
     let voice = voice_for(lang).to_string();
     let text = text.to_string();
+    let rate = rate_percent.to_string();
     let result = runtime()?.block_on(async move {
         let options = SpeakOptions {
             voice,
-            rate: "+0%".to_string(),
+            rate,
             boundary: Boundary::Word,
             // edge-tts-rust 0.1.7 defaults to WebM/Opus, which rodio cannot
             // decode (live probe: Decoder end-of-stream). Force MP3.
@@ -144,12 +176,22 @@ fn synthesize_full(text: &str, lang: &str) -> Result<(Vec<u8>, Vec<WordTiming>),
 }
 
 #[cfg(target_os = "android")]
-pub fn synthesize(_text: &str, _lang: &str) -> Result<Vec<u8>, String> {
+pub fn synthesize(
+    _text: &str,
+    _lang: &str,
+    _rate_percent: &str,
+    _use_edge: bool,
+) -> Result<Vec<u8>, String> {
     Err(DESKTOP_ONLY_ERROR.to_string())
 }
 
 #[cfg(target_os = "android")]
-pub fn synthesize_timed(_text: &str, _lang: &str) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
+pub fn synthesize_timed(
+    _text: &str,
+    _lang: &str,
+    _rate_percent: &str,
+    _use_edge: bool,
+) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
     Err(DESKTOP_ONLY_ERROR.to_string())
 }
 

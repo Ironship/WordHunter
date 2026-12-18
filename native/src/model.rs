@@ -706,18 +706,54 @@ pub fn clean_bookmark_label(label: &str) -> String {
     collapsed.chars().take(160).collect()
 }
 
-/// One reader bookmark: a global char `offset` into the text content
-/// plus the production label/color fields. The native model has no
-/// page/scrollTop/wordIndex/anchor fields (see `bookmarks.ts`
-/// `WhReaderBookmark`); jump resolves the offset to the containing
-/// word token in the reader view.
+/// One reader bookmark. Native identity/sort key stays the global
+/// char `offset` (jump resolves it to the containing word token);
+/// the remaining fields mirror production's `WhReaderBookmark`
+/// (`src/web/js/reader/bookmarks.ts`) so records interop both ways:
+/// `word_index` is the global word ordinal, `anchor_offset` the
+/// global char offset of the anchor token (same value as `offset`
+/// for natively created bookmarks).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BookmarkItem {
-    pub offset: usize,
+    pub id: String,
     #[serde(default)]
     pub label: String,
     #[serde(default = "default_bookmark_color")]
     pub color: String,
+    #[serde(default = "default_bookmark_page")]
+    pub page: usize,
+    #[serde(default, rename = "scrollTop")]
+    pub scroll_top: usize,
+    #[serde(default, rename = "wordIndex")]
+    pub word_index: Option<usize>,
+    pub offset: usize,
+    #[serde(default, rename = "anchorOffset")]
+    pub anchor_offset: Option<usize>,
+    #[serde(default, rename = "anchorWord")]
+    pub anchor_word: Option<String>,
+    #[serde(default, rename = "anchorBefore")]
+    pub anchor_before: Option<String>,
+    #[serde(default, rename = "anchorAfter")]
+    pub anchor_after: Option<String>,
+    #[serde(default, rename = "wordAlgorithm")]
+    pub word_algorithm: Option<String>,
+    #[serde(default, rename = "createdAt")]
+    pub created_at: String,
+}
+
+fn default_bookmark_page() -> usize {
+    1
+}
+
+/// Production bookmark ids are `crypto.randomUUID()` (fallback
+/// `bookmark-<base36>-<rand>`); native has no uuid dependency, so
+/// mint from the clock plus the char offset.
+pub fn new_bookmark_id(offset: usize) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("bookmark-{nanos:x}-{offset:x}")
 }
 
 impl BookmarkItem {
@@ -726,9 +762,19 @@ impl BookmarkItem {
     /// semantics, minus the default-label substitution.
     pub fn new(offset: usize) -> Self {
         BookmarkItem {
-            offset,
+            id: new_bookmark_id(offset),
             label: String::new(),
             color: DEFAULT_BOOKMARK_COLOR.to_string(),
+            page: 1,
+            scroll_top: 0,
+            word_index: None,
+            offset,
+            anchor_offset: Some(offset),
+            anchor_word: None,
+            anchor_before: None,
+            anchor_after: None,
+            word_algorithm: None,
+            created_at: String::new(),
         }
     }
 }
@@ -740,18 +786,41 @@ impl Default for BookmarkItem {
 }
 
 /// Backward-compatible bookmark wire form: pre-labels state files hold
-/// bare offsets (`[1, 42]`); current files hold full objects. Serialize
-/// always emits the full object (derived `Serialize` above).
+/// bare offsets (`[1, 42]`); current files hold full objects; production
+/// records hold objects without `offset` (char offset lives in
+/// `anchorOffset` there). Serialize always emits the full object
+/// (derived `Serialize` above).
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum BookmarkItemDe {
     Num(usize),
     Full {
-        offset: usize,
+        #[serde(default)]
+        id: String,
         #[serde(default)]
         label: String,
         #[serde(default = "default_bookmark_color")]
         color: String,
+        #[serde(default = "default_bookmark_page")]
+        page: usize,
+        #[serde(default, rename = "scrollTop")]
+        scroll_top: usize,
+        #[serde(default, rename = "wordIndex")]
+        word_index: Option<usize>,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default, rename = "anchorOffset")]
+        anchor_offset: Option<usize>,
+        #[serde(default, rename = "anchorWord")]
+        anchor_word: Option<String>,
+        #[serde(default, rename = "anchorBefore")]
+        anchor_before: Option<String>,
+        #[serde(default, rename = "anchorAfter")]
+        anchor_after: Option<String>,
+        #[serde(default, rename = "wordAlgorithm")]
+        word_algorithm: Option<String>,
+        #[serde(default, rename = "createdAt")]
+        created_at: String,
     },
 }
 
@@ -763,14 +832,47 @@ impl<'de> Deserialize<'de> for BookmarkItem {
         match BookmarkItemDe::deserialize(deserializer)? {
             BookmarkItemDe::Num(offset) => Ok(BookmarkItem::new(offset)),
             BookmarkItemDe::Full {
-                offset,
+                id,
                 label,
                 color,
-            } => Ok(BookmarkItem {
+                page,
+                scroll_top,
+                word_index,
                 offset,
-                label,
-                color,
-            }),
+                anchor_offset,
+                anchor_word,
+                anchor_before,
+                anchor_after,
+                word_algorithm,
+                created_at,
+            } => {
+                // Production-shaped rows carry the char offset only as
+                // `anchorOffset`; native identity keys on `offset`.
+                let offset = if offset != 0 {
+                    offset
+                } else {
+                    anchor_offset.unwrap_or(0)
+                };
+                Ok(BookmarkItem {
+                    id: if id.trim().is_empty() {
+                        new_bookmark_id(offset)
+                    } else {
+                        id
+                    },
+                    label,
+                    color,
+                    page: page.max(1),
+                    scroll_top,
+                    word_index,
+                    offset,
+                    anchor_offset: Some(anchor_offset.unwrap_or(offset)),
+                    anchor_word,
+                    anchor_before,
+                    anchor_after,
+                    word_algorithm,
+                    created_at,
+                })
+            }
         }
     }
 }
@@ -859,6 +961,16 @@ pub struct Prefs {
     pub graph_range: String,
     #[serde(default)]
     pub dictionary_url: String,
+    /// AI explanations enabled (production `aiExplanationsEnabled`,
+    /// default off). Endpoint/model/key are preserved dormant while
+    /// disabled; see `ai_explanations_configured`.
+    #[serde(default)]
+    pub ai_explanations_enabled: bool,
+    /// One-shot migration marker: pre-field state files had no
+    /// enabled flag, so `Store::load` seeds the flag from a
+    /// non-empty endpoint exactly once (then this is true).
+    #[serde(default)]
+    pub ai_explanations_enabled_migrated: bool,
     /// Full chat-completions URL for the reader's "Explain with AI" button;
     /// empty disables AI explanations.
     #[serde(default)]
@@ -947,6 +1059,90 @@ pub struct Prefs {
     /// is opened (production `aiExplanationAutoTrigger`, default off).
     #[serde(default)]
     pub ai_explanation_auto_trigger: bool,
+    /// Reader line height preset: "compact" | "normal" | "loose"
+    /// (production `readerLineHeight`, default "normal").
+    #[serde(default = "default_reader_line_height")]
+    pub reader_line_height: String,
+    /// Reader text alignment: "left" | "justify"
+    /// (production `readerTextAlign`, default "left").
+    #[serde(default = "default_reader_text_align")]
+    pub reader_text_align: String,
+    /// Reader content max width preset: "narrow" | "medium" | "wide" |
+    /// "full" (production `readerMaxWidth`, default "wide").
+    #[serde(default = "default_reader_max_width")]
+    pub reader_max_width: String,
+    /// Reader focus mode (production `readerFocusMode`, default off):
+    /// hides the app sidebar while reading.
+    #[serde(default)]
+    pub reader_focus_mode: bool,
+    /// Word panel visible in the reader (production
+    /// `readerWordPanelVisible`, default on).
+    #[serde(default = "default_true")]
+    pub reader_word_panel_visible: bool,
+    /// Reader word-panel width px, clamped 300..=720 at use/import
+    /// (production `readerSidebarWidth`, default 380).
+    #[serde(default = "default_reader_sidebar_width")]
+    pub reader_sidebar_width: i64,
+    /// Library import-panel width px, clamped 280..=600 at use/import
+    /// (production `librarySidebarWidth`, default 360).
+    #[serde(default = "default_library_sidebar_width")]
+    pub library_sidebar_width: i64,
+    /// Larger touch targets (production `touchControls`, default off).
+    #[serde(default)]
+    pub touch_controls: bool,
+    /// Color Learning tokens by SRS level palette (production
+    /// `dynamicLearningColors`, default on).
+    #[serde(default = "default_true")]
+    pub dynamic_learning_colors: bool,
+    /// SRS-level learning colors hex[5] (production `learningColors`).
+    #[serde(default = "default_learning_colors")]
+    pub learning_colors: Vec<String>,
+    /// Status token colors (production `colorNew` etc.).
+    #[serde(default = "default_color_new")]
+    pub color_new: String,
+    #[serde(default = "default_color_learning")]
+    pub color_learning: String,
+    #[serde(default = "default_color_known")]
+    pub color_known: String,
+    #[serde(default = "default_color_ignored")]
+    pub color_ignored: String,
+    /// Dictionary open mode: "internal" | "external" (production
+    /// `dictionaryMode`, default "internal"). Native has no internal
+    /// webview window, so both modes open the OS browser for now.
+    #[serde(default = "default_dictionary_mode")]
+    pub dictionary_mode: String,
+    /// TTS rate preset: "slow" | "normal" | "fast" (production
+    /// `ttsRate`, default "normal").
+    #[serde(default = "default_tts_rate")]
+    pub tts_rate: String,
+    /// Speak the focused word automatically (production
+    /// `autoTtsOnWordFocus`, default on).
+    #[serde(default = "default_true")]
+    pub auto_tts_on_word_focus: bool,
+    /// Speak flashcards automatically on open/reveal (production
+    /// `autoTtsOnFlashcardOpen`, default on).
+    #[serde(default = "default_true")]
+    pub auto_tts_on_flashcard_open: bool,
+    /// Use Edge Neural TTS (production `useEdgeTts`, default on).
+    /// Native desktop TTS is always Edge; the flag round-trips and
+    /// is honored by gating the desktop synth path when off is not
+    /// yet meaningful (no local fallback engine exists natively).
+    #[serde(default = "default_true")]
+    pub use_edge_tts: bool,
+    /// Words per reader page (production `wordsPerPage`, default
+    /// 1000; 999999 in the select means "All"). Mapped and stored;
+    /// word pagination rendering is a separate reader feature.
+    #[serde(default = "default_words_per_page")]
+    pub words_per_page: i64,
+    /// Offline (Argos) translator enabled (production
+    /// `offlineTranslator`, default off). No native Argos engine;
+    /// preserved for round-trip fidelity.
+    #[serde(default)]
+    pub offline_translator: bool,
+    /// Dictionary button opens the translator instead (production
+    /// `argosAsDict`, default off). Preserved; native has no Argos UI.
+    #[serde(default)]
+    pub argos_as_dict: bool,
 }
 
 /// One row of the selected-word panel customization (production
@@ -1094,6 +1290,123 @@ fn default_graph_range() -> String {
 fn default_sound_volume() -> f32 {
     0.55
 }
+fn default_reader_line_height() -> String {
+    "normal".to_string()
+}
+fn default_reader_text_align() -> String {
+    "left".to_string()
+}
+fn default_reader_max_width() -> String {
+    "wide".to_string()
+}
+fn default_reader_sidebar_width() -> i64 {
+    380
+}
+fn default_library_sidebar_width() -> i64 {
+    360
+}
+fn default_dictionary_mode() -> String {
+    "internal".to_string()
+}
+fn default_tts_rate() -> String {
+    "normal".to_string()
+}
+fn default_words_per_page() -> i64 {
+    1000
+}
+fn default_color_new() -> String {
+    "#ff6b6b".to_string()
+}
+fn default_color_learning() -> String {
+    "#ffb84d".to_string()
+}
+fn default_color_known() -> String {
+    "#8ce99a".to_string()
+}
+fn default_color_ignored() -> String {
+    "#ced4da".to_string()
+}
+
+/// Production `DEFAULT_LEARNING_COLORS` (reader-colors.ts): SRS
+/// level 1 orange → level 5 green.
+pub const DEFAULT_LEARNING_COLORS: [&str; 5] =
+    ["#ffb84d", "#f5cc4b", "#d4d84f", "#a8d35a", "#7cc96b"];
+
+fn default_learning_colors() -> Vec<String> {
+    DEFAULT_LEARNING_COLORS
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Whether `s` is a `#rrggbb` hex color (production validation).
+pub fn is_valid_hex_color(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Port of production `normalizeLearningColors`: per-slot validation
+/// (kept lower-cased when valid, per-index default otherwise),
+/// padded to 5, extras ignored.
+pub fn normalize_learning_colors(input: &[String]) -> Vec<String> {
+    (0..5)
+        .map(|i| match input.get(i) {
+            Some(c) if is_valid_hex_color(c) => c.to_lowercase(),
+            _ => DEFAULT_LEARNING_COLORS[i].to_string(),
+        })
+        .collect()
+}
+
+/// Port of production `getSrsLevel`: repetition 0→1 … ≥4→5.
+pub fn get_srs_level(repetition: i64) -> usize {
+    (repetition.max(0) + 1).min(5) as usize
+}
+
+/// Port of production `effectiveWordsPerPage`: clamp to 1..=10000
+/// (the 999999 "All" select sentinel therefore acts as 10000).
+pub fn effective_words_per_page(preferred: i64) -> i64 {
+    preferred.clamp(1, 10_000)
+}
+
+/// Production line-height preset factors (constants.ts):
+/// compact 1.5 / normal 1.82 / loose 2.1; unknown → normal.
+pub fn reader_line_height_factor(preset: &str) -> f32 {
+    match preset {
+        "compact" => 1.5,
+        "loose" => 2.1,
+        _ => 1.82,
+    }
+}
+
+/// Production reader max-width presets in px (styles.css);
+/// "full"/unknown → unconstrained.
+pub fn reader_max_width_px(preset: &str) -> Option<f32> {
+    match preset {
+        "narrow" => Some(600.0),
+        "medium" => Some(800.0),
+        "wide" => Some(1200.0),
+        _ => None,
+    }
+}
+
+/// Production apply-time clamp for `readerSidebarWidth`
+/// (300..=720, falsy/NaN → 380).
+pub fn clamp_reader_sidebar_width(value: i64) -> i64 {
+    if value <= 0 {
+        380
+    } else {
+        value.clamp(300, 720)
+    }
+}
+
+/// Production apply-time clamp for `librarySidebarWidth`
+/// (280..=600, falsy/NaN → 360).
+pub fn clamp_library_sidebar_width(value: i64) -> i64 {
+    if value <= 0 {
+        360
+    } else {
+        value.clamp(280, 600)
+    }
+}
 
 impl Default for Prefs {
     fn default() -> Self {
@@ -1123,6 +1436,8 @@ impl Default for Prefs {
             last_read_text_ids: BTreeMap::new(),
             graph_range: "recent".to_string(),
             dictionary_url: "https://en.wiktionary.org/wiki/{{word}}".to_string(),
+            ai_explanations_enabled: false,
+            ai_explanations_enabled_migrated: false,
             ai_endpoint: String::new(),
             ai_model: String::new(),
             ai_api_key: String::new(),
@@ -1147,7 +1462,41 @@ impl Default for Prefs {
             show_covers: true,
             selected_word_panel_items: default_word_panel_items(),
             ai_explanation_auto_trigger: false,
+            reader_line_height: default_reader_line_height(),
+            reader_text_align: default_reader_text_align(),
+            reader_max_width: default_reader_max_width(),
+            reader_focus_mode: false,
+            reader_word_panel_visible: true,
+            reader_sidebar_width: default_reader_sidebar_width(),
+            library_sidebar_width: default_library_sidebar_width(),
+            touch_controls: false,
+            dynamic_learning_colors: true,
+            learning_colors: default_learning_colors(),
+            color_new: default_color_new(),
+            color_learning: default_color_learning(),
+            color_known: default_color_known(),
+            color_ignored: default_color_ignored(),
+            dictionary_mode: default_dictionary_mode(),
+            tts_rate: default_tts_rate(),
+            auto_tts_on_word_focus: true,
+            auto_tts_on_flashcard_open: true,
+            use_edge_tts: true,
+            words_per_page: default_words_per_page(),
+            offline_translator: false,
+            argos_as_dict: false,
         }
+    }
+}
+
+impl Prefs {
+    /// Whether AI explanations may fire: enabled flag + endpoint.
+    /// Production's `aiExplanationConfigured` also requires a
+    /// non-empty model, but native dispatchers fall back to a
+    /// default model when it is empty, so the model clause is
+    /// deliberately omitted here (endpoint-only configs keep
+    /// working).
+    pub fn ai_explanations_configured(&self) -> bool {
+        self.ai_explanations_enabled && !self.ai_endpoint.trim().is_empty()
     }
 }
 

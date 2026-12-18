@@ -1576,8 +1576,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .inner
     } else {
         egui::Panel::right("library-import")
-            .default_size(340.0)
-            .min_size(300.0)
+            .default_size(crate::model::clamp_library_sidebar_width(
+                app.data.prefs.library_sidebar_width,
+            ) as f32)
+            .min_size(280.0)
             .frame(
                 egui::Frame::new()
                     .fill(tokens.bg)

@@ -270,6 +270,9 @@ impl Default for ReaderState {
 pub(crate) struct TtsJob {
     text: String,
     lang: String,
+    /// Edge percent string from the `ttsRate` pref at queue time.
+    rate: String,
+    use_edge: bool,
     token_range: (usize, usize),
     para_idx: usize,
 }
@@ -367,9 +370,46 @@ struct TokenInfo {
     char_end: usize,
     key: Option<String>,
     status: Option<VocabStatus>,
+    /// Vocab repetition count (0 when untracked) for dynamic
+    /// learning-color level resolution (production `getSrsLevel`).
+    repetition: i64,
     /// Global WORD-token ordinal (reading order across paragraphs);
     /// `None` for non-word tokens.
     ordinal: Option<usize>,
+}
+
+/// Status token colors resolved once per frame from the color prefs
+/// (production `--token-*-bg` + `--learning-lvl-*-bg` variables),
+/// falling back to the theme tokens for invalid values.
+#[derive(Debug, Clone)]
+struct TokenColors {
+    new: egui::Color32,
+    learning: egui::Color32,
+    known: egui::Color32,
+    ignored: egui::Color32,
+    learning_levels: [egui::Color32; 5],
+    dynamic: bool,
+}
+
+fn resolve_token_colors(
+    prefs: &crate::model::Prefs,
+    tokens: &crate::app::ThemeTokens,
+) -> TokenColors {
+    let levels = crate::model::normalize_learning_colors(&prefs.learning_colors);
+    let mut learning_levels = [tokens.amber; 5];
+    for (i, hex) in levels.iter().enumerate() {
+        let fallback =
+            crate::app::parse_hex_color(crate::model::DEFAULT_LEARNING_COLORS[i], tokens.amber);
+        learning_levels[i] = crate::app::parse_hex_color(hex, fallback);
+    }
+    TokenColors {
+        new: crate::app::parse_hex_color(&prefs.color_new, tokens.red),
+        learning: crate::app::parse_hex_color(&prefs.color_learning, tokens.amber),
+        known: crate::app::parse_hex_color(&prefs.color_known, tokens.green),
+        ignored: crate::app::parse_hex_color(&prefs.color_ignored, egui::Color32::from_gray(110)),
+        learning_levels,
+        dynamic: prefs.dynamic_learning_colors,
+    }
 }
 
 struct ClickedWord {
@@ -461,6 +501,10 @@ pub fn translate_text(
         "lmstudio" | "lm_studio" | "lm-studio" => {
             translate_lmstudio(text, &src, &target, lm_endpoint, lm_model)
         }
+        // Production's offline (Argos/CTranslate2) provider has no
+        // native engine; fail with a clear message instead of the
+        // generic unknown-provider error.
+        "offline" => Err("The offline translator is not available in this build.".to_string()),
         other => Err(format!("Unknown translation provider: {other}")),
     }
 }
@@ -995,6 +1039,7 @@ struct OcrOverlayWord {
     width: f64,
     height: f64,
     status: Option<VocabStatus>,
+    repetition: i64,
     selected: bool,
 }
 
@@ -1100,15 +1145,14 @@ fn build_ocr_overlay(
         .iter()
         .map(|word| {
             let key = tokenizer::vocabulary_word_key(&word.text, lang);
-            let status = profile
-                .and_then(|profile| profile.vocab.get(&key))
-                .map(|entry| entry.status);
+            let entry = profile.and_then(|profile| profile.vocab.get(&key));
             OcrOverlayWord {
                 x: word.x,
                 y: word.y,
                 width: word.width,
                 height: word.height,
-                status,
+                status: entry.map(|entry| entry.status),
+                repetition: entry.map(|entry| entry.repetition).unwrap_or(0),
                 selected: app.selected_word_key.as_deref() == Some(key.as_str()),
             }
         })
@@ -1205,6 +1249,7 @@ fn show_pdf_page_header(
     overlay: Option<&OcrOverlayPage>,
     overlay_clicked: &mut Option<usize>,
     tokens: &crate::app::ThemeTokens,
+    colors: &TokenColors,
 ) -> u32 {
     if source_path.trim().is_empty() {
         return 1;
@@ -1287,10 +1332,17 @@ fn show_pdf_page_header(
                         );
                         scaled.push(word_rect);
                         let color = match word.status {
-                            Some(VocabStatus::Learning) => tokens.amber,
-                            Some(VocabStatus::Known) => tokens.green,
-                            Some(VocabStatus::Ignored) => tokens.muted,
-                            _ => tokens.red,
+                            Some(VocabStatus::Learning) => {
+                                if colors.dynamic {
+                                    colors.learning_levels
+                                        [crate::model::get_srs_level(word.repetition) - 1]
+                                } else {
+                                    colors.learning
+                                }
+                            }
+                            Some(VocabStatus::Known) => colors.known,
+                            Some(VocabStatus::Ignored) => colors.ignored,
+                            _ => colors.new,
                         };
                         if word.selected {
                             ui.painter().rect_filled(
@@ -1719,6 +1771,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         )
     };
     let theme_tokens = crate::app::tokens_for(&app.data.prefs.theme);
+    let token_colors = resolve_token_colors(&app.data.prefs, &theme_tokens);
+    let line_height_factor =
+        crate::model::reader_line_height_factor(&app.data.prefs.reader_line_height);
+    let justify_text = app.data.prefs.reader_text_align == "justify";
+    let reader_max_width = crate::model::reader_max_width_px(&app.data.prefs.reader_max_width);
+    let word_panel_width =
+        crate::model::clamp_reader_sidebar_width(app.data.prefs.reader_sidebar_width) as f32;
     // PDF imports carry a `.pdf` source path (sentence correction and
     // the page-image header are PDF-only affordances).
     let is_pdf_source = source_path.to_lowercase().ends_with(".pdf");
@@ -1776,14 +1835,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         token.to_string()
                     };
                     let char_len = display.chars().count();
-                    let (key, status) = if kind == TokenKind::Word {
+                    let (key, status, repetition) = if kind == TokenKind::Word {
                         let key = tokenizer::vocabulary_word_key(token, &lang);
-                        let status = profile
-                            .and_then(|p| p.vocab.get(&key))
-                            .map(|entry| entry.status);
-                        (Some(key), status)
+                        let entry = profile.and_then(|p| p.vocab.get(&key));
+                        (
+                            Some(key),
+                            entry.map(|entry| entry.status),
+                            entry.map(|entry| entry.repetition).unwrap_or(0),
+                        )
                     } else {
-                        (None, None)
+                        (None, None, 0)
                     };
                     // Byte ranges are into the paragraph; for images the
                     // display reconstructs the original `[IMG:…]` text, so
@@ -1806,6 +1867,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         char_end: char_pos + char_len,
                         key,
                         status,
+                        repetition,
                         ordinal,
                     });
                     byte_pos += byte_len;
@@ -2464,7 +2526,36 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     false,
                                 )
                             } else {
-                                entry.insert(pos, BookmarkItem::new(offset));
+                                // Fill the production bookmark fields
+                                // (wordIndex/anchors/page/algorithm/
+                                // createdAt); label stays empty (the
+                                // menu shows the snippet as hint).
+                                let mut item = BookmarkItem::new(offset);
+                                item.word_index = Some(current);
+                                item.anchor_word =
+                                    Some(tokenizer::vocabulary_word_key(&word, &lang));
+                                item.anchor_before = tokenized[p_idx][..t_idx]
+                                    .iter()
+                                    .rev()
+                                    .find(|t| t.kind == TokenKind::Word)
+                                    .map(|t| tokenizer::vocabulary_word_key(&t.text, &lang));
+                                item.anchor_after = tokenized[p_idx][t_idx + 1..]
+                                    .iter()
+                                    .find(|t| t.kind == TokenKind::Word)
+                                    .map(|t| tokenizer::vocabulary_word_key(&t.text, &lang));
+                                item.word_algorithm =
+                                    Some(app.data.prefs.word_detection_algorithm.clone());
+                                item.created_at = crate::model::now_iso();
+                                item.page = if is_pdf_source {
+                                    page_of_position(&content, offset).max(1) as usize
+                                } else {
+                                    let wpp = crate::model::effective_words_per_page(
+                                        app.data.prefs.words_per_page,
+                                    )
+                                    .max(1) as usize;
+                                    current / wpp + 1
+                                };
+                                entry.insert(pos, item);
                                 (format!("Bookmark added at '{word}'."), false)
                             }
                         }
@@ -2852,6 +2943,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let mut show_panel = app.reader.show_word_panel;
                     if ui.checkbox(&mut show_panel, "Word panel").changed() {
                         app.reader.show_word_panel = show_panel;
+                        app.data.prefs.reader_word_panel_visible = show_panel;
+                        app.save();
                     }
                     // In-text review toggle (production `inTextReview`
                     // pref, default on). Plain 'r' does the same when no
@@ -3401,11 +3494,21 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let row_height = ui.available_height();
     let (clicked, dblclicked, header_page) = ui
         .horizontal(|ui| {
-            let doc_width = if desktop_panel {
-                (ui.available_width() - 312.0).max(240.0)
+            let doc_width_raw = if desktop_panel {
+                (ui.available_width() - (word_panel_width + 12.0)).max(240.0)
             } else {
                 ui.available_width()
             };
+            // readerMaxWidth presets cap the text column (frame
+            // margins included); the capped column is centered like
+            // production's `margin-inline: auto`.
+            let doc_width = match reader_max_width {
+                Some(max_px) => doc_width_raw.min(max_px + 36.0),
+                None => doc_width_raw,
+            };
+            if doc_width < doc_width_raw {
+                ui.add_space(((doc_width_raw - doc_width) / 2.0).max(0.0));
+            }
             let clicked = ui
                 .allocate_ui_with_layout(
                     egui::vec2(doc_width, row_height),
@@ -3460,6 +3563,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         ocr_overlay_data.as_ref(),
                                         &mut overlay_word_click,
                                         &theme_tokens,
+                                        &token_colors,
                                     );
                                     // Sentence correction (production
                                     // `data-pdf-correct-sentence`, enabled with an OCR word
@@ -3526,7 +3630,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     .show(ui, |ui| {
                                         for (p_idx, paragraph) in paragraphs.iter().enumerate() {
                                             let tokens = &tokenized[p_idx];
-                                            let mut job = LayoutJob::default();
+                                            let mut job = LayoutJob {
+                                                justify: justify_text,
+                                                ..Default::default()
+                                            };
                                             if tokens.is_empty() {
                                                 // Blank paragraph: keep a row of the right height.
                                                 job.append(
@@ -3539,7 +3646,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         ),
                                                         color: default_color,
                                                         background: egui::Color32::TRANSPARENT,
-                                                        line_height: Some(font_size * 1.55),
+                                                        line_height: Some(
+                                                            font_size * line_height_factor,
+                                                        ),
                                                         ..Default::default()
                                                     },
                                                 );
@@ -3589,6 +3698,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                     .tts_word_highlight),
                                                         find_state,
                                                         &theme_tokens,
+                                                        &token_colors,
+                                                        line_height_factor,
                                                     );
                                                     job.append(&token.display, 0.0, format);
                                                 }
@@ -3702,7 +3813,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 // Scrollable so long AI explanations / notes don't clip
                 // at the panel bottom (seen with a live LLM response).
                 ui.allocate_ui_with_layout(
-                    egui::vec2(300.0, row_height),
+                    egui::vec2(word_panel_width, row_height),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         word_panel_frame().show(ui, |ui| {
@@ -3802,6 +3913,8 @@ fn token_format(
     highlighted: bool,
     find_state: FindState,
     tokens: &crate::app::ThemeTokens,
+    colors: &TokenColors,
+    line_height_factor: f32,
 ) -> TextFormat {
     // Production styling: learning words carry a thick amber underline in
     // the ink color (not colored text); the selected word gets a filled
@@ -3809,21 +3922,34 @@ fn token_format(
     let mut color = default_color;
     let mut background = egui::Color32::TRANSPARENT;
     let mut underline = egui::Stroke::NONE;
+    let mut strikethrough = egui::Stroke::NONE;
     if token.kind == TokenKind::Word {
         // highlightTokens off (production CSS class): no status
         // color/underline/dimming; selection & find styling below stay.
         if highlight_tokens {
             match token.status {
                 Some(VocabStatus::Learning) => {
-                    underline = egui::Stroke::new(2.0, tokens.amber);
+                    let learning_color = if colors.dynamic {
+                        colors.learning_levels[crate::model::get_srs_level(token.repetition) - 1]
+                    } else {
+                        colors.learning
+                    };
+                    underline = egui::Stroke::new(2.0, learning_color);
+                }
+                // Production known tokens carry a soft underline
+                // (suppressed entirely when hideKnownIgnored is on;
+                // the dimming below covers that case).
+                Some(VocabStatus::Known) if !hide_known_ignored => {
+                    underline = egui::Stroke::new(2.0, colors.known);
                 }
                 Some(VocabStatus::Known) => {}
                 Some(VocabStatus::Ignored) => {
-                    color = egui::Color32::from_gray(110);
+                    color = colors.ignored;
+                    strikethrough = egui::Stroke::new(1.0, colors.ignored);
                 }
                 Some(VocabStatus::New) => {
                     if highlight_new {
-                        underline = egui::Stroke::new(2.0, tokens.red);
+                        underline = egui::Stroke::new(2.0, colors.new);
                     }
                 }
                 None => {}
@@ -3837,6 +3963,7 @@ fn token_format(
                 )
             {
                 color = egui::Color32::from_gray(100);
+                strikethrough = egui::Stroke::NONE;
             }
         }
         // Find wash first (amber at 40% alpha — egui 0.38.1 has no
@@ -3870,7 +3997,8 @@ fn token_format(
         color,
         background,
         underline,
-        line_height: Some(font_size * 1.55),
+        strikethrough,
+        line_height: Some(font_size * line_height_factor),
         ..Default::default()
     }
 }
@@ -4241,6 +4369,8 @@ fn speak_single(
     app.reader.tts_queue.push_back(TtsJob {
         text,
         lang: lang.to_string(),
+        rate: crate::tts::tts_rate_percent(&app.data.prefs.tts_rate).to_string(),
+        use_edge: app.data.prefs.use_edge_tts,
         token_range,
         para_idx,
     });
@@ -4252,6 +4382,8 @@ fn build_read_aloud_queue(
     tokenized: &[Vec<TokenInfo>],
     paragraphs: &[&str],
     lang: &str,
+    rate: &str,
+    use_edge: bool,
     start_para: usize,
 ) -> VecDeque<TtsJob> {
     let mut queue = VecDeque::new();
@@ -4267,6 +4399,8 @@ fn build_read_aloud_queue(
             queue.push_back(TtsJob {
                 text,
                 lang: lang.to_string(),
+                rate: rate.to_string(),
+                use_edge,
                 token_range,
                 para_idx: p_idx,
             });
@@ -4296,7 +4430,14 @@ fn toggle_read_aloud(
                 .position(|para| para.iter().any(|t| t.ordinal == Some(ordinal)))
         })
         .unwrap_or(0);
-    let queue = build_read_aloud_queue(tokenized, paragraphs, lang, start_para);
+    let queue = build_read_aloud_queue(
+        tokenized,
+        paragraphs,
+        lang,
+        crate::tts::tts_rate_percent(&app.data.prefs.tts_rate),
+        app.data.prefs.use_edge_tts,
+        start_para,
+    );
     if queue.is_empty() {
         app.set_status("No readable sentences found in this text.");
         return;
@@ -4403,9 +4544,11 @@ fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
             std::thread::spawn(move || {
                 let text = job.text.clone();
                 let lang = job.lang.clone();
+                let rate = job.rate.clone();
+                let use_edge = job.use_edge;
                 // Timed synthesis: same Edge call as synthesize(), plus
                 // the per-word boundary timings used for read-along.
-                let result = crate::tts::synthesize_timed(&text, &lang)
+                let result = crate::tts::synthesize_timed(&text, &lang, &rate, use_edge)
                     .map(|(mp3, timings)| TtsAudio { mp3, job, timings });
                 let _ = tx.send(result);
             });
@@ -4428,6 +4571,11 @@ fn select_word(
     click: &ClickedWord,
 ) {
     let key = tokenizer::vocabulary_word_key(&click.token, lang);
+    // Capture the previous selection for auto-TTS dedupe (production
+    // dedupes by word|wordIndex): re-selecting the same token does
+    // not re-speak.
+    let prev_key = app.selected_word_key.clone();
+    let prev_ordinal = app.reader.nav_ordinal;
     app.selected_word_key = Some(key.clone());
     // A new selection invalidates any armed two-press `x` confirmation.
     app.reader.pending_delete_key = None;
@@ -4436,6 +4584,7 @@ fn select_word(
     app.reader.review_completed_for = None;
     app.reader.ai_note_choice = None;
     app.reader.show_word_panel = true;
+    app.data.prefs.reader_word_panel_visible = true;
     app.reader.position_chars = click.paragraph_char_offset;
     if let Some(ordinal) = click.ordinal {
         app.reader.nav_ordinal = Some(ordinal);
@@ -4472,10 +4621,48 @@ fn select_word(
             entry.updated_at = crate::model::now_iso();
         }
     }
+    // Auto-TTS headword snapshot (taken before queue_auto_translate
+    // reborrows `app`): production speaks `formatHeadword(word,
+    // article)` on selection change (dedupe by word|wordIndex).
+    let selection_changed =
+        prev_key.as_deref() != Some(key.as_str()) || prev_ordinal != click.ordinal;
+    let auto_tts_headword = if selection_changed && app.data.prefs.auto_tts_on_word_focus {
+        Some(
+            profile
+                .vocab
+                .get(&key)
+                .map(|entry| crate::views::flashcards::format_headword(&entry.word, &entry.article))
+                .unwrap_or_else(|| click.token.clone()),
+        )
+    } else {
+        None
+    };
     // Auto-translate a newly created entry (or an existing one whose
     // translation is still empty) when the pref is on; consumed by the
     // `show()` poll on this/next frame.
     queue_auto_translate(app, lang, &key);
+
+    // Auto-TTS on focus (production `autoTtsOnWordFocus`). Production
+    // speaks unconditionally on keyboard navigation even with the
+    // pref off; native gates every path on the pref — the pref is
+    // the user's mute switch.
+    if let Some(headword) = auto_tts_headword {
+        #[cfg(not(target_os = "android"))]
+        {
+            let speak_lang = lang.to_string();
+            let rate = crate::tts::tts_rate_percent(&app.data.prefs.tts_rate).to_string();
+            let use_edge = app.data.prefs.use_edge_tts;
+            stop_tts(app);
+            std::thread::spawn(move || {
+                if let Ok(bytes) = crate::tts::synthesize(&headword, &speak_lang, &rate, use_edge) {
+                    let mut player = crate::tts::TtsPlayer::new();
+                    if let Ok(duration) = player.play(bytes) {
+                        std::thread::sleep(std::time::Duration::from_secs_f32(duration + 1.0));
+                    }
+                }
+            });
+        }
+    }
 
     if let Some(text) = app.data.text_mut(text_id) {
         text.position_chars = click.paragraph_char_offset;
@@ -4667,6 +4854,7 @@ fn show_word_panel(
     let panel_items =
         crate::model::normalize_word_panel_items(&app.data.prefs.selected_word_panel_items);
     let ai_auto_trigger_snapshot = app.data.prefs.ai_explanation_auto_trigger;
+    let ai_configured_snapshot = app.data.prefs.ai_explanations_configured();
     let ai_note_marker = app.t("reader.aiNoteMarker");
     let ai_explain_label = app.t("reader.aiExplain");
     let article_label = app.t("reader.articleLabel");
@@ -4758,7 +4946,7 @@ fn show_word_panel(
             .lines()
             .any(|line| line == format!("{ai_note_marker}:"));
         let auto_ai = ai_auto_trigger_snapshot
-            && !ai_endpoint.trim().is_empty()
+            && ai_configured_snapshot
             && !ai_loading
             && !ai_explained
             && app.reader.ai_auto_triggered_for.as_deref() != Some(key.as_str());
@@ -5205,7 +5393,7 @@ fn show_word_panel(
                     flush_panel_actions!();
                     if ui
                         .add_enabled(
-                            !ai_loading,
+                            !ai_loading && ai_configured_snapshot,
                             egui::Button::new(
                                 egui::RichText::new(ai_explain_label.clone()).color(tokens.ink),
                             )
@@ -5311,7 +5499,9 @@ fn show_word_panel(
         app.view = View::Vocabulary;
     }
     if let Some((word, context)) = ai_explain_request {
-        if ai_endpoint.trim().is_empty() {
+        if !app.data.prefs.ai_explanations_enabled {
+            app.set_status("Enable AI explanations in Settings → AI explanations.");
+        } else if ai_endpoint.trim().is_empty() {
             app.set_status("Set an AI endpoint in Settings → AI explanations.");
         } else if !app.reader.ai_loading {
             let model = if ai_model.trim().is_empty() {
@@ -6170,6 +6360,7 @@ fn apply_separable_suggestion(
     app.reader.review_completed_for = None;
     app.reader.ai_note_choice = None;
     app.reader.show_word_panel = true;
+    app.data.prefs.reader_word_panel_visible = true;
     app.save();
     app.set_status(format!("Selected suggested word: {suggested}"));
 }

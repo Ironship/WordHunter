@@ -671,7 +671,7 @@ fn ai_summary_section(
     tokens: &crate::app::ThemeTokens,
     stats_text: &str,
 ) {
-    let configured = !app.data.prefs.ai_endpoint.trim().is_empty();
+    let configured = app.data.prefs.ai_explanations_configured();
     let (loading, text, error) = {
         let state = ai_summary_state().lock().unwrap_or_else(|e| e.into_inner());
         (state.loading, state.text.clone(), state.error.clone())

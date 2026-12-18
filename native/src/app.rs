@@ -142,6 +142,23 @@ fn c(hex: u32) -> egui::Color32 {
     )
 }
 
+/// Runtime `#rrggbb` parse (production color prefs); invalid input
+/// falls back, mirroring production's per-slot fallback semantics.
+pub(crate) fn parse_hex_color(s: &str, fallback: egui::Color32) -> egui::Color32 {
+    let hex = s.trim().strip_prefix('#').unwrap_or("");
+    if hex.len() == 6 && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        if let Ok(value) = u32::from_str_radix(hex, 16) {
+            return c(value);
+        }
+    }
+    fallback
+}
+
+/// Format a color as `#rrggbb` for the settings color pickers.
+pub(crate) fn color_to_hex(color: egui::Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
+}
+
 /// True-bold heading font (egui `RichText::strong()` is color-only and
 /// font selection is family-order based, so headings must name the bold
 /// face family registered by `set_app_fonts` in lib.rs).
@@ -266,7 +283,7 @@ pub fn theme_names() -> [&'static str; 5] {
     ["familiar", "alt", "classic-light", "classic-dark", "pixel"]
 }
 
-fn apply_theme(ctx: &egui::Context, theme: &str) {
+fn apply_theme(ctx: &egui::Context, theme: &str, touch_controls: bool) {
     let t = tokens_for(theme);
     let radius = if theme == "pixel" { 2 } else { 6 };
     let corner = egui::CornerRadius::same(radius);
@@ -319,10 +336,18 @@ fn apply_theme(ctx: &egui::Context, theme: &str) {
     style
         .text_styles
         .insert(egui::TextStyle::Monospace, egui::FontId::proportional(13.5));
-    style.spacing.item_spacing = egui::vec2(12.0, 10.0);
-    style.spacing.button_padding = egui::vec2(12.0, 7.0);
+    if touch_controls {
+        // Production `touchControls` (desktop): roomier targets
+        // (min 44px heights, 46px icon buttons).
+        style.spacing.item_spacing = egui::vec2(14.0, 12.0);
+        style.spacing.button_padding = egui::vec2(16.0, 11.0);
+        style.spacing.interact_size = egui::vec2(44.0, 32.0);
+    } else {
+        style.spacing.item_spacing = egui::vec2(12.0, 10.0);
+        style.spacing.button_padding = egui::vec2(12.0, 7.0);
+        style.spacing.interact_size = egui::vec2(40.0, 22.0);
+    }
     style.spacing.indent = 18.0;
-    style.spacing.interact_size = egui::vec2(40.0, 22.0);
     ctx.global_style_mut(|s| *s = style);
 }
 
@@ -773,6 +798,9 @@ impl WordHunterApp {
             update_check_manual: false,
             update_available: None,
         };
+        // Word-panel visibility is persisted (production
+        // readerWordPanelVisible); seed the session state from it.
+        app.reader.show_word_panel = app.data.prefs.reader_word_panel_visible;
         // Optional initial view (CI screenshot smoke / scripting):
         // WORDHUNTER_NATIVE_INITIAL_VIEW=library|reader|settings|...
         if let Ok(name) = std::env::var("WORDHUNTER_NATIVE_INITIAL_VIEW") {
@@ -1598,7 +1626,11 @@ impl eframe::App for WordHunterApp {
             crate::set_app_fonts(&ctx, theme == "pixel");
             self.last_font_theme = Some(theme.clone());
         }
-        apply_theme(&ctx, &theme);
+        apply_theme(
+            &ctx,
+            &theme,
+            self.data.prefs.touch_controls && !cfg!(target_os = "android"),
+        );
         let tokens = tokens_for(&theme);
         // Interface scale (production `uiScale`, percent): apply the
         // egui zoom factor only when the pref changes.
@@ -1630,9 +1662,15 @@ impl eframe::App for WordHunterApp {
         // Compact (Pocket-like) layout below this width: hamburger drawer
         // overlay instead of the desktop sidebar.
         let compact = ui.available_width() < 700.0;
+        // Reader focus mode (production `readerFocusMode`, desktop
+        // only): hides the sidebar + page header while reading.
+        let focus_reader = !compact
+            && !cfg!(target_os = "android")
+            && self.view == View::Reader
+            && self.data.prefs.reader_focus_mode;
 
         // ---- Left sidebar (desktop column; hamburger drawer when compact) ----
-        if !compact {
+        if !compact && !focus_reader {
             egui::Panel::left("sidebar")
                 .default_size(240.0)
                 .resizable(false)
@@ -1719,121 +1757,126 @@ impl eframe::App for WordHunterApp {
                     .inner_margin(egui::Margin::same(18)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if compact {
-                        // Hamburger (production Pocket top-left button).
-                        let (rect, response) =
-                            ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
-                        let p = ui.painter().clone();
-                        p.rect_filled(rect, egui::CornerRadius::same(6), tokens.accent);
-                        for dy in [-6.0, 0.0, 6.0] {
-                            p.line_segment(
-                                [
-                                    rect.center() + egui::vec2(-8.0, dy),
-                                    rect.center() + egui::vec2(8.0, dy),
-                                ],
-                                egui::Stroke::new(2.0, tokens.accent_ink),
-                            );
-                        }
-                        if response.clicked() {
-                            self.sidebar_open = !self.sidebar_open;
-                        }
-                        ui.add_space(6.0);
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(self.view.eyebrow())
-                                .small()
-                                .strong()
-                                .color(tokens.muted),
-                        );
-                        ui.label(
-                            egui::RichText::new(self.t(self.view.i18n_key()))
-                                .size(26.0)
-                                .strong()
-                                .font(crate::app::heading_font(26.0, &self.data.prefs.theme))
-                                .color(tokens.ink),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let words = self.data.profile().map(|p| p.vocab.len()).unwrap_or(0);
+                if !focus_reader {
+                    ui.horizontal(|ui| {
                         if compact {
-                            ui.label(
-                                egui::RichText::new(format!("{words} in vocab"))
-                                    .strong()
-                                    .color(tokens.ink),
-                            );
-                            ui.label(egui::RichText::new("·").color(tokens.muted));
-                            ui.label(
-                                egui::RichText::new(format!("Due: {}", self.due_count()))
-                                    .color(tokens.green),
-                            );
-                        } else {
-                            // Production header: status counts with icons, the
-                            // vocab total, then circular refresh/theme buttons.
-                            // Added right-to-left, so theme ends up rightmost.
-                            let circle_btn = |ui: &mut egui::Ui, glyph: &str, hover: &str| {
-                                ui.add(
-                                    egui::Button::new(
-                                        egui::RichText::new(glyph).size(16.0).color(tokens.ink),
-                                    )
-                                    .corner_radius(egui::CornerRadius::same(16))
-                                    .min_size(egui::vec2(32.0, 32.0))
-                                    .fill(tokens.panel_strong)
-                                    .stroke(egui::Stroke::new(1.0, tokens.line)),
-                                )
-                                .on_hover_text(hover)
-                                .clicked()
-                            };
-                            if circle_btn(ui, "◐", "Theme") {
-                                self.cycle_theme();
+                            // Hamburger (production Pocket top-left button).
+                            let (rect, response) = ui
+                                .allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
+                            let p = ui.painter().clone();
+                            p.rect_filled(rect, egui::CornerRadius::same(6), tokens.accent);
+                            for dy in [-6.0, 0.0, 6.0] {
+                                p.line_segment(
+                                    [
+                                        rect.center() + egui::vec2(-8.0, dy),
+                                        rect.center() + egui::vec2(8.0, dy),
+                                    ],
+                                    egui::Stroke::new(2.0, tokens.accent_ink),
+                                );
                             }
-                            if circle_btn(ui, "↻", "Reload data") {
-                                if let Ok(data) = self.store.load() {
-                                    self.data = data;
-                                    self.reload_locale();
-                                    self.status = Some("Data reloaded".to_string());
-                                }
+                            if response.clicked() {
+                                self.sidebar_open = !self.sidebar_open;
                             }
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new(format!("{words} in vocab"))
-                                    .strong()
-                                    .color(tokens.ink),
-                            );
-                            let (known, learning, new_words) = match self.data.profile() {
-                                Some(p) => {
-                                    let mut known = 0usize;
-                                    let mut learning = 0usize;
-                                    let mut new_words = 0usize;
-                                    for w in p.vocab.values() {
-                                        match w.status.as_str() {
-                                            "known" => known += 1,
-                                            "learning" => learning += 1,
-                                            "new" => new_words += 1,
-                                            _ => {}
-                                        }
-                                    }
-                                    (known, learning, new_words)
-                                }
-                                None => (0, 0, 0),
-                            };
-                            ui.add_space(12.0);
-                            ui.label(
-                                egui::RichText::new(format!("★ {new_words}")).color(tokens.muted),
-                            );
-                            ui.add_space(12.0);
-                            ui.label(
-                                egui::RichText::new(format!("✎ {learning}")).color(tokens.blue),
-                            );
-                            ui.add_space(12.0);
-                            ui.label(egui::RichText::new(format!("✓ {known}")).color(tokens.green));
+                            ui.add_space(6.0);
                         }
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(self.view.eyebrow())
+                                    .small()
+                                    .strong()
+                                    .color(tokens.muted),
+                            );
+                            ui.label(
+                                egui::RichText::new(self.t(self.view.i18n_key()))
+                                    .size(26.0)
+                                    .strong()
+                                    .font(crate::app::heading_font(26.0, &self.data.prefs.theme))
+                                    .color(tokens.ink),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let words = self.data.profile().map(|p| p.vocab.len()).unwrap_or(0);
+                            if compact {
+                                ui.label(
+                                    egui::RichText::new(format!("{words} in vocab"))
+                                        .strong()
+                                        .color(tokens.ink),
+                                );
+                                ui.label(egui::RichText::new("·").color(tokens.muted));
+                                ui.label(
+                                    egui::RichText::new(format!("Due: {}", self.due_count()))
+                                        .color(tokens.green),
+                                );
+                            } else {
+                                // Production header: status counts with icons, the
+                                // vocab total, then circular refresh/theme buttons.
+                                // Added right-to-left, so theme ends up rightmost.
+                                let circle_btn = |ui: &mut egui::Ui, glyph: &str, hover: &str| {
+                                    ui.add(
+                                        egui::Button::new(
+                                            egui::RichText::new(glyph).size(16.0).color(tokens.ink),
+                                        )
+                                        .corner_radius(egui::CornerRadius::same(16))
+                                        .min_size(egui::vec2(32.0, 32.0))
+                                        .fill(tokens.panel_strong)
+                                        .stroke(egui::Stroke::new(1.0, tokens.line)),
+                                    )
+                                    .on_hover_text(hover)
+                                    .clicked()
+                                };
+                                if circle_btn(ui, "◐", "Theme") {
+                                    self.cycle_theme();
+                                }
+                                if circle_btn(ui, "↻", "Reload data") {
+                                    if let Ok(data) = self.store.load() {
+                                        self.data = data;
+                                        self.reload_locale();
+                                        self.status = Some("Data reloaded".to_string());
+                                    }
+                                }
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(format!("{words} in vocab"))
+                                        .strong()
+                                        .color(tokens.ink),
+                                );
+                                let (known, learning, new_words) = match self.data.profile() {
+                                    Some(p) => {
+                                        let mut known = 0usize;
+                                        let mut learning = 0usize;
+                                        let mut new_words = 0usize;
+                                        for w in p.vocab.values() {
+                                            match w.status.as_str() {
+                                                "known" => known += 1,
+                                                "learning" => learning += 1,
+                                                "new" => new_words += 1,
+                                                _ => {}
+                                            }
+                                        }
+                                        (known, learning, new_words)
+                                    }
+                                    None => (0, 0, 0),
+                                };
+                                ui.add_space(12.0);
+                                ui.label(
+                                    egui::RichText::new(format!("★ {new_words}"))
+                                        .color(tokens.muted),
+                                );
+                                ui.add_space(12.0);
+                                ui.label(
+                                    egui::RichText::new(format!("✎ {learning}")).color(tokens.blue),
+                                );
+                                ui.add_space(12.0);
+                                ui.label(
+                                    egui::RichText::new(format!("✓ {known}")).color(tokens.green),
+                                );
+                            }
+                        });
                     });
-                });
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(10.0);
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                }
                 if compact {
                     if let Some(status) = &self.status {
                         let s = status.clone();

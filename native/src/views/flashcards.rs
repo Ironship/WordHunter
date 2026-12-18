@@ -40,6 +40,9 @@ pub struct FlashcardState {
     /// Completed AI explanation whose note write awaits the
     /// Append/Replace/Cancel dialog: `(key, lang, text)`.
     pub ai_note_choice: Option<(String, String, String)>,
+    /// Dedupe key of the last auto-spoken flashcard presentation
+    /// (`lang|key|side`, production `maybeAutoSpeakCard`).
+    pub last_auto_spoken: Option<String>,
 }
 
 /// One xorshift64* step; used as a tiny shuffle RNG (no `rand` dependency).
@@ -1285,7 +1288,7 @@ fn show_column(
                 exact_ctrl && input.key_pressed(egui::Key::E),
             )
         });
-    if ctrl_e_pressed {
+    if ctrl_e_pressed && app.data.prefs.ai_explanations_configured() {
         ai_explain_clicked = true;
     }
     if !app.flashcards.revealed && space_pressed {
@@ -1336,6 +1339,19 @@ fn show_column(
     } else {
         entry.next_date.as_str()
     };
+
+    // Auto-TTS on card open (production `maybeAutoSpeakCard`): normal
+    // mode speaks the front immediately; reverse mode speaks the
+    // learning-language side only after reveal. Deduped per
+    // lang|key|side so re-renders/hide-reveal cycles stay silent.
+    if app.data.prefs.auto_tts_on_flashcard_open && (!reverse || revealed) {
+        let side = if reverse { "back" } else { "front" };
+        let dedupe_key = format!("{lang}|{current_key}|{side}");
+        if app.flashcards.last_auto_spoken.as_deref() != Some(dedupe_key.as_str()) {
+            app.flashcards.last_auto_spoken = Some(dedupe_key);
+            speak_request = Some((display_headword.clone(), lang.clone()));
+        }
+    }
 
     // Centered column (~760px) holding card + controls + grades + footer.
     // (Single accent-bordered card; the production stacked offset frames
@@ -1566,8 +1582,7 @@ fn show_column(
                             if ui.button("Reset session").clicked() {
                                 reset_clicked = true;
                             }
-                            let ai_configured =
-                                !app.data.prefs.ai_endpoint.trim().is_empty();
+                            let ai_configured = app.data.prefs.ai_explanations_configured();
                             let ai_loading_now = flashcard_ai_state()
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1672,7 +1687,17 @@ fn show_column(
                     // same request pattern as the reader word panel,
                     // with the production explainer's system/user prompt
                     // (`src-tauri/src/ai_explainer.rs`) ported verbatim.
-                    if ai_explain_clicked {
+                    // Hard gate (production review-ai.ts): configured
+                    // check + not already loading, so Ctrl+E can never
+                    // fire a request while disabled/loading.
+                    let ai_busy = flashcard_ai_state()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .loading;
+                    if ai_explain_clicked
+                        && app.data.prefs.ai_explanations_configured()
+                        && !ai_busy
+                    {
                         let endpoint = app.data.prefs.ai_endpoint.clone();
                         let model = {
                             let model = app.data.prefs.ai_model.clone();
@@ -1893,8 +1918,10 @@ fn show_column(
     if let Some((word, speak_lang)) = speak_request {
         #[cfg(not(target_os = "android"))]
         {
+            let rate = crate::tts::tts_rate_percent(&app.data.prefs.tts_rate).to_string();
+            let use_edge = app.data.prefs.use_edge_tts;
             std::thread::spawn(move || {
-                if let Ok(bytes) = crate::tts::synthesize(&word, &speak_lang) {
+                if let Ok(bytes) = crate::tts::synthesize(&word, &speak_lang, &rate, use_edge) {
                     let mut player = crate::tts::TtsPlayer::new();
                     if let Ok(duration) = player.play(bytes) {
                         std::thread::sleep(std::time::Duration::from_secs_f32(duration + 1.0));

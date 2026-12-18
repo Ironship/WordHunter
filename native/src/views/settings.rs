@@ -474,6 +474,183 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
                 muted_note(ui, tokens, app.t("settings.inTextReviewHint"));
+                // Reader line height (production `readerLineHeight`).
+                label_row(ui, tokens, &app.t("settings.lineHeight"), |ui| {
+                    let current = app.data.prefs.reader_line_height.clone();
+                    let selected_label = match current.as_str() {
+                        "compact" => app.t("settings.lineCompact"),
+                        "loose" => app.t("settings.lineLoose"),
+                        _ => app.t("settings.lineNormal"),
+                    };
+                    let mut chosen: Option<String> = None;
+                    egui::ComboBox::from_id_salt("settings-reader-line-height")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (code, key) in [
+                                ("compact", "settings.lineCompact"),
+                                ("normal", "settings.lineNormal"),
+                                ("loose", "settings.lineLoose"),
+                            ] {
+                                if ui.selectable_label(current == code, app.t(key)).clicked() {
+                                    chosen = Some(code.to_string());
+                                }
+                            }
+                        });
+                    if let Some(code) = chosen {
+                        if code != app.data.prefs.reader_line_height {
+                            app.data.prefs.reader_line_height = code;
+                            app.save();
+                        }
+                    }
+                });
+                // Reader text alignment (production `readerTextAlign`).
+                label_row(ui, tokens, &app.t("settings.textAlign"), |ui| {
+                    let current = app.data.prefs.reader_text_align.clone();
+                    let selected_label = match current.as_str() {
+                        "justify" => app.t("settings.alignJustify"),
+                        _ => app.t("settings.alignLeft"),
+                    };
+                    let mut chosen: Option<String> = None;
+                    egui::ComboBox::from_id_salt("settings-reader-text-align")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (code, key) in [
+                                ("left", "settings.alignLeft"),
+                                ("justify", "settings.alignJustify"),
+                            ] {
+                                if ui.selectable_label(current == code, app.t(key)).clicked() {
+                                    chosen = Some(code.to_string());
+                                }
+                            }
+                        });
+                    if let Some(code) = chosen {
+                        if code != app.data.prefs.reader_text_align {
+                            app.data.prefs.reader_text_align = code;
+                            app.save();
+                        }
+                    }
+                });
+                // Reader content max width (production `readerMaxWidth`).
+                label_row(ui, tokens, &app.t("settings.maxWidth"), |ui| {
+                    let current = app.data.prefs.reader_max_width.clone();
+                    let selected_label = match current.as_str() {
+                        "narrow" => app.t("settings.widthNarrow"),
+                        "medium" => app.t("settings.widthMedium"),
+                        "full" => app.t("settings.widthFull"),
+                        _ => app.t("settings.widthWide"),
+                    };
+                    let mut chosen: Option<String> = None;
+                    egui::ComboBox::from_id_salt("settings-reader-max-width")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (code, key) in [
+                                ("narrow", "settings.widthNarrow"),
+                                ("medium", "settings.widthMedium"),
+                                ("wide", "settings.widthWide"),
+                                ("full", "settings.widthFull"),
+                            ] {
+                                if ui.selectable_label(current == code, app.t(key)).clicked() {
+                                    chosen = Some(code.to_string());
+                                }
+                            }
+                        });
+                    if let Some(code) = chosen {
+                        if code != app.data.prefs.reader_max_width {
+                            app.data.prefs.reader_max_width = code;
+                            app.save();
+                        }
+                    }
+                });
+                // Words per page (production `wordsPerPage`; the
+                // 999999 option is "All"). Stored now; word
+                // pagination rendering is a separate reader feature.
+                label_row(ui, tokens, &app.t("settings.wordsPerPage"), |ui| {
+                    let current = app.data.prefs.words_per_page;
+                    let selected_label = if current >= 999999 {
+                        app.t("settings.wordsAll")
+                    } else {
+                        current.to_string()
+                    };
+                    let mut chosen: Option<i64> = None;
+                    egui::ComboBox::from_id_salt("settings-words-per-page")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for value in [500i64, 1000, 2000, 5000, 999999] {
+                                let label = if value >= 999999 {
+                                    app.t("settings.wordsAll")
+                                } else {
+                                    value.to_string()
+                                };
+                                if ui.selectable_label(current == value, label).clicked() {
+                                    chosen = Some(value);
+                                }
+                            }
+                        });
+                    if let Some(value) = chosen {
+                        if value != app.data.prefs.words_per_page {
+                            app.data.prefs.words_per_page = value;
+                            app.save();
+                        }
+                    }
+                });
+                // Reader focus mode (production `readerFocusMode`).
+                label_row(ui, tokens, &app.t("settings.readerFocusMode"), |ui| {
+                    let mut enabled = app.data.prefs.reader_focus_mode;
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        app.data.prefs.reader_focus_mode = enabled;
+                        app.save();
+                    }
+                });
+                muted_note(ui, tokens, app.t("settings.readerFocusModeHint"));
+                // Word panel visibility (production
+                // `readerWordPanelVisible`): syncs the reader session
+                // toggle (the toolbar checkbox writes the same pref).
+                label_row(
+                    ui,
+                    tokens,
+                    &app.t("settings.readerWordPanelVisible"),
+                    |ui| {
+                        let mut visible = app.data.prefs.reader_word_panel_visible;
+                        if ui.checkbox(&mut visible, "").changed() {
+                            app.data.prefs.reader_word_panel_visible = visible;
+                            app.reader.show_word_panel = visible;
+                            app.save();
+                        }
+                    },
+                );
+                muted_note(ui, tokens, app.t("settings.readerWordPanelVisibleHint"));
+                // Larger touch targets (production `touchControls`).
+                label_row(ui, tokens, &app.t("settings.touchControls"), |ui| {
+                    let mut enabled = app.data.prefs.touch_controls;
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        app.data.prefs.touch_controls = enabled;
+                        app.save();
+                    }
+                });
+                muted_note(ui, tokens, app.t("settings.touchControlsHint"));
+                // Panel widths (production `readerSidebarWidth` /
+                // `librarySidebarWidth`; production adjusts these by
+                // dragging splitters — native exposes sliders).
+                label_row(ui, tokens, &app.t("reader.resizeWordPanel"), |ui| {
+                    let width_label = format!("{}px", app.data.prefs.reader_sidebar_width);
+                    let resp = ui.add(
+                        egui::Slider::new(&mut app.data.prefs.reader_sidebar_width, 300..=720)
+                            .text(width_label),
+                    );
+                    if resp.changed() {
+                        app.save();
+                    }
+                });
+                label_row(ui, tokens, &app.t("library.resizeImportPanel"), |ui| {
+                    let width_label = format!("{}px", app.data.prefs.library_sidebar_width);
+                    let resp = ui.add(
+                        egui::Slider::new(&mut app.data.prefs.library_sidebar_width, 280..=600)
+                            .text(width_label),
+                    );
+                    if resp.changed() {
+                        app.save();
+                    }
+                });
 
                 // Selected-word panel items (production
                 // `selectedWordPanelItems`): per-item visibility
@@ -596,6 +773,125 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             app.save();
                         }
                     });
+                    // Status token colors (production `colorNew` etc.).
+                    label_row(ui, tokens, &app.t("settings.statusColors"), |ui| {
+                        let mut edits: [(egui::Color32, &'static str, &'static str); 4] = [
+                            (
+                                crate::app::parse_hex_color(
+                                    &app.data.prefs.color_new,
+                                    egui::Color32::from_rgb(0xff, 0x6b, 0x6b),
+                                ),
+                                "vocab.statusNew",
+                                "new",
+                            ),
+                            (
+                                crate::app::parse_hex_color(
+                                    &app.data.prefs.color_learning,
+                                    egui::Color32::from_rgb(0xff, 0xb8, 0x4d),
+                                ),
+                                "vocab.statusLearning",
+                                "learning",
+                            ),
+                            (
+                                crate::app::parse_hex_color(
+                                    &app.data.prefs.color_known,
+                                    egui::Color32::from_rgb(0x8c, 0xe9, 0x9a),
+                                ),
+                                "vocab.statusKnown",
+                                "known",
+                            ),
+                            (
+                                crate::app::parse_hex_color(
+                                    &app.data.prefs.color_ignored,
+                                    egui::Color32::from_rgb(0xce, 0xd4, 0xda),
+                                ),
+                                "vocab.statusIgnored",
+                                "ignored",
+                            ),
+                        ];
+                        ui.horizontal_wrapped(|ui| {
+                            for (color, key, field) in edits.iter_mut() {
+                                let mut rgb = [color.r(), color.g(), color.b()];
+                                if egui::color_picker::color_edit_button_srgb(ui, &mut rgb)
+                                    .on_hover_text(app.t(key))
+                                    .changed()
+                                {
+                                    *color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                    match *field {
+                                        "new" => {
+                                            app.data.prefs.color_new =
+                                                crate::app::color_to_hex(*color)
+                                        }
+                                        "learning" => {
+                                            app.data.prefs.color_learning =
+                                                crate::app::color_to_hex(*color)
+                                        }
+                                        "known" => {
+                                            app.data.prefs.color_known =
+                                                crate::app::color_to_hex(*color)
+                                        }
+                                        _ => {
+                                            app.data.prefs.color_ignored =
+                                                crate::app::color_to_hex(*color)
+                                        }
+                                    }
+                                    app.save();
+                                }
+                            }
+                        });
+                    });
+                    // Dynamic learning colors by SRS level (production
+                    // `dynamicLearningColors` + `learningColors`).
+                    label_row(ui, tokens, &app.t("settings.dynamicLearningColors"), |ui| {
+                        let r = ui.checkbox(&mut app.data.prefs.dynamic_learning_colors, "");
+                        if r.changed() {
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.dynamicLearningColorsHint"));
+                    if app.data.prefs.dynamic_learning_colors {
+                        let palette = crate::model::normalize_learning_colors(
+                            &app.data.prefs.learning_colors,
+                        );
+                        label_row(ui, tokens, &app.t("settings.learningColorPalette"), |ui| {
+                            let mut colors: Vec<egui::Color32> = palette
+                                .iter()
+                                .enumerate()
+                                .map(|(i, hex)| {
+                                    crate::app::parse_hex_color(
+                                        hex,
+                                        crate::app::parse_hex_color(
+                                            crate::model::DEFAULT_LEARNING_COLORS[i],
+                                            egui::Color32::from_rgb(0xff, 0xb8, 0x4d),
+                                        ),
+                                    )
+                                })
+                                .collect();
+                            ui.horizontal_wrapped(|ui| {
+                                for i in 0..colors.len() {
+                                    let level_label = app
+                                        .t("settings.learningColorLevel")
+                                        .replace("{n}", &(i + 1).to_string());
+                                    let current = colors[i];
+                                    let mut rgb = [current.r(), current.g(), current.b()];
+                                    if egui::color_picker::color_edit_button_srgb(ui, &mut rgb)
+                                        .on_hover_text(level_label)
+                                        .changed()
+                                    {
+                                        colors[i] = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                        app.data.prefs.learning_colors =
+                                            crate::model::normalize_learning_colors(
+                                                &colors
+                                                    .iter()
+                                                    .map(|c| crate::app::color_to_hex(*c))
+                                                    .collect::<Vec<_>>(),
+                                            );
+                                        app.save();
+                                    }
+                                }
+                            });
+                        });
+                    }
                     label_row(ui, tokens, &app.t("settings.autoLearn"), |ui| {
                         let r = ui.checkbox(&mut app.data.prefs.auto_learn_on_click, "");
                         if r.changed() {
@@ -677,6 +973,63 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     });
                     muted_note(ui, tokens, app.t("settings.ttsWordHighlightHint"));
+                    // TTS speech rate (production `ttsRate`).
+                    label_row(ui, tokens, &app.t("settings.ttsRate"), |ui| {
+                        let current = app.data.prefs.tts_rate.clone();
+                        let mut chosen: Option<String> = None;
+                        egui::ComboBox::from_id_salt("settings-tts-rate")
+                            .selected_text(match current.as_str() {
+                                "slow" => "Slow",
+                                "fast" => "Fast",
+                                _ => "Normal",
+                            })
+                            .show_ui(ui, |ui| {
+                                for (code, label) in
+                                    [("slow", "Slow"), ("normal", "Normal"), ("fast", "Fast")]
+                                {
+                                    if ui.selectable_label(current == code, label).clicked() {
+                                        chosen = Some(code.to_string());
+                                    }
+                                }
+                            });
+                        if let Some(code) = chosen {
+                            if code != app.data.prefs.tts_rate {
+                                app.data.prefs.tts_rate = code;
+                                app.save();
+                            }
+                        }
+                    });
+                    // Edge Neural TTS (production `useEdgeTts`).
+                    label_row(ui, tokens, &app.t("settings.useEdgeTts"), |ui| {
+                        let r = ui.checkbox(&mut app.data.prefs.use_edge_tts, "");
+                        if r.changed() {
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.useEdgeTtsHint"));
+                    // Auto-read focused word (production
+                    // `autoTtsOnWordFocus`).
+                    label_row(ui, tokens, &app.t("settings.autoTtsOnWordFocus"), |ui| {
+                        let r = ui.checkbox(&mut app.data.prefs.auto_tts_on_word_focus, "");
+                        if r.changed() {
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.autoTtsOnWordFocusHint"));
+                    // Auto-read flashcards (production
+                    // `autoTtsOnFlashcardOpen`).
+                    label_row(
+                        ui,
+                        tokens,
+                        &app.t("settings.autoTtsOnFlashcardOpen"),
+                        |ui| {
+                            let r = ui.checkbox(&mut app.data.prefs.auto_tts_on_flashcard_open, "");
+                            if r.changed() {
+                                app.save();
+                            }
+                        },
+                    );
+                    muted_note(ui, tokens, app.t("settings.autoTtsOnFlashcardOpenHint"));
                     label_row(ui, tokens, &app.t("settings.removalBehavior"), |ui| {
                         let current = app.data.prefs.removal_behavior.clone();
                         let mut chosen: Option<String> = None;
@@ -774,6 +1127,35 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     tokens,
                     "Use {{word}} as the placeholder for the looked-up word.".to_string(),
                 );
+                // Open-dictionary mode (production `dictionaryMode`).
+                // Native has no internal webview window, so both modes
+                // open the OS browser; the pref round-trips verbatim.
+                label_row(ui, tokens, &app.t("settings.dictionaryMode"), |ui| {
+                    let current = app.data.prefs.dictionary_mode.clone();
+                    let selected_label = match current.as_str() {
+                        "external" => app.t("settings.dictModeExternal"),
+                        _ => app.t("settings.dictModeInternal"),
+                    };
+                    let mut chosen: Option<String> = None;
+                    egui::ComboBox::from_id_salt("settings-dictionary-mode")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (code, key) in [
+                                ("internal", "settings.dictModeInternal"),
+                                ("external", "settings.dictModeExternal"),
+                            ] {
+                                if ui.selectable_label(current == code, app.t(key)).clicked() {
+                                    chosen = Some(code.to_string());
+                                }
+                            }
+                        });
+                    if let Some(code) = chosen {
+                        if code != app.data.prefs.dictionary_mode {
+                            app.data.prefs.dictionary_mode = code;
+                            app.save();
+                        }
+                    }
+                });
             });
 
             // --- AI explanations --------------------------------------------------------
@@ -781,96 +1163,110 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 let mut endpoint_typed = String::new();
                 let mut model_typed = String::new();
                 let mut key_typed = String::new();
-                label_row(ui, tokens, "Endpoint", |ui| {
-                    let mut draft = ai_endpoint_draft()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let buf = draft.get_or_insert_with(|| app.data.prefs.ai_endpoint.clone());
-                    ui.add(
-                        egui::TextEdit::singleline(buf)
-                            .desired_width(320.0)
-                            .hint_text("https://api.openai.com/v1/chat/completions"),
-                    );
-                    endpoint_typed = buf.clone();
-                    drop(draft);
-                });
-                label_row(ui, tokens, "Model", |ui| {
-                    let mut draft = ai_model_draft().lock().unwrap_or_else(|e| e.into_inner());
-                    let buf = draft.get_or_insert_with(|| app.data.prefs.ai_model.clone());
-                    ui.add(
-                        egui::TextEdit::singleline(buf)
-                            .desired_width(260.0)
-                            .hint_text("gpt-4o-mini"),
-                    );
-                    model_typed = buf.clone();
-                    drop(draft);
-                });
-                label_row(ui, tokens, "API key", |ui| {
-                    let mut draft = ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner());
-                    let buf = draft.get_or_insert_with(|| app.data.prefs.ai_api_key.clone());
-                    ui.add(
-                        egui::TextEdit::singleline(buf)
-                            .desired_width(320.0)
-                            .password(true)
-                            .hint_text("sk-…"),
-                    );
-                    key_typed = buf.clone();
-                    drop(draft);
-                });
-                if ui.button("Save").clicked() {
-                    app.data.prefs.ai_endpoint = endpoint_typed;
-                    app.data.prefs.ai_model = model_typed;
-                    app.data.prefs.ai_api_key = key_typed;
-                    app.save();
-                    app.set_status("AI settings saved.");
-                }
-                // Auto-trigger AI explanations for words without one
-                // (production `aiExplanationAutoTrigger`, default off).
-                label_row(ui, tokens, &app.t("settings.aiAutoTrigger"), |ui| {
-                    let mut enabled = app.data.prefs.ai_explanation_auto_trigger;
+                // Enable toggle (production `aiExplanationsEnabled`):
+                // turning it off hides the rows below but preserves
+                // endpoint/model/key dormant for later re-enabling.
+                label_row(ui, tokens, &app.t("settings.aiExplanations"), |ui| {
+                    let mut enabled = app.data.prefs.ai_explanations_enabled;
                     if ui.checkbox(&mut enabled, "").changed() {
-                        app.data.prefs.ai_explanation_auto_trigger = enabled;
+                        app.data.prefs.ai_explanations_enabled = enabled;
+                        app.data.prefs.ai_explanations_enabled_migrated = true;
                         app.save();
                     }
                 });
-                muted_note(ui, tokens, app.t("settings.aiAutoTriggerHint"));
-                label_row(ui, tokens, &app.t("settings.aiEffort"), |ui| {
-                    let current = app.data.prefs.ai_explanation_effort.clone();
-                    let mut chosen: Option<String> = None;
-                    egui::ComboBox::from_id_salt("settings-ai-effort")
-                        .selected_text(if current.is_empty() {
-                            "Default".to_string()
-                        } else {
-                            current.clone()
-                        })
-                        .show_ui(ui, |ui| {
-                            for code in ["", "minimal", "low", "medium", "high", "max"] {
-                                let label = if code.is_empty() {
-                                    "Default".to_string()
-                                } else {
-                                    code.to_string()
-                                };
-                                if ui.selectable_label(current == code, label).clicked() {
-                                    chosen = Some(code.to_string());
-                                }
-                            }
-                        });
-                    if let Some(code) = chosen {
-                        if code != app.data.prefs.ai_explanation_effort {
-                            app.data.prefs.ai_explanation_effort = code;
+                if app.data.prefs.ai_explanations_enabled {
+                    label_row(ui, tokens, "Endpoint", |ui| {
+                        let mut draft = ai_endpoint_draft()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let buf = draft.get_or_insert_with(|| app.data.prefs.ai_endpoint.clone());
+                        ui.add(
+                            egui::TextEdit::singleline(buf)
+                                .desired_width(320.0)
+                                .hint_text("https://api.openai.com/v1/chat/completions"),
+                        );
+                        endpoint_typed = buf.clone();
+                        drop(draft);
+                    });
+                    label_row(ui, tokens, "Model", |ui| {
+                        let mut draft = ai_model_draft().lock().unwrap_or_else(|e| e.into_inner());
+                        let buf = draft.get_or_insert_with(|| app.data.prefs.ai_model.clone());
+                        ui.add(
+                            egui::TextEdit::singleline(buf)
+                                .desired_width(260.0)
+                                .hint_text("gpt-4o-mini"),
+                        );
+                        model_typed = buf.clone();
+                        drop(draft);
+                    });
+                    label_row(ui, tokens, "API key", |ui| {
+                        let mut draft =
+                            ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner());
+                        let buf = draft.get_or_insert_with(|| app.data.prefs.ai_api_key.clone());
+                        ui.add(
+                            egui::TextEdit::singleline(buf)
+                                .desired_width(320.0)
+                                .password(true)
+                                .hint_text("sk-…"),
+                        );
+                        key_typed = buf.clone();
+                        drop(draft);
+                    });
+                    if ui.button("Save").clicked() {
+                        app.data.prefs.ai_endpoint = endpoint_typed;
+                        app.data.prefs.ai_model = model_typed;
+                        app.data.prefs.ai_api_key = key_typed;
+                        app.save();
+                        app.set_status("AI settings saved.");
+                    }
+                    // Auto-trigger AI explanations for words without one
+                    // (production `aiExplanationAutoTrigger`, default off).
+                    label_row(ui, tokens, &app.t("settings.aiAutoTrigger"), |ui| {
+                        let mut enabled = app.data.prefs.ai_explanation_auto_trigger;
+                        if ui.checkbox(&mut enabled, "").changed() {
+                            app.data.prefs.ai_explanation_auto_trigger = enabled;
                             app.save();
                         }
-                    }
-                });
-                muted_note(ui, tokens, app.t("settings.aiEffortHint"));
-                ui.add_space(4.0);
-                muted_note(
-                    ui,
-                    tokens,
-                    "Sent from this device to the endpoint above by the reader's \
-             “Explain with AI” button. Leave the endpoint empty to disable."
-                        .to_string(),
-                );
+                    });
+                    muted_note(ui, tokens, app.t("settings.aiAutoTriggerHint"));
+                    label_row(ui, tokens, &app.t("settings.aiEffort"), |ui| {
+                        let current = app.data.prefs.ai_explanation_effort.clone();
+                        let mut chosen: Option<String> = None;
+                        egui::ComboBox::from_id_salt("settings-ai-effort")
+                            .selected_text(if current.is_empty() {
+                                "Default".to_string()
+                            } else {
+                                current.clone()
+                            })
+                            .show_ui(ui, |ui| {
+                                for code in ["", "minimal", "low", "medium", "high", "max"] {
+                                    let label = if code.is_empty() {
+                                        "Default".to_string()
+                                    } else {
+                                        code.to_string()
+                                    };
+                                    if ui.selectable_label(current == code, label).clicked() {
+                                        chosen = Some(code.to_string());
+                                    }
+                                }
+                            });
+                        if let Some(code) = chosen {
+                            if code != app.data.prefs.ai_explanation_effort {
+                                app.data.prefs.ai_explanation_effort = code;
+                                app.save();
+                            }
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.aiEffortHint"));
+                    ui.add_space(4.0);
+                    muted_note(
+                        ui,
+                        tokens,
+                        "Sent from this device to the endpoint above by the reader's \
+             “Explain with AI” button."
+                            .to_string(),
+                    );
+                }
             });
 
             // --- Translator -----------------------------------------------------------
@@ -881,6 +1277,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let selected_label = match current.as_str() {
                         "deepl" => "DeepL".to_string(),
                         "lmstudio" => "LM Studio".to_string(),
+                        "offline" => "Offline (Argos)".to_string(),
                         "google" => "Google".to_string(),
                         // Production's "offline" (and any unknown value)
                         // round-trips verbatim; show it instead of
@@ -895,6 +1292,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 ("google", "Google"),
                                 ("deepl", "DeepL"),
                                 ("lmstudio", "LM Studio"),
+                                ("offline", "Offline (Argos)"),
                             ] {
                                 if ui.selectable_label(current == code, label).clicked() {
                                     chosen = Some(code.to_string());
@@ -914,6 +1312,38 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         app.save();
                     }
                 });
+                // Offline translator (production `offlineTranslator`):
+                // no native Argos engine exists, so the toggle is
+                // preserved for round-trip fidelity; turning it off
+                // also clears argosAsDict (production coupling).
+                label_row(ui, tokens, &app.t("settings.offlineTranslator"), |ui| {
+                    let mut enabled = app.data.prefs.offline_translator;
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        app.data.prefs.offline_translator = enabled;
+                        if !enabled {
+                            app.data.prefs.argos_as_dict = false;
+                        }
+                        app.save();
+                    }
+                });
+                muted_note(ui, tokens, app.t("settings.offlineTranslatorHint"));
+                // Dictionary button opens translator (production
+                // `argosAsDict`; enabled only with the offline
+                // provider + offline translator on, like production
+                // settings sync).
+                label_row(ui, tokens, &app.t("settings.argosAsDict"), |ui| {
+                    let enabled = app.data.prefs.offline_translator
+                        && app.data.prefs.translation_provider == "offline";
+                    let mut value = app.data.prefs.argos_as_dict;
+                    if ui
+                        .add_enabled(enabled, egui::Checkbox::new(&mut value, ""))
+                        .changed()
+                    {
+                        app.data.prefs.argos_as_dict = value;
+                        app.save();
+                    }
+                });
+                muted_note(ui, tokens, app.t("settings.argosAsDictHint"));
                 // Free-text fields: drafts with one Save button, like the AI
                 // explanations section above.
                 let mut deepl_key_typed = String::new();
