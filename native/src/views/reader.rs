@@ -420,10 +420,11 @@ fn percent_encode(value: &str) -> String {
 /// Translate `text` from `src_lang` to `target_lang` with the configured
 /// provider ("google" / "deepl" / "lmstudio"; empty means google).
 /// Request/response shapes mirror production `external_translator.rs`,
-/// with the task-specified simplifications: DeepL always uses the free
-/// endpoint and rejects JA/ZH targets, and LM Studio falls back to the
-/// model name "local-model" (production requires an explicit model and a
-/// local-only endpoint; neither check is applied here).
+/// with one simplification: LM Studio falls back to the model name
+/// "local-model" (production requires an explicit model and a
+/// local-only endpoint; neither check is applied here). DeepL endpoint
+/// (free vs paid by `:fx` suffix), language mapping and the Latin
+/// rejection mirror production.
 pub fn translate_text(
     provider: &str,
     deepl_key: &str,
@@ -571,11 +572,16 @@ fn translate_deepl(text: &str, src: &str, target: &str, deepl_key: &str) -> Resu
     if key.is_empty() {
         return Err("Set a DeepL API key in Settings".to_string());
     }
-    let target_base = target.trim().to_ascii_uppercase();
-    if target_base == "JA" || target_base == "ZH" {
-        return Err(format!(
-            "DeepL doesn't support {target_base}. Choose Google Translate or LM Studio in Settings."
-        ));
+    // Production rejects Latin in both directions only (JA and ZH are
+    // supported; ZH targets map to ZH-HANS in deepl_lang like prod).
+    if [src, target]
+        .iter()
+        .any(|code| code.trim().eq_ignore_ascii_case("la"))
+    {
+        return Err(
+            "DeepL does not support Latin. Choose Google Translate or another provider in Settings."
+                .to_string(),
+        );
     }
     let target_code = deepl_lang(target, true);
     let source_code = deepl_lang(src, false);
@@ -583,10 +589,17 @@ fn translate_deepl(text: &str, src: &str, target: &str, deepl_key: &str) -> Resu
     if !src.is_empty() && src != "auto" {
         form.push(("source_lang", &source_code));
     }
+    // Production endpoint selection: keys ending in ":fx" are free-plan
+    // keys (api-free host); every other key is a paid key (api host).
+    let endpoint = if key.ends_with(":fx") {
+        "https://api-free.deepl.com/v2/translate"
+    } else {
+        "https://api.deepl.com/v2/translate"
+    };
     // ureq 2.12 `send_form` form-encodes the pairs and sets the
     // application/x-www-form-urlencoded content type itself.
     let response = translate_agent(15)
-        .post("https://api-free.deepl.com/v2/translate")
+        .post(endpoint)
         .set("Authorization", &format!("DeepL-Auth-Key {key}"))
         .send_form(&form)
         .map_err(|error| error.to_string())?;

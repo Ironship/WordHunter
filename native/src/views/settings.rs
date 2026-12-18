@@ -401,9 +401,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 label_row(ui, tokens, "Reader font family", |ui| {
                     let current = app.data.prefs.reader_font_family.clone();
                     let selected_label = match current.as_str() {
-                        "sans" => "Sans",
-                        "dyslexia" => "Dyslexia-friendly",
-                        _ => "Serif",
+                        "sans" => "Sans".to_string(),
+                        "dyslexia" => "Dyslexia-friendly".to_string(),
+                        "serif" => "Serif".to_string(),
+                        // Production-only values (mono/atkinson) round-trip
+                        // verbatim and render as Serif; show the stored
+                        // value instead of falsely claiming Serif.
+                        other => other.to_string(),
                     };
                     let mut chosen: Option<String> = None;
                     egui::ComboBox::from_id_salt("settings-reader-font-family")
@@ -752,9 +756,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 label_row(ui, tokens, "Translation provider", |ui| {
                     let current = app.data.prefs.translation_provider.clone();
                     let selected_label = match current.as_str() {
-                        "deepl" => "DeepL",
-                        "lmstudio" => "LM Studio",
-                        _ => "Google",
+                        "deepl" => "DeepL".to_string(),
+                        "lmstudio" => "LM Studio".to_string(),
+                        "google" => "Google".to_string(),
+                        // Production's "offline" (and any unknown value)
+                        // round-trips verbatim; show it instead of
+                        // falsely claiming Google.
+                        other => other.to_string(),
                     };
                     let mut chosen: Option<String> = None;
                     egui::ComboBox::from_id_salt("settings-translation-provider")

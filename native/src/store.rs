@@ -200,6 +200,17 @@ struct ParsedRecord {
     updated_ms: u128,
 }
 
+/// Production transfer `is_device_secret`: a pref record whose name
+/// (lowercased) ends in "apikey" belongs to the device it was entered
+/// on and never travels in transfer packages.
+fn is_device_secret_pref(record: &ParsedRecord) -> bool {
+    record.kind == "pref"
+        && record
+            .key
+            .strip_prefix("pref:")
+            .is_some_and(|name| name.to_ascii_lowercase().ends_with("apikey"))
+}
+
 const RECORD_DIRS: [&str; 6] = ["profiles", "vocab", "texts", "prefs", "hidden", "books"];
 
 /// Import the production Tauri store rooted at `dir`.
@@ -211,7 +222,14 @@ const RECORD_DIRS: [&str; 6] = ["profiles", "vocab", "texts", "prefs", "hidden",
 /// missing root layout is an error. Individual malformed files are skipped.
 /// The import replaces the whole `AppData` (no merging with current state).
 pub fn import_production(dir: &Path) -> Result<(AppData, ImportReport), String> {
-    parse_records_dir(dir)
+    parse_records_dir(dir, false)
+}
+
+/// ZIP transfer import core: like [`import_production`] but incoming
+/// device-secret pref records (`pref:*apikey`) are dropped, mirroring
+/// production transfer restore. Live/directory imports keep them.
+fn import_production_zip_tree(dir: &Path) -> Result<(AppData, ImportReport), String> {
+    parse_records_dir(dir, true)
 }
 
 /// Load `AppData` from a production records directory: the exact parsing
@@ -219,13 +237,21 @@ pub fn import_production(dir: &Path) -> Result<(AppData, ImportReport), String> 
 /// live records mode (`Store::load`); same replace-all mapping, same
 /// "no records found" error for a layout with no profiles/texts.
 pub fn load_records_dir(dir: &Path) -> Result<AppData, String> {
-    parse_records_dir(dir).map(|(data, _report)| data)
+    parse_records_dir(dir, false).map(|(data, _report)| data)
 }
 
-/// Shared parsing core of [`import_production`] and [`load_records_dir`].
-fn parse_records_dir(dir: &Path) -> Result<(AppData, ImportReport), String> {
+/// Shared parsing core of [`import_production`], [`load_records_dir`]
+/// and the ZIP transfer import ([`import_production_zip_tree`], which
+/// additionally drops device-secret pref records).
+fn parse_records_dir(
+    dir: &Path,
+    drop_device_secrets: bool,
+) -> Result<(AppData, ImportReport), String> {
     let root = resolve_records_root(dir)?;
-    let records = collect_records(&root);
+    let mut records = collect_records(&root);
+    if drop_device_secrets {
+        records.retain(|_, record| !is_device_secret_pref(record));
+    }
 
     let mut data = AppData::default();
     // lang -> (translationSourceLanguage, dictionaryUrl) from profile prefs,
@@ -363,6 +389,7 @@ fn parse_records_dir(dir: &Path) -> Result<(AppData, ImportReport), String> {
     // Overlay the recognized subset onto AppData::default() prefs so absent
     // keys keep native defaults (theme/locale included).
     let mut prefs_applied = false;
+    let mut ai_explanations_enabled: Option<bool> = None;
     let mut dictionary_from_pref = false;
     for record in records.values().filter(|r| r.kind == "pref") {
         let Some(name) = record.key.strip_prefix("pref:") else {
@@ -507,6 +534,22 @@ fn parse_records_dir(dir: &Path) -> Result<(AppData, ImportReport), String> {
                 }
                 None => false,
             },
+            "autoTranslateWords" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.auto_translate_words = b;
+                    true
+                }
+                None => false,
+            },
+            // Transient only: native has no enabled flag (empty endpoint
+            // is the off switch); applied after the loop below.
+            "aiExplanationsEnabled" => match ybool(value) {
+                Some(b) => {
+                    ai_explanations_enabled = Some(b);
+                    true
+                }
+                None => false,
+            },
             "disableUpdateCheck" => match ybool(value) {
                 Some(b) => {
                     data.prefs.disable_update_check = b;
@@ -544,9 +587,112 @@ fn parse_records_dir(dir: &Path) -> Result<(AppData, ImportReport), String> {
                 }
                 None => false,
             },
+            // Orphaned native equivalents, mapped both ways (production
+            // spellings in pref_export_records below).
+            "readerFont" => match nonempty_str(value) {
+                Some(s) => {
+                    // Production spells the dyslexia font "dyslexic";
+                    // mono/atkinson are preserved verbatim (the native
+                    // reader falls back to serif for them) so they
+                    // round-trip instead of being silently dropped.
+                    data.prefs.reader_font_family = if s == "dyslexic" {
+                        "dyslexia".to_string()
+                    } else {
+                        s
+                    };
+                    true
+                }
+                None => false,
+            },
+            "aiExplanationEndpoint" => match nonempty_str(value) {
+                Some(s) => {
+                    data.prefs.ai_endpoint = s;
+                    true
+                }
+                None => false,
+            },
+            "aiExplanationModel" => match nonempty_str(value) {
+                Some(s) => {
+                    data.prefs.ai_model = s;
+                    true
+                }
+                None => false,
+            },
+            "aiExplanationApiKey" => match nonempty_str(value) {
+                Some(s) => {
+                    data.prefs.ai_api_key = s;
+                    true
+                }
+                None => false,
+            },
+            "translationProvider" => match nonempty_str(value) {
+                Some(s) if ["offline", "deepl", "google", "lmstudio"].contains(&s.as_str()) => {
+                    data.prefs.translation_provider = s;
+                    true
+                }
+                _ => false,
+            },
+            "deeplApiKey" => match nonempty_str(value) {
+                Some(s) => {
+                    data.prefs.deepl_api_key = s;
+                    true
+                }
+                None => false,
+            },
+            "lmStudioEndpoint" => match nonempty_str(value) {
+                Some(s) => {
+                    data.prefs.lmstudio_endpoint = s;
+                    true
+                }
+                None => false,
+            },
+            "lmStudioModel" => match nonempty_str(value) {
+                Some(s) => {
+                    data.prefs.lmstudio_model = s;
+                    true
+                }
+                None => false,
+            },
+            "ankiExportStatuses" => match value {
+                Value::Sequence(items) => {
+                    // Production normalizeAnkiExportStatuses: keep
+                    // allowed entries in order (duplicates preserved),
+                    // empty/all-invalid falls back to ["learning"].
+                    let mut statuses: Vec<String> = Vec::new();
+                    for item in items {
+                        if let Value::String(s) = item {
+                            if ["new", "learning", "known", "ignored"].contains(&s.as_str()) {
+                                statuses.push(s.clone());
+                            }
+                        }
+                    }
+                    if statuses.is_empty() {
+                        // Production cannot represent "none":
+                        // normalizeAnkiExportStatuses turns [] (or
+                        // all-invalid) into ["learning"], so coerce
+                        // explicitly at the boundary instead of relying
+                        // on the AppData default underneath.
+                        data.prefs.anki_export_statuses = vec!["learning".to_string()];
+                        true
+                    } else {
+                        data.prefs.anki_export_statuses = statuses;
+                        true
+                    }
+                }
+                _ => false,
+            },
             _ => false,
         };
         prefs_applied |= applied;
+    }
+    // Production disables AI with aiExplanationsEnabled=false while
+    // still carrying its default endpoint; importing that endpoint
+    // verbatim would silently enable AI in native (empty endpoint is
+    // native's off switch). Clear the endpoint when disabled; model
+    // and key stay dormant so re-enabling only needs the endpoint back.
+    if ai_explanations_enabled == Some(false) {
+        data.prefs.ai_endpoint.clear();
+        prefs_applied = true;
     }
     if !dictionary_from_pref {
         if let Some((_, url)) = profile_prefs.get(&data.prefs.learning_language) {
@@ -734,6 +880,13 @@ pub fn export_production_zip(zip_path: &Path, data: &AppData) -> Result<usize, S
         entries += 1;
     }
     for (name, value) in pref_export_records(&data.prefs) {
+        // Production transfer packages never carry device secrets
+        // (`is_device_secret`: pref keys ending in "apikey" — DeepL / AI
+        // keys belong to the device they were entered on). The live
+        // records mirror below keeps them; only the ZIP strips them.
+        if name.to_ascii_lowercase().ends_with("apikey") {
+            continue;
+        }
         let key = format!("pref:{name}");
         let envelope = export_envelope(&key, "pref", value, now_millis());
         write_export_zip_yaml(
@@ -928,6 +1081,21 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
                 Value::Mapping(payload)
             })
             .collect();
+    // Native has no AI enabled flag (empty endpoint is off), so the
+    // production flag is derived from the endpoint on export.
+    let ai_enabled = !prefs.ai_endpoint.trim().is_empty();
+    // Production cannot represent "export nothing": normalize turns
+    // [] into ["learning"], so coerce at the boundary (the native
+    // empty selection itself is kept locally).
+    let anki_statuses: Vec<Value> = if prefs.anki_export_statuses.is_empty() {
+        vec!["learning".to_string().into()]
+    } else {
+        prefs
+            .anki_export_statuses
+            .iter()
+            .map(|s| s.clone().into())
+            .collect()
+    };
     vec![
         ("theme", theme.into()),
         ("locale", prefs.locale.clone().into()),
@@ -960,9 +1128,33 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
             "aiExplanationAutoTrigger",
             prefs.ai_explanation_auto_trigger.into(),
         ),
+        ("autoTranslateWords", prefs.auto_translate_words.into()),
         ("disableUpdateCheck", prefs.disable_update_check.into()),
         ("skippedVersion", prefs.skipped_version.clone().into()),
         ("privacyChoiceMade", prefs.privacy_choice_made.into()),
+        // Orphaned native equivalents, production spellings (readerFont
+        // "dyslexia" is exported under production's "dyslexic").
+        (
+            "readerFont",
+            if prefs.reader_font_family == "dyslexia" {
+                "dyslexic".to_string()
+            } else {
+                prefs.reader_font_family.clone()
+            }
+            .into(),
+        ),
+        ("aiExplanationsEnabled", ai_enabled.into()),
+        ("aiExplanationEndpoint", prefs.ai_endpoint.clone().into()),
+        ("aiExplanationModel", prefs.ai_model.clone().into()),
+        ("aiExplanationApiKey", prefs.ai_api_key.clone().into()),
+        (
+            "translationProvider",
+            prefs.translation_provider.clone().into(),
+        ),
+        ("deeplApiKey", prefs.deepl_api_key.clone().into()),
+        ("lmStudioEndpoint", prefs.lmstudio_endpoint.clone().into()),
+        ("lmStudioModel", prefs.lmstudio_model.clone().into()),
+        ("ankiExportStatuses", Value::Sequence(anki_statuses)),
     ]
 }
 
@@ -1521,13 +1713,13 @@ fn import_extracted_production(tmp_root: &Path) -> Result<(AppData, ImportReport
         let synth = tmp_root.join("synth-records");
         match import_transfer_layout(&transfer_root, &synth) {
             Ok(result) => return Ok(result),
-            Err(transfer_err) => match import_production(tmp_root) {
+            Err(transfer_err) => match import_production_zip_tree(tmp_root) {
                 Ok(result) => return Ok(result),
                 Err(_) => return Err(transfer_err),
             },
         }
     }
-    import_production(tmp_root)
+    import_production_zip_tree(tmp_root)
 }
 
 /// The extracted root holding a transfer package (`manifest.yaml` and/or
@@ -1610,7 +1802,7 @@ fn import_transfer_layout(
             extracted.display()
         ));
     }
-    import_production(synth)
+    import_production_zip_tree(synth)
 }
 
 fn kind_dir_name(kind: &str) -> Option<&'static str> {
