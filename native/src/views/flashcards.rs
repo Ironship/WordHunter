@@ -642,7 +642,7 @@ struct FlashcardAiState {
     error: Option<String>,
     for_key: Option<String>,
     for_lang: Option<String>,
-    receiver: Option<mpsc::Receiver<Result<String, String>>>,
+    receiver: Option<mpsc::Receiver<Result<crate::app::AiStreamMsg, String>>>,
 }
 
 fn flashcard_ai_state() -> &'static Mutex<FlashcardAiState> {
@@ -787,7 +787,14 @@ fn show_column(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(rx) = state.receiver.take() {
                 match rx.try_recv() {
-                    Ok(Ok(text)) => {
+                    Ok(Ok(crate::app::AiStreamMsg::Partial(text))) => {
+                        // Cumulative streaming update: show it live, stay
+                        // loading until the terminal Done arrives.
+                        state.text = Some(text);
+                        state.receiver = Some(rx);
+                        ui.ctx().request_repaint_after_secs(0.1);
+                    }
+                    Ok(Ok(crate::app::AiStreamMsg::Done(text))) => {
                         if let (Some(k), Some(l)) = (state.for_key.clone(), state.for_lang.clone())
                         {
                             ai_done = Some((k, l, text.clone()));
@@ -1387,42 +1394,14 @@ fn show_column(
                             state.for_lang = Some(lang.clone());
                         }
                         std::thread::spawn(move || {
-                            let run = || -> Result<String, String> {
-                                let agent = ureq::AgentBuilder::new()
-                                    .timeout(std::time::Duration::from_secs(20))
-                                    .build();
-                                let body = serde_json::json!({
-                                    "model": model,
-                                    "messages": [
-                                        {"role": "system", "content": system},
-                                        {"role": "user", "content": prompt},
-                                    ],
-                                    "temperature": 0.2,
-                                })
-                                .to_string();
-                                let mut request = agent
-                                    .post(&endpoint)
-                                    .set("Content-Type", "application/json");
-                                if !api_key.is_empty() {
-                                    request = request
-                                        .set("Authorization", &format!("Bearer {api_key}"));
-                                }
-                                let response =
-                                    request.send_string(&body).map_err(|e| e.to_string())?;
-                                let text =
-                                    response.into_string().map_err(|e| e.to_string())?;
-                                let value: serde_json::Value =
-                                    serde_json::from_str(&text).map_err(|e| e.to_string())?;
-                                value
-                                    .pointer("/choices/0/message/content")
-                                    .and_then(|content| content.as_str())
-                                    .map(|content| content.to_string())
-                                    .ok_or_else(|| {
-                                        "AI response had no choices[0].message.content"
-                                            .to_string()
-                                    })
-                            };
-                            let _ = tx.send(run());
+                            crate::app::ai_explain_worker(
+                                &endpoint,
+                                &model,
+                                &api_key,
+                                &system,
+                                &prompt,
+                                &tx,
+                            );
                         });
                         ui.ctx().request_repaint_after_secs(0.5);
                     }

@@ -342,8 +342,10 @@ Consolidated from the sections above (the "Live probes" subsection under
   panel and on flashcards; picked from a 3-thumbnail Wikipedia picker —
   `i` key in the reader, Add image on flashcards — or entered as a URL,
   removable via the card × or the vocab editor). PDF page text can be
-  corrected per page from the reader, but production's sentence-mode
-  correction and word-geometry reconciliation are not ported. The
+  corrected per page and per sentence from the reader (sentence button
+  in the PDF page header with a word selected, or double-clicking a PDF
+  word; production's fallback sentence-boundary scan ported), but
+  word-geometry reconciliation for corrected OCR words is not ported. The
   production in-panel show-answer flow is mirrored (masked prompt with
   Show answer/Enter reveal, read-only revealed translation, numeric 1–5
   grades with legend, "Review recorded." state, and the

@@ -365,6 +365,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 app.save();
             }
         });
+        // In-text review while reading (production `inTextReview`,
+        // default on; the reader toolbar checkbox and plain 'r' toggle
+        // the same pref).
+        label_row(ui, tokens, &app.t("settings.inTextReview"), |ui| {
+            let mut enabled = app.data.prefs.in_text_review;
+            if ui.checkbox(&mut enabled, "").changed() {
+                app.data.prefs.in_text_review = enabled;
+                app.save();
+            }
+        });
+        muted_note(ui, tokens, app.t("settings.inTextReviewHint"));
     });
 
     // --- Learning -----------------------------------------------------------

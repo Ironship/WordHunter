@@ -458,6 +458,11 @@ pub struct Prefs {
     /// `IN_TEXT_REVIEW_PROMPT_COMPLETION_LIMIT` (3).
     #[serde(default)]
     pub in_text_review_completed_guesses: i64,
+    /// In-text review while reading (production `inTextReview`, default
+    /// on): due Learning words mask their translation behind the
+    /// Show-answer reveal in the reader panel.
+    #[serde(default = "default_true")]
+    pub in_text_review: bool,
 }
 
 fn default_anki_statuses() -> Vec<String> {
@@ -525,6 +530,7 @@ impl Default for Prefs {
             privacy_choice_made: false,
             status_sound_volume: default_sound_volume(),
             in_text_review_completed_guesses: 0,
+            in_text_review: true,
         }
     }
 }

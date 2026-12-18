@@ -612,6 +612,96 @@ fn fetch_latest_release_tag() -> Result<String, String> {
     Ok(tag.to_string())
 }
 
+/// One message from an AI-explain worker: cumulative partial text while
+/// streaming, or the final text when done (the non-streaming fallback
+/// sends a single `Done`).
+#[derive(Debug, Clone)]
+pub enum AiStreamMsg {
+    Partial(String),
+    Done(String),
+}
+
+/// Run one chat-completions explain request on a worker thread: asks for
+/// `stream: true` and forwards cumulative SSE deltas as `Partial`s when
+/// the endpoint streams `text/event-stream`, falling back to parsing a
+/// plain JSON body in one shot (production `explainWord` in
+/// `ai-explainer.ts`, minus its Tauri proxy). Exactly one terminal
+/// message (`Done` or `Err`) is sent last.
+pub(crate) fn ai_explain_worker(
+    endpoint: &str,
+    model: &str,
+    api_key: &str,
+    system: &str,
+    user: &str,
+    tx: &std::sync::mpsc::Sender<Result<AiStreamMsg, String>>,
+) {
+    use std::io::BufRead as _;
+    let run = || -> Result<String, String> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(90))
+            .build();
+        let body = serde_json::json!({
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "temperature": 0.2,
+            "max_tokens": 1500,
+            "stream": true,
+        })
+        .to_string();
+        let mut request = agent.post(endpoint).set("Content-Type", "application/json");
+        if !api_key.is_empty() {
+            request = request.set("Authorization", &format!("Bearer {api_key}"));
+        }
+        let response = request.send_string(&body).map_err(|e| e.to_string())?;
+        let content_type = response.content_type().to_string();
+        if content_type.contains("text/event-stream") {
+            let reader = std::io::BufReader::new(response.into_reader());
+            let mut full = String::new();
+            for line in reader.lines() {
+                let line = line.map_err(|e| e.to_string())?;
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    break;
+                }
+                if data.is_empty() {
+                    continue;
+                }
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(data) {
+                    if let Some(delta) = value
+                        .pointer("/choices/0/delta/content")
+                        .and_then(|c| c.as_str())
+                    {
+                        full.push_str(delta);
+                        let _ = tx.send(Ok(AiStreamMsg::Partial(full.clone())));
+                    }
+                }
+            }
+            return Ok(full);
+        }
+        let text = response.into_string().map_err(|e| e.to_string())?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        value
+            .pointer("/choices/0/message/content")
+            .and_then(|content| content.as_str())
+            .map(|content| content.to_string())
+            .ok_or_else(|| "AI response had no choices[0].message.content".to_string())
+    };
+    match run() {
+        Ok(text) => {
+            let _ = tx.send(Ok(AiStreamMsg::Done(text)));
+        }
+        Err(error) => {
+            let _ = tx.send(Err(error));
+        }
+    }
+}
+
 /// Outcome of `WordHunterApp::persist_ai_explanation` (production
 /// `persistAiExplanationToNote`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -50,7 +50,7 @@ pub struct ReaderState {
     /// write awaits the Append/Replace/Cancel dialog.
     pub ai_loading: bool,
     pub ai_text: Option<String>,
-    pub ai_receiver: Option<mpsc::Receiver<Result<String, String>>>,
+    pub ai_receiver: Option<mpsc::Receiver<Result<crate::app::AiStreamMsg, String>>>,
     pub ai_for_key: Option<String>,
     pub ai_for_lang: Option<String>,
     pub ai_note_choice: Option<(String, String, String)>,
@@ -106,10 +106,6 @@ pub struct ReaderState {
     /// consumed by the `show()` poll near the AI poll, which spawns the
     /// worker when none is active.
     pub translate_pending_for: Option<String>,
-    /// In-text review mode (production `inTextReview`): session-only here,
-    /// deliberately NOT persisted (deviation: production stores the pref,
-    /// default on). Toggled by the toolbar checkbox or plain `r`.
-    pub in_review_mode: bool,
     /// Vocabulary key whose in-text answer was revealed for the current
     /// selection; reset by every `select_word`.
     pub review_revealed_for: Option<String>,
@@ -135,6 +131,13 @@ pub struct ReaderState {
     pub ocr_correction_draft: String,
     pub ocr_correction_original: String,
     pub ocr_correction_focus_pending: bool,
+    /// Sentence mode (production `findPdfSentenceRange`): byte range of
+    /// the sentence being edited within `ocr_correction_segment`;
+    /// `None` = whole-page mode. The segment snapshot is kept so Save
+    /// can splice the edited sentence back into exactly the text the
+    /// range was computed from.
+    pub ocr_correction_sentence: Option<(usize, usize)>,
+    pub ocr_correction_segment: String,
     /// Wikipedia image picker for the selected word (production word
     /// panel `search-image` / `renderImageSearch`): up to 3 thumbnail
     /// candidates from the shared flashcards fetcher; picking one stores
@@ -231,7 +234,7 @@ impl Default for ReaderState {
             translate_for_lang: None,
             translate_overwrite: false,
             translate_pending_for: None,
-            in_review_mode: false,
+
             review_revealed_for: None,
             review_completed_for: None,
             pdf_page_override: None,
@@ -241,6 +244,8 @@ impl Default for ReaderState {
             ocr_correction_draft: String::new(),
             ocr_correction_original: String::new(),
             ocr_correction_focus_pending: false,
+            ocr_correction_sentence: None,
+            ocr_correction_segment: String::new(),
             image_picker_open: false,
             image_picker_key: None,
             image_picker_lang: None,
@@ -979,6 +984,8 @@ fn show_pdf_page_header(
     ocr_draft: &mut String,
     ocr_original: &mut String,
     ocr_focus_pending: &mut bool,
+    ocr_sentence: &mut Option<(usize, usize)>,
+    ocr_segment: &mut String,
     correct_label: &str,
     muted: egui::Color32,
 ) {
@@ -1047,6 +1054,8 @@ fn show_pdf_page_header(
                     let segment = segments.get(index).copied().unwrap_or("");
                     *ocr_draft = segment.to_string();
                     *ocr_original = segment.to_string();
+                    *ocr_sentence = None;
+                    *ocr_segment = segment.to_string();
                     *ocr_text_id = Some(text_id.to_string());
                     *ocr_page = current;
                     *ocr_focus_pending = true;
@@ -1065,17 +1074,137 @@ fn clear_ocr_correction(app: &mut WordHunterApp) {
     app.reader.ocr_correction_open = false;
     app.reader.ocr_correction_text_id = None;
     app.reader.ocr_correction_page = 0;
+    app.reader.ocr_correction_sentence = None;
+    app.reader.ocr_correction_segment.clear();
     app.reader.ocr_correction_draft.clear();
     app.reader.ocr_correction_original.clear();
     app.reader.ocr_correction_focus_pending = false;
 }
 
-/// OCR page-text correction window (production `openPdfOcrCorrection`
-/// page mode; sentence mode is not ported): edits the current page's
-/// segment of the `\u{C}`-joined content. Save splices the edited
-/// segment back and persists (production trims the corrected text and
-/// allows it to be empty; the native splice keeps the edit verbatim,
-/// empty included). Cancel / × discards.
+/// Byte range of the sentence containing [`word_start`, `word_end`) in a
+/// page segment: production `findPdfSentenceRange`'s fallback boundary
+/// scan (last `. ! ? 。 ！ ？`/newline before the word; first terminator
+/// run plus closing quotes/brackets after it), whitespace-trimmed.
+#[cfg(not(target_os = "android"))]
+fn pdf_sentence_range(segment: &str, word_start: usize, word_end: usize) -> Option<(usize, usize)> {
+    fn is_terminator(c: char) -> bool {
+        matches!(c, '.' | '!' | '?' | '。' | '！' | '？')
+    }
+    let mut start = 0usize;
+    for (i, c) in segment.char_indices() {
+        if i >= word_start {
+            break;
+        }
+        if is_terminator(c) || c == '\n' || c == '\r' {
+            start = i + c.len_utf8();
+        }
+    }
+    let mut end = segment.len();
+    let mut chars = segment[word_end.min(segment.len())..]
+        .char_indices()
+        .peekable();
+    while let Some((rel, c)) = chars.next() {
+        if is_terminator(c) {
+            end = word_end + rel + c.len_utf8();
+            // Consume the rest of the terminator run, then closers.
+            while let Some(&(rel2, c2)) = chars.peek() {
+                if is_terminator(c2) {
+                    end = word_end + rel2 + c2.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            while let Some(&(rel2, c2)) = chars.peek() {
+                if matches!(c2, '”' | '"' | '\'' | '»' | ')') {
+                    end = word_end + rel2 + c2.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    while start < end
+        && segment[start..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace())
+    {
+        start += segment[start..].chars().next().unwrap().len_utf8();
+    }
+    while end > start
+        && segment[..end]
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_whitespace())
+    {
+        end -= segment[..end].chars().last().unwrap().len_utf8();
+    }
+    if start >= end {
+        None
+    } else {
+        Some((start, end))
+    }
+}
+
+/// Byte range of the word token containing `local_byte` in a page
+/// segment (production's page-local `wordIndex` token).
+#[cfg(not(target_os = "android"))]
+fn pdf_word_byte_range(segment: &str, local_byte: usize, lang: &str) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    let mut found: Option<(usize, usize)> = None;
+    tokenizer::for_each_token(segment, lang, Some("modern"), |kind, token| {
+        let start = offset;
+        offset += token.len();
+        if found.is_none()
+            && kind == TokenKind::Word
+            && local_byte >= start
+            && local_byte < start + token.len()
+        {
+            found = Some((start, start + token.len()));
+        }
+    });
+    found
+}
+
+/// Resolve a document-global byte offset to its PDF page segment and
+/// sentence range: `(1-based page, segment, (start, end))`.
+#[cfg(not(target_os = "android"))]
+fn pdf_sentence_seed(
+    content: &str,
+    global_byte: usize,
+    lang: &str,
+) -> Option<(u32, String, (usize, usize))> {
+    let mut seg_start = 0usize;
+    let mut page = 1u32;
+    for (i, c) in content.char_indices() {
+        if global_byte < i {
+            break;
+        }
+        if c == '\u{C}' {
+            page += 1;
+            seg_start = i + c.len_utf8();
+        }
+    }
+    let seg_end = content[seg_start..]
+        .find('\u{C}')
+        .map(|e| seg_start + e)
+        .unwrap_or(content.len());
+    let segment = &content[seg_start..seg_end];
+    let (ws, we) = pdf_word_byte_range(segment, global_byte - seg_start, lang)?;
+    let range = pdf_sentence_range(segment, ws, we)?;
+    Some((page, segment.to_string(), range))
+}
+
+/// OCR page-text correction window (production `openPdfOcrCorrection`):
+/// page mode edits the current page's segment of the `\u{C}`-joined
+/// content; sentence mode edits only the sentence containing the chosen
+/// word (seeded via `ocr_correction_sentence`). Save splices the edited
+/// segment (or sentence) back and persists (production trims the
+/// corrected text and allows it to be empty; the native splice keeps
+/// the edit verbatim, empty included). Cancel / × discards.
 #[cfg(not(target_os = "android"))]
 fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     if !app.reader.ocr_correction_open {
@@ -1114,6 +1243,20 @@ fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     };
     let focus_pending = app.reader.ocr_correction_focus_pending;
+    let sentence_range = app.reader.ocr_correction_sentence;
+    let field_label = {
+        let key = if sentence_range.is_some() {
+            "reader.pdfCorrectionSentenceLabel"
+        } else {
+            "reader.pdfCorrectionLabel"
+        };
+        let text = app.t(key);
+        if text == key {
+            String::new()
+        } else {
+            text
+        }
+    };
     let mut open = true;
     let mut save_clicked = false;
     let mut cancel_clicked = false;
@@ -1128,11 +1271,15 @@ fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 ui.label(egui::RichText::new(&hint).small());
                 ui.add_space(6.0);
             }
+            if !field_label.is_empty() {
+                ui.label(egui::RichText::new(&field_label).small());
+                ui.add_space(4.0);
+            }
             let response = ui.add(
                 egui::TextEdit::multiline(&mut app.reader.ocr_correction_draft)
                     .id(ocr_correction_edit_id())
                     .desired_width(540.0)
-                    .desired_rows(18),
+                    .desired_rows(if sentence_range.is_some() { 7 } else { 18 }),
             );
             if focus_pending {
                 response.request_focus();
@@ -1153,10 +1300,31 @@ fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let page = app.reader.ocr_correction_page;
         let draft = app.reader.ocr_correction_draft.clone();
         let original = app.reader.ocr_correction_original.clone();
+        let segment_snapshot = app.reader.ocr_correction_segment.clone();
         clear_ocr_correction(app);
         let mut saved = false;
         if draft != original {
-            if let Some(text_id) = &text_id {
+            // Sentence mode splices the edited sentence back into the
+            // snapshot segment (production `replacePdfTextRange`);
+            // page mode replaces the whole segment with the draft.
+            let new_segment: Option<String> = match sentence_range {
+                Some((start, end))
+                    if start <= end
+                        && end <= segment_snapshot.len()
+                        && segment_snapshot.is_char_boundary(start)
+                        && segment_snapshot.is_char_boundary(end) =>
+                {
+                    Some(format!(
+                        "{}{}{}",
+                        &segment_snapshot[..start],
+                        draft,
+                        &segment_snapshot[end..]
+                    ))
+                }
+                Some(_) => None,
+                None => Some(draft.clone()),
+            };
+            if let (Some(text_id), Some(new_segment)) = (&text_id, &new_segment) {
                 if let Some(doc) = app.data.text_mut(text_id) {
                     let new_content = {
                         let mut segments: Vec<&str> = doc.content.split('\u{C}').collect();
@@ -1165,7 +1333,7 @@ fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                         let index =
                             (page.saturating_sub(1) as usize).min(segments.len().saturating_sub(1));
-                        segments[index] = &draft;
+                        segments[index] = new_segment;
                         segments.join("\u{C}")
                     };
                     doc.content = new_content;
@@ -1175,6 +1343,13 @@ fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         }
         if saved {
+            // Production clears the reader selection after a correction
+            // save (word indices shift under the panel).
+            app.selected_word_key = None;
+            app.reader.nav_ordinal = None;
+            app.reader.phrase_anchor = None;
+            app.reader.review_revealed_for = None;
+            app.reader.review_completed_for = None;
             app.save();
             app.set_status("OCR correction saved.");
         }
@@ -1208,6 +1383,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         )
     };
     let theme_tokens = crate::app::tokens_for(&app.data.prefs.theme);
+    // PDF imports carry a `.pdf` source path (sentence correction and
+    // the page-image header are PDF-only affordances).
+    let is_pdf_source = source_path.to_lowercase().ends_with(".pdf");
 
     // Vocabulary lookup uses the TEXT's language profile, not the global
     // learning language: opening a Japanese text while the current profile
@@ -1754,14 +1932,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         // (native addition; production toggles it in Settings).
         let mut review_digit_consumed = false;
         if keys.key_r {
-            app.reader.in_review_mode = !app.reader.in_review_mode;
-            app.set_status(if app.reader.in_review_mode {
+            app.data.prefs.in_text_review = !app.data.prefs.in_text_review;
+            app.save();
+            app.set_status(if app.data.prefs.in_text_review {
                 "In-text review on."
             } else {
                 "In-text review off."
             });
         }
-        if app.reader.in_review_mode {
+        if app.data.prefs.in_text_review {
             if let Some(key) = app.selected_word_key.clone() {
                 let due = selected_entry_snapshot(app, &lang)
                     .map_or(false, |entry| is_in_text_review_due(&entry));
@@ -1974,9 +2153,23 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
 
     // Poll the AI explain worker (if any) so its reply lands in the panel.
+    // Streaming workers send cumulative `Partial`s (shown live, still
+    // loading) and one terminal `Done` (persisted, loading cleared).
     if let Some(rx) = app.reader.ai_receiver.take() {
         match rx.try_recv() {
-            Ok(Ok(text)) => {
+            Ok(Ok(crate::app::AiStreamMsg::Partial(text))) => {
+                let still_selected = match (&app.reader.ai_for_key, &app.selected_word_key) {
+                    (Some(k), Some(sel)) => k == sel,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                if still_selected {
+                    app.reader.ai_text = Some(text);
+                }
+                app.reader.ai_receiver = Some(rx);
+                ui.ctx().request_repaint_after_secs(0.1);
+            }
+            Ok(Ok(crate::app::AiStreamMsg::Done(text))) => {
                 app.reader.ai_loading = false;
                 let for_key = app.reader.ai_for_key.take();
                 let for_lang = app.reader.ai_for_lang.take();
@@ -2278,12 +2471,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     if ui.checkbox(&mut show_panel, "Word panel").changed() {
                         app.reader.show_word_panel = show_panel;
                     }
-                    // In-text review toggle (session-only, not persisted —
-                    // see ReaderState::in_review_mode). Plain 'r' does the
-                    // same when no edit is focused.
-                    let mut review_mode = app.reader.in_review_mode;
+                    // In-text review toggle (production `inTextReview`
+                    // pref, default on). Plain 'r' does the same when no
+                    // edit is focused.
+                    let mut review_mode = app.data.prefs.in_text_review;
                     if ui.checkbox(&mut review_mode, "In-text review").changed() {
-                        app.reader.in_review_mode = review_mode;
+                        app.data.prefs.in_text_review = review_mode;
+                        app.save();
                     }
                     // Bookmarks (production toolbar button opens a dialog:
                     // add-at-position form + labeled/colored list with
@@ -2807,13 +3001,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     } else {
         None
     };
-    let clicked = egui::Frame::new()
+    let (clicked, dblclicked) = egui::Frame::new()
         .fill(theme_tokens.panel)
         .stroke(egui::Stroke::new(1.0, theme_tokens.line))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| {
             let mut clicked: Option<ClickedWord> = None;
+            let mut dblclicked: Option<ClickedWord> = None;
             // Taken out so the paragraph loop can consume it; written back
             // after the ScrollArea (None when the paragraph was scrolled to).
             let mut nav_scroll_para = std::mem::take(&mut app.reader.nav_scroll_para);
@@ -2844,9 +3039,53 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     &mut app.reader.ocr_correction_draft,
                     &mut app.reader.ocr_correction_original,
                     &mut app.reader.ocr_correction_focus_pending,
+                    &mut app.reader.ocr_correction_sentence,
+                    &mut app.reader.ocr_correction_segment,
                     &correct_label,
                     theme_tokens.muted,
                 );
+                // Sentence correction (production
+                // `data-pdf-correct-sentence`, enabled with an OCR word
+                // selected): opens the dialog seeded with the selected
+                // word's sentence on its PDF page.
+                if source_path.to_lowercase().ends_with(".pdf") {
+                    let sentence_seed = app.reader.nav_ordinal.and_then(|ordinal| {
+                        let (p_idx, t_idx) = *word_positions.get(ordinal)?;
+                        let token = tokenized.get(p_idx)?.get(t_idx)?;
+                        let global_char = paragraph_char_offsets.get(p_idx).copied().unwrap_or(0)
+                            + token.char_start;
+                        let global_byte = content
+                            .char_indices()
+                            .nth(global_char)
+                            .map(|(i, _)| i)
+                            .unwrap_or(content.len());
+                        pdf_sentence_seed(&content, global_byte, &lang)
+                    });
+                    let sentence_label = {
+                        let label = app.t("reader.pdfCorrectSentence");
+                        if label == "reader.pdfCorrectSentence" {
+                            "Correct sentence".to_string()
+                        } else {
+                            label
+                        }
+                    };
+                    if ui
+                        .add_enabled(sentence_seed.is_some(), egui::Button::new(sentence_label))
+                        .clicked()
+                    {
+                        if let Some((page, segment, range)) = sentence_seed {
+                            let sentence_text = segment[range.0..range.1].to_string();
+                            app.reader.ocr_correction_text_id = Some(text_id.clone());
+                            app.reader.ocr_correction_page = page;
+                            app.reader.ocr_correction_segment = segment;
+                            app.reader.ocr_correction_sentence = Some(range);
+                            app.reader.ocr_correction_draft = sentence_text.clone();
+                            app.reader.ocr_correction_original = sentence_text;
+                            app.reader.ocr_correction_focus_pending = true;
+                            app.reader.ocr_correction_open = true;
+                        }
+                    }
+                }
             }
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -2951,14 +3190,27 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         .count()
                                         .saturating_sub(1);
                                     let ordinal = paragraph_word_offsets[p_idx] + word_in_para;
-                                    clicked = Some(ClickedWord {
+                                    let clicked_word = ClickedWord {
                                         token: token.text.clone(),
                                         paragraph: (*paragraph).to_string(),
                                         byte_start: token.byte_start,
                                         byte_end: token.byte_end,
                                         paragraph_char_offset: paragraph_char_offsets[p_idx],
                                         ordinal: Some(ordinal),
-                                    });
+                                    };
+                                    // Double-click on a PDF word opens
+                                    // sentence correction instead of
+                                    // selecting (production `dblclick`).
+                                    #[cfg(not(target_os = "android"))]
+                                    if response.double_clicked() && is_pdf_source {
+                                        dblclicked = Some(clicked_word);
+                                    } else {
+                                        clicked = Some(clicked_word);
+                                    }
+                                    #[cfg(target_os = "android")]
+                                    {
+                                        clicked = Some(clicked_word);
+                                    }
                                 }
                             }
                         }
@@ -2969,13 +3221,33 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             app.reader.nav_scroll_para = nav_scroll_para;
             app.reader.visual_positions = visual_positions;
             app.reader.visual_text_id = Some(text_id.clone());
-            clicked
+            (clicked, dblclicked)
         })
         .inner;
 
     if let Some(click) = clicked {
         app.reader.phrase_anchor = None;
         select_word(app, &text_id, &title, &lang, &click);
+    }
+    #[cfg(not(target_os = "android"))]
+    if let Some(click) = dblclicked {
+        // Sentence correction for the double-clicked PDF word.
+        let global_byte = content
+            .char_indices()
+            .nth(click.paragraph_char_offset)
+            .map(|(i, _)| i + click.byte_start)
+            .unwrap_or(content.len());
+        if let Some((page, segment, range)) = pdf_sentence_seed(&content, global_byte, &lang) {
+            let sentence_text = segment[range.0..range.1].to_string();
+            app.reader.ocr_correction_text_id = Some(text_id.clone());
+            app.reader.ocr_correction_page = page;
+            app.reader.ocr_correction_segment = segment;
+            app.reader.ocr_correction_sentence = Some(range);
+            app.reader.ocr_correction_draft = sentence_text.clone();
+            app.reader.ocr_correction_original = sentence_text;
+            app.reader.ocr_correction_focus_pending = true;
+            app.reader.ocr_correction_open = true;
+        }
     }
 
     // Modal-style windows last, so a click this frame (page-header
@@ -3809,7 +4081,7 @@ fn show_word_panel(
     let ai_loading = app.reader.ai_loading;
     let ai_text_snapshot = app.reader.ai_text.clone();
     let translate_loading_snapshot = app.reader.translate_loading;
-    let in_review_mode_snapshot = app.reader.in_review_mode;
+    let in_review_mode_snapshot = app.data.prefs.in_text_review;
     let review_revealed = app.reader.review_revealed_for.as_deref() == Some(key.as_str());
     let review_completed = app.reader.review_completed_for.as_deref() == Some(key.as_str());
     let in_text_prompt_label = app.t("sm2.inTextPrompt");
@@ -4371,41 +4643,14 @@ fn show_word_panel(
             app.reader.ai_for_key = Some(key.clone());
             app.reader.ai_for_lang = Some(lang.to_string());
             std::thread::spawn(move || {
-                // ureq's `json` feature is not enabled on this dependency;
-                // send_string + serde_json produce the same request.
-                let run = || -> Result<String, String> {
-                    let agent = ureq::AgentBuilder::new()
-                        .timeout(std::time::Duration::from_secs(20))
-                        .build();
-                    let body = serde_json::json!({
-                        "model": model,
-                        "messages": [
-                            {"role": "system", "content": system},
-                            {"role": "user", "content": prompt},
-                        ],
-                        "temperature": 0.2,
-                        "max_tokens": 1500,
-                    })
-                    .to_string();
-                    let mut request = agent
-                        .post(&ai_endpoint)
-                        .set("Content-Type", "application/json");
-                    if !ai_api_key.is_empty() {
-                        request = request.set("Authorization", &format!("Bearer {ai_api_key}"));
-                    }
-                    let response = request
-                        .send_string(&body)
-                        .map_err(|error| error.to_string())?;
-                    let text = response.into_string().map_err(|error| error.to_string())?;
-                    let value: serde_json::Value =
-                        serde_json::from_str(&text).map_err(|error| error.to_string())?;
-                    value
-                        .pointer("/choices/0/message/content")
-                        .and_then(|content| content.as_str())
-                        .map(|content| content.to_string())
-                        .ok_or_else(|| "AI response had no choices[0].message.content".to_string())
-                };
-                let _ = tx.send(run());
+                crate::app::ai_explain_worker(
+                    &ai_endpoint,
+                    &model,
+                    &ai_api_key,
+                    &system,
+                    &prompt,
+                    &tx,
+                );
             });
             ui.ctx().request_repaint();
         }

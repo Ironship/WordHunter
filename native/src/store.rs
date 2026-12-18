@@ -435,6 +435,13 @@ fn parse_records_dir(dir: &Path) -> Result<(AppData, ImportReport), String> {
                 }
                 None => false,
             },
+            "inTextReview" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.in_text_review = b;
+                    true
+                }
+                None => false,
+            },
             "disableUpdateCheck" => match ybool(value) {
                 Some(b) => {
                     data.prefs.disable_update_check = b;
@@ -863,6 +870,7 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
             "inTextReviewCompletedGuesses",
             prefs.in_text_review_completed_guesses.into(),
         ),
+        ("inTextReview", prefs.in_text_review.into()),
         ("disableUpdateCheck", prefs.disable_update_check.into()),
         ("skippedVersion", prefs.skipped_version.clone().into()),
         ("privacyChoiceMade", prefs.privacy_choice_made.into()),
