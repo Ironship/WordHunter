@@ -1714,36 +1714,69 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     // clamps its value into range, so a narrower range would undo
                     // the buttons below 12 / above 32).
                     let mut font_changed = false;
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(140.0, 24.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            if ui
-                                .add(egui::Slider::new(
-                                    &mut app.data.prefs.reader_font_size,
-                                    10.0..=36.0,
+                    // Production slider pill: track + handle with the pixel
+                    // size as a label inside the pill's right end.
+                    egui::Frame::new()
+                        .fill(theme_tokens.panel_strong)
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(120.0, 24.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut app.data.prefs.reader_font_size,
+                                                10.0..=36.0,
+                                            )
+                                            .show_value(false),
+                                        )
+                                        .changed()
+                                    {
+                                        font_changed = true;
+                                    }
+                                },
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:.0}px",
+                                    app.data.prefs.reader_font_size
                                 ))
-                                .changed()
-                            {
-                                font_changed = true;
-                            }
-                        },
-                    );
+                                .small()
+                                .color(theme_tokens.ink),
+                            );
+                        });
                     if font_changed {
                         app.save();
                     }
-                    ui.label(
-                        egui::RichText::new(format!("{:.0}px", app.data.prefs.reader_font_size))
-                            .small()
-                            .color(theme_tokens.muted),
-                    );
                     if ui.button("A+").clicked() {
                         app.data.prefs.reader_font_size =
                             (app.data.prefs.reader_font_size + 1.0).clamp(10.0, 36.0);
                         app.save();
                     }
-                    let tts_label = if tts_busy(app) { "Stop" } else { "Read aloud" };
-                    if ui.button(tts_label).clicked() {
+                    let tts_label = if tts_busy(app) { "■" } else { "▶" };
+                    let tts_hover = if tts_busy(app) {
+                        "Stop reading"
+                    } else {
+                        "Read aloud (Space)"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(tts_label)
+                                    .size(15.0)
+                                    .color(theme_tokens.ink),
+                            )
+                            .corner_radius(egui::CornerRadius::same(18))
+                            .min_size(egui::vec2(36.0, 36.0))
+                            .fill(theme_tokens.panel_strong)
+                            .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                        )
+                        .on_hover_text(tts_hover)
+                        .clicked()
+                    {
                         toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
                     }
                 });
@@ -1911,8 +1944,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 );
                             }
                         });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                             // Right-to-left: the unique count ends up rightmost.
+                            // Production stacks each percentage over its label.
                             ui.label(
                                 egui::RichText::new(
                                     app.t("reader.uniqueSummary")
@@ -1921,71 +1955,68 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .small()
                                 .color(theme_tokens.muted),
                             );
-                            ui.label(egui::RichText::new("·").small().color(theme_tokens.muted));
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{}% {}",
-                                    pct(new_frac),
-                                    app.t("reader.statsNew")
-                                ))
-                                .small()
-                                .color(theme_tokens.amber),
-                            );
-                            ui.label(egui::RichText::new("·").small().color(theme_tokens.muted));
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{}% {}",
-                                    pct(learning_frac),
-                                    app.t("reader.statsLearning")
-                                ))
-                                .small()
-                                .color(theme_tokens.blue),
-                            );
-                            ui.label(egui::RichText::new("·").small().color(theme_tokens.muted));
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{}% {}",
-                                    pct(known_frac),
-                                    app.t("reader.statsKnownIgnored")
-                                ))
-                                .small()
-                                .color(theme_tokens.green),
-                            );
+                            for (frac, label_key, color) in [
+                                (new_frac, "reader.statsNew", theme_tokens.amber),
+                                (learning_frac, "reader.statsLearning", theme_tokens.blue),
+                                (known_frac, "reader.statsKnownIgnored", theme_tokens.green),
+                            ] {
+                                ui.add_space(14.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(94.0, 40.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("{}%", pct(frac)))
+                                                .strong()
+                                                .size(15.0)
+                                                .color(color),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(app.t(label_key))
+                                                .small()
+                                                .color(theme_tokens.muted),
+                                        );
+                                    },
+                                );
+                            }
                         });
                     });
                     ui.add_space(4.0);
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 6.0),
-                        egui::Sense::hover(),
-                    );
-                    let painter = ui.painter();
-                    painter.rect_filled(
-                        rect,
-                        egui::CornerRadius::same(3),
-                        theme_tokens.panel_strong,
-                    );
-                    let mut segment_x = rect.min.x;
-                    for (frac, color) in [
-                        (known_frac, theme_tokens.green),
-                        (learning_frac, theme_tokens.blue),
-                        (new_frac, theme_tokens.amber),
-                    ] {
-                        let segment_width = frac * rect.width();
-                        if segment_width > 0.0 {
-                            painter.rect_filled(
-                                egui::Rect::from_min_max(
-                                    egui::pos2(segment_x, rect.min.y),
-                                    egui::pos2(
-                                        (segment_x + segment_width).min(rect.right()),
-                                        rect.max.y,
+                    // Production: the segmented bar sits under the stats at
+                    // the right, roughly half the card width (not full-bleed).
+                    let bar_width = (ui.available_width() * 0.55).max(120.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        let (rect, _) = ui
+                            .allocate_exact_size(egui::vec2(bar_width, 6.0), egui::Sense::hover());
+                        let painter = ui.painter();
+                        painter.rect_filled(
+                            rect,
+                            egui::CornerRadius::same(3),
+                            theme_tokens.panel_strong,
+                        );
+                        let mut segment_x = rect.min.x;
+                        for (frac, color) in [
+                            (known_frac, theme_tokens.green),
+                            (learning_frac, theme_tokens.blue),
+                            (new_frac, theme_tokens.amber),
+                        ] {
+                            let segment_width = frac * rect.width();
+                            if segment_width > 0.0 {
+                                painter.rect_filled(
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(segment_x, rect.min.y),
+                                        egui::pos2(
+                                            (segment_x + segment_width).min(rect.right()),
+                                            rect.max.y,
+                                        ),
                                     ),
-                                ),
-                                egui::CornerRadius::ZERO,
-                                color,
-                            );
+                                    egui::CornerRadius::ZERO,
+                                    color,
+                                );
+                            }
+                            segment_x += segment_width;
                         }
-                        segment_x += segment_width;
-                    }
+                    });
                 }
                 // Find bar (production reader-find-bar): query field, match
                 // counter, prev/next, close. Typing recomputes matches and

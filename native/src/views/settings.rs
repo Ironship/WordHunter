@@ -250,23 +250,28 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     // --- Learning language --------------------------------------------------
     section_card(ui, tokens, "Learning language", false, |ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let mut draft = learning_lang_draft()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let buf = draft.get_or_insert_with(|| app.data.prefs.learning_language.clone());
-            ui.add(egui::TextEdit::singleline(buf).desired_width(160.0));
-            let typed = buf.clone();
-            drop(draft);
-            if ui.button("Add / switch profile").clicked() {
-                let code = typed.trim().to_lowercase();
-                if !code.is_empty() {
-                    app.data.ensure_profile(&code, &code);
-                    app.data.prefs.learning_language = code.clone();
-                    app.save();
-                    app.set_status(format!("Learning language: {code}"));
+        // Horizontal wrapper: a bare right-to-left with_layout in this
+        // vertical (justified) card stretches to the remaining height and
+        // vertically centers the row mid-card.
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut draft = learning_lang_draft()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let buf = draft.get_or_insert_with(|| app.data.prefs.learning_language.clone());
+                ui.add(egui::TextEdit::singleline(buf).desired_width(160.0));
+                let typed = buf.clone();
+                drop(draft);
+                if ui.button("Add / switch profile").clicked() {
+                    let code = typed.trim().to_lowercase();
+                    if !code.is_empty() {
+                        app.data.ensure_profile(&code, &code);
+                        app.data.prefs.learning_language = code.clone();
+                        app.save();
+                        app.set_status(format!("Learning language: {code}"));
+                    }
                 }
-            }
+            });
         });
         ui.add_space(4.0);
         let codes: Vec<String> = app.data.profiles.keys().cloned().collect();

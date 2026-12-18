@@ -909,16 +909,78 @@ impl eframe::App for WordHunterApp {
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let words = self.data.profile().map(|p| p.vocab.len()).unwrap_or(0);
-                        ui.label(
-                            egui::RichText::new(format!("{words} in vocab"))
-                                .strong()
-                                .color(tokens.ink),
-                        );
-                        ui.label(egui::RichText::new("·").color(tokens.muted));
-                        ui.label(
-                            egui::RichText::new(format!("Due: {}", self.due_count()))
-                                .color(tokens.green),
-                        );
+                        if compact {
+                            ui.label(
+                                egui::RichText::new(format!("{words} in vocab"))
+                                    .strong()
+                                    .color(tokens.ink),
+                            );
+                            ui.label(egui::RichText::new("·").color(tokens.muted));
+                            ui.label(
+                                egui::RichText::new(format!("Due: {}", self.due_count()))
+                                    .color(tokens.green),
+                            );
+                        } else {
+                            // Production header: status counts with icons, the
+                            // vocab total, then circular refresh/theme buttons.
+                            // Added right-to-left, so theme ends up rightmost.
+                            let circle_btn = |ui: &mut egui::Ui, glyph: &str, hover: &str| {
+                                ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new(glyph).size(16.0).color(tokens.ink),
+                                    )
+                                    .corner_radius(egui::CornerRadius::same(16))
+                                    .min_size(egui::vec2(32.0, 32.0))
+                                    .fill(tokens.panel_strong)
+                                    .stroke(egui::Stroke::new(1.0, tokens.line)),
+                                )
+                                .on_hover_text(hover)
+                                .clicked()
+                            };
+                            if circle_btn(ui, "◐", "Theme") {
+                                self.cycle_theme();
+                            }
+                            if circle_btn(ui, "↻", "Reload data") {
+                                if let Ok(data) = self.store.load() {
+                                    self.data = data;
+                                    self.reload_locale();
+                                    self.status = Some("Data reloaded".to_string());
+                                }
+                            }
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(format!("{words} in vocab"))
+                                    .strong()
+                                    .color(tokens.ink),
+                            );
+                            let (known, learning, new_words) = match self.data.profile() {
+                                Some(p) => {
+                                    let mut known = 0usize;
+                                    let mut learning = 0usize;
+                                    let mut new_words = 0usize;
+                                    for w in p.vocab.values() {
+                                        match w.status.as_str() {
+                                            "known" => known += 1,
+                                            "learning" => learning += 1,
+                                            "new" => new_words += 1,
+                                            _ => {}
+                                        }
+                                    }
+                                    (known, learning, new_words)
+                                }
+                                None => (0, 0, 0),
+                            };
+                            ui.add_space(12.0);
+                            ui.label(
+                                egui::RichText::new(format!("★ {new_words}")).color(tokens.muted),
+                            );
+                            ui.add_space(12.0);
+                            ui.label(
+                                egui::RichText::new(format!("✎ {learning}")).color(tokens.blue),
+                            );
+                            ui.add_space(12.0);
+                            ui.label(egui::RichText::new(format!("✓ {known}")).color(tokens.green));
+                        }
                     });
                 });
                 ui.add_space(8.0);

@@ -230,174 +230,169 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let month_labels_raw = app.t("graphs.monthLabels");
     let month_labels: Vec<String> = month_labels_raw.split('|').map(|s| s.to_string()).collect();
 
-    card_frame(&tokens).show(ui, |ui| {
-        // --- Header: eyebrow/title left, Range segmented control right ----
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(app.t("graphs.eyebrow").to_uppercase())
-                        .small()
-                        .strong()
-                        .color(tokens.muted),
-                );
-                ui.label(
-                    egui::RichText::new(app.t("graphs.heading"))
-                        .size(22.0)
-                        .strong()
-                        .font(crate::app::heading_font(22.0, &app.data.prefs.theme))
-                        .color(tokens.ink),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new(app.t("graphs.range"))
-                            .small()
-                            .strong()
-                            .color(tokens.muted),
-                    );
-                    ui.horizontal(|ui| {
-                        for (value, label) in [
-                            (GraphRange::Recent, app.t("graphs.rangeRecent")),
-                            (GraphRange::All, app.t("graphs.rangeAll")),
-                        ] {
-                            let selected = *range_guard == value;
-                            let fill = if selected {
-                                tokens.panel_strong
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(label).strong().color(tokens.ink),
-                                    )
-                                    .fill(fill)
-                                    .stroke(egui::Stroke::new(1.0, tokens.line)),
-                                )
-                                .clicked()
-                            {
-                                *range_guard = value;
-                            }
-                        }
-                    });
-                });
-            });
-        });
-        ui.add_space(10.0);
-        ui.separator();
-
-        if total == 0 {
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(app.t("graphs.empty")).color(tokens.muted));
-        }
-
-        // --- Stats row: 5 columns separated by vertical hairlines ---------
-        ui.add_space(10.0);
-        let stats: [(i64, egui::Color32, String); 5] = [
-            (total, tokens.ink, app.t("graphs.totalCards")),
-            (due_today, tokens.red, app.t("graphs.dueToday")),
-            (tomorrow, tokens.blue, app.t("graphs.tomorrow")),
-            (mature, tokens.green, app.t("graphs.mature")),
-            (active_srs, tokens.blue, app.t("graphs.active")),
-        ];
-        ui.horizontal(|ui| {
-            let col_w = (ui.available_width() / 5.0).max(40.0);
-            for (idx, (value, color, label)) in stats.iter().enumerate() {
-                let resp = ui.allocate_ui_with_layout(
-                    egui::vec2(col_w, 52.0),
-                    egui::Layout::top_down(egui::Align::Center),
-                    |ui| {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            card_frame(&tokens).show(ui, |ui| {
+                // --- Header: eyebrow/title left, Range dropdown right ----
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new(value.to_string())
+                            egui::RichText::new(app.t("graphs.eyebrow").to_uppercase())
+                                .small()
+                                .strong()
+                                .color(tokens.muted),
+                        );
+                        ui.label(
+                            egui::RichText::new(app.t("graphs.heading"))
                                 .size(22.0)
                                 .strong()
                                 .font(crate::app::heading_font(22.0, &app.data.prefs.theme))
-                                .color(*color),
+                                .color(tokens.ink),
                         );
+                    });
+                    ui.add_space((ui.available_width() - 110.0).max(0.0));
+                    ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new(label.to_uppercase())
-                                .size(10.0)
+                            egui::RichText::new(app.t("graphs.range"))
+                                .small()
+                                .strong()
                                 .color(tokens.muted),
                         );
-                    },
-                );
-                if idx < stats.len() - 1 {
-                    let rect = resp.response.rect;
-                    ui.painter().line_segment(
-                        [
-                            rect.right_top() + egui::vec2(0.0, 4.0),
-                            rect.right_bottom() - egui::vec2(0.0, 4.0),
-                        ],
-                        egui::Stroke::new(1.0, tokens.line.gamma_multiply(0.6)),
-                    );
+                        let range_label = match *range_guard {
+                            GraphRange::Recent => app.t("graphs.rangeRecent"),
+                            GraphRange::All => app.t("graphs.rangeAll"),
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!("{range_label} ▾"))
+                                        .strong()
+                                        .color(tokens.ink),
+                                )
+                                .fill(tokens.panel_strong)
+                                .stroke(egui::Stroke::new(1.0, tokens.line))
+                                .min_size(egui::vec2(110.0, 0.0)),
+                            )
+                            .clicked()
+                        {
+                            *range_guard = match *range_guard {
+                                GraphRange::Recent => GraphRange::All,
+                                GraphRange::All => GraphRange::Recent,
+                            };
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                ui.separator();
+
+                if total == 0 {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(app.t("graphs.empty")).color(tokens.muted));
                 }
-            }
-        });
-        ui.add_space(10.0);
-        ui.separator();
 
-        // --- Review heatmap ------------------------------------------------
-        ui.add_space(10.0);
-        let months: [&str; 12] = [
-            month_labels.get(0).map(|s| s.as_str()).unwrap_or("Jan"),
-            month_labels.get(1).map(|s| s.as_str()).unwrap_or("Feb"),
-            month_labels.get(2).map(|s| s.as_str()).unwrap_or("Mar"),
-            month_labels.get(3).map(|s| s.as_str()).unwrap_or("Apr"),
-            month_labels.get(4).map(|s| s.as_str()).unwrap_or("May"),
-            month_labels.get(5).map(|s| s.as_str()).unwrap_or("Jun"),
-            month_labels.get(6).map(|s| s.as_str()).unwrap_or("Jul"),
-            month_labels.get(7).map(|s| s.as_str()).unwrap_or("Aug"),
-            month_labels.get(8).map(|s| s.as_str()).unwrap_or("Sep"),
-            month_labels.get(9).map(|s| s.as_str()).unwrap_or("Oct"),
-            month_labels.get(10).map(|s| s.as_str()).unwrap_or("Nov"),
-            month_labels.get(11).map(|s| s.as_str()).unwrap_or("Dec"),
-        ];
-        heatmap(ui, &reviews_by_day, today_days, range_days, &months);
-        ui.horizontal(|ui| {
-            let less = app.t("graphs.less");
-            let more = app.t("graphs.more");
-            ui.label(less);
-            let (_, swatch) = ui.allocate_space(egui::vec2(52.0, 10.0));
-            ui.painter()
-                .rect_filled(swatch, 2.0, heat_color(0, tokens.panel_strong));
-            let (_, grad) = ui.allocate_space(egui::vec2(90.0, 10.0));
-            let painter = ui.painter().clone();
-            for i in 0..18 {
-                let step_w = grad.width() / 18.0;
-                let cell = egui::Rect::from_min_max(
-                    grad.min + egui::vec2(step_w * i as f32, 0.0),
-                    grad.min + egui::vec2(step_w * (i as f32 + 1.0) + 0.5, grad.height()),
+                // --- Stats row: 5 columns separated by vertical hairlines ---------
+                ui.add_space(10.0);
+                let stats: [(i64, egui::Color32, String); 5] = [
+                    (total, tokens.ink, app.t("graphs.totalCards")),
+                    (due_today, tokens.red, app.t("graphs.dueToday")),
+                    (tomorrow, tokens.blue, app.t("graphs.tomorrow")),
+                    (mature, tokens.green, app.t("graphs.mature")),
+                    (active_srs, tokens.blue, app.t("graphs.active")),
+                ];
+                ui.horizontal(|ui| {
+                    let col_w = (ui.available_width() / 5.0).max(40.0);
+                    for (idx, (value, color, label)) in stats.iter().enumerate() {
+                        let resp = ui.allocate_ui_with_layout(
+                            egui::vec2(col_w, 52.0),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    egui::RichText::new(value.to_string())
+                                        .size(22.0)
+                                        .strong()
+                                        .font(crate::app::heading_font(22.0, &app.data.prefs.theme))
+                                        .color(*color),
+                                );
+                                ui.label(
+                                    egui::RichText::new(label.to_uppercase())
+                                        .size(10.0)
+                                        .color(tokens.muted),
+                                );
+                            },
+                        );
+                        if idx < stats.len() - 1 {
+                            let rect = resp.response.rect;
+                            ui.painter().line_segment(
+                                [
+                                    rect.right_top() + egui::vec2(0.0, 4.0),
+                                    rect.right_bottom() - egui::vec2(0.0, 4.0),
+                                ],
+                                egui::Stroke::new(1.0, tokens.line.gamma_multiply(0.6)),
+                            );
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+                ui.separator();
+
+                // --- Review heatmap ------------------------------------------------
+                ui.add_space(10.0);
+                let months: [&str; 12] = [
+                    month_labels.get(0).map(|s| s.as_str()).unwrap_or("Jan"),
+                    month_labels.get(1).map(|s| s.as_str()).unwrap_or("Feb"),
+                    month_labels.get(2).map(|s| s.as_str()).unwrap_or("Mar"),
+                    month_labels.get(3).map(|s| s.as_str()).unwrap_or("Apr"),
+                    month_labels.get(4).map(|s| s.as_str()).unwrap_or("May"),
+                    month_labels.get(5).map(|s| s.as_str()).unwrap_or("Jun"),
+                    month_labels.get(6).map(|s| s.as_str()).unwrap_or("Jul"),
+                    month_labels.get(7).map(|s| s.as_str()).unwrap_or("Aug"),
+                    month_labels.get(8).map(|s| s.as_str()).unwrap_or("Sep"),
+                    month_labels.get(9).map(|s| s.as_str()).unwrap_or("Oct"),
+                    month_labels.get(10).map(|s| s.as_str()).unwrap_or("Nov"),
+                    month_labels.get(11).map(|s| s.as_str()).unwrap_or("Dec"),
+                ];
+                heatmap(ui, &reviews_by_day, today_days, range_days, &months);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(
+                        egui::RichText::new(app.t("graphs.less"))
+                            .small()
+                            .color(tokens.muted),
+                    );
+                    let painter = ui.painter().clone();
+                    for count in 1..=5 {
+                        let (_, swatch) = ui.allocate_space(egui::vec2(14.0, 14.0));
+                        painter.rect_filled(swatch, 3.0, heat_color(count, tokens.panel_strong));
+                    }
+                    ui.label(
+                        egui::RichText::new(app.t("graphs.more"))
+                            .small()
+                            .color(tokens.muted),
+                    );
+                });
+
+                // --- CEFR vocabulary-progress chart (inside the same card) ----------
+                ui.add_space(18.0);
+                cefr_section(
+                    app,
+                    ui,
+                    &tokens,
+                    today_days,
+                    &known_added_days,
+                    known_added_undated,
+                    &potential_added_days,
+                    potential_added_undated,
+                    &reviews_by_day,
+                    &added_by_day,
                 );
-                painter.rect_filled(
-                    cell,
-                    1.0,
-                    heat_color(i as i64 * 5 / 17 + 1, tokens.panel_strong),
-                );
-            }
-            ui.label(more);
+            });
         });
-    });
     drop(range_guard);
-
-    // --- CEFR vocabulary-progress chart (second card) ----------------------
-    ui.add_space(14.0);
-    cefr_card(
-        app,
-        ui,
-        &tokens,
-        today_days,
-        &known_added_days,
-        known_added_undated,
-        &potential_added_days,
-        potential_added_undated,
-        &reviews_by_day,
-        &added_by_day,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cefr_card(
+fn cefr_section(
     app: &WordHunterApp,
     ui: &mut egui::Ui,
     tokens: &crate::app::ThemeTokens,
@@ -409,102 +404,105 @@ fn cefr_card(
     reviews_by_day: &BTreeMap<String, i64>,
     added_by_day: &BTreeMap<String, i64>,
 ) {
-    card_frame(tokens).show(ui, |ui| {
-        let prefix = lang_prefix(app);
-        let thresholds = cefr_thresholds(&prefix);
-        let known_count: i64 = known_days.len() as i64 + known_undated;
-        let potential_count: i64 = potential_days.len() as i64 + potential_undated;
-        let known_level = cefr_level(known_count, &thresholds);
-        let potential_level = cefr_level(potential_count, &thresholds);
+    let prefix = lang_prefix(app);
+    let thresholds = cefr_thresholds(&prefix);
+    let known_count: i64 = known_days.len() as i64 + known_undated;
+    let potential_count: i64 = potential_days.len() as i64 + potential_undated;
+    let known_level = cefr_level(known_count, &thresholds);
+    let potential_level = cefr_level(potential_count, &thresholds);
 
-        ui.vertical_centered(|ui| {
-            ui.label(
-                egui::RichText::new(app.t("graphs.vocabProgress"))
-                    .size(13.0)
-                    .strong()
-                    .font(crate::app::heading_font(13.0, &app.data.prefs.theme))
-                    .color(tokens.ink),
-            );
-            let subtitle = app
-                .t("graphs.currentLevelEstimate")
-                .replace("{level}", known_level)
-                .replace("{lang}", &lang_display_name(app, &prefix));
-            ui.label(egui::RichText::new(subtitle).small().color(tokens.muted));
-        });
-        ui.add_space(8.0);
-
-        let known_series =
-            build_cumulative_series(known_days, known_undated, today_days, reviews_by_day);
-        let potential_series = build_cumulative_series(
-            potential_days,
-            potential_undated,
-            today_days,
-            reviews_by_day,
+    ui.vertical_centered(|ui| {
+        ui.label(
+            egui::RichText::new(app.t("graphs.vocabProgress"))
+                .size(13.0)
+                .strong()
+                .font(crate::app::heading_font(13.0, &app.data.prefs.theme))
+                .color(tokens.ink),
         );
-        cefr_chart(
-            ui,
-            tokens,
-            &thresholds,
-            &known_series,
-            &potential_series,
-            known_count,
-            potential_count,
-            known_level,
-            potential_level,
-            app,
-        );
+        let subtitle = app
+            .t("graphs.currentLevelEstimate")
+            .replace("{level}", known_level)
+            .replace("{lang}", &lang_display_name(app, &prefix));
+        ui.label(egui::RichText::new(subtitle).small().color(tokens.muted));
+    });
+    ui.add_space(8.0);
 
-        // --- Data table (production "Show data table" collapsible) --------
-        ui.add_space(6.0);
-        egui::CollapsingHeader::new(app.t("graphs.dataTableSummary")).show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                for (label, w) in [("Date", 130.0), ("Reviews", 110.0), ("Added", 110.0)] {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(w, 18.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.label(
-                                egui::RichText::new(label)
-                                    .small()
-                                    .strong()
-                                    .color(tokens.muted),
-                            );
-                        },
-                    );
-                }
-            });
-            ui.separator();
-            // Last 30 days: reviews (reviews_by_day) + words added that day.
-            for back in (0..30).rev() {
-                let iso = days_to_iso(today_days - back);
-                let reviews = reviews_by_day.get(&iso).copied().unwrap_or(0);
-                let added = added_by_day.get(&iso).copied().unwrap_or(0);
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(130.0, 18.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.label(egui::RichText::new(iso.clone()).color(tokens.ink));
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(110.0, 18.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.label(egui::RichText::new(reviews.to_string()).color(tokens.muted));
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(110.0, 18.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.label(egui::RichText::new(added.to_string()).color(tokens.muted));
-                        },
-                    );
-                });
+    let known_series =
+        build_cumulative_series(known_days, known_undated, today_days, reviews_by_day);
+    let potential_series = build_cumulative_series(
+        potential_days,
+        potential_undated,
+        today_days,
+        reviews_by_day,
+    );
+    cefr_chart(
+        ui,
+        tokens,
+        &thresholds,
+        &known_series,
+        &potential_series,
+        known_count,
+        potential_count,
+        known_level,
+        potential_level,
+        app,
+    );
+
+    // --- Data table (production "Show data table" collapsible) --------
+    ui.add_space(10.0);
+    egui::CollapsingHeader::new(
+        egui::RichText::new(app.t("graphs.dataTableSummary"))
+            .strong()
+            .color(tokens.accent),
+    )
+    .show(ui, |ui| {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            for (label, w) in [("Date", 130.0), ("Reviews", 110.0), ("Added", 110.0)] {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(w, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(label)
+                                .small()
+                                .strong()
+                                .color(tokens.muted),
+                        );
+                    },
+                );
             }
         });
+        ui.separator();
+        // Last 30 days: reviews (reviews_by_day) + words added that day.
+        for back in (0..30).rev() {
+            let iso = days_to_iso(today_days - back);
+            let reviews = reviews_by_day.get(&iso).copied().unwrap_or(0);
+            let added = added_by_day.get(&iso).copied().unwrap_or(0);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(130.0, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(egui::RichText::new(iso.clone()).color(tokens.ink));
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(110.0, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(egui::RichText::new(reviews.to_string()).color(tokens.muted));
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(110.0, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(egui::RichText::new(added.to_string()).color(tokens.muted));
+                    },
+                );
+            });
+        }
     });
 }
 
