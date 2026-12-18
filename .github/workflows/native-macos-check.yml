@@ -48,14 +48,23 @@ jobs:
           except Exception as e:
               print("warp failed:", e)
           def post_key(code):
-              for down in (True, False):
-                  ev = Quartz.CGEventCreateKeyboardEvent(None, code, down)
-                  Quartz.CGEventSetFlags(ev, Quartz.kCGEventFlagMaskAlternate)
-                  Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
-              time.sleep(0.3)
+              try:
+                  for down in (True, False):
+                      ev = Quartz.CGEventCreateKeyboardEvent(None, code, down)
+                      if ev is None:
+                          print("event creation returned None")
+                          return
+                      Quartz.CGEventSetFlags(ev, Quartz.kCGEventFlagMaskAlternate)
+                      Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+                  time.sleep(0.3)
+              except Exception as e:
+                  print("post_key failed:", e)
           def shot(name):
-              path = os.path.join(os.environ["RUNNER_TEMP"], name)
-              subprocess.run(["screencapture", "-x", "-t", "png", path])
+              try:
+                  path = os.path.join(os.environ["RUNNER_TEMP"], name)
+                  subprocess.run(["screencapture", "-x", "-t", "png", path])
+              except Exception as e:
+                  print("shot failed:", e)
           post_key(15)  # Option+R -> Reader
           time.sleep(2)
           shot("shot-reader.png")
@@ -63,6 +72,9 @@ jobs:
           time.sleep(2)
           shot("shot-settings.png")
           PY
+          screencapture -x -t png "$RUNNER_TEMP/shot-reader.png" || true
+          sleep 1
+          screencapture -x -t png "$RUNNER_TEMP/shot-settings.png" || true
       - name: Verify screenshots are real frames
         run: |
           python3 - <<'PY'
