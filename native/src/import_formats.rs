@@ -1704,64 +1704,57 @@ fn normalize_subtitle_line(line: &str) -> String {
 // YouTube captions (desktop only, via yt-dlp)
 // ---------------------------------------------------------------------------
 
-/// Download captions for a YouTube URL with yt-dlp and return their text.
-///
-/// Production (`youtube_captions.rs`) scrapes the watch page, offers track
-/// selection and downloads one chosen track with deadlines. This simplified
-/// version asks yt-dlp for both manual and automatic subtitles in English
-/// or German (`--sub-langs "en.*|de.*"`, `--sub-format vtt`, mirroring
-/// production's flags otherwise) under the same 110s download budget
-/// (`DOWNLOAD_BUDGET`); callers run it on a worker thread.
-#[cfg(not(target_os = "android"))]
-pub fn youtube_captions_text(url: &str) -> Result<String, String> {
-    let url = url.trim();
-    if url.is_empty() {
-        return Err("Paste a YouTube URL first.".to_string());
-    }
-    let bin = std::env::var_os("WORDHUNTER_YTDLP")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "yt-dlp".into());
-    let tmp = std::env::temp_dir().join(format!("wordhunter-yt-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+/// One caption track from `yt-dlp -J` output (production
+/// `tracks_from_ytdlp_json`): manual tracks first, then automatic ones,
+/// each group sorted by language and deduped (`en`/`en-orig`).
+#[derive(Debug, Clone)]
+pub struct YtTrack {
+    /// Language code as passed to `--sub-langs` (`-orig` stripped).
+    pub language: String,
+    /// Display name from yt-dlp's format list (falls back to the code).
+    pub name: String,
+    /// True for automatic (ASR) captions.
+    pub auto: bool,
+}
 
-    let result = youtube_captions_inner(&bin, &tmp, url);
-    let _ = std::fs::remove_dir_all(&tmp);
-    result
+/// Video details + caption tracks for the track-picker dialog.
+#[derive(Debug, Clone, Default)]
+pub struct YtVideoInfo {
+    pub title: String,
+    pub author: String,
+    pub thumbnail_url: String,
+    pub tracks: Vec<YtTrack>,
 }
 
 #[cfg(not(target_os = "android"))]
-fn youtube_captions_inner(
-    bin: &std::ffi::OsString,
-    tmp: &Path,
-    url: &str,
-) -> Result<String, String> {
-    let template = tmp.join("cap.%(ext)s");
+fn yt_dlp_bin() -> std::ffi::OsString {
+    std::env::var_os("WORDHUNTER_YTDLP")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "yt-dlp".into())
+}
+
+/// Run yt-dlp with a deadline budget, capturing stdout/stderr on reader
+/// threads (a `-J` JSON dump can exceed the pipe buffer while we poll
+/// `try_wait`). Returns (stdout, stderr, exit code). Production shares
+/// one 110s download budget; track listing uses 60s (`LIST_BUDGET`).
+#[cfg(not(target_os = "android"))]
+fn run_ytdlp(
+    bin: &std::ffi::OsStr,
+    args: &[String],
+    budget_secs: u64,
+) -> Result<(Vec<u8>, Vec<u8>, i32), String> {
+    use std::io::Read as _;
     let mut command = Command::new(bin);
     command
-        .arg("--skip-download")
-        .arg("--write-auto-subs")
-        .arg("--write-subs")
-        .arg("--sub-langs")
-        .arg("en.*|de.*")
-        .arg("--sub-format")
-        .arg("vtt")
-        .arg("--no-playlist")
-        .arg("--no-progress")
-        .arg("--no-warnings")
-        .arg("-o")
-        .arg(&template)
-        .arg(url);
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    // Spawn + poll with the production 110s budget instead of blocking
-    // forever in `output()`. Stdout goes to null (captions land in files);
-    // stderr stays piped for the error message (yt-dlp errors are short).
-    command.stdout(std::process::Stdio::null());
-    command.stderr(std::process::Stdio::piped());
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1769,80 +1762,270 @@ fn youtube_captions_inner(
         }
         Err(e) => return Err(format!("Could not start yt-dlp: {e}")),
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(110);
-    loop {
+    let mut out_pipe = child.stdout.take().expect("stdout piped");
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let mut err_pipe = child.stderr.take().expect("stderr piped");
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(budget_secs);
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_status)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(
-                        "yt-dlp timed out after 110 seconds — check the URL and your connection."
-                            .to_string(),
-                    );
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err(format!(
+                        "yt-dlp timed out after {budget_secs} seconds — check the URL and your connection."
+                    ));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             Err(e) => return Err(format!("yt-dlp failed to run: {e}")),
         }
-    }
-    let output = match child.wait_with_output() {
-        Ok(output) => output,
-        Err(e) => return Err(format!("yt-dlp failed to run: {e}")),
     };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut message = if stderr.trim().is_empty() {
-            stdout.trim().to_string()
-        } else {
-            stderr.trim().to_string()
-        };
-        if message.len() > 600 {
-            let mut end = 600;
-            while !message.is_char_boundary(end) {
-                end -= 1;
-            }
-            message.truncate(end);
-            message.push_str("...");
-        }
-        let code = output
-            .status
-            .code()
-            .map(|code| code.to_string())
-            .unwrap_or_else(|| output.status.to_string());
-        return Err(if message.is_empty() {
-            format!("yt-dlp failed with exit code {code}")
-        } else {
-            format!("yt-dlp failed with exit code {code}: {message}")
-        });
-    }
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok((stdout, stderr, status.code().unwrap_or(-1)))
+}
 
-    let mut vtt_files: Vec<std::path::PathBuf> = std::fs::read_dir(tmp)
-        .map_err(|e| e.to_string())?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| {
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("vtt"))
+#[cfg(not(target_os = "android"))]
+fn ytdlp_error_message(stderr: &[u8], code: i32) -> String {
+    let mut message = String::from_utf8_lossy(stderr).trim().to_string();
+    if message.len() > 600 {
+        let mut end = 600;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+        message.push_str("...");
+    }
+    if message.is_empty() {
+        format!("yt-dlp failed with exit code {code}")
+    } else {
+        format!("yt-dlp failed with exit code {code}: {message}")
+    }
+}
+
+/// Video id from common YouTube URL shapes (for the thumbnail fallback).
+#[cfg(not(target_os = "android"))]
+fn yt_video_id(url: &str) -> Option<String> {
+    let take = |s: &str| -> Option<String> {
+        let id: String = s
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if id.len() >= 6 {
+            Some(id)
+        } else {
+            None
+        }
+    };
+    if let Some(i) = url.find("youtu.be/") {
+        take(&url[i + "youtu.be/".len()..])
+    } else if let Some(i) = url.find("v=") {
+        take(&url[i + 2..])
+    } else if let Some(i) = url.find("/shorts/") {
+        take(&url[i + "/shorts/".len()..])
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn yt_group(json: &serde_json::Value, key: &str, auto: bool) -> Vec<YtTrack> {
+    let Some(obj) = json.get(key).and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let mut tracks: Vec<YtTrack> = obj
+        .iter()
+        .filter_map(|(language, formats)| {
+            // "live_chat" is a stream's chat replay, not subtitles.
+            if language.is_empty() || language == "live_chat" {
+                return None;
+            }
+            let formats = formats.as_array()?;
+            if formats.is_empty() {
+                return None;
+            }
+            // Machine translations carry a `tlang` parameter; skip them
+            // (production lists only the track's own languages).
+            let is_translation = formats.iter().any(|f| {
+                f.get("url")
+                    .and_then(|u| u.as_str())
+                    .is_some_and(|u| u.contains("tlang="))
+            });
+            if is_translation {
+                return None;
+            }
+            let name = formats
+                .iter()
+                .find_map(|f| f.get("name").and_then(|n| n.as_str()))
+                .unwrap_or(language.as_str());
+            Some(YtTrack {
+                // yt-dlp lists an automatic track twice, as "en" and
+                // "en-orig"; production strips the suffix and dedupes.
+                language: language
+                    .strip_suffix("-orig")
+                    .unwrap_or(language)
+                    .to_string(),
+                name: name.to_string(),
+                auto,
+            })
         })
         .collect();
-    vtt_files.sort();
-    let Some(vtt_path) = vtt_files.into_iter().next() else {
-        return Err("no captions found".to_string());
-    };
-    let text = subtitle_text(&vtt_path)?;
-    if text.trim().is_empty() {
-        return Err("no captions found".to_string());
+    tracks.sort_by(|a, b| a.language.cmp(&b.language));
+    tracks.dedup_by(|a, b| a.language == b.language);
+    tracks
+}
+
+/// List the caption tracks for a YouTube URL via `yt-dlp -J` (60s budget,
+/// production `LIST_BUDGET`): manual tracks first, then automatic ones.
+/// Production additionally scrapes the watch page first; the native build
+/// relies on yt-dlp alone.
+#[cfg(not(target_os = "android"))]
+pub fn youtube_video_tracks(url: &str) -> Result<YtVideoInfo, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("Paste a YouTube URL first.".to_string());
     }
-    Ok(text)
+    let bin = yt_dlp_bin();
+    let args: Vec<String> = [
+        "-J",
+        "--skip-download",
+        "--no-playlist",
+        "--no-warnings",
+        url,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let (stdout, stderr, code) = run_ytdlp(&bin, &args, 60)?;
+    if code != 0 {
+        return Err(ytdlp_error_message(&stderr, code));
+    }
+    let json: serde_json::Value = serde_json::from_slice(&stdout)
+        .map_err(|e| format!("yt-dlp printed no video JSON: {e}"))?;
+    let clean = |key: &str| -> String {
+        json.get(key)
+            .and_then(|v| v.as_str())
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default()
+    };
+    let title = clean("title");
+    let thumbnail = clean("thumbnail");
+    let thumbnail_url = if thumbnail.is_empty() {
+        match yt_video_id(url) {
+            Some(id) => format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"),
+            None => String::new(),
+        }
+    } else {
+        thumbnail
+    };
+    let mut tracks = yt_group(&json, "subtitles", false);
+    tracks.extend(yt_group(&json, "automatic_captions", true));
+    Ok(YtVideoInfo {
+        title: if title.is_empty() {
+            "YouTube video".to_string()
+        } else {
+            title
+        },
+        author: clean("uploader"),
+        thumbnail_url,
+        tracks,
+    })
+}
+
+/// Download one chosen caption track's text via yt-dlp (110s budget,
+/// production `download_caption_text_with_ytdlp` flags): exact language
+/// code from `--sub-langs`, `--write-auto-subs` for ASR tracks.
+#[cfg(not(target_os = "android"))]
+pub fn youtube_captions_for_track(url: &str, track: &YtTrack) -> Result<String, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("Paste a YouTube URL first.".to_string());
+    }
+    let bin = yt_dlp_bin();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("wordhunter-yt-{}-{stamp}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let template = tmp.join("cap.%(ext)s");
+    let write_flag = if track.auto {
+        "--write-auto-subs"
+    } else {
+        "--write-subs"
+    };
+    let args: Vec<String> = [
+        "--skip-download".to_string(),
+        write_flag.to_string(),
+        "--sub-langs".to_string(),
+        track.language.clone(),
+        "--sub-format".to_string(),
+        "vtt".to_string(),
+        "--no-playlist".to_string(),
+        "--no-progress".to_string(),
+        "--no-warnings".to_string(),
+        "-o".to_string(),
+        template.to_string_lossy().to_string(),
+        url.to_string(),
+    ]
+    .to_vec();
+    let result = run_ytdlp(&bin, &args, 110)
+        .and_then(|(_stdout, stderr, code)| {
+            if code != 0 {
+                Err(ytdlp_error_message(&stderr, code))
+            } else {
+                Ok(())
+            }
+        })
+        .and_then(|()| {
+            let mut vtt_files: Vec<std::path::PathBuf> = std::fs::read_dir(&tmp)
+                .map_err(|e| e.to_string())?
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| {
+                    path.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("vtt"))
+                })
+                .collect();
+            vtt_files.sort();
+            let Some(vtt_path) = vtt_files.into_iter().next() else {
+                return Err("no captions found".to_string());
+            };
+            let text = subtitle_text(&vtt_path)?;
+            if text.trim().is_empty() {
+                return Err("no captions found".to_string());
+            }
+            Ok(text)
+        });
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
 }
 
 /// YouTube captions need a yt-dlp subprocess, which the Android build has
 /// no way to provide.
 #[cfg(target_os = "android")]
-pub fn youtube_captions_text(_url: &str) -> Result<String, String> {
+pub fn youtube_video_tracks(_url: &str) -> Result<YtVideoInfo, String> {
+    Err("YouTube captions are desktop-only in this build.".to_string())
+}
+
+/// YouTube captions need a yt-dlp subprocess, which the Android build has
+/// no way to provide.
+#[cfg(target_os = "android")]
+pub fn youtube_captions_for_track(_url: &str, _track: &YtTrack) -> Result<String, String> {
     Err("YouTube captions are desktop-only in this build.".to_string())
 }
 

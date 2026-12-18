@@ -23,10 +23,22 @@ struct LibraryState {
     /// In-flight WoW post-import auto-translation batch (key -> translation).
     wow_translate_rx: Option<mpsc::Receiver<Vec<(String, String)>>>,
     /// In-flight YouTube caption download (worker thread running
-    /// `youtube_captions_text`); polled in `show()` so the UI stays
+    /// `youtube_captions_for_track`); polled in `show()` so the UI stays
     /// responsive while yt-dlp runs.
     youtube_rx: Option<mpsc::Receiver<Result<String, String>>>,
     youtube_loading: bool,
+    /// In-flight YouTube track listing (`youtube_video_tracks` worker);
+    /// its result opens the track picker (or downloads a lone track).
+    youtube_listing_rx: Option<mpsc::Receiver<Result<crate::import_formats::YtVideoInfo, String>>>,
+    youtube_listing: bool,
+    /// (title, author, thumbnail_url) from the listing step, applied to
+    /// the created book when the download completes.
+    youtube_pending_meta: Option<(String, String, String)>,
+    /// Track-picker dialog state (production track selection).
+    youtube_picker_open: bool,
+    youtube_picker_url: String,
+    youtube_picker_info: Option<crate::import_formats::YtVideoInfo>,
+    youtube_picker_selected: usize,
 }
 
 static STATE: OnceLock<Mutex<LibraryState>> = OnceLock::new();
@@ -416,10 +428,200 @@ fn poll_wow_auto_translate(app: &mut WordHunterApp) -> bool {
     }
 }
 
+/// Spawn the track-listing worker for `url` (60s yt-dlp budget inside).
+fn spawn_youtube_listing(app: &mut WordHunterApp, ui: &egui::Ui, url: String) {
+    let (tx, rx) = mpsc::channel();
+    {
+        let mut st = state_lock();
+        st.youtube_listing_rx = Some(rx);
+        st.youtube_listing = true;
+    }
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::import_formats::youtube_video_tracks(&url));
+    });
+    app.set_status("Fetching caption tracks…");
+    ui.ctx().request_repaint_after_secs(0.25);
+}
+
+/// Spawn the caption download worker for one chosen track; `meta` is the
+/// (title, author, thumbnail_url) from the listing step.
+fn spawn_youtube_download(
+    app: &mut WordHunterApp,
+    ui: &egui::Ui,
+    url: String,
+    track: crate::import_formats::YtTrack,
+    meta: (String, String, String),
+) {
+    let (tx, rx) = mpsc::channel();
+    {
+        let mut st = state_lock();
+        st.youtube_rx = Some(rx);
+        st.youtube_loading = true;
+        st.youtube_pending_meta = Some(meta);
+    }
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::import_formats::youtube_captions_for_track(
+            &url, &track,
+        ));
+    });
+    app.set_status("Fetching captions…");
+    ui.ctx().request_repaint_after_secs(0.25);
+}
+
+/// Poll the track-listing worker; returns true while still pending. A
+/// single track downloads immediately; several open the picker dialog.
+fn poll_youtube_listing(app: &mut WordHunterApp, ui: &egui::Ui) -> bool {
+    let Some(rx) = state_lock().youtube_listing_rx.take() else {
+        return false;
+    };
+    match rx.try_recv() {
+        Ok(Ok(info)) => {
+            state_lock().youtube_listing = false;
+            if info.tracks.is_empty() {
+                app.set_status("No captions found for this video.");
+            } else if info.tracks.len() == 1 {
+                let track = info.tracks[0].clone();
+                let meta = (
+                    info.title.clone(),
+                    info.author.clone(),
+                    info.thumbnail_url.clone(),
+                );
+                let url = state_lock().youtube_url.clone();
+                spawn_youtube_download(app, ui, url, track, meta);
+            } else {
+                let mut st = state_lock();
+                st.youtube_picker_selected = info.tracks.iter().position(|t| !t.auto).unwrap_or(0);
+                st.youtube_picker_info = Some(info);
+                st.youtube_picker_url = st.youtube_url.clone();
+                st.youtube_picker_open = true;
+            }
+            false
+        }
+        Ok(Err(e)) => {
+            state_lock().youtube_listing = false;
+            app.set_status(e);
+            false
+        }
+        Err(mpsc::TryRecvError::Empty) => {
+            state_lock().youtube_listing_rx = Some(rx);
+            true
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            state_lock().youtube_listing = false;
+            false
+        }
+    }
+}
+
+/// Track-picker dialog (production track selection): radio list of the
+/// video's caption tracks with Download/Cancel.
+fn show_youtube_picker(app: &mut WordHunterApp, ui: &mut egui::Ui) {
+    let (open, info, selected) = {
+        let st = state_lock();
+        (
+            st.youtube_picker_open,
+            st.youtube_picker_info.clone(),
+            st.youtube_picker_selected,
+        )
+    };
+    if !open {
+        return;
+    }
+    let Some(info) = info else { return };
+    let tokens = crate::app::tokens_for(&app.data.prefs.theme);
+    let mut new_open = true;
+    let mut picked: Option<usize> = None;
+    let mut download_clicked = false;
+    let mut cancel_clicked = false;
+    egui::Window::new(tr(app, "import.youtubeTitle", "YouTube captions"))
+        .open(&mut new_open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(420.0)
+        .show(ui.ctx(), |ui| {
+            ui.set_width(400.0);
+            if !info.title.trim().is_empty() {
+                ui.label(
+                    egui::RichText::new(info.title.clone())
+                        .strong()
+                        .size(15.0)
+                        .color(tokens.ink),
+                );
+            }
+            if !info.author.trim().is_empty() {
+                ui.label(
+                    egui::RichText::new(info.author.clone())
+                        .small()
+                        .color(tokens.muted),
+                );
+            }
+            ui.add_space(6.0);
+            for (i, track) in info.tracks.iter().enumerate() {
+                let label = if track.name.trim().is_empty() {
+                    track.language.clone()
+                } else {
+                    track.name.clone()
+                };
+                let kind = if track.auto { "auto" } else { "manual" };
+                if ui
+                    .selectable_label(selected == i, format!("{label} ({kind})"))
+                    .clicked()
+                {
+                    picked = Some(i);
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(tr(app, "editBook.cancel", "Cancel")).clicked() {
+                    cancel_clicked = true;
+                }
+                if ui
+                    .button(tr(app, "import.downloadCaptions", "Download"))
+                    .clicked()
+                {
+                    download_clicked = true;
+                }
+            });
+        });
+    if let Some(i) = picked {
+        state_lock().youtube_picker_selected = i;
+    }
+    if download_clicked {
+        let (url, track, meta) = {
+            let mut st = state_lock();
+            st.youtube_picker_open = false;
+            let info = st.youtube_picker_info.take();
+            let url = st.youtube_picker_url.clone();
+            match info {
+                Some(info) => {
+                    let idx = st
+                        .youtube_picker_selected
+                        .min(info.tracks.len().saturating_sub(1));
+                    let track = info.tracks.get(idx).cloned();
+                    let meta = (
+                        info.title.clone(),
+                        info.author.clone(),
+                        info.thumbnail_url.clone(),
+                    );
+                    (Some(url), track, Some(meta))
+                }
+                None => (None, None, None),
+            }
+        };
+        if let (Some(url), Some(track), Some(meta)) = (url, track, meta) {
+            spawn_youtube_download(app, ui, url, track, meta);
+        }
+    } else if cancel_clicked || !new_open {
+        let mut st = state_lock();
+        st.youtube_picker_open = false;
+        st.youtube_picker_info = None;
+    }
+}
+
 /// Poll the YouTube caption worker; returns true while still pending (the
 /// caller repaints on a timer). On success the captions become a new text
-/// titled by their first line (no `yt-dlp -J` round trip), like the old
-/// synchronous path.
+/// titled from the listing step's video title (author/cover likewise),
+/// falling back to the first caption line like the old synchronous path.
 fn poll_youtube_captions(app: &mut WordHunterApp) -> bool {
     let Some(rx) = state_lock().youtube_rx.take() else {
         return false;
@@ -427,21 +629,30 @@ fn poll_youtube_captions(app: &mut WordHunterApp) -> bool {
     match rx.try_recv() {
         Ok(Ok(text)) => {
             state_lock().youtube_loading = false;
+            let meta = state_lock().youtube_pending_meta.take();
             if text.trim().is_empty() {
                 app.set_status("Imported captions are empty.");
             } else {
-                let title: String = text
-                    .lines()
-                    .next()
-                    .map(|line| line.chars().take(60).collect::<String>())
-                    .unwrap_or_default();
-                let title = if title.trim().is_empty() {
-                    "YouTube captions".to_string()
-                } else {
-                    title.trim().to_string()
+                let (title, author, cover) = match &meta {
+                    Some((t, a, c)) if !t.trim().is_empty() => (t.clone(), a.clone(), c.clone()),
+                    _ => {
+                        let first: String = text
+                            .lines()
+                            .next()
+                            .map(|line| line.chars().take(60).collect::<String>())
+                            .unwrap_or_default();
+                        let title = if first.trim().is_empty() {
+                            "YouTube captions".to_string()
+                        } else {
+                            first.trim().to_string()
+                        };
+                        (title, String::new(), String::new())
+                    }
                 };
                 let lang = app.current_lang();
-                add_text(app, &title, "", &lang, &text, "youtube", "", "", "");
+                add_text(
+                    app, &title, &author, &lang, &text, "youtube", "", &cover, "",
+                );
                 state_lock().youtube_url.clear();
             }
             false
@@ -813,15 +1024,17 @@ fn show_import_card(
                 .hint_text("https://www.youtube.com/watch?v=…")
                 .desired_width(ui.available_width()),
         );
-        let youtube_loading = st.youtube_loading;
-        let youtube_label = if youtube_loading {
+        let youtube_busy = st.youtube_loading || st.youtube_listing;
+        let youtube_label = if st.youtube_listing {
+            "Fetching caption tracks…"
+        } else if st.youtube_loading {
             "Fetching captions…"
         } else {
             "Import YouTube captions"
         };
         if ui
             .add_enabled(
-                !youtube_loading,
+                !youtube_busy,
                 egui::Button::new(egui::RichText::new(youtube_label).color(tokens.ink))
                     .fill(egui::Color32::TRANSPARENT)
                     .stroke(egui::Stroke::new(1.0, tokens.line))
@@ -889,6 +1102,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     if poll_youtube_captions(app) {
         ui.ctx().request_repaint_after_secs(0.25);
     }
+    if poll_youtube_listing(app, ui) {
+        ui.ctx().request_repaint_after_secs(0.25);
+    }
+    show_youtube_picker(app, ui);
 
     // --- Summary totals (header card) ----------------------------------------
     let today = crate::model::today_iso();
@@ -1083,24 +1300,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let url = url.trim();
         if url.is_empty() {
             app.set_status("Paste a YouTube URL first.");
-        } else if state_lock().youtube_loading {
+        } else if state_lock().youtube_loading || state_lock().youtube_listing {
             app.set_status("Fetching captions…");
         } else {
-            // Async: yt-dlp runs on a worker thread (the Android stub
-            // returns its desktop-only error immediately); `show()` polls
-            // the result via `poll_youtube_captions`.
-            let (tx, rx) = mpsc::channel();
-            {
-                let mut st = state_lock();
-                st.youtube_rx = Some(rx);
-                st.youtube_loading = true;
-            }
-            let owned_url = url.to_string();
-            std::thread::spawn(move || {
-                let _ = tx.send(crate::import_formats::youtube_captions_text(&owned_url));
-            });
-            app.set_status("Fetching captions…");
-            ui.ctx().request_repaint_after_secs(0.25);
+            // Two-stage async flow (production parity): list the video's
+            // caption tracks first (`poll_youtube_listing` opens the
+            // picker, or downloads directly when there is only one),
+            // then download the chosen track. The Android stubs error
+            // immediately.
+            spawn_youtube_listing(app, ui, url.to_string());
         }
     }
 
