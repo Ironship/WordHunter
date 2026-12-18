@@ -49,7 +49,7 @@ struct AiSummaryState {
     loading: bool,
     text: Option<String>,
     error: Option<String>,
-    receiver: Option<mpsc::Receiver<Result<String, String>>>,
+    receiver: Option<mpsc::Receiver<Result<crate::app::AiStreamMsg, String>>>,
 }
 
 fn ai_summary_state() -> &'static Mutex<AiSummaryState> {
@@ -177,7 +177,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let mut state = ai_summary_state().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rx) = state.receiver.take() {
             match rx.try_recv() {
-                Ok(Ok(text)) => {
+                Ok(Ok(crate::app::AiStreamMsg::Partial(text))) => {
+                    // Cumulative streaming update: show it live and
+                    // stay loading until the terminal Done arrives.
+                    state.text = Some(text);
+                    state.error = None;
+                    state.receiver = Some(rx);
+                    ui.ctx().request_repaint_after_secs(0.1);
+                }
+                Ok(Ok(crate::app::AiStreamMsg::Done(text))) => {
                     state.text = Some(text);
                     state.error = None;
                     state.loading = false;
@@ -625,7 +633,8 @@ fn build_ai_stats_text(
 
 /// "Explain with AI" button + summary output (production
 /// `runGraphsAiExplain`): stats-mode prompt sent to the configured
-/// chat-completions endpoint on a background thread (reader ureq pattern).
+/// chat-completions endpoint via the shared SSE worker, so partial
+/// summaries stream in like the reader/flashcard explanations.
 fn ai_summary_section(
     app: &mut WordHunterApp,
     ui: &mut egui::Ui,
@@ -685,41 +694,7 @@ fn ai_summary_section(
             state.error = None;
         }
         std::thread::spawn(move || {
-            // ureq's `json` feature is not enabled on this dependency;
-            // send_string + serde_json produce the same request.
-            let run = || -> Result<String, String> {
-                let agent = ureq::AgentBuilder::new()
-                    .timeout(std::time::Duration::from_secs(20))
-                    .build();
-                let body = serde_json::json!({
-                    "model": model,
-                    "messages": [
-                        { "role": "system", "content": system },
-                        { "role": "user", "content": user },
-                    ],
-                    "temperature": 0.2,
-                    "max_tokens": 1500,
-                })
-                .to_string();
-                let mut request = agent
-                    .post(&endpoint)
-                    .set("Content-Type", "application/json");
-                if !api_key.is_empty() {
-                    request = request.set("Authorization", &format!("Bearer {api_key}"));
-                }
-                let response = request
-                    .send_string(&body)
-                    .map_err(|error| error.to_string())?;
-                let text = response.into_string().map_err(|error| error.to_string())?;
-                let value: serde_json::Value =
-                    serde_json::from_str(&text).map_err(|error| error.to_string())?;
-                value
-                    .pointer("/choices/0/message/content")
-                    .and_then(|content| content.as_str())
-                    .map(|content| content.to_string())
-                    .ok_or_else(|| "AI response had no choices[0].message.content".to_string())
-            };
-            let _ = tx.send(run());
+            crate::app::ai_explain_worker(&endpoint, &model, &api_key, &system, &user, &tx);
         });
         ui.ctx().request_repaint();
     }
