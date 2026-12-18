@@ -1666,9 +1666,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         );
                     });
                 };
-                // Below ~640px of catalog width the desktop
-                // right-to-left control group overflows the card on
-                // the left (seen at 1024px windows); stack like Pocket.
+                // Below ~640px inside the header frame (effective
+                // ~672px of catalog width, conservative: the frame
+                // eats 32px of margins) the desktop right-to-left
+                // control group overflows the card on the left
+                // (seen at 1024px windows); stack like Pocket.
                 let stacked_header = compact || ui.available_width() < 640.0;
                 if stacked_header {
                     // Pocket: stack controls under the title. The desktop

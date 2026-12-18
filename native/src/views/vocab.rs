@@ -356,7 +356,11 @@ fn vocab_columns(avail: f32) -> VocabCols {
     };
     let actions = 4.0 * btn + 3.0 * gap + if narrow { 0.0 } else { 14.0 };
     let word = (avail * 0.19).clamp(48.0, COL_WORD);
-    let status = (avail * 0.12).clamp(76.0, COL_STATUS);
+    // Status floor must cover the widest pill in the matching font tier:
+    // 14px/pad-18 needs ~86px (PL "Ignorowane"), 12px/pad-12 needs ~70px.
+    // Below 480px the floor stays 76px so the minimum-width row still fits.
+    let status_min = if avail < 480.0 { 76.0 } else { 92.0 };
+    let status = (avail * 0.12).clamp(status_min, COL_STATUS);
     let rest = avail - word - status - actions - 10.0;
     let (translation, example) = if avail < 480.0 {
         (rest.max(54.0), 0.0)
@@ -584,6 +588,43 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .strong()
                         .color(tokens.muted),
                 );
+                // "+ Add word" stays on the checkbox row only while the
+                // current wrapped line has room for it: a right-to-left
+                // layout inside `horizontal_wrapped` does not wrap, it
+                // paints leftwards from the right edge and covers the
+                // count label when the remaining line width is too
+                // small, so the button drops to its own row below.
+                let add_word_w = {
+                    // Button desired width = max(min_size, text + 2*button_padding);
+                    // +8px covers regular->strong width delta (plain FontId).
+                    let text_w = ui
+                        .painter()
+                        .layout_no_wrap(
+                            app.t("vocab.addWord"),
+                            egui::FontId::proportional(14.5), // TextStyle::Button, app.rs:312
+                            tokens.accent_ink,
+                        )
+                        .size()
+                        .x;
+                    (text_w + 2.0 * ui.spacing().button_padding.x + 8.0).max(104.0)
+                };
+                let mut stacked_add_word = false;
+                let mut add_word_button = |ui: &mut egui::Ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(app.t("vocab.addWord"))
+                                    .strong()
+                                    .color(tokens.accent_ink),
+                            )
+                            .min_size(egui::vec2(104.0, 36.0))
+                            .fill(tokens.accent),
+                        )
+                        .clicked()
+                    {
+                        add_word_clicked = true;
+                    }
+                };
                 ui.horizontal_wrapped(|ui| {
                     for status in VocabStatus::all() {
                         let mut checked = state.status_filter.contains(&status);
@@ -605,27 +646,28 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             .small()
                             .color(tokens.muted),
                     );
-                    // "+ Add word" accent button at the right end of the row.
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(app.t("vocab.addWord"))
-                                            .strong()
-                                            .color(tokens.accent_ink),
-                                    )
-                                    .min_size(egui::vec2(104.0, 36.0))
-                                    .fill(tokens.accent),
-                                )
-                                .clicked()
-                            {
-                                add_word_clicked = true;
-                            }
-                        },
-                    );
+                    // "+ Add word" button: inline right only while the
+                    // current wrapped line has room for it (see the
+                    // remaining-width check above the row).
+                    if ui.available_size_before_wrap().x
+                        >= add_word_w + ui.spacing().item_spacing.x
+                    {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| add_word_button(ui),
+                        );
+                    } else {
+                        stacked_add_word = true;
+                    }
                 });
+                if stacked_add_word {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| add_word_button(ui),
+                        );
+                    });
+                }
             });
             ui.add_space(8.0);
 

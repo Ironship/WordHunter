@@ -1199,28 +1199,32 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                     ui.add_space(8.0);
                     ui.label(tr(app, "discover.sort", "Sort"));
-                    ui.add_enabled_ui(
-                        active_source != DiscoverSource::Wikipedia,
-                        |ui| {
-                            let (key, fallback) = current_sort.label();
-                            egui::ComboBox::from_id_salt("discover-sort")
-                                .selected_text(tr(app, key, fallback))
-                                .show_ui(ui, |ui| {
-                                    for option in DiscoverSort::ALL {
-                                        let (opt_key, opt_fallback) = option.label();
-                                        if ui
-                                            .selectable_label(
-                                                current_sort == option,
-                                                tr(app, opt_key, opt_fallback),
-                                            )
-                                            .clicked()
-                                        {
-                                            picked_sort.set(Some(option));
-                                        }
+                    // No add_enabled_ui scope here: a scoped child cannot
+                    // wrap to the next line, and the ComboBox's 100px
+                    // minimum then paints past the card edge at narrow
+                    // widths. The disabled state is a plain button.
+                    if active_source != DiscoverSource::Wikipedia {
+                        let (key, fallback) = current_sort.label();
+                        egui::ComboBox::from_id_salt("discover-sort")
+                            .selected_text(tr(app, key, fallback))
+                            .show_ui(ui, |ui| {
+                                for option in DiscoverSort::ALL {
+                                    let (opt_key, opt_fallback) = option.label();
+                                    if ui
+                                        .selectable_label(
+                                            current_sort == option,
+                                            tr(app, opt_key, opt_fallback),
+                                        )
+                                        .clicked()
+                                    {
+                                        picked_sort.set(Some(option));
                                     }
-                                });
-                        },
-                    );
+                                }
+                            });
+                    } else {
+                        let (key, fallback) = current_sort.label();
+                        ui.add_enabled(false, egui::Button::new(tr(app, key, fallback)));
+                    }
                 });
                 // Production source/sort changes reset to page 1 and search.
                 if let Some(source) = clicked_source {

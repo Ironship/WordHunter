@@ -240,7 +240,7 @@ and production-format ZIPs can be exchanged (see Export / Settings rows).
 | Library — paste, .txt/.md import | Implemented | Paste-to-add form, file import via `rfd`, search and delete (`views/library.rs`). |
 | Library — EPUB import | Implemented | `import_formats::epub_text` (ZIP/OPF/spine via the `zip` crate) with production-rule cover extraction (OPF meta/manifest cover-image → data URL, 1.5 MB cap; MOBI via Calibre-converted EPUB likewise) and first-supercreator author extraction. Covers also come from Gutenberg (`image/jpeg`) and Wikipedia/Wikinews thumbnails in Discover, and round-trip in production ZIPs (`coverDataUrl`/`coverUrl`). |
 | Library — PDF text layer | Implemented | Per-page embedded text via `pdf-extract` (`pdf_text`, pages joined with form feeds); no text layer gives a dedicated error before OCR fallback. The desktop reader shows the source PDF page image (rendered via `pdftoppm`) above the text for PDF-imported books, with prev/next page buttons. |
-| Library — scanned PDF / image OCR | Desktop-only | JPG/PNG/WebP images and scanned PDFs: prefers system `tesseract` + `pdftoppm`, otherwise falls back to a found production PaddleOCR runner binary (`wordhunter-paddleocr`, env `WORDHUNTER_PADDLEOCR_RUNNER` or next to the exe / in `src-tauri/ocr-runtime/bin/`). Android stubs return a desktop-only error. Word boxes are captured per page (Paddle JSON `words`/`lines` or tesseract TSV), stored on the book (`pdfOcrPages` + `pdfOcrEngine`, mapped both ways in production ZIPs/records), and painted as clickable overlays on the reader's page image; OCR corrections reconcile the boxes to the corrected text (LCS-anchored merge/split, production `reconcilePdfPageWords`). Overlay pages are also generated on direct import from the PDF's own text layer (pdf-extract glyph boxes via a ported `OutputDev`, production `extract_overlay_pages` semantics, `boundsVersion` `text-glyph-v2`, engine `pdf-text-layer+pdftoppm`). |
+| Library — scanned PDF / image OCR | Desktop-only | JPG/PNG/WebP images and scanned PDFs: prefers system `tesseract` + `pdftoppm`, otherwise falls back to a found production PaddleOCR runner binary (`wordhunter-paddleocr`, env `WORDHUNTER_PADDLEOCR_RUNNER` or next to the exe / in `src-tauri/ocr-runtime/bin/`). Android stubs return a desktop-only error. Word boxes are captured per page (Paddle JSON `words`/`lines` or tesseract TSV), stored on the book (`pdfOcrPages` + `pdfOcrEngine`, mapped both ways in production ZIPs/records), and painted as clickable overlays on the reader's page image; OCR corrections reconcile the boxes to the corrected text (LCS-anchored merge/split, production `reconcilePdfPageWords`). Overlay pages are also generated on direct import from the PDF's own text layer when page-aligned boxes are produced (pdf-extract glyph boxes via a ported `OutputDev`, production `extract_overlay_pages` semantics, `boundsVersion` `text-glyph-v2`, engine `pdf-text-layer+pdftoppm`). |
 | Library — MOBI/AZW/AZW3 | Desktop-only | Via Calibre `ebook-convert` (`WORDHUNTER_EBOOK_CONVERT` or on PATH) converted to EPUB, then the EPUB extractor. Android stub returns a desktop-only error. |
 | Library — subtitles SRT/VTT | Implemented | `import_formats::subtitle_text`. Reachable through the file dialog, which is desktop-only on Android (see Android Pocket row). |
 | Library — YouTube captions | Desktop-only | Two-stage on worker threads (UI stays responsive), production order: scrape the watch page first (`ytInitialPlayerResponse` caption tracks with direct timedtext URLs; 8 MB cap, consent cookies), falling back to `yt-dlp -J` (60 s budget; manual tracks first, then automatic, deduped like production) when the page lists no captions. Pick one track in a dialog (a lone track downloads directly); scraped tracks download directly (`fmt=vtt`, 5 MB cap, XML timedtext handled), yt-dlp tracks via `--sub-langs <code>` + `--write-subs`/`--write-auto-subs` under the production 110 s budget, with yt-dlp as the direct-download fallback. The created book takes title/author/thumbnail from the listing source. `WORDHUNTER_YOUTUBE_WATCH_BASE` overrides the watch URL prefix (local mirrors/fixtures). Android stub returns a desktop-only error. |
@@ -334,12 +334,12 @@ Consolidated from the sections above (the "Live probes" subsection under
   production-only fields are dropped — point it at a copy if the real
   production dir must stay pristine. Production data crosses
   only through the explicit directory import (Settings), production ZIP
-  import, and production ZIP export; the native ZIP and words-YAML formats
+  import/export, and the opt-in live records mirror described above; the native ZIP and words-YAML formats
   are native-only/current-profile-only respectively, and production ZIP
   transfer carries word image URLs, articles and book cover URLs/data
   URLs but no other image assets themselves. Anki TSV exports learning
-  words only, with the article
-  column filled from `entry.article` when set.
+  words by default (the exported statuses are configurable in
+  Settings), with the article column filled from `entry.article` when set.
 - The "Scope of the oneshot" section above predates the current tree: its
   "Not in scope" list (OCR/PDF, EPUB/MOBI/subtitles/YouTube, Gutenberg,
   Edge TTS/read-along, AI explainer, ZIP transfer, Android packaging) has
@@ -352,8 +352,8 @@ Consolidated from the sections above (the "Live probes" subsection under
   in the PDF page header with a word selected, or double-clicking a PDF
   word; production's fallback sentence-boundary scan ported), but
   word-geometry reconciliation for corrected OCR words is ported
-  (boxes are captured at import — OCR or pdf-extract text-layer
-  glyph boxes — painted as clickable overlays, and LCS-reconciled to
+  (boxes are captured at import when the tool provides them — OCR or
+  pdf-extract text-layer glyph boxes — painted as clickable overlays, and LCS-reconciled to
   the corrected page text on correction saves). The
   production in-panel show-answer flow is mirrored (masked prompt with
   Show answer/Enter reveal, read-only revealed translation, numeric 1–5

@@ -1868,9 +1868,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     //     offset (production toggleReaderBookmarkAtCurrentWord toggles by
     //     wordIndex; the native model stores `BookmarkItem`s keyed by char
     //     offset per text, with the production label/color fields);
-    //   F3 opens the find bar (+ Shift+F3 previous, Enter in the field
-    //     next) — handled OUTSIDE the guard below, like production's find
-    //     input keydown, because the find field itself has focus then;
+    //   F3 / Ctrl+F open the find bar (Shift+F3 previous, Enter in the
+    //     field next; Ctrl+F only opens/refocuses, never steps) — handled
+    //     OUTSIDE the guard below, like production's find input keydown,
+    //     because the find field itself has focus then;
     //   i opens the Wikipedia thumbnail picker for the selected word
     //     (production clicks the panel's search-image button, fetches
     //     thumbnails in-panel, and saves the pick into entry.imageUrl);
@@ -1904,21 +1905,28 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 || id == word_panel_edit_id(WordPanelField::Example)
         });
         let find_edit_focused = focused_id == Some(find_edit_id());
-        let (escape_pressed, pane_toggle_pressed, f3_plain, f3_shift, enter_pressed) =
-            ui.ctx().input(|i| {
-                let m = &i.modifiers;
-                let exact_ctrl = m.ctrl && !m.alt && !m.shift && !m.mac_cmd;
-                let no_mod = !m.ctrl && !m.alt && !m.mac_cmd && !m.shift;
-                let shift_only = m.shift && !m.ctrl && !m.alt && !m.mac_cmd;
-                (
-                    i.key_pressed(egui::Key::Escape),
-                    (exact_ctrl && i.key_pressed(egui::Key::Enter))
-                        || (no_mod && i.key_pressed(egui::Key::F6)),
-                    no_mod && i.key_pressed(egui::Key::F3),
-                    shift_only && i.key_pressed(egui::Key::F3),
-                    i.key_pressed(egui::Key::Enter),
-                )
-            });
+        let (
+            escape_pressed,
+            pane_toggle_pressed,
+            f3_plain,
+            f3_shift,
+            enter_pressed,
+            ctrl_f_pressed,
+        ) = ui.ctx().input(|i| {
+            let m = &i.modifiers;
+            let exact_ctrl = m.ctrl && !m.alt && !m.shift && !m.mac_cmd;
+            let no_mod = !m.ctrl && !m.alt && !m.mac_cmd && !m.shift;
+            let shift_only = m.shift && !m.ctrl && !m.alt && !m.mac_cmd;
+            (
+                i.key_pressed(egui::Key::Escape),
+                (exact_ctrl && i.key_pressed(egui::Key::Enter))
+                    || (no_mod && i.key_pressed(egui::Key::F6)),
+                no_mod && i.key_pressed(egui::Key::F3),
+                shift_only && i.key_pressed(egui::Key::F3),
+                i.key_pressed(egui::Key::Enter),
+                exact_ctrl && i.key_pressed(egui::Key::F),
+            )
+        });
         if escape_pressed {
             if app.reader.find_open {
                 // Find open: Escape closes find first (production
@@ -1976,6 +1984,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     app.reader.find_focus_pending = true;
                 }
             }
+        }
+        // Ctrl+F (production navigation.ts + find.ts
+        // toggleReaderFind): open the find bar and focus its input;
+        // a repeated Ctrl+F while open just refocuses, never steps
+        // (stepping is F3/Enter). Like production, this is handled
+        // ahead of the field guards, so it also works while a
+        // word-panel or find field has focus.
+        if ctrl_f_pressed {
+            app.reader.find_open = true;
+            app.reader.find_focus_pending = true;
         }
         if enter_pressed && find_edit_focused && app.reader.find_open {
             // Enter in the find field = next match (production find input
@@ -2956,14 +2974,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             );
                         }
                     };
-                    if ui.available_width() < 620.0 {
+                    // Wide right-to-left stats group budget: 3x94px
+                    // blocks + 3x14px spaces + item spacing + the
+                    // locale-dependent unique-words label (longest in
+                    // PL/DE/RU) is ~600px. Below 900px toolbar width
+                    // that leaves <300px for the title block and the
+                    // group paints over it (seen at 1050-1300px
+                    // windows); stack like Pocket until the title has
+                    // its 300px. The cap in the wide branch keeps
+                    // longer titles wrapping in their own column.
+                    let wide_stats_width = 600.0;
+                    if ui.available_width() < wide_stats_width + 300.0 {
                         // Compact (Pocket): the right-aligned stats group is
                         // wider than the space next to the title and used to
                         // overflow leftwards over it. Stack the stats under
                         // the title instead (narrower stat blocks).
                         ui.vertical(&mut title_block);
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (frac, label_key, color) in [
                                 (known_frac, "reader.statsKnownIgnored", theme_tokens.green),
                                 (learning_frac, "reader.statsLearning", theme_tokens.blue),
@@ -2999,7 +3027,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         });
                     } else {
                         ui.horizontal(|ui| {
-                            ui.vertical(&mut title_block);
+                            let title_width = ui.available_width() - wide_stats_width;
+                            ui.vertical(|ui| {
+                                ui.set_width(title_width);
+                                title_block(ui);
+                            });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                                 // Right-to-left: the unique count ends up
                                 // rightmost. Production stacks each
@@ -4678,7 +4710,7 @@ fn show_word_panel(
             () => {
                 if !pending_actions.is_empty() {
                     let actions: Vec<&str> = pending_actions.drain(..).collect();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         for action in &actions {
                             match *action {
                                 "dictionary" => {
