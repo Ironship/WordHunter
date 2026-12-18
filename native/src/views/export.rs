@@ -14,8 +14,8 @@
 //! order, whitespace-collapsed cells, sorted by word. The exported
 //! statuses come from `prefs.anki_export_statuses` (production
 //! `state/defaults.ts` `ankiExportStatuses` defaults to `["learning"]`,
-//! editable in Settings). The native `WordEntry` has no article field, so
-//! the article column is empty (a trailing tab is kept).
+//! editable in Settings). The article column comes from `entry.article`
+//! (empty for entries without one; the trailing tab is kept).
 
 use crate::app::{tokens_for, ThemeTokens, WordHunterApp};
 #[cfg(not(target_os = "android"))]
@@ -231,7 +231,7 @@ fn build_anki_tsv(app: &WordHunterApp) -> (String, usize) {
         }
         let translation = clean_cell(&entry.translation);
         let context = entry_context(entry);
-        let article = String::new(); // native WordEntry has no article field
+        let article = clean_cell(&entry.article);
         out.push_str(&format!("{word}\t{translation}\t{context}\t{article}\n"));
         count += 1;
     }

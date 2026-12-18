@@ -135,6 +135,12 @@ pub struct WordEntry {
     pub context: String,
     #[serde(default)]
     pub source_title: String,
+    /// German article (der/die/das) when known (production `article`).
+    #[serde(default)]
+    pub article: String,
+    /// Remote image URL attached to the word (production `imageUrl`).
+    #[serde(default)]
+    pub image_url: String,
     // SRS scheduling fields (mirror sm2.ts SrsEntry).
     #[serde(default)]
     pub repetition: i64,
@@ -180,6 +186,8 @@ impl Default for WordEntry {
             example: String::new(),
             context: String::new(),
             source_title: String::new(),
+            article: String::new(),
+            image_url: String::new(),
             repetition: 0,
             interval: 0,
             efactor: 2.5,
@@ -422,6 +430,16 @@ pub struct Prefs {
     /// playback; see `tts::play_status_sound` / `play_review_grade_sound`.
     #[serde(default = "default_true")]
     pub status_sounds_enabled: bool,
+    /// Update-check opt-out (production `disableUpdateCheck`).
+    #[serde(default)]
+    pub disable_update_check: bool,
+    /// Last skipped app version (production `skippedVersion`).
+    #[serde(default)]
+    pub skipped_version: String,
+    /// First-run privacy choice made (production `privacyChoiceMade`);
+    /// gates the startup update check exactly like production.
+    #[serde(default)]
+    pub privacy_choice_made: bool,
 }
 
 fn default_anki_statuses() -> Vec<String> {
@@ -481,6 +499,9 @@ impl Default for Prefs {
             reader_font_family: default_reader_font(),
             language_onboarding_done: false,
             status_sounds_enabled: true,
+            disable_update_check: false,
+            skipped_version: String::new(),
+            privacy_choice_made: false,
         }
     }
 }

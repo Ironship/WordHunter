@@ -967,10 +967,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     //     input keydown, because the find field itself has focus then;
     //   i opens Wikipedia image search for the selected word in the
     //     browser (production fetches thumbnails in-panel and saves one
-    //     into entry.imageUrl; native WordEntry has no image field);
+    //     into entry.imageUrl; the native panel displays a stored
+    //     image_url but picking still happens in the browser);
     //   5 accepts the panel's smart suggestion (German separable-verb
-    //     subset applied; the article subset needs WordEntry.article,
-    //     which the native model does not have — see smart_suggestion).
+    //     subset and article subset both applied — see smart_suggestion).
     //
     // In-text review (production reader-keys.ts + word-panel.ts): with
     // review mode on, a Learning word that is in-text-due shows a masked
@@ -1525,8 +1525,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             // 5: accept the smart suggestion, if any (production clicks
             // #word-panel [data-suggest-word]; separable-verb suggestions
             // select the combined word, article suggestions set the
-            // entry's article — the latter has no native field, so it is
-            // reported, not applied; see smart_suggestion).
+            // target entry's article when still empty).
             if let Some(suggestion) = selected_smart_suggestion(app, &lang) {
                 match suggestion {
                     SmartSuggestion::Separable { word } => {
@@ -1536,9 +1535,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         apply_separable_suggestion(app, &lang, &word, &context, &source_title);
                     }
                     SmartSuggestion::Article { article, word } => {
-                        app.set_status(format!(
-                            "Suggested article '{article}' for '{word}' (native entries have no article field yet)."
-                        ));
+                        let context = selected_entry_snapshot(app, &lang)
+                            .map(|entry| entry.context)
+                            .unwrap_or_default();
+                        apply_article_suggestion(app, &lang, &article, &word, &context);
                     }
                 }
             }
@@ -3285,6 +3285,7 @@ fn show_word_panel(
             url
         }
     };
+    let smart_article_button = app.t("reader.smartSuggestArticleBtn");
     let srs_algorithm = app.data.prefs.srs_algorithm.clone();
     let ai_endpoint = app.data.prefs.ai_endpoint.clone();
     let ai_model = app.data.prefs.ai_model.clone();
@@ -3317,6 +3318,7 @@ fn show_word_panel(
     let mut dictionary_url_to_open: Option<String> = None;
     let mut image_url_to_open: Option<String> = None;
     let mut apply_suggestion_word: Option<String> = None;
+    let mut article_suggestion_to_apply: Option<(String, String)> = None;
     let mut ai_explain_request: Option<(String, String)> = None;
 
     {
@@ -3339,11 +3341,14 @@ fn show_word_panel(
                 .color(tokens.muted),
         );
         ui.label(
-            egui::RichText::new(entry.word.clone())
-                .size(30.0)
-                .strong()
-                .font(crate::app::heading_font(30.0, &app.data.prefs.theme))
-                .color(tokens.ink),
+            egui::RichText::new(crate::views::flashcards::format_headword(
+                &entry.word,
+                &entry.article,
+            ))
+            .size(30.0)
+            .strong()
+            .font(crate::app::heading_font(30.0, &app.data.prefs.theme))
+            .color(tokens.ink),
         );
         ui.label(
             egui::RichText::new(format!(
@@ -3355,6 +3360,14 @@ fn show_word_panel(
             .color(tokens.muted),
         );
         ui.add_space(6.0);
+
+        // Word image (production word-panel image item), fetched and
+        // decoded on a worker thread via the shared flashcards helper.
+        if !entry.image_url.is_empty() {
+            let image_url = entry.image_url.clone();
+            crate::views::flashcards::show_word_image(ui, &image_url, 320.0);
+            ui.add_space(6.0);
+        }
 
         // Status buttons: 2-column grid, active one accent-tinted/outlined
         // (production .status-button active state), numbered 1-4.
@@ -3574,10 +3587,9 @@ fn show_word_panel(
         }
 
         // Smart suggestion (production renders it above the translation
-        // editor, badged with the '5' shortcut; '5' clicks it):
-        // separable-verb = applyable button; article = info only (the
-        // native WordEntry has no article field to set — see
-        // smart_suggestion).
+        // editor, badged with the '5' shortcut; '5' clicks it): both
+        // kinds are applyable buttons (article sets the target entry's
+        // article when still empty — see apply_article_suggestion).
         if let Some(suggestion) = &smart_suggestion {
             match suggestion {
                 SmartSuggestion::Separable { word } => {
@@ -3589,9 +3601,10 @@ fn show_word_panel(
                     }
                 }
                 SmartSuggestion::Article { article, word } => {
-                    ui.label(format!(
-                        "Smart suggestion: article '{article}' for '{word}' (5)"
-                    ));
+                    let label = smart_article_button.replace("{article}", article);
+                    if ui.button(format!("{label} (5)")).clicked() {
+                        article_suggestion_to_apply = Some((article.clone(), word.clone()));
+                    }
                 }
             }
         }
@@ -3834,6 +3847,9 @@ fn show_word_panel(
             &entry_context_snapshot,
             &entry_title_snapshot,
         );
+    }
+    if let Some((article, word)) = article_suggestion_to_apply {
+        apply_article_suggestion(app, lang, &article, &word, &entry_context_snapshot);
     }
     if let Some(url) = dictionary_url_to_open {
         open_url(&url);
@@ -4101,10 +4117,10 @@ fn wiki_edition(lang: &str) -> String {
 /// search&gsrsearch={word}&gsrlimit=10&prop=pageimages&format=json&
 /// pithumbsize=300&origin=*` with fetch/ureq, renders up to 3
 /// thumbnails plus an upload card in the word panel, and saving one
-/// stores its URL via setWordImage into entry.imageUrl. That fetch is
-/// ureq-feasible (same JSON), but the native WordEntry model has no
-/// image field and the panel no thumbnail display, so the native 'i'
-/// action opens MediaSearch in the browser (deviation, see report).
+/// stores its URL via setWordImage into entry.imageUrl. The native
+/// panel now displays `entry.image_url` (via the flashcards helper),
+/// but the reader's 'i' action still opens MediaSearch in the browser
+/// instead of an in-panel pick (deviation, see report).
 fn image_search_url(word: &str, lang: &str) -> String {
     format!(
         "https://{}.wikipedia.org/wiki/Special:MediaSearch?search={}&type=image",
@@ -4167,16 +4183,24 @@ fn smart_suggestion(
     if context.trim().is_empty() || word.trim().is_empty() || word.contains(' ') {
         return None;
     }
-    // Article subset: detected faithfully, but NOT applyable — the
-    // native WordEntry has no `article` field (production sets it via
-    // updateWordField(word, "article", …) and renders formatHeadword
-    // with it). Callers report it instead of applying it. Its presence
-    // still shadows the separable suggestion, exactly like production.
+    // Article subset (production `detectArticle`): suggested only when
+    // the target entry still has no article; accepted via
+    // apply_article_suggestion (sets entry.article). Its presence
+    // shadows the separable suggestion, exactly like production.
     if let Some((article, target)) = detect_article_suggestion(context, word, lang) {
-        return Some(SmartSuggestion::Article {
-            article,
-            word: target,
-        });
+        let target_key = tokenizer::vocabulary_word_key(&target, lang);
+        let target_has_article = app
+            .data
+            .profiles
+            .get(lang)
+            .and_then(|profile| profile.vocab.get(&target_key))
+            .map_or(false, |entry| !entry.article.trim().is_empty());
+        if !target_has_article {
+            return Some(SmartSuggestion::Article {
+                article,
+                word: target,
+            });
+        }
     }
     let base = lang
         .to_lowercase()
@@ -4193,9 +4217,9 @@ fn smart_suggestion(
     None
 }
 
-/// Port of production `detectArticle` (smart-suggest.ts), minus its
-/// `state.vocab[word]?.article` emptiness checks (native entries never
-/// carry an article). Boundaries: production uses `\p{L}\p{M}` classes;
+/// Port of production `detectArticle` (smart-suggest.ts); the
+/// `state.vocab[word]?.article` emptiness checks live in
+/// `smart_suggestion`. Boundaries: production uses `\p{L}\p{M}` classes;
 /// native approximates with `char::is_alphabetic` (covers letters in
 /// the supported languages de/fr/es/it). Matching runs on a
 /// whitespace-collapsed lowercase copy of the context, so `\s+` in the
@@ -4476,6 +4500,63 @@ fn detect_separable_verb(
 /// and select it. Reading position/nav ordinal are left alone (the
 /// combined word has no token of its own; resolve_current_ordinal
 /// ignores the stale nav_ordinal because its key no longer matches).
+/// Accept an article smart suggestion (production
+/// `updateWordField(word, "article", …)`): set the target entry's
+/// article when still empty, creating a minimal entry when the target
+/// is not in the vocabulary yet; the current selection is unchanged.
+fn apply_article_suggestion(
+    app: &mut WordHunterApp,
+    lang: &str,
+    article: &str,
+    target: &str,
+    context: &str,
+) {
+    let key = tokenizer::vocabulary_word_key(target, lang);
+    let profile = app
+        .data
+        .profiles
+        .entry(lang.to_string())
+        .or_insert_with(|| Profile::new(lang, lang));
+    let existing = profile
+        .vocab
+        .get(&key)
+        .map(|entry| entry.article.trim().to_string());
+    match existing {
+        Some(existing) if !existing.is_empty() => {
+            app.set_status(format!(
+                "Article '{article}' suggested for '{target}' (already '{existing}')."
+            ));
+        }
+        Some(_) => {
+            let now = crate::model::now_iso();
+            if let Some(entry) = profile.vocab.get_mut(&key) {
+                entry.article = article.to_string();
+                entry.updated_at = now;
+            }
+            app.save();
+            app.set_status(format!("Article '{article}' set for '{target}'."));
+        }
+        None => {
+            let now = crate::model::now_iso();
+            profile.vocab.insert(
+                key,
+                WordEntry {
+                    word: target.to_string(),
+                    article: article.to_string(),
+                    status: VocabStatus::New,
+                    context: context.to_string(),
+                    added_at: now.clone(),
+                    updated_at: now,
+                    next_date: crate::model::today_iso(),
+                    ..WordEntry::default()
+                },
+            );
+            app.save();
+            app.set_status(format!("Article '{article}' set for '{target}'."));
+        }
+    }
+}
+
 fn apply_separable_suggestion(
     app: &mut WordHunterApp,
     lang: &str,

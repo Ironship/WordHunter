@@ -7,7 +7,7 @@
 //! `.panel` sections with stacked eyebrow/heading headers and a
 //! `settings-body` of label-left/control-right `setting-row`s).
 
-use crate::app::{tokens_for, ThemeTokens, WordHunterApp};
+use crate::app::{locale_display_name, tokens_for, ThemeTokens, WordHunterApp, SUPPORTED_LOCALES};
 use crate::model::VocabStatus;
 use eframe::egui;
 use std::sync::{Mutex, OnceLock};
@@ -217,15 +217,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
             });
 
-            // Interface language (en/pl only in this experiment).
+            // Interface language (all production locales).
             label_row(ui, tokens, "Interface language", |ui| {
                 let current = app.data.prefs.locale.clone();
                 let mut chosen: Option<String> = None;
                 egui::ComboBox::from_id_salt("settings-locale")
-                    .selected_text(current.clone())
+                    .selected_text(locale_display_name(&current).to_string())
                     .show_ui(ui, |ui| {
-                        for (code, label) in [("en", "English"), ("pl", "Polski")] {
-                            if ui.selectable_label(current == code, label).clicked() {
+                        for code in SUPPORTED_LOCALES {
+                            let label = locale_display_name(code);
+                            if ui.selectable_label(current == *code, label).clicked() {
                                 chosen = Some(code.to_string());
                             }
                         }
@@ -241,9 +242,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             muted_note(
                 ui,
                 tokens,
-                "Only English and Polish are bundled in this experiment; \
-                 other locales fall back to English."
-                    .to_string(),
+                "Translations missing in a locale fall back to English.".to_string(),
             );
         },
     );
@@ -625,6 +624,28 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let path = app.store.path().display().to_string();
         muted_note(ui, tokens, format!("Learning language: {current}"));
         muted_note(ui, tokens, format!("Data file: {path}"));
+        ui.add_space(6.0);
+        // App updates (production Local data panel): manual check and
+        // the automatic-check opt-out. No dedicated en.json toggle key
+        // exists, so the toggle label is a literal like its neighbours.
+        label_row(ui, tokens, &app.t("update.checkTitle"), |ui| {
+            if ui
+                .add_enabled(
+                    !app.is_update_check_pending(),
+                    egui::Button::new(app.t("update.checkButton")),
+                )
+                .clicked()
+            {
+                app.start_update_check(true);
+            }
+        });
+        muted_note(ui, tokens, app.t("update.checkHint"));
+        label_row(ui, tokens, "Disable update checks", |ui| {
+            let r = ui.checkbox(&mut app.data.prefs.disable_update_check, "");
+            if r.changed() {
+                app.save();
+            }
+        });
     });
 
     // --- Production data import ----------------------------------------------

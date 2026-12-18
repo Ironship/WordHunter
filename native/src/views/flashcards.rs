@@ -16,6 +16,8 @@ use crate::app::WordHunterApp;
 use crate::model::{now_iso, WordEntry};
 use crate::srs;
 use eframe::egui;
+use std::collections::{HashMap, HashSet};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Default)]
@@ -92,6 +94,64 @@ fn mask_headword(sentence: &str, word: &str) -> String {
         i += 1;
     }
     out
+}
+
+/// Production `formatHeadword` (`vocabulary/article.ts`): the article
+/// prefixed to the word unless the word already starts with it.
+pub(crate) fn format_headword(word: &str, article: &str) -> String {
+    let article = article.trim();
+    if article.is_empty() || word.trim().is_empty() {
+        return word.to_string();
+    }
+    let comparable_word = word.trim().to_lowercase().replace('’', "'");
+    let comparable_article = article.to_lowercase().replace('’', "'");
+    let already_has_article = if comparable_article.ends_with('\'') {
+        comparable_word.starts_with(&comparable_article)
+    } else {
+        comparable_word == comparable_article
+            || comparable_word.starts_with(&format!("{comparable_article} "))
+    };
+    if already_has_article {
+        return word.to_string();
+    }
+    if article.ends_with('\'') || article.ends_with('’') {
+        format!("{article}{word}")
+    } else {
+        format!("{article} {word}")
+    }
+}
+
+/// Percent-encode a query value (same tiny helper as in `reader.rs`).
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Wikipedia edition for an image search (production `image-search.ts`:
+/// the learning language's base code, Ancient Greek on Greek Wikipedia,
+/// English for an empty code).
+fn wiki_edition(lang: &str) -> String {
+    let base = lang
+        .to_lowercase()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    if base.is_empty() {
+        "en".to_string()
+    } else if base == "grc" {
+        "el".to_string()
+    } else {
+        base
+    }
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -190,6 +250,310 @@ fn kbd_chip(ui: &mut egui::Ui, tokens: crate::app::ThemeTokens, text: &str) {
         });
 }
 
+/// One decoded word image, produced on the worker thread (raw RGBA);
+/// the egui texture is created from it on the UI thread.
+struct DecodedImage {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+/// Shared word-image cache, keyed by URL: egui textures (ctx-bound) plus
+/// in-flight fetch receivers and URLs that failed (never retried in this
+/// session; failures render as no image).
+#[derive(Default)]
+struct ImageCacheState {
+    textures: HashMap<String, egui::TextureHandle>,
+    pending: HashMap<String, mpsc::Receiver<Option<DecodedImage>>>,
+    failed: HashSet<String>,
+}
+
+fn image_cache() -> &'static Mutex<ImageCacheState> {
+    static CACHE: OnceLock<Mutex<ImageCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ImageCacheState::default()))
+}
+
+/// Minimal standard-base64 decode (production uploads store images as
+/// `data:image/...;base64,…` URLs in `imageUrl`).
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some((byte - b'A') as u32),
+            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(cleaned.len() * 3 / 4);
+    for chunk in cleaned.chunks(4) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let mut vals = [0u32; 4];
+        let mut padding = 0usize;
+        for (i, &byte) in chunk.iter().enumerate() {
+            if byte == b'=' {
+                padding += 1;
+                vals[i] = 0;
+            } else {
+                vals[i] = value(byte)?;
+            }
+        }
+        let triple = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push((triple >> 16) as u8);
+        if padding < 2 && chunk.len() > 2 {
+            out.push((triple >> 8) as u8);
+        }
+        if padding < 1 && chunk.len() == 4 {
+            out.push(triple as u8);
+        }
+    }
+    Some(out)
+}
+
+fn fetch_and_decode_image(url: &str) -> Option<DecodedImage> {
+    let bytes = if let Some(data_url) = url.strip_prefix("data:") {
+        // Production upload data URLs (`data:image/jpeg;base64,…`).
+        let comma = data_url.find(',')?;
+        if !data_url[..comma].contains(";base64") {
+            return None;
+        }
+        decode_base64(&data_url[comma + 1..])?
+    } else if url.starts_with("http://") || url.starts_with("https://") {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(15))
+            .build();
+        let response = agent
+            .get(url)
+            .set("User-Agent", "WordHunterNative/0.1")
+            .call()
+            .ok()?;
+        let mut fetched = Vec::new();
+        {
+            use std::io::Read as _;
+            response.into_reader().read_to_end(&mut fetched).ok()?;
+        }
+        fetched
+    } else {
+        return None;
+    };
+    if bytes.is_empty() || bytes.len() > 25 * 1024 * 1024 {
+        return None;
+    }
+    let decoded = image::load_from_memory(&bytes).ok()?;
+    let decoded = if decoded.width().max(decoded.height()) > 1024 {
+        decoded.thumbnail(1024, 1024)
+    } else {
+        decoded
+    };
+    let rgba = decoded.to_rgba8();
+    let (width, height) = (rgba.width(), rgba.height());
+    Some(DecodedImage {
+        width,
+        height,
+        rgba: rgba.into_raw(),
+    })
+}
+
+/// Show the image at `url` sized to at most `max_width` (height follows
+/// the aspect ratio), fetching + decoding on a worker thread the first
+/// time. Returns false (renders nothing) while loading or on failure.
+/// Used by the flashcard card and the reader word panel.
+pub(crate) fn show_word_image(ui: &mut egui::Ui, url: &str, max_width: f32) -> bool {
+    if url.is_empty() {
+        return false;
+    }
+    let texture = {
+        let mut cache = image_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(texture) = cache.textures.get(url) {
+            Some(texture.clone())
+        } else if cache.failed.contains(url) {
+            None
+        } else {
+            let mut ready: Option<Option<DecodedImage>> = None;
+            if let Some(rx) = cache.pending.get(url) {
+                match rx.try_recv() {
+                    Ok(decoded) => ready = Some(decoded),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        ui.ctx().request_repaint_after_secs(0.25);
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => ready = Some(None),
+                }
+            }
+            match ready {
+                Some(Some(decoded)) => {
+                    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                        [decoded.width as usize, decoded.height as usize],
+                        &decoded.rgba,
+                    );
+                    let texture = ui.ctx().load_texture(
+                        format!("word-image:{url}"),
+                        color_image,
+                        egui::TextureOptions::default(),
+                    );
+                    cache.pending.remove(url);
+                    if cache.textures.len() >= 128 {
+                        if let Some(evict) = cache.textures.keys().next().cloned() {
+                            cache.textures.remove(&evict);
+                        }
+                    }
+                    cache.textures.insert(url.to_string(), texture.clone());
+                    Some(texture)
+                }
+                Some(None) => {
+                    cache.pending.remove(url);
+                    cache.failed.insert(url.to_string());
+                    None
+                }
+                None => {
+                    if !cache.pending.contains_key(url) {
+                        let (tx, rx) = mpsc::channel();
+                        cache.pending.insert(url.to_string(), rx);
+                        let worker_url = url.to_string();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(fetch_and_decode_image(&worker_url));
+                        });
+                    }
+                    None
+                }
+            }
+        }
+    };
+    let Some(texture) = texture else {
+        return false;
+    };
+    let size = texture.resolution_vec2();
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return false;
+    }
+    let avail_w = ui.available_width();
+    let max_w = if avail_w > 0.0 {
+        max_width.min(avail_w)
+    } else {
+        max_width
+    };
+    let scale = (max_w / size.x).min(480.0 / size.y).min(1.0);
+    let sized = egui::load::SizedTexture::new(texture.id(), size);
+    ui.add(egui::Image::new(sized).fit_to_exact_size(egui::vec2(size.x * scale, size.y * scale)));
+    true
+}
+
+/// In-flight Wikipedia pick ("Add image"): the worker resolves the
+/// first thumbnail URL and reports `(key, lang, url)` back.
+struct ImagePickState {
+    loading: bool,
+    receiver: Option<mpsc::Receiver<Result<(String, String, String), String>>>,
+}
+
+fn image_pick_state() -> &'static Mutex<ImagePickState> {
+    static STATE: OnceLock<Mutex<ImagePickState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(ImagePickState {
+            loading: false,
+            receiver: None,
+        })
+    })
+}
+
+/// Production `renderImageSearch` query for one Wikipedia edition:
+/// `generator=search` + `prop=pageimages` + 300px thumbnails; returns
+/// the first page's `thumbnail.source` in search ranking order.
+fn search_wikipedia_thumbnail(edition: &str, word: &str) -> Result<Option<String>, String> {
+    let url = format!(
+        "https://{edition}.wikipedia.org/w/api.php?action=query&generator=search\
+         &gsrsearch={}&gsrlimit=10&prop=pageimages&format=json&pithumbsize=300&origin=*",
+        percent_encode(word)
+    );
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(15))
+        .build();
+    let text = agent
+        .get(&url)
+        .set("User-Agent", "WordHunterNative/0.1")
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|e| e.to_string())?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let Some(pages) = value.pointer("/query/pages").and_then(|p| p.as_object()) else {
+        return Ok(None);
+    };
+    let mut candidates: Vec<(i64, String)> = Vec::new();
+    for page in pages.values() {
+        if let Some(source) = page.pointer("/thumbnail/source").and_then(|s| s.as_str()) {
+            if !source.is_empty() {
+                let rank = page
+                    .get("index")
+                    .and_then(|i| i.as_i64())
+                    .unwrap_or(i64::MAX);
+                candidates.push((rank, source.to_string()));
+            }
+        }
+    }
+    candidates.sort_by_key(|(rank, _)| *rank);
+    Ok(candidates.into_iter().next().map(|(_, source)| source))
+}
+
+/// First Wikipedia thumbnail for `word`; on a fetch error retries on
+/// the English edition, exactly like production's `renderImageSearch`.
+fn fetch_first_wikipedia_image(word: &str, lang: &str) -> Result<String, String> {
+    let edition = wiki_edition(lang);
+    match search_wikipedia_thumbnail(&edition, word) {
+        Ok(Some(url)) => Ok(url),
+        Ok(None) => Err("no image found".to_string()),
+        Err(error) => {
+            if edition == "en" {
+                Err(error)
+            } else {
+                match search_wikipedia_thumbnail("en", word) {
+                    Ok(Some(url)) => Ok(url),
+                    Ok(None) => Err("no image found".to_string()),
+                    Err(_) => Err(error),
+                }
+            }
+        }
+    }
+}
+
+/// Background flashcard AI explanation (production `review-ai.ts`
+/// `runReviewCardAiExplain`); polled each frame like the reader's
+/// `ai_receiver`. `for_key` keeps a stale reply off the next card.
+struct FlashcardAiState {
+    loading: bool,
+    text: Option<String>,
+    error: Option<String>,
+    for_key: Option<String>,
+    receiver: Option<mpsc::Receiver<Result<String, String>>>,
+}
+
+fn flashcard_ai_state() -> &'static Mutex<FlashcardAiState> {
+    static STATE: OnceLock<Mutex<FlashcardAiState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(FlashcardAiState {
+            loading: false,
+            text: None,
+            error: None,
+            for_key: None,
+            receiver: None,
+        })
+    })
+}
+
+/// `app.t(key)` with a literal fallback when the key is missing.
+fn tr(app: &WordHunterApp, key: &str, fallback: &str) -> String {
+    let text = app.t(key);
+    if text == key {
+        fallback.to_string()
+    } else {
+        text
+    }
+}
+
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let tokens = crate::app::tokens_for(&app.data.prefs.theme);
     // Page title/eyebrow come from the app shell header.
@@ -246,6 +610,98 @@ fn show_column(
     let mut next_clicked = false;
     let mut toggle_clicked = false;
     let mut speak_request: Option<(String, String)> = None;
+    let mut add_image_clicked = false;
+    let mut ai_explain_clicked = false;
+    let lang = app.current_lang();
+
+    // Poll the Wikipedia image-pick worker: a found thumbnail URL is
+    // stored into the entry (production `setWordImage` stores the
+    // 300px `thumbnail.source`) and persisted.
+    {
+        let mut applied_image: Option<String> = None;
+        let mut pick_failed = false;
+        {
+            let mut state = image_pick_state()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(rx) = state.receiver.take() {
+                match rx.try_recv() {
+                    Ok(Ok((key, pick_lang, url))) => {
+                        state.loading = false;
+                        if let Some(entry) = app
+                            .data
+                            .profiles
+                            .get_mut(&pick_lang)
+                            .and_then(|profile| profile.vocab.get_mut(&key))
+                        {
+                            if entry.image_url.is_empty() {
+                                entry.image_url = url.clone();
+                                entry.updated_at = now_iso();
+                                applied_image = Some(if entry.word.is_empty() {
+                                    key.clone()
+                                } else {
+                                    entry.word.clone()
+                                });
+                            }
+                        }
+                    }
+                    Ok(Err(_)) => {
+                        state.loading = false;
+                        pick_failed = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        state.receiver = Some(rx);
+                        ui.ctx().request_repaint_after_secs(0.25);
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        state.loading = false;
+                        pick_failed = true;
+                    }
+                }
+            }
+        }
+        if let Some(word_display) = applied_image {
+            app.save();
+            app.set_status(format!("Image added for {word_display}."));
+        } else if pick_failed {
+            app.set_status("No image found on Wikipedia for this word.");
+        }
+    }
+
+    // Poll the flashcard AI-explain worker (reader `ai_receiver` pattern).
+    {
+        let mut ai_status_error: Option<String> = None;
+        {
+            let mut state = flashcard_ai_state()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(rx) = state.receiver.take() {
+                match rx.try_recv() {
+                    Ok(Ok(text)) => {
+                        state.text = Some(text);
+                        state.error = None;
+                        state.loading = false;
+                    }
+                    Ok(Err(error)) => {
+                        state.loading = false;
+                        state.error = Some(app.t("reader.aiExplainError"));
+                        ai_status_error = Some(format!("AI explain failed: {error}"));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        state.receiver = Some(rx);
+                        ui.ctx().request_repaint_after_secs(0.5);
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        state.loading = false;
+                        state.error = Some(app.t("reader.aiExplainError"));
+                    }
+                }
+            }
+        }
+        if let Some(message) = ai_status_error {
+            app.set_status(message);
+        }
+    }
 
     // Header row: eyebrow + title left; shuffle + direction right.
     ui.horizontal(|ui| {
@@ -390,6 +846,7 @@ fn show_column(
     } else {
         entry.word.clone()
     };
+    let display_headword = format_headword(&word, &entry.article);
     let front = if reverse {
         if entry.translation.is_empty() {
             word.clone()
@@ -397,10 +854,10 @@ fn show_column(
             entry.translation.clone()
         }
     } else {
-        word.clone()
+        display_headword.clone()
     };
     let back_main = if reverse {
-        word.clone()
+        display_headword.clone()
     } else if entry.translation.is_empty() {
         app.flashcards.current_key.clone().unwrap_or_default()
     } else {
@@ -477,8 +934,13 @@ fn show_column(
                                         );
                                         paint_speaker_icon(ui.painter(), resp.rect, tokens.muted);
                                         if resp.on_hover_text("Speak").clicked() {
+                                            let speak_word = if reverse {
+                                                word.clone()
+                                            } else {
+                                                display_headword.clone()
+                                            };
                                             speak_request =
-                                                Some((word.clone(), app.current_lang()));
+                                                Some((speak_word, app.current_lang()));
                                         }
                                     });
 
@@ -504,6 +966,32 @@ fn show_column(
                                             )
                                             .wrap(),
                                         );
+                                    }
+
+                                    // Word image (production `review-card.ts`
+                                    // imageHtml, between context and answer):
+                                    // the stored image, or the "Add image"
+                                    // button that searches Wikipedia.
+                                    if entry.image_url.is_empty() {
+                                        ui.add_space(8.0);
+                                        let pick_loading = image_pick_state()
+                                            .lock()
+                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                            .loading;
+                                        let add_label =
+                                            tr(app, "vocab.addImage", "Add image");
+                                        if ui
+                                            .add_enabled(
+                                                !pick_loading,
+                                                egui::Button::new(add_label),
+                                            )
+                                            .clicked()
+                                        {
+                                            add_image_clicked = true;
+                                        }
+                                    } else {
+                                        ui.add_space(8.0);
+                                        show_word_image(ui, &entry.image_url, 320.0);
                                     }
 
                                     // Reveal lives in the controls row below
@@ -583,8 +1071,175 @@ fn show_column(
                             if ui.button("Reset session").clicked() {
                                 reset_clicked = true;
                             }
+                            let ai_configured =
+                                !app.data.prefs.ai_endpoint.trim().is_empty();
+                            let ai_loading_now = flashcard_ai_state()
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .loading;
+                            let ai_label =
+                                tr(app, "reader.aiExplain", "Explain with AI");
+                            if ui
+                                .add_enabled(
+                                    ai_configured && !ai_loading_now,
+                                    egui::Button::new(ai_label),
+                                )
+                                .clicked()
+                            {
+                                ai_explain_clicked = true;
+                            }
                         });
                     });
+
+                    // --- AI explanation reply (below the controls) ---
+                    {
+                        let snapshot = {
+                            let state = flashcard_ai_state()
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if state.for_key.as_deref() == Some(current_key.as_str()) {
+                                Some((state.loading, state.error.clone(), state.text.clone()))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((loading, error, text)) = snapshot {
+                            if loading {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Asking AI…");
+                                });
+                            } else if let Some(error) = error {
+                                ui.label(
+                                    egui::RichText::new(error).small().color(tokens.muted),
+                                );
+                            } else if let Some(text) = text {
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(text).color(tokens.ink),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                    }
+
+                    // "Add image": search Wikipedia for the headword's
+                    // first thumbnail on a worker thread (production
+                    // renders up to 3 picks; native takes the first and
+                    // stores its thumbnail URL like `setWordImage`).
+                    if add_image_clicked {
+                        let mut state = image_pick_state()
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if !state.loading {
+                            let (tx, rx) = mpsc::channel();
+                            state.receiver = Some(rx);
+                            state.loading = true;
+                            let pick_key = current_key.clone();
+                            let pick_lang = lang.clone();
+                            let pick_word = word.clone();
+                            std::thread::spawn(move || {
+                                let result = fetch_first_wikipedia_image(&pick_word, &pick_lang)
+                                    .map(|url| (pick_key, pick_lang, url));
+                                let _ = tx.send(result);
+                            });
+                            ui.ctx().request_repaint_after_secs(0.25);
+                        }
+                    }
+
+                    // "Explain with AI" (production `review-ai.ts`):
+                    // same request pattern as the reader word panel,
+                    // with the production explainer's system/user prompt
+                    // (`src-tauri/src/ai_explainer.rs`) ported verbatim.
+                    if ai_explain_clicked {
+                        let endpoint = app.data.prefs.ai_endpoint.clone();
+                        let model = {
+                            let model = app.data.prefs.ai_model.clone();
+                            if model.trim().is_empty() {
+                                "gpt-4o-mini".to_string()
+                            } else {
+                                model
+                            }
+                        };
+                        let api_key = app.data.prefs.ai_api_key.clone();
+                        let to_lang = app.data.prefs.locale.clone();
+                        let from_lang = lang.clone();
+                        let context = if !entry.context.is_empty() {
+                            entry.context.clone()
+                        } else if !entry.example.is_empty() {
+                            entry.example.clone()
+                        } else {
+                            word.clone()
+                        };
+                        let system = format!(
+                            "You are an expert language-learning assistant. Explain the requested \
+                             word or phrase exactly as it is used in the given context, in simple \
+                             language a learner can understand. Always reply in {to_lang}. Keep the \
+                             explanation under 120 words and never repeat the prompt instructions."
+                        );
+                        let prompt = format!(
+                            "Explain the word or phrase “{word}” as it is used in the context below.\n\
+                             Word or phrase: {word}\n\
+                             Context sentence: {context}\n\
+                             Word language: {from_lang}\n\
+                             Explanation language: {to_lang}\n\n\
+                             Explain what “{word}” means in this exact context, which part of speech \
+                             it is, any nuance or idiom it carries here, and give one short example \
+                             sentence of your own. Stay focused and learner-friendly."
+                        );
+                        let (tx, rx) = mpsc::channel();
+                        {
+                            let mut state = flashcard_ai_state()
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            state.receiver = Some(rx);
+                            state.loading = true;
+                            state.text = None;
+                            state.error = None;
+                            state.for_key = Some(current_key.clone());
+                        }
+                        std::thread::spawn(move || {
+                            let run = || -> Result<String, String> {
+                                let agent = ureq::AgentBuilder::new()
+                                    .timeout(std::time::Duration::from_secs(20))
+                                    .build();
+                                let body = serde_json::json!({
+                                    "model": model,
+                                    "messages": [
+                                        {"role": "system", "content": system},
+                                        {"role": "user", "content": prompt},
+                                    ],
+                                    "temperature": 0.2,
+                                })
+                                .to_string();
+                                let mut request = agent
+                                    .post(&endpoint)
+                                    .set("Content-Type", "application/json");
+                                if !api_key.is_empty() {
+                                    request = request
+                                        .set("Authorization", &format!("Bearer {api_key}"));
+                                }
+                                let response =
+                                    request.send_string(&body).map_err(|e| e.to_string())?;
+                                let text =
+                                    response.into_string().map_err(|e| e.to_string())?;
+                                let value: serde_json::Value =
+                                    serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                                value
+                                    .pointer("/choices/0/message/content")
+                                    .and_then(|content| content.as_str())
+                                    .map(|content| content.to_string())
+                                    .ok_or_else(|| {
+                                        "AI response had no choices[0].message.content"
+                                            .to_string()
+                                    })
+                            };
+                            let _ = tx.send(run());
+                        });
+                        ui.ctx().request_repaint_after_secs(0.5);
+                    }
 
                     let queue_idx = queue.iter().position(|k| k == &current_key).unwrap_or(0);
                     if prev_clicked && !queue.is_empty() {

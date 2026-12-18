@@ -246,15 +246,16 @@ and production-format ZIPs can be exchanged (see Export / Settings rows).
 | Reader — find in text | Implemented | Find bar (F3 / Ctrl+F / toolbar Find) with match counter, Enter/Shift+Enter and prev/next stepping, match highlighting and current-match indication (`views/reader.rs`). |
 | Reader — TTS read-along | Desktop-only | Microsoft Edge TTS (`edge-tts-rust`) + `rodio` playback, both under `cfg(not(target_os = "android"))`; Android stubs error. Read-along highlight advances across sentences on a synthesis worker thread. Current `tts.rs` explicitly forces MP3 output (`DEFAULT_OUTPUT_FORMAT_MP3`) after the WebM/Opus failure recorded in "Live probes" below. |
 | Vocabulary / Word Base | Implemented | Searchable, status-filterable word list with editor (translation/note/example, SRS fields); at most 500 rows rendered at once, the rest behind a refine-search hint (`views/vocab.rs`). |
-| Flashcards SRS | Implemented | SM-2 and FSRS-style scheduler ported in `src/srs.rs` (`calculateSM2`/`calculateFSRS` ports, algorithm selectable in Settings); due queue, reverse cards and keyboard grading in `views/flashcards.rs`. |
+| Flashcards SRS | Implemented | SM-2 and FSRS-style scheduler ported in `src/srs.rs` (`calculateSM2`/`calculateFSRS` ports, algorithm selectable in Settings); due queue, reverse cards and keyboard grading in `views/flashcards.rs`; word images (first Wikipedia thumbnail via Add image, displayed on the card) and an Explain-with-AI button (production prompt, show-only result) are ported — no 3-choice picker, streaming or explanation persistence. |
 | Graphs | Implemented | Stat cards with dividers, review heatmap with 5-step legend, CEFR chart inside the same card, Recent/All range dropdown, production-style data-table toggle, and an AI summary button (production stats prompt over the configured OpenAI-compatible endpoint; disabled until an endpoint is set) (`views/graphs.rs`). |
 | Translator | Implemented (external providers) | Typed text is translated in-app via the configured provider (Google unofficial endpoint, DeepL API key, or local LM Studio/OpenAI-compatible endpoint — `translate_text` in `views/reader.rs`, used by `views/translator.rs`); dictionary/Google Translate browser links remain as secondary actions. No offline dictionary. |
 | Export — native ZIP | Implemented | Native-only transfer ZIP: one `state.yaml` holding the whole native `AppData`, plus `manifest.json`. Labelled in the view as not the production format. Desktop-only file dialogs. |
 | Export — words YAML | Implemented | Current profile's vocabulary exported as a YAML file. Desktop-only file dialog. |
-| Export — Anki TSV | Implemented | Production TSV format (header directives, word/translation/context/article columns), learning words only (production default); the article column is empty because the native model has no article field. Desktop-only file dialog. |
+| Export — Anki TSV | Implemented | Production TSV format (header directives, word/translation/context/article columns), learning words only (production default); the article column comes from `entry.article`. Desktop-only file dialog. |
 | Export — production-format ZIP | Implemented (import and export) | Import: production transfer ZIP (`manifest.yaml` + per-record YAML) or zipped `records/v1` tree, replacing all native data after confirm; book images in the package are not imported. Export: `store::export_production_zip` is implemented in `store.rs` behind the `sha2` dep (already in `Cargo.toml`) — `manifest.yaml`, `words/<sha256(key)>.yaml`, `records/<sha256(key)>.yaml`, `books/<id>/book.yaml`, no book images. Both directions use desktop file dialogs. |
-| Settings | Implemented | 5 themes (`familiar`, `alt`, `classic-light`, `classic-dark`, `pixel`); UI locales en/pl only — just those two production JSON files are embedded (`app.rs` `include_str!`), the other 8 production locales fall back to English; production-data import reads the Tauri app's `records/v1` directory read-only and overwrites native `state.yaml` after confirm (`views/settings.rs`). Production ships 10 locale JSON files in `src/web/i18n/`. |
+| Settings | Implemented | 5 themes (`familiar`, `alt`, `classic-light`, `classic-dark`, `pixel`); UI locales: all 10 production JSON files are embedded (`app.rs` `include_str!`) with per-key English fallback; production-data import reads the Tauri app's `records/v1` directory read-only and overwrites native `state.yaml` after confirm (`views/settings.rs`). Production ships 10 locale JSON files in `src/web/i18n/`. |
 | AI explain | Implemented (configurable endpoint) | Settings holds an OpenAI-compatible endpoint, model and API key (`prefs.ai_endpoint`/`ai_model`/`ai_api_key`; empty endpoint disables). The reader word panel's "Explain with AI" button (Ctrl+E) POSTs chat-completions JSON with a Bearer key when set. The wire contract was verified against a mock server in "Live probes" below; that probe did not click through the in-app button. |
+| Update checker | Implemented | GitHub latest-release check with production semver comparison and dialog (Later / Skip this version / Don't remind me again / See what's new); startup check gated by `privacyChoiceMade` + `disableUpdateCheck`, manual check in Settings. Current version is the native crate version (`0.1.0`), which lags production release tags, so the dialog may offer an "update" until the native version is bumped in step. |
 | Status sounds | Implemented (desktop) | Production status/grade motifs synthesized in `tts.rs` (sine/triangle WAV, one-shot rodio sink on a thread), gated by `statusSoundsEnabled` (default on, mapped both ways in production ZIP prefs); no-op stubs on Android. The production volume pref is not ported (fixed production-default level). |
 | Pocket first-run onboarding | Implemented (Android only) | Language picker dialog on first launch (app locale + learning-language profile), mirroring production `languageOnboardingDone`; persisted in prefs and mapped both ways in production ZIP prefs (`app.rs` `show_onboarding_window`). Desktop never shows it. |
 | Android Pocket | Implemented | Compact layout under 700px width: hamburger drawer navigation in the header (no bottom tab bar, mirroring production Pocket), app-private internal data dir, `cargo-apk` APK (see Build / Android above). Desktop-only on Android: file dialogs and therefore file import (including OCR, MOBI/AZW, YouTube captions reached from Library), export/save dialogs (native ZIP, words YAML, Anki TSV, production ZIP import/export from the Export view), TTS. |
@@ -314,19 +315,21 @@ Consolidated from the sections above (the "Live probes" subsection under
   only through the explicit directory import (Settings), production ZIP
   import, and production ZIP export; the native ZIP and words-YAML formats
   are native-only/current-profile-only respectively, and production ZIP
-  transfer carries no book images in either direction (the native model
-  has no image assets). Anki TSV exports learning words only, with an
-  empty article column.
+  transfer carries word image URLs and articles but no image assets
+  themselves. Anki TSV exports learning words only, with the article
+  column filled from `entry.article` when set.
 - The "Scope of the oneshot" section above predates the current tree: its
   "Not in scope" list (OCR/PDF, EPUB/MOBI/subtitles/YouTube, Gutenberg,
   Edge TTS/read-along, AI explainer, ZIP transfer, Android packaging) has
   since landed per the feature table — read that paragraph as history.
-- Reader gaps: image attachments on words are absent (no image field on
-  native `WordEntry`; `i` opens Wikipedia image search in the browser),
-  and the production in-panel show-answer reveal flow is only partly
-  mirrored (in-text review grading exists via panel buttons/keys, but
-  there is no separate reveal step). Smart suggestions (German article /
-  separable verbs) are ported.
+- Reader gaps: word images exist (`image_url`, shown in the reader
+  panel and on flashcards; picked as the first Wikipedia thumbnail or
+  entered as a URL, and clearable via the vocab editor — but the reader
+  `i` key still opens browser MediaSearch instead of an in-panel picker).
+  The production in-panel show-answer reveal flow is only partly mirrored
+  (in-text review grading exists via panel buttons/keys, but there is no
+  separate reveal step). Smart suggestions (German article / separable
+  verbs) are ported, and accepting an article suggestion now stores it.
 - External-tool features are desktop-only and not bundled with the native
   binary: OCR needs system `tesseract` + `pdftoppm` or a found
   `wordhunter-paddleocr` runner, MOBI/AZW needs Calibre `ebook-convert`,
@@ -347,8 +350,8 @@ Consolidated from the sections above (the "Live probes" subsection under
   network; no offline/internal dictionary). AI explain sends the word
   and its context to whatever OpenAI-compatible endpoint is configured in
   Settings; with no endpoint configured it is disabled.
-- Localization: only en/pl UI strings are embedded; the other 8 production
-  locales fall back to English in the native build. CJK glyphs rely on a
+- Localization: all 10 production locales are embedded, with per-key
+  English fallback (production falls back per-locale instead). CJK glyphs rely on a
   system font fallback (on Android, `/system/fonts/NotoSansCJK-Regular.ttc`
   is registered; Japanese titles/body render in current emulator tests).
 - macOS is untested (see Build). There is no account or cloud sync in the

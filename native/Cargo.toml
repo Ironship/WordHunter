@@ -26,6 +26,7 @@ unicode-normalization = "0.1"
 winit = "0.30"
 ureq = { version = "2", default-features = false, features = ["tls", "charset"] }
 zip = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 sha2 = "0.10"
 pdf-extract = "0.12"
 roxmltree = "0.20"

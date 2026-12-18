@@ -11,6 +11,7 @@ use crate::store::Store;
 use crate::views::{flashcards::FlashcardState, reader::ReaderState};
 use eframe::egui;
 use std::collections::HashMap;
+use std::sync::mpsc::Receiver;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -325,10 +326,67 @@ pub struct WordHunterApp {
     /// (`crate::set_app_fonts`); reinstalled only when it changes.
     last_font_theme: Option<String>,
     strings: HashMap<String, String>,
+    /// Pending GitHub latest-release check (background thread, polled
+    /// every frame like the Discover view's workers).
+    pending_update_check: Option<Receiver<Result<String, String>>>,
+    /// Whether the in-flight update check was triggered manually
+    /// (Settings button) rather than at startup.
+    update_check_manual: bool,
+    /// Latest release tag when the update dialog should be shown.
+    pub update_available: Option<String>,
+}
+
+/// Interface locales shipped by production (order from
+/// `APP_LOCALES` in `src/web/js/constants.ts`, matching the settings
+/// template's locale `<option>` list). Used by the onboarding window
+/// and the settings locale dropdown.
+pub const SUPPORTED_LOCALES: &[&str] =
+    &["pl", "en", "de", "es", "fr", "it", "uk", "ru", "ja", "zh"];
+
+/// Display name for a locale code, from the production settings
+/// template's locale `<option>` labels; unknown codes show themselves.
+pub fn locale_display_name(code: &str) -> &str {
+    match code {
+        "pl" => "Polish",
+        "en" => "English",
+        "de" => "German",
+        "es" => "Spanish",
+        "fr" => "French",
+        "it" => "Italian",
+        "uk" => "Українська",
+        "ru" => "Russian",
+        "ja" => "Japanese",
+        "zh" => "Chinese (Simplified)",
+        other => other,
+    }
 }
 
 const EN_JSON: &str = include_str!("../../src/web/i18n/en.json");
 const PL_JSON: &str = include_str!("../../src/web/i18n/pl.json");
+const DE_JSON: &str = include_str!("../../src/web/i18n/de.json");
+const ES_JSON: &str = include_str!("../../src/web/i18n/es.json");
+const FR_JSON: &str = include_str!("../../src/web/i18n/fr.json");
+const IT_JSON: &str = include_str!("../../src/web/i18n/it.json");
+const UK_JSON: &str = include_str!("../../src/web/i18n/uk.json");
+const RU_JSON: &str = include_str!("../../src/web/i18n/ru.json");
+const JA_JSON: &str = include_str!("../../src/web/i18n/ja.json");
+const ZH_JSON: &str = include_str!("../../src/web/i18n/zh.json");
+
+fn locale_json(locale: &str) -> Option<&'static str> {
+    match locale {
+        "pl" => Some(PL_JSON),
+        "en" => Some(EN_JSON),
+        "de" => Some(DE_JSON),
+        "es" => Some(ES_JSON),
+        "fr" => Some(FR_JSON),
+        "it" => Some(IT_JSON),
+        "uk" => Some(UK_JSON),
+        "ru" => Some(RU_JSON),
+        "ja" => Some(JA_JSON),
+        "zh" => Some(ZH_JSON),
+        _ => None,
+    }
+}
 
 fn flatten(value: &serde_json::Value, prefix: &str, out: &mut HashMap<String, String>) {
     match value {
@@ -350,16 +408,150 @@ fn flatten(value: &serde_json::Value, prefix: &str, out: &mut HashMap<String, St
 }
 
 fn load_strings(locale: &str) -> HashMap<String, String> {
+    // English is the base map and the target locale overlays it, so a
+    // key missing in the target locale falls back to English. An
+    // unknown locale keeps the English map (production's fallback).
     let mut out = HashMap::new();
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(EN_JSON) {
         flatten(&v, "", &mut out);
     }
-    if locale == "pl" {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(PL_JSON) {
-            flatten(&v, "", &mut out);
+    if locale != "en" {
+        if let Some(json) = locale_json(locale) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
+                flatten(&v, "", &mut out);
+            }
         }
     }
     out
+}
+
+/// Port of production `parseVersion` (`src/web/js/update-checker.ts`):
+/// strip a leading `v`/`V`, drop `+build` metadata, split off the
+/// `-prerelease` suffix, map non-numeric core parts to 0.
+struct ParsedVersion {
+    core: Vec<u64>,
+    prerelease: Option<Vec<String>>,
+}
+
+fn parse_version(v: &str) -> ParsedVersion {
+    let trimmed = v.trim();
+    let normalized = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let normalized = normalized.split('+').next().unwrap_or("");
+    let (core, prerelease) = match normalized.find('-') {
+        Some(sep) => (
+            &normalized[..sep],
+            Some(
+                normalized[sep + 1..]
+                    .split('.')
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            ),
+        ),
+        None => (normalized, None),
+    };
+    let core = core
+        .split('.')
+        .map(|part| {
+            if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+                part.parse::<u64>().unwrap_or(0)
+            } else {
+                0
+            }
+        })
+        .collect();
+    ParsedVersion { core, prerelease }
+}
+
+/// Port of production `comparePrerelease` (latest vs current).
+fn compare_prerelease(latest: &[String], current: &[String]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let is_numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    for index in 0..latest.len().max(current.len()) {
+        if index >= latest.len() {
+            return Ordering::Less;
+        }
+        if index >= current.len() {
+            return Ordering::Greater;
+        }
+        let left = &latest[index];
+        let right = &current[index];
+        let left_numeric = is_numeric(left);
+        let right_numeric = is_numeric(right);
+        if left_numeric && right_numeric {
+            let ln: u64 = left.parse().unwrap_or(0);
+            let rn: u64 = right.parse().unwrap_or(0);
+            match ln.cmp(&rn) {
+                Ordering::Equal => {}
+                other => return other,
+            }
+        } else if left_numeric != right_numeric {
+            return if left_numeric {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        } else {
+            match left.cmp(right) {
+                Ordering::Equal => {}
+                other => return other,
+            }
+        }
+    }
+    Ordering::Equal
+}
+
+/// Port of production `isNewer(latest, current)`.
+fn is_newer(latest: &str, current: &str) -> bool {
+    use std::cmp::Ordering;
+    let a = parse_version(latest);
+    let b = parse_version(current);
+    for i in 0..a.core.len().max(b.core.len()) {
+        let an = a.core.get(i).copied().unwrap_or(0);
+        let bn = b.core.get(i).copied().unwrap_or(0);
+        if an > bn {
+            return true;
+        }
+        if an < bn {
+            return false;
+        }
+    }
+    match (&a.prerelease, &b.prerelease) {
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (Some(x), Some(y)) => compare_prerelease(x, y) == Ordering::Greater,
+        (None, None) => false,
+    }
+}
+
+const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/Ironship/WordHunter/releases/latest";
+const RELEASES_URL: &str = "https://github.com/Ironship/WordHunter/releases";
+
+/// Runs on a background thread: GET the latest GitHub release and
+/// return its `tag_name` (native has no `/__update/check` backend).
+fn fetch_latest_release_tag() -> Result<String, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(10))
+        .build();
+    let resp = agent
+        .get(LATEST_RELEASE_URL)
+        .set("User-Agent", "wordhunter-native")
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| e.to_string())?;
+    let body = resp.into_string().map_err(|e| e.to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid release response: {e}"))?;
+    let tag = value
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing release version".to_string())?;
+    Ok(tag.to_string())
 }
 
 impl WordHunterApp {
@@ -370,8 +562,7 @@ impl WordHunterApp {
             crate::model::seed_data()
         });
         let strings = load_strings(&data.prefs.locale);
-        let show_onboarding =
-            cfg!(target_os = "android") && !data.prefs.language_onboarding_done;
+        let show_onboarding = cfg!(target_os = "android") && !data.prefs.language_onboarding_done;
         let selected_text_id = data.texts.first().map(|t| t.id.clone());
         let mut app = WordHunterApp {
             data,
@@ -386,8 +577,16 @@ impl WordHunterApp {
             show_onboarding,
             last_font_theme: None,
             strings,
+            pending_update_check: None,
+            update_check_manual: false,
+            update_available: None,
         };
         app.status = Some("Word Hunter native experiment (egui/glow)".to_string());
+        // Startup update check (production gate: checks wait for the
+        // explicit privacy choice and stay off when disabled).
+        if !app.data.prefs.disable_update_check && app.data.prefs.privacy_choice_made {
+            app.start_update_check(false);
+        }
         app
     }
 
@@ -401,6 +600,145 @@ impl WordHunterApp {
 
     pub fn reload_locale(&mut self) {
         self.strings = load_strings(&self.data.prefs.locale);
+    }
+
+    /// Start a background latest-release check (manual checks ignore
+    /// the disable/privacy gates, like production `manual: true`).
+    /// A manual request while a startup check is in flight upgrades
+    /// that check to manual so the result is reported.
+    pub fn start_update_check(&mut self, manual: bool) {
+        if self.pending_update_check.is_some() {
+            if manual {
+                self.update_check_manual = true;
+            }
+            return;
+        }
+        self.update_check_manual = manual;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_update_check = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(fetch_latest_release_tag());
+        });
+    }
+
+    pub fn is_update_check_pending(&self) -> bool {
+        self.pending_update_check.is_some()
+    }
+
+    /// Poll the pending update check once per frame. On a newer
+    /// (non-skipped, unless manual) release, arms the update dialog;
+    /// manual checks report up-to-date/failure via the status bar.
+    /// Startup-check errors are logged only (production parity).
+    fn poll_update_check(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.pending_update_check.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(latest)) => {
+                let manual = self.update_check_manual;
+                self.update_check_manual = false;
+                let current = env!("CARGO_PKG_VERSION");
+                if !is_newer(&latest, current) {
+                    if manual {
+                        self.set_status(self.t("update.upToDate").replace("{current}", current));
+                    }
+                } else if !manual && self.data.prefs.skipped_version == latest {
+                    // Production: `if (!manual && skipped === latest) return`.
+                } else {
+                    self.update_available = Some(latest);
+                }
+            }
+            Ok(Err(e)) => {
+                let manual = self.update_check_manual;
+                self.update_check_manual = false;
+                eprintln!("update check failed: {e}");
+                if manual {
+                    self.set_status(self.t("update.checkFailed"));
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_update_check = Some(rx);
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let manual = self.update_check_manual;
+                self.update_check_manual = false;
+                eprintln!("update check failed: worker stopped");
+                if manual {
+                    self.set_status(self.t("update.checkFailed"));
+                }
+            }
+        }
+    }
+
+    /// Update-available dialog (production `#update-dialog`): Later,
+    /// Skip this version, Don't remind me again, See what's new.
+    /// Note the comparison is against this native crate's version
+    /// (`CARGO_PKG_VERSION`), which may lag production releases.
+    fn show_update_window(&mut self, ctx: &egui::Context) {
+        let Some(latest) = self.update_available.clone() else {
+            return;
+        };
+        let tokens = tokens_for(&self.data.prefs.theme);
+        let current = env!("CARGO_PKG_VERSION");
+        let message = self
+            .t("update.message")
+            .replace("{version}", &latest)
+            .replace("{current}", current);
+        let mut later = false;
+        let mut skip = false;
+        let mut disable = false;
+        let mut open = false;
+        egui::Window::new(self.t("update.title"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.label(message);
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(self.t("update.dismiss")).clicked() {
+                        later = true;
+                    }
+                    if ui.button(self.t("update.skipLabel")).clicked() {
+                        skip = true;
+                    }
+                    if ui.button(self.t("update.disableUpdates")).clicked() {
+                        disable = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(self.t("update.openReleases"))
+                                    .strong()
+                                    .color(tokens.accent_ink),
+                            )
+                            .fill(tokens.accent),
+                        )
+                        .clicked()
+                    {
+                        open = true;
+                    }
+                });
+            });
+        if later {
+            self.update_available = None;
+        }
+        if skip {
+            self.data.prefs.skipped_version = latest.clone();
+            self.save();
+            self.update_available = None;
+        }
+        if disable {
+            self.data.prefs.disable_update_check = true;
+            self.save();
+            self.update_available = None;
+        }
+        if open {
+            crate::views::reader::open_url(RELEASES_URL);
+            self.update_available = None;
+        }
     }
 
     /// Pocket first-run language onboarding (production
@@ -449,11 +787,8 @@ impl WordHunterApp {
                 egui::ComboBox::from_id_salt("onboarding-locale")
                     .selected_text(locale_draft.clone())
                     .show_ui(ui, |ui| {
-                        for code in ["en", "pl"] {
-                            if ui
-                                .selectable_label(locale_draft == code, code)
-                                .clicked()
-                            {
+                        for code in SUPPORTED_LOCALES {
+                            if ui.selectable_label(locale_draft == *code, *code).clicked() {
                                 locale_draft = code.to_string();
                             }
                         }
@@ -887,6 +1222,7 @@ impl eframe::App for WordHunterApp {
         }
         apply_theme(&ctx, &theme);
         let tokens = tokens_for(&theme);
+        self.poll_update_check(&ctx);
         self.handle_shortcuts(&ctx);
         // Compact (Pocket-like) layout below this width: hamburger drawer
         // overlay instead of the desktop sidebar.
@@ -1119,6 +1455,9 @@ impl eframe::App for WordHunterApp {
 
         if self.show_onboarding {
             self.show_onboarding_window(ui.ctx());
+        }
+        if self.update_available.is_some() {
+            self.show_update_window(ui.ctx());
         }
     }
 }

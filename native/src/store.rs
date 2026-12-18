@@ -358,6 +358,27 @@ pub fn import_production(dir: &Path) -> Result<(AppData, ImportReport), String> 
                 }
                 None => false,
             },
+            "disableUpdateCheck" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.disable_update_check = b;
+                    true
+                }
+                None => false,
+            },
+            "skippedVersion" => match nonempty_str(value) {
+                Some(s) => {
+                    data.prefs.skipped_version = s;
+                    true
+                }
+                None => false,
+            },
+            "privacyChoiceMade" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.privacy_choice_made = b;
+                    true
+                }
+                None => false,
+            },
             // Production spells this highlightNewTokens; accept both.
             "highlightNewTokens" | "highlightNew" => match ybool(value) {
                 Some(b) => {
@@ -709,6 +730,12 @@ fn vocab_export_payload(map_key: &str, entry: &WordEntry) -> Value {
     if !entry.source_title.is_empty() {
         payload.insert("sourceTitle".into(), entry.source_title.clone().into());
     }
+    if !entry.article.is_empty() {
+        payload.insert("article".into(), entry.article.clone().into());
+    }
+    if !entry.image_url.is_empty() {
+        payload.insert("imageUrl".into(), entry.image_url.clone().into());
+    }
     Value::Mapping(payload)
 }
 
@@ -751,6 +778,9 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
             prefs.language_onboarding_done.into(),
         ),
         ("statusSoundsEnabled", prefs.status_sounds_enabled.into()),
+        ("disableUpdateCheck", prefs.disable_update_check.into()),
+        ("skippedVersion", prefs.skipped_version.clone().into()),
+        ("privacyChoiceMade", prefs.privacy_choice_made.into()),
     ]
 }
 
@@ -1225,6 +1255,8 @@ fn map_word_entry(data: &Value, identity_fallback: &str) -> WordEntry {
     entry.example = example.unwrap_or_else(|| ystr(data, "example"));
     entry.context = ystr(data, "context");
     entry.source_title = first_nonempty(data, &["sourceTitle", "source_title", "textTitle"]);
+    entry.article = ystr(data, "article");
+    entry.image_url = first_nonempty(data, &["imageUrl", "image_url"]);
     if let Some(v) = yget(data, "repetition").and_then(yi64) {
         entry.repetition = v;
     }

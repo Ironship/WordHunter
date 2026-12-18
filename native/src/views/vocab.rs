@@ -42,9 +42,11 @@ struct VocabUiState {
     /// editing the selected one.
     adding: bool,
     editor_word: String,
+    editor_article: String,
     editor_translation: String,
     editor_note: String,
     editor_example: String,
+    editor_image_url: String,
     /// `"{lang}:{key}"` of the entry the editor buffers were loaded from.
     last_synced_key: Option<String>,
     /// Row whose delete button was clicked once (two-step confirm); the
@@ -60,9 +62,11 @@ impl Default for VocabUiState {
             status_filter: VocabStatus::all().to_vec(),
             adding: false,
             editor_word: String::new(),
+            editor_article: String::new(),
             editor_translation: String::new(),
             editor_note: String::new(),
             editor_example: String::new(),
+            editor_image_url: String::new(),
             last_synced_key: None,
             armed_delete_key: None,
         }
@@ -72,9 +76,11 @@ impl Default for VocabUiState {
 impl VocabUiState {
     fn clear_editor(&mut self) {
         self.editor_word.clear();
+        self.editor_article.clear();
         self.editor_translation.clear();
         self.editor_note.clear();
         self.editor_example.clear();
+        self.editor_image_url.clear();
     }
 }
 
@@ -832,9 +838,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         state.clear_editor();
         if let (Some(key), Some(profile)) = (&app.selected_word_key, app.data.profile()) {
             if let Some(entry) = profile.vocab.get(key) {
+                state.editor_article = entry.article.clone();
                 state.editor_translation = entry.translation.clone();
                 state.editor_note = entry.note.clone();
                 state.editor_example = entry.example.clone();
+                state.editor_image_url = entry.image_url.clone();
             }
         }
     }
@@ -926,6 +934,27 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
 
                 // Editable fields bound to the static editor buffers.
+                let article_label = {
+                    let label = app.t("reader.articleLabel");
+                    if label == "reader.articleLabel" {
+                        "Article".to_string()
+                    } else {
+                        label
+                    }
+                };
+                ui.label(article_label);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.editor_article)
+                        .hint_text({
+                            let hint = app.t("reader.articlePlaceholder");
+                            if hint == "reader.articlePlaceholder" {
+                                "e.g. der / die / das".to_string()
+                            } else {
+                                hint
+                            }
+                        })
+                        .desired_width(ui.available_width()),
+                );
                 ui.label(app.t("vocab.thTranslation"));
                 ui.add(
                     egui::TextEdit::singleline(&mut state.editor_translation)
@@ -941,6 +970,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 ui.add(
                     egui::TextEdit::multiline(&mut state.editor_example)
                         .desired_rows(3)
+                        .desired_width(ui.available_width()),
+                );
+                ui.label("Image URL");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.editor_image_url)
+                        .hint_text("https://…")
                         .desired_width(ui.available_width()),
                 );
 
@@ -1046,9 +1081,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let now = now_iso();
         let mut entry = WordEntry::default();
         entry.word = word.clone();
+        entry.article = state.editor_article.trim().to_string();
         entry.translation = state.editor_translation.clone();
         entry.note = state.editor_note.clone();
         entry.example = state.editor_example.clone();
+        entry.image_url = state.editor_image_url.trim().to_string();
         entry.status = VocabStatus::New;
         entry.added_at = now.clone();
         entry.updated_at = now;
@@ -1083,14 +1120,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
 
     if save_clicked {
+        let article = state.editor_article.trim().to_string();
         let translation = state.editor_translation.clone();
         let note = state.editor_note.clone();
         let example = state.editor_example.clone();
+        let image_url = state.editor_image_url.trim().to_string();
         let profile = app.data.profile_mut();
         if let Some(target) = profile.vocab.get_mut(&key) {
+            target.article = article;
             target.translation = translation;
             target.note = note;
             target.example = example;
+            target.image_url = image_url;
             target.updated_at = now_iso();
         }
         app.save();
