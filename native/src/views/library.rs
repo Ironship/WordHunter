@@ -1033,6 +1033,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 import_card_frame
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
+                            .id_salt("library-import-scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| show_import_card(app, ui, &tokens))
                             .inner
@@ -1053,6 +1054,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 import_card_frame
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
+                            .id_salt("library-import-scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| show_import_card(app, ui, &tokens))
                             .inner
@@ -1208,6 +1210,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     // --- Book cards grid -------------------------------------------------------
     egui::ScrollArea::vertical()
+        .id_salt("library-books-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if rows.is_empty() {
@@ -1294,23 +1297,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             egui::Color32::WHITE,
                                         );
                                         if !row.cover_url.trim().is_empty() {
-                                            // Cover image over the letter tile (the tile
-                                            // stays as the loading/failure fallback): the
-                                            // shared flashcards helper fetches + decodes on
-                                            // its worker thread and renders nothing until
-                                            // the texture is ready. A child Ui scoped to
-                                            // the tile rect keeps the image clipped to it
-                                            // without disturbing the card layout.
-                                            let mut cover_ui = ui.new_child(
-                                                egui::UiBuilder::new().max_rect(cover_rect).layout(
-                                                    egui::Layout::top_down(egui::Align::Center),
-                                                ),
-                                            );
-                                            cover_ui.set_clip_rect(cover_rect);
-                                            crate::views::flashcards::show_word_image(
-                                                &mut cover_ui,
+                                            // Cover image painted into exactly the tile
+                                            // rect (cover-crop fit; the letter tile
+                                            // stays as the loading/failure fallback).
+                                            // Painting into the reserved rect — rather
+                                            // than allocating the image in a child Ui —
+                                            // keeps it inside the tile instead of
+                                            // overflowing over neighbouring cards.
+                                            crate::views::flashcards::paint_cover_image(
+                                                ui,
                                                 &row.cover_url,
-                                                76.0,
+                                                cover_rect,
                                             );
                                         }
                                         ui.add_space(12.0);

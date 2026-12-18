@@ -562,13 +562,9 @@ fn draw_cover_tile(ui: &mut egui::Ui, seed: &str, title: &str, cover_url: &str) 
         egui::Color32::WHITE,
     );
     if !cover_url.trim().is_empty() {
-        let mut cover_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(cover_rect)
-                .layout(egui::Layout::top_down(egui::Align::Center)),
-        );
-        cover_ui.set_clip_rect(cover_rect);
-        crate::views::flashcards::show_word_image(&mut cover_ui, cover_url, 64.0);
+        // Painted into exactly the tile rect (cover-crop fit) so the
+        // image can never overflow into neighbouring rows.
+        crate::views::flashcards::paint_cover_image(ui, cover_url, cover_rect);
     }
 }
 
@@ -1412,6 +1408,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut mw_download_request: Option<(MediaWikiBook, String)> = None;
     let mut load_more_clicked = false;
     egui::ScrollArea::vertical()
+        .id_salt("discover-results-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if current_source != DiscoverSource::Gutenberg {

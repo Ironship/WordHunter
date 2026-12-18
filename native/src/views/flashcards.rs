@@ -372,17 +372,9 @@ fn fetch_and_decode_image(url: &str) -> Option<DecodedImage> {
     })
 }
 
-/// Show the image at `url` sized to at most `max_width` x `max_height`
-/// (aspect ratio preserved), fetching + decoding on a worker thread the
-/// first time. Returns the image response (its rect is the displayed
-/// image) or None while loading / on failure.
-fn show_word_image_sized(
-    ui: &mut egui::Ui,
-    url: &str,
-    max_width: f32,
-    max_height: f32,
-    sense: egui::Sense,
-) -> Option<egui::Response> {
+/// Cached texture for `url` (fetching + decoding on a worker thread the
+/// first time), or None while loading / on failure.
+fn image_texture(ui: &mut egui::Ui, url: &str) -> Option<egui::TextureHandle> {
     if url.is_empty() {
         return None;
     }
@@ -444,9 +436,21 @@ fn show_word_image_sized(
             }
         }
     };
-    let Some(texture) = texture else {
-        return None;
-    };
+    texture
+}
+
+/// Show the image at `url` sized to at most `max_width` x `max_height`
+/// (aspect ratio preserved), fetching + decoding on a worker thread the
+/// first time. Returns the image response (its rect is the displayed
+/// image) or None while loading / on failure.
+fn show_word_image_sized(
+    ui: &mut egui::Ui,
+    url: &str,
+    max_width: f32,
+    max_height: f32,
+    sense: egui::Sense,
+) -> Option<egui::Response> {
+    let texture = image_texture(ui, url)?;
     let size = texture.resolution_vec2();
     if size.x <= 0.0 || size.y <= 0.0 {
         return None;
@@ -474,6 +478,40 @@ fn show_word_image_sized(
 /// or on failure. Used by the flashcard card and the reader word panel.
 pub(crate) fn show_word_image(ui: &mut egui::Ui, url: &str, max_width: f32) -> bool {
     show_word_image_sized(ui, url, max_width, 480.0, egui::Sense::hover()).is_some()
+}
+
+/// Paint the image at `url` into exactly `rect` (cover/crop fit: the
+/// texture is cropped centrally to the rect's aspect), without
+/// allocating layout space — the caller reserves the rect (e.g. the
+/// generated cover tile) and this paints over it. Returns false (paints
+/// nothing) while loading or on failure. Painting into the exact rect
+/// means the image can never overflow its tile into neighbouring UI.
+pub(crate) fn paint_cover_image(ui: &mut egui::Ui, url: &str, rect: egui::Rect) -> bool {
+    let Some(texture) = image_texture(ui, url) else {
+        return false;
+    };
+    let size = texture.resolution_vec2();
+    if size.x <= 0.0 || size.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return false;
+    }
+    let dst_aspect = rect.width() / rect.height();
+    let src_aspect = size.x / size.y;
+    let uv = if src_aspect > dst_aspect {
+        let visible = dst_aspect / src_aspect;
+        egui::Rect::from_two_pos(
+            egui::pos2((1.0 - visible) / 2.0, 0.0),
+            egui::pos2((1.0 + visible) / 2.0, 1.0),
+        )
+    } else {
+        let visible = src_aspect / dst_aspect;
+        egui::Rect::from_two_pos(
+            egui::pos2(0.0, (1.0 - visible) / 2.0),
+            egui::pos2(1.0, (1.0 + visible) / 2.0),
+        )
+    };
+    ui.painter()
+        .image(texture.id(), rect, uv, egui::Color32::WHITE);
+    true
 }
 
 /// Production `renderImageSearch` query for one Wikipedia edition:

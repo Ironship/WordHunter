@@ -245,6 +245,77 @@ fn paint_trash_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Colo
     line(egui::vec2(2.0, 1.0), egui::vec2(2.0, 6.0));
 }
 
+/// Header search field (label above the field, like production).
+fn vocab_search_field(
+    ui: &mut egui::Ui,
+    app: &WordHunterApp,
+    tokens: &crate::app::ThemeTokens,
+    state: &mut VocabUiState,
+    width: f32,
+) {
+    ui.vertical(|ui| {
+        ui.label(
+            egui::RichText::new("Search")
+                .small()
+                .strong()
+                .color(tokens.muted),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut state.search)
+                .hint_text(app.t("vocab.searchPlaceholder"))
+                .desired_width(width),
+        );
+    });
+}
+
+/// Header word-source dropdown (label above the combo).
+fn vocab_source_field(
+    ui: &mut egui::Ui,
+    app: &WordHunterApp,
+    tokens: &crate::app::ThemeTokens,
+    state: &mut VocabUiState,
+    source_titles: &[String],
+) {
+    ui.vertical(|ui| {
+        ui.label(
+            egui::RichText::new(app.t("vocab.wordSource"))
+                .small()
+                .strong()
+                .color(tokens.muted),
+        );
+        let mut chosen: Option<Option<String>> = None;
+        egui::ComboBox::from_id_salt("vocab-source-filter")
+            .selected_text(
+                state
+                    .source_filter
+                    .clone()
+                    .unwrap_or_else(|| app.t("vocab.allTexts")),
+            )
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(state.source_filter.is_none(), app.t("vocab.allTexts"))
+                    .clicked()
+                {
+                    chosen = Some(None);
+                }
+                for title in source_titles {
+                    if ui
+                        .selectable_label(
+                            state.source_filter.as_deref() == Some(title.as_str()),
+                            title.clone(),
+                        )
+                        .clicked()
+                    {
+                        chosen = Some(Some(title.clone()));
+                    }
+                }
+            });
+        if let Some(choice) = chosen {
+            state.source_filter = choice;
+        }
+    });
+}
+
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut state = lock_state();
     let tokens = crate::app::tokens_for(&app.data.prefs.theme);
@@ -344,7 +415,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut dictionary_url_to_open: Option<String> = None;
     let mut confirmed_delete_key: Option<String> = None;
 
-    // --- Word-list card -----------------------------------------------------
+    // Snapshot handed to the apply step after the scroll column (the
+    // in-scroll snapshot below stays the rendering source).
+    let mut selected_for_apply: Option<(String, WordEntry)> = None;
+
+    // --- Word-list card + editor in one scrolling column -------------------
+    // The list itself scrolls internally (max_height cap below); the
+    // outer area lets the editor card below it stay reachable on short
+    // windows instead of falling off the bottom.
+    let editor_actions = egui::ScrollArea::vertical()
+        .id_salt("vocab-page-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
     let max_height = (ui.available_height() * 0.45).max(90.0);
     egui::Frame::new()
         .fill(tokens.panel)
@@ -353,109 +435,86 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
             // Header row: eyebrow + title on the left, search on the right.
-            ui.horizontal(|ui| {
+            // Narrow widths stack the fields under the title instead of
+            // letting the fixed-width allocations overflow off-screen.
+            let mut title_block = |ui: &mut egui::Ui| {
+                ui.label(
+                    egui::RichText::new("YOUR WORDS")
+                        .small()
+                        .strong()
+                        .color(tokens.muted),
+                );
+                ui.label(
+                    egui::RichText::new("Vocabulary list")
+                        .size(20.0)
+                        .strong().font(crate::app::heading_font(20.0, &app.data.prefs.theme))
+                        .color(tokens.ink),
+                );
+                ui.label(
+                    egui::RichText::new(counts_line.clone())
+                        .small()
+                        .color(tokens.muted),
+                );
+            };
+            if ui.available_width() < 640.0 {
                 ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new("YOUR WORDS")
-                            .small()
-                            .strong()
-                            .color(tokens.muted),
+                    title_block(ui);
+                    ui.add_space(6.0);
+                    vocab_search_field(
+                        ui,
+                        app,
+                        &tokens,
+                        &mut state,
+                        ui.available_width(),
                     );
-                    ui.label(
-                        egui::RichText::new("Vocabulary list")
-                            .size(20.0)
-                            .strong().font(crate::app::heading_font(20.0, &app.data.prefs.theme))
-                            .color(tokens.ink),
-                    );
-                    ui.label(
-                        egui::RichText::new(counts_line.clone())
-                            .small()
-                            .color(tokens.muted),
+                    ui.add_space(6.0);
+                    vocab_source_field(ui, app, &tokens, &mut state, &source_titles);
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.vertical(&mut title_block);
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            // Word source first (rightmost), then Search, so the
+                            // left-to-right order matches the production header
+                            // (export icons are not ported: no backing action).
+                            // Each field gets a fixed-width allocation: in the
+                            // bare RTL layout the search column collapsed to a
+                            // few px (label wrapping per character, field down
+                            // to a "..." stub) because egui sized the vertical
+                            // from its label before the TextEdit was added.
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(208.0, 52.0),
+                                egui::Layout::left_to_right(egui::Align::Min),
+                                |ui| {
+                                    vocab_source_field(
+                                        ui,
+                                        app,
+                                        &tokens,
+                                        &mut state,
+                                        &source_titles,
+                                    );
+                                },
+                            );
+                            ui.add_space(12.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(222.0, 52.0),
+                                egui::Layout::left_to_right(egui::Align::Min),
+                                |ui| {
+                                    vocab_search_field(
+                                        ui,
+                                        app,
+                                        &tokens,
+                                        &mut state,
+                                        210.0,
+                                    );
+                                },
+                            );
+                        },
                     );
                 });
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        // Word source first (rightmost), then Search, so the
-                        // left-to-right order matches the production header
-                        // (export icons are not ported: no backing action).
-                        // Each field gets a fixed-width allocation: in the
-                        // bare RTL layout the search column collapsed to a
-                        // few px (label wrapping per character, field down
-                        // to a "..." stub) because egui sized the vertical
-                        // from its label before the TextEdit was added.
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(208.0, 52.0),
-                            egui::Layout::left_to_right(egui::Align::Min),
-                            |ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new(app.t("vocab.wordSource"))
-                                    .small()
-                                    .strong()
-                                    .color(tokens.muted),
-                            );
-                            let mut chosen: Option<Option<String>> = None;
-                            egui::ComboBox::from_id_salt("vocab-source-filter")
-                                .selected_text(
-                                    state
-                                        .source_filter
-                                        .clone()
-                                        .unwrap_or_else(|| app.t("vocab.allTexts")),
-                                )
-                                .show_ui(ui, |ui| {
-                                    if ui
-                                        .selectable_label(
-                                            state.source_filter.is_none(),
-                                            app.t("vocab.allTexts"),
-                                        )
-                                        .clicked()
-                                    {
-                                        chosen = Some(None);
-                                    }
-                                    for title in &source_titles {
-                                        if ui
-                                            .selectable_label(
-                                                state.source_filter.as_deref()
-                                                    == Some(title.as_str()),
-                                                title.clone(),
-                                            )
-                                            .clicked()
-                                        {
-                                            chosen = Some(Some(title.clone()));
-                                        }
-                                    }
-                                });
-                            if let Some(choice) = chosen {
-                                state.source_filter = choice;
-                            }
-                        });
-                            },
-                        );
-                        ui.add_space(12.0);
-                        // Label above the field, like the production header.
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(222.0, 52.0),
-                            egui::Layout::left_to_right(egui::Align::Min),
-                            |ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new("Search")
-                                    .small()
-                                    .strong()
-                                    .color(tokens.muted),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.search)
-                                    .hint_text(app.t("vocab.searchPlaceholder"))
-                                    .desired_width(210.0),
-                            );
-                        });
-                            },
-                        );
-                    },
-                );
-            });
+            }
             ui.add_space(6.0);
 
             // Status multi-select checkboxes under a "Status" label, like
@@ -902,11 +961,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .map(|entry| (key.clone(), entry.clone())),
         _ => None,
     };
+    selected_for_apply = selected.clone();
 
     // Editor card; the closure returns the clicked actions for the apply
     // step below (widgets are done by then; mutation via profile_mut).
-    let (pending_status, save_clicked, ignore_clicked, delete_clicked, add_save_clicked, add_cancel_clicked) =
-        egui::Frame::new()
+    // Returned as the outer ScrollArea's value (see above).
+    egui::Frame::new()
             .fill(tokens.panel)
             .stroke(egui::Stroke::new(1.0, tokens.line))
             .corner_radius(egui::CornerRadius::same(8))
@@ -1095,7 +1155,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     add_cancel_clicked,
                 )
             })
-            .inner;
+            .inner
+        })
+        .inner;
+    let (
+        pending_status,
+        save_clicked,
+        ignore_clicked,
+        delete_clicked,
+        add_save_clicked,
+        add_cancel_clicked,
+    ) = editor_actions;
 
     // --- Apply add-mode actions ---------------------------------------------
     if add_cancel_clicked {
@@ -1146,7 +1216,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         return;
     }
 
-    let Some((key, entry)) = selected else {
+    let Some((key, entry)) = selected_for_apply else {
         return;
     };
     let word_display = if entry.word.is_empty() {

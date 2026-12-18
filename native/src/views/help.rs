@@ -1,11 +1,323 @@
-use crate::app::WordHunterApp;
+//! Help view: shortcuts, support matrix, SM-2 grades, tips, credits and
+//! contact — mirrors the production `help-view` sections in
+//! `src/web/index.html` as a single scrolling column of cards.
+
+use crate::app::{tokens_for, ThemeTokens, WordHunterApp};
 use eframe::egui;
+
+fn section<F: FnOnce(&mut egui::Ui)>(
+    ui: &mut egui::Ui,
+    app: &WordHunterApp,
+    tokens: &ThemeTokens,
+    eyebrow_key: &str,
+    title_key: &str,
+    body: F,
+) {
+    egui::Frame::new()
+        .fill(tokens.panel)
+        .stroke(egui::Stroke::new(1.0, tokens.line))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(18))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(app.t(eyebrow_key))
+                    .small()
+                    .strong()
+                    .color(tokens.muted),
+            );
+            ui.label(
+                egui::RichText::new(app.t(title_key))
+                    .strong()
+                    .font(crate::app::heading_font(16.0, tokens.name))
+                    .size(16.0)
+                    .color(tokens.ink),
+            );
+            ui.add_space(10.0);
+            body(ui);
+        });
+    ui.add_space(12.0);
+}
+
+fn subheading(ui: &mut egui::Ui, tokens: &ThemeTokens, app: &WordHunterApp, key: &str) {
+    ui.label(
+        egui::RichText::new(app.t(key))
+            .strong()
+            .size(14.0)
+            .color(tokens.ink),
+    );
+    ui.add_space(4.0);
+}
+
+fn para(ui: &mut egui::Ui, tokens: &ThemeTokens, app: &WordHunterApp, key: &str) {
+    ui.label(
+        egui::RichText::new(app.t(key))
+            .size(14.0)
+            .color(tokens.muted),
+    );
+    ui.add_space(8.0);
+}
+
+fn bullets(ui: &mut egui::Ui, tokens: &ThemeTokens, app: &WordHunterApp, keys: &[&str]) {
+    for key in keys {
+        ui.label(
+            egui::RichText::new(format!("•  {}", app.t(key)))
+                .size(13.5)
+                .color(tokens.ink),
+        );
+        ui.add_space(2.0);
+    }
+    ui.add_space(6.0);
+}
 
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // Page title/eyebrow come from the app shell header.
-    ui.label(
-        "Native experiment: egui/glow port of Word Hunter. \
-Data is stored in a separate experimental state.yaml (not yet compatible \
-with the production records/v1 store). See native/README.md.",
-    );
+    let tokens = tokens_for(&app.data.prefs.theme);
+    egui::ScrollArea::vertical()
+        .id_salt("help-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // Pocket guidance (production shows this panel on Pocket only).
+            if ui.available_width() < 700.0 {
+                section(
+                    ui,
+                    app,
+                    &tokens,
+                    "help.pocketEyebrow",
+                    "help.pocketHeading",
+                    |ui| {
+                        para(ui, &tokens, app, "help.pocketIntro");
+                        subheading(ui, &tokens, app, "help.pocketControlsTitle");
+                        para(ui, &tokens, app, "help.pocketControlsBody");
+                        subheading(ui, &tokens, app, "help.pocketTransferTitle");
+                        para(ui, &tokens, app, "help.pocketTransferBody");
+                        subheading(ui, &tokens, app, "help.pocketLimitsTitle");
+                        para(ui, &tokens, app, "help.pocketLimitsBody");
+                    },
+                );
+            }
+
+            section(ui, app, &tokens, "help.eyebrow", "help.heading", |ui| {
+                para(ui, &tokens, app, "help.shortcutScope");
+                subheading(ui, &tokens, app, "help.navTitle");
+                bullets(
+                    ui,
+                    &tokens,
+                    app,
+                    &[
+                        "help.navKeys.library",
+                        "help.navKeys.reader",
+                        "help.navKeys.translator",
+                        "help.navKeys.discover",
+                        "help.navKeys.vocab",
+                        "help.navKeys.flashcards",
+                        "help.navKeys.graphs",
+                        "help.navKeys.export",
+                        "help.navKeys.settings",
+                        "help.navKeys.help",
+                        "help.navKeys.search",
+                        "help.navKeys.theme",
+                        "help.navKeys.offlineDictionary",
+                        "help.navKeys.escape",
+                    ],
+                );
+                subheading(ui, &tokens, app, "help.readerTitle");
+                bullets(
+                    ui,
+                    &tokens,
+                    app,
+                    &[
+                        "help.readerKeys.select",
+                        "help.readerKeys.font",
+                        "help.readerKeys.focus",
+                        "help.readerKeys.page",
+                        "help.readerKeys.imgSuggest",
+                        "help.readerKeys.inTextReview",
+                        "help.readerKeys.activate",
+                        "help.readerKeys.continuousTts",
+                        "help.readerKeys.bookmark",
+                    ],
+                );
+                subheading(ui, &tokens, app, "help.focusTitle");
+                bullets(
+                    ui,
+                    &tokens,
+                    app,
+                    &[
+                        "help.focusKeys.prevNext",
+                        "help.focusKeys.line",
+                        "help.focusKeys.escape",
+                        "help.focusKeys.selectMultiple",
+                        "help.focusKeys.panel",
+                        "help.focusKeys.firstLast",
+                    ],
+                );
+                subheading(ui, &tokens, app, "help.actionTitle");
+                bullets(
+                    ui,
+                    &tokens,
+                    app,
+                    &[
+                        "help.actionKeys.merge",
+                        "help.actionKeys.smartSuggest",
+                        "help.actionKeys.ttsWord",
+                        "help.actionKeys.ttsSentence",
+                        "help.actionKeys.dict",
+                        "help.actionKeys.youglish",
+                        "help.actionKeys.status",
+                        "help.actionKeys.editFields",
+                        "help.actionKeys.copyWord",
+                        "help.actionKeys.removeStatus",
+                    ],
+                );
+                subheading(ui, &tokens, app, "help.flashcardsTitle");
+                bullets(
+                    ui,
+                    &tokens,
+                    app,
+                    &[
+                        "help.flashcardsKeys.flip",
+                        "help.flashcardsKeys.prevNext",
+                        "help.flashcardsKeys.score",
+                        "help.flashcardsKeys.ttsWord",
+                        "help.flashcardsKeys.ttsSentence",
+                        "help.flashcardsKeys.dict",
+                        "help.flashcardsKeys.youglish",
+                        "help.flashcardsKeys.searchImage",
+                    ],
+                );
+                subheading(ui, &tokens, app, "help.editorTitle");
+                bullets(
+                    ui,
+                    &tokens,
+                    app,
+                    &["help.editorKeys.word", "help.editorKeys.book"],
+                );
+            });
+
+            section(
+                ui,
+                app,
+                &tokens,
+                "help.supportEyebrow",
+                "help.supportTitle",
+                |ui| {
+                    para(ui, &tokens, app, "help.supportIntro");
+                    bullets(
+                        ui,
+                        &tokens,
+                        app,
+                        &[
+                            "help.supportWindows",
+                            "help.supportMac",
+                            "help.supportLinux",
+                            "help.supportAndroid",
+                            "help.supportExternal",
+                        ],
+                    );
+                },
+            );
+
+            section(ui, app, &tokens, "help.sm2Eyebrow", "help.sm2Title", |ui| {
+                para(ui, &tokens, app, "help.sm2Body1");
+                para(ui, &tokens, app, "help.sm2BodyFsrs");
+                para(ui, &tokens, app, "help.sm2Body2");
+                bullets(
+                    ui,
+                    &tokens,
+                    app,
+                    &[
+                        "help.sm2Grade02",
+                        "help.sm2Grade3",
+                        "help.sm2Grade4",
+                        "help.sm2Grade5",
+                    ],
+                );
+            });
+
+            section(
+                ui,
+                app,
+                &tokens,
+                "help.tipsEyebrow",
+                "help.tipsTitle",
+                |ui| {
+                    bullets(
+                        ui,
+                        &tokens,
+                        app,
+                        &[
+                            "help.tip1",
+                            "help.tip2",
+                            "help.tip3",
+                            "help.tip4",
+                            "help.tip5",
+                            "help.tip6",
+                            "help.tip7",
+                            "help.tip8",
+                        ],
+                    );
+                },
+            );
+
+            section(
+                ui,
+                app,
+                &tokens,
+                "help.creditsEyebrow",
+                "help.creditsTitle",
+                |ui| {
+                    bullets(
+                        ui,
+                        &tokens,
+                        app,
+                        &[
+                            "help.creditGutenberg",
+                            "help.creditWikipedia",
+                            "help.creditYouglish",
+                            "help.creditSrs",
+                            "help.creditSqlite",
+                            "help.creditOfflineTranslator",
+                            "help.creditPyside",
+                            "help.creditInter",
+                            "help.creditFonts",
+                            "help.creditNotices",
+                        ],
+                    );
+                },
+            );
+
+            section(
+                ui,
+                app,
+                &tokens,
+                "help.contactEyebrow",
+                "help.contactTitle",
+                |ui| {
+                    bullets(
+                        ui,
+                        &tokens,
+                        app,
+                        &[
+                            "help.contactGithub",
+                            "help.contactDiscussions",
+                            "help.contactIssues",
+                            "help.contactAuthor",
+                            "help.contactLicense",
+                            "help.whatsNew",
+                            "help.version",
+                        ],
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Native experiment: egui/glow port of Word Hunter. \
+                             Data is stored in a separate experimental state.yaml \
+                             (not yet compatible with the production records/v1 \
+                             store). See native/README.md.",
+                        )
+                        .small()
+                        .color(tokens.muted),
+                    );
+                },
+            );
+        });
 }

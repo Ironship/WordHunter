@@ -351,6 +351,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     );
 
     egui::ScrollArea::vertical()
+        .id_salt("graphs-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             card_frame(&tokens).show(ui, |ui| {

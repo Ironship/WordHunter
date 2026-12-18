@@ -262,6 +262,10 @@ fn desktop_only_status(app: &mut WordHunterApp) {
 
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let tokens = tokens_for(&app.data.prefs.theme);
+    egui::ScrollArea::vertical()
+        .id_salt("export-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
     let current_lang = app.current_lang();
     let selected_statuses = selected_anki_statuses(app);
     let (profile_words, selected_words) = match app.data.profile() {
@@ -697,5 +701,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
             }
         }
+    });
     });
 }

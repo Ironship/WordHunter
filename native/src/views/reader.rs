@@ -3088,6 +3088,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
             }
             egui::ScrollArea::vertical()
+                .id_salt("reader-text-scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for (p_idx, paragraph) in paragraphs.iter().enumerate() {
