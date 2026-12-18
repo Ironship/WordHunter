@@ -29,9 +29,7 @@ struct LibraryState {
     new_title: String,
     new_author: String,
     new_tags: String,
-    new_language: String,
     new_level: String,
-    lang_initialized: bool,
     new_content: String,
     import_type: String,
     mobile_import_open: bool,
@@ -125,7 +123,6 @@ struct RowData {
     /// Publication/creation year for the "By date" sort (0 = unknown).
     year: i64,
     archived: bool,
-    progress_pct: usize,
 }
 
 fn add_text(
@@ -2430,19 +2427,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
             let text_owned = crate::starter_books::text_for(&meta.id).unwrap_or_default();
             let stats = compute_stats(&meta.id, &meta.lang, &text_owned, &mut st);
-            let pos = app
-                .data
-                .prefs
-                .builtin_positions
-                .get(&meta.id)
-                .copied()
-                .unwrap_or(0);
-            let chars = text_owned.chars().count();
-            let progress_pct = if chars == 0 {
-                0
-            } else {
-                (pos * 100 / chars).min(100)
-            };
             let cover_url = if meta.cover_path.trim().is_empty() {
                 String::new()
             } else {
@@ -2467,7 +2451,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 new_count: stats.new_count,
                 year: 0,
                 archived: is_archived,
-                progress_pct,
             });
         }
         // 2. User texts belonging to the active learning language.
@@ -2495,11 +2478,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 continue;
             }
             let chars = t.content.chars().count();
-            let progress_pct = if chars == 0 {
-                0
-            } else {
-                (t.position_chars * 100 / chars).min(100)
-            };
             let truncated: String = t.content.chars().take(160).collect();
             let mut description = truncated.split_whitespace().collect::<Vec<_>>().join(" ");
             if chars > 160 && !description.is_empty() {
@@ -2540,7 +2518,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .parse::<i64>()
                     .unwrap_or(0),
                 archived: is_archived,
-                progress_pct,
             });
         }
     }

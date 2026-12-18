@@ -244,26 +244,105 @@ fn paint_speaker_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Co
     line(egui::vec2(8.0, 3.0), egui::vec2(5.0, 6.0));
 }
 
-/// Small muted kbd chip next to a control button (production parity).
-fn kbd_chip(ui: &mut egui::Ui, tokens: crate::app::ThemeTokens, text: &str) {
-    egui::Frame::new()
-        .fill(tokens.panel_strong)
-        .stroke(egui::Stroke::new(1.0, tokens.line))
-        .corner_radius(egui::CornerRadius::same(4))
-        .inner_margin(egui::Margin {
-            left: 6,
-            right: 6,
-            top: 2,
-            bottom: 2,
-        })
-        .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(text)
-                    .small()
-                    .strong()
-                    .color(tokens.muted),
-            );
-        });
+/// Button with an optional inline shortcut badge painted inside its right edge.
+fn action_btn_with_kbd(
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+    label: &str,
+    kbd: Option<&str>,
+    accent_border: bool,
+    enabled: bool,
+    min_width: f32,
+) -> egui::Response {
+    let font = egui::FontId::proportional(13.5);
+    let label_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), tokens.ink)
+        .size()
+        .x;
+    let badge_w = kbd.map_or(0.0, |k| {
+        ui.painter()
+            .layout_no_wrap(
+                k.to_string(),
+                egui::FontId::proportional(10.0),
+                tokens.muted,
+            )
+            .size()
+            .x
+            + 12.0
+    });
+    let width = (label_w + badge_w + if badge_w > 0.0 { 28.0 } else { 24.0 }).max(min_width);
+    let stroke_color = if accent_border {
+        tokens.accent
+    } else {
+        tokens.line
+    };
+    let resp = ui.add_enabled(
+        enabled,
+        egui::Button::new("")
+            .fill(tokens.panel_strong)
+            .stroke(egui::Stroke::new(
+                if accent_border { 1.5 } else { 1.0 },
+                stroke_color,
+            ))
+            .min_size(egui::vec2(width, 36.0)),
+    );
+    let fg = if enabled { tokens.ink } else { tokens.muted };
+    let text_x = if badge_w > 0.0 {
+        resp.rect.left() + 12.0
+    } else {
+        resp.rect.center().x - label_w * 0.5
+    };
+    ui.painter().text(
+        egui::pos2(text_x, resp.rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
+    if let Some(k) = kbd {
+        let br = egui::Rect::from_min_max(
+            egui::pos2(
+                resp.rect.right() - 8.0 - badge_w,
+                resp.rect.center().y - 9.0,
+            ),
+            egui::pos2(resp.rect.right() - 8.0, resp.rect.center().y + 9.0),
+        );
+        ui.painter()
+            .rect_filled(br, egui::CornerRadius::same(3), tokens.bg);
+        ui.painter().rect_stroke(
+            br,
+            egui::CornerRadius::same(3),
+            egui::Stroke::new(0.8, tokens.line),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            br.center(),
+            egui::Align2::CENTER_CENTER,
+            k,
+            egui::FontId::proportional(10.0),
+            tokens.muted,
+        );
+    }
+    resp
+}
+
+fn youglish_lang_name(code: &str) -> &'static str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "de" => "german",
+        "en" => "english",
+        "es" => "spanish",
+        "fr" => "french",
+        "it" => "italian",
+        "pl" => "polish",
+        "ru" => "russian",
+        "uk" => "ukrainian",
+        "ja" => "japanese",
+        "zh" => "chinese",
+        "la" => "latin",
+        "grc" => "greek",
+        _ => "english",
+    }
 }
 
 /// One decoded word image, produced on the worker thread (raw RGBA);
@@ -1089,15 +1168,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     queue_pairs.sort();
     let queue: Vec<String> = queue_pairs.into_iter().map(|(_, key)| key).collect();
 
-    // One outer panel card containing the whole view (production parity;
-    // same frame pattern as the library/vocab cards).
-    egui::Frame::new()
-        .fill(tokens.panel)
-        .stroke(egui::Stroke::new(1.0, tokens.line))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(20))
+    // One outer scrolling panel card containing the whole view.
+    egui::ScrollArea::vertical()
+        .id_salt("flashcards-page-scroll")
+        .auto_shrink([false, false])
         .show(ui, |ui| {
-            show_column(app, ui, tokens, &queue, total_vocab, known_count);
+            egui::Frame::new()
+                .fill(tokens.panel)
+                .stroke(egui::Stroke::new(1.0, tokens.line))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(20))
+                .show(ui, |ui| {
+                    show_column(app, ui, tokens, &queue, total_vocab, known_count);
+                });
         });
 }
 
@@ -1111,7 +1194,6 @@ fn show_column(
 ) {
     let mut pending_grade: Option<i32> = None;
     let mut shuffle_clicked = false;
-    let mut reset_clicked = false;
     let mut prev_clicked = false;
     let mut next_clicked = false;
     let mut toggle_clicked = false;
@@ -1119,6 +1201,8 @@ fn show_column(
     let mut add_image_clicked = false;
     let mut remove_image_clicked = false;
     let mut ai_explain_clicked = false;
+    let mut dict_clicked = false;
+    let mut youglish_clicked = false;
     let lang = app.current_lang();
 
     // Poll the Wikipedia image-candidates worker: candidates land in
@@ -1234,20 +1318,32 @@ fn show_column(
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let direction_label = if app.data.prefs.review_reverse {
-                "Native → Foreign"
+                "↻  Native → Foreign"
             } else {
-                "Foreign → Native"
+                "↻  Foreign → Native"
             };
             let direction_resp = ui
-                .button(direction_label)
+                .add(
+                    egui::Button::new(egui::RichText::new(direction_label).color(tokens.ink))
+                        .fill(tokens.panel_strong)
+                        .stroke(egui::Stroke::new(1.0, tokens.line)),
+                )
                 .on_hover_text(app.t("vocab.reverseTooltip"));
             if direction_resp.clicked() {
                 app.data.prefs.review_reverse = !app.data.prefs.review_reverse;
                 app.save();
-                // Direction flipped: the visible side changes, so hide.
                 app.flashcards.revealed = false;
             }
-            if ui.button("Shuffle").on_hover_text("Shuffle").clicked() {
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new("⇄").size(16.0).color(tokens.ink))
+                        .min_size(egui::vec2(36.0, 32.0))
+                        .fill(tokens.panel_strong)
+                        .stroke(egui::Stroke::new(1.0, tokens.line)),
+                )
+                .on_hover_text("Shuffle")
+                .clicked()
+            {
                 shuffle_clicked = true;
             }
         });
@@ -1308,37 +1404,59 @@ fn show_column(
         }
     };
 
-    // Keyboard: Space reveals, Enter toggles, arrows navigate, 1–5 grade
-    // with the direct production qualities (`data-sm2-grade`="1".."5"),
-    // Ctrl+E explains with AI (production flashcards-keys.ts).
-    let (space_pressed, enter_pressed, left_pressed, right_pressed, digit_grade, ctrl_e_pressed) =
-        ui.ctx().input(|input| {
-            let grade = if input.key_pressed(egui::Key::Num1) {
-                Some(1)
-            } else if input.key_pressed(egui::Key::Num2) {
-                Some(2)
-            } else if input.key_pressed(egui::Key::Num3) {
-                Some(3)
-            } else if input.key_pressed(egui::Key::Num4) {
-                Some(4)
-            } else if input.key_pressed(egui::Key::Num5) {
-                Some(5)
-            } else {
-                None
-            };
-            let m = &input.modifiers;
-            let exact_ctrl = m.ctrl && !m.alt && !m.shift && !m.mac_cmd;
-            (
-                input.key_pressed(egui::Key::Space),
-                input.key_pressed(egui::Key::Enter),
-                input.key_pressed(egui::Key::ArrowLeft),
-                input.key_pressed(egui::Key::ArrowRight),
-                grade,
-                exact_ctrl && input.key_pressed(egui::Key::E),
-            )
-        });
+    // Keyboard: Space reveals, Enter toggles, arrows navigate, 1–5 grade,
+    // Ctrl+E explains with AI, I adds image, M opens dictionary, Y opens YouGlish.
+    let typing = ui.ctx().egui_wants_keyboard_input();
+    let (
+        space_pressed,
+        enter_pressed,
+        left_pressed,
+        right_pressed,
+        digit_grade,
+        ctrl_e_pressed,
+        i_pressed,
+        m_pressed,
+        y_pressed,
+    ) = ui.ctx().input(|input| {
+        let grade = if input.key_pressed(egui::Key::Num1) {
+            Some(1)
+        } else if input.key_pressed(egui::Key::Num2) {
+            Some(2)
+        } else if input.key_pressed(egui::Key::Num3) {
+            Some(3)
+        } else if input.key_pressed(egui::Key::Num4) {
+            Some(4)
+        } else if input.key_pressed(egui::Key::Num5) {
+            Some(5)
+        } else {
+            None
+        };
+        let m = &input.modifiers;
+        let exact_ctrl = m.ctrl && !m.alt && !m.shift && !m.mac_cmd;
+        let plain = !m.ctrl && !m.alt && !m.mac_cmd && !typing;
+        (
+            input.key_pressed(egui::Key::Space) && !typing,
+            input.key_pressed(egui::Key::Enter) && !typing,
+            input.key_pressed(egui::Key::ArrowLeft) && !typing,
+            input.key_pressed(egui::Key::ArrowRight) && !typing,
+            if typing { None } else { grade },
+            exact_ctrl && input.key_pressed(egui::Key::E),
+            plain && input.key_pressed(egui::Key::I),
+            plain && input.key_pressed(egui::Key::M),
+            plain && input.key_pressed(egui::Key::Y),
+        )
+    });
     if ctrl_e_pressed && app.data.prefs.ai_explanations_configured() {
         ai_explain_clicked = true;
+    }
+    if i_pressed && entry.image_url.is_empty() {
+        add_image_clicked = true;
+    }
+    if m_pressed {
+        dict_clicked = true;
+    }
+    if y_pressed {
+        youglish_clicked = true;
     }
     if !app.flashcards.revealed && space_pressed {
         app.flashcards.revealed = true;
@@ -1402,9 +1520,8 @@ fn show_column(
         }
     }
 
-    // Centered column (~760px) holding card + controls + grades + footer.
-    // (Single accent-bordered card; the production stacked offset frames
-    // are skipped — painting them needs the card rect before layout.)
+    // Centered column (~760px) holding stacked card + controls + grades + footer.
+    let compact_fc = ui.available_width() < 600.0;
     let avail_w = ui.available_width();
     let col_w = avail_w.min(760.0);
     let pad = ((avail_w - col_w) / 2.0).max(0.0);
@@ -1419,19 +1536,18 @@ fn show_column(
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
 
-                    // --- Flashcard -------------------------------------
-                    ui.vertical_centered(|ui| {
+                    // --- Stacked Flashcard (pc-flashcards.png depth effect) ---
+                    let stack_slot_2 = ui.painter().add(egui::Shape::Noop);
+                    let stack_slot_1 = ui.painter().add(egui::Shape::Noop);
+                    let card_resp = ui.vertical_centered(|ui| {
                         egui::Frame::new()
                             .fill(tokens.panel_strong)
                             .stroke(egui::Stroke::new(1.5, tokens.accent))
                             .corner_radius(egui::CornerRadius::same(10))
                             .inner_margin(egui::Margin::same(28))
                             .show(ui, |ui| {
+                                ui.set_min_width((col_w - 72.0).max(200.0));
                                 ui.vertical_centered(|ui| {
-                                    // Word + small circular speaker button,
-                                    // centered as a row (a bare horizontal row
-                                    // spans the full card width and would hug
-                                    // the left edge inside vertical_centered).
                                     ui.horizontal(|ui| {
                                         let word_w = ui
                                             .painter()
@@ -1477,8 +1593,8 @@ fn show_column(
                                         }
                                     });
 
-                                    // Context (else example), masked when
-                                    // reversed, italic + wrapped.
+                                    // Context (else example), masked when reversed,
+                                    // with its own small circular speaker button.
                                     let context_text = if !entry.context.is_empty() {
                                         entry.context.clone()
                                     } else {
@@ -1488,34 +1604,59 @@ fn show_column(
                                         let shown = if reverse {
                                             mask_headword(&context_text, &word)
                                         } else {
-                                            context_text
+                                            context_text.clone()
                                         };
                                         ui.add_space(6.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(truncate_chars(&shown, 160))
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(format!(
+                                                        "„{}”",
+                                                        truncate_chars(&shown, 160)
+                                                    ))
                                                     .italics()
                                                     .color(tokens.muted),
-                                            )
-                                            .wrap(),
-                                        );
+                                                )
+                                                .wrap(),
+                                            );
+                                            if !reverse {
+                                                let s_resp = ui.add(
+                                                    egui::Button::new("")
+                                                        .min_size(egui::vec2(24.0, 24.0))
+                                                        .corner_radius(egui::CornerRadius::same(12))
+                                                        .fill(tokens.panel_strong)
+                                                        .stroke(egui::Stroke::new(1.0, tokens.line)),
+                                                );
+                                                paint_speaker_icon(
+                                                    ui.painter(),
+                                                    s_resp.rect,
+                                                    tokens.muted,
+                                                );
+                                                if s_resp.on_hover_text("Read sentence").clicked() {
+                                                    speak_request = Some((
+                                                        context_text.clone(),
+                                                        app.current_lang(),
+                                                    ));
+                                                }
+                                            }
+                                        });
                                     }
 
-                                    // Word image (production `review-card.ts`
-                                    // imageHtml, between context and answer):
-                                    // the stored image, or the "Add image"
-                                    // button that searches Wikipedia.
+                                    // Word image or "Add image [I]" button.
                                     if entry.image_url.is_empty() {
                                         ui.add_space(8.0);
-                                        let add_label =
-                                            tr(app, "vocab.addImage", "Add image");
-                                        if ui
-                                            .add_enabled(
-                                                !app.flashcards.image_picker_loading
-                                                    && !app.flashcards.image_picker_open,
-                                                egui::Button::new(add_label),
-                                            )
-                                            .clicked()
+                                        let add_label = tr(app, "vocab.addImage", "Add image");
+                                        if action_btn_with_kbd(
+                                            ui,
+                                            &tokens,
+                                            &add_label,
+                                            if compact_fc { None } else { Some("I") },
+                                            false,
+                                            !app.flashcards.image_picker_loading
+                                                && !app.flashcards.image_picker_open,
+                                            110.0,
+                                        )
+                                        .clicked()
                                         {
                                             add_image_clicked = true;
                                         }
@@ -1528,8 +1669,6 @@ fn show_column(
                                             480.0,
                                             egui::Sense::hover(),
                                         ) {
-                                            // Production thumb × (top-right over
-                                            // the image): clears `image_url`.
                                             let remove_rect = egui::Rect::from_min_size(
                                                 egui::pos2(
                                                     response.rect.max.x - 26.0,
@@ -1554,8 +1693,6 @@ fn show_column(
                                         }
                                     }
 
-                                    // Reveal lives in the controls row below
-                                    // (production parity: no in-card button).
                                     if revealed {
                                         ui.add_space(10.0);
                                         if !back_main.is_empty() {
@@ -1587,68 +1724,217 @@ fn show_column(
                                         }
                                     }
                                 });
-                            });
+                            })
                     });
-                    ui.add_space(10.0);
+                    // Paint 2 offset stacked card outlines behind the main card.
+                    let card_rect = card_resp.inner.response.rect;
+                    ui.painter().set(
+                        stack_slot_1,
+                        egui::epaint::RectShape::new(
+                            card_rect.translate(egui::vec2(6.0, 6.0)),
+                            egui::CornerRadius::same(10),
+                            tokens.panel,
+                            egui::Stroke::new(1.0, tokens.line),
+                            egui::StrokeKind::Inside,
+                        ),
+                    );
+                    ui.painter().set(
+                        stack_slot_2,
+                        egui::epaint::RectShape::new(
+                            card_rect.translate(egui::vec2(12.0, 12.0)),
+                            egui::CornerRadius::same(10),
+                            tokens.panel.gamma_multiply(0.65),
+                            egui::Stroke::new(1.0, tokens.line.gamma_multiply(0.7)),
+                            egui::StrokeKind::Inside,
+                        ),
+                    );
+                    ui.add_space(18.0);
 
-                    // --- Controls row: Previous / Show·Hide / Next / Reset (centered).
-                    // Reverse direction and Shuffle live in the header row above.
-                    ui.vertical_centered(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let nav_enabled = queue.len() > 1;
-                            if ui
-                                .add_enabled(nav_enabled, egui::Button::new("◀ Previous"))
+                    // --- Controls row with inline keycap chips inside buttons ---
+                    let nav_enabled = queue.len() > 1;
+                    let toggle_label = if app.flashcards.revealed {
+                        app.t("vocab.reviewHide")
+                    } else {
+                        app.t("vocab.reviewShow")
+                    };
+                    let ai_configured = app.data.prefs.ai_explanations_configured();
+                    let ai_loading_now = flashcard_ai_state()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .loading;
+                    let ai_label = tr(app, "reader.aiExplain", "Explain with AI");
+                    if compact_fc {
+                        let half = ((ui.available_width() - 8.0) / 2.0).max(100.0);
+                        ui.horizontal(|ui| {
+                            if action_btn_with_kbd(ui, &tokens, "📖 Dict", None, false, true, half)
                                 .clicked()
                             {
-                                prev_clicked = true;
+                                dict_clicked = true;
                             }
-                            kbd_chip(ui, tokens, "←");
-                            let toggle_label = if app.flashcards.revealed {
-                                app.t("vocab.reviewHide")
-                            } else {
-                                app.t("vocab.reviewShow")
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(toggle_label).color(tokens.ink),
-                                    )
-                                    .fill(egui::Color32::TRANSPARENT)
-                                    .stroke(egui::Stroke::new(1.5, tokens.accent)),
-                                )
+                            if action_btn_with_kbd(ui, &tokens, "🎥 Video", None, false, true, half)
                                 .clicked()
                             {
-                                toggle_clicked = true;
+                                youglish_clicked = true;
                             }
-                            kbd_chip(ui, tokens, "Enter");
-                            if ui
-                                .add_enabled(nav_enabled, egui::Button::new("Next ▶"))
-                                .clicked()
-                            {
-                                next_clicked = true;
-                            }
-                            kbd_chip(ui, tokens, "→");
-                            if ui.button("Reset session").clicked() {
-                                reset_clicked = true;
-                            }
-                            let ai_configured = app.data.prefs.ai_explanations_configured();
-                            let ai_loading_now = flashcard_ai_state()
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .loading;
-                            let ai_label =
-                                tr(app, "reader.aiExplain", "Explain with AI");
-                            if ui
-                                .add_enabled(
-                                    ai_configured && !ai_loading_now,
-                                    egui::Button::new(ai_label),
-                                )
-                                .clicked()
+                        });
+                        ui.horizontal(|ui| {
+                            if action_btn_with_kbd(
+                                ui,
+                                &tokens,
+                                &format!("✦ {ai_label}"),
+                                None,
+                                false,
+                                ai_configured && !ai_loading_now,
+                                half,
+                            )
+                            .clicked()
                             {
                                 ai_explain_clicked = true;
                             }
+                            if action_btn_with_kbd(
+                                ui,
+                                &tokens,
+                                &format!("👁 {toggle_label}"),
+                                None,
+                                true,
+                                true,
+                                half,
+                            )
+                            .clicked()
+                            {
+                                toggle_clicked = true;
+                            }
                         });
-                    });
+                        ui.horizontal(|ui| {
+                            if action_btn_with_kbd(
+                                ui,
+                                &tokens,
+                                "‹ Previous",
+                                None,
+                                false,
+                                nav_enabled,
+                                half,
+                            )
+                            .clicked()
+                            {
+                                prev_clicked = true;
+                            }
+                            if action_btn_with_kbd(
+                                ui,
+                                &tokens,
+                                "Next ›",
+                                None,
+                                false,
+                                nav_enabled,
+                                half,
+                            )
+                            .clicked()
+                            {
+                                next_clicked = true;
+                            }
+                        });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if action_btn_with_kbd(
+                                ui,
+                                &tokens,
+                                "📖",
+                                Some("M"),
+                                false,
+                                true,
+                                56.0,
+                            )
+                            .on_hover_text("Open dictionary")
+                            .clicked()
+                            {
+                                dict_clicked = true;
+                            }
+                            if action_btn_with_kbd(
+                                ui,
+                                &tokens,
+                                "🎥",
+                                Some("Y"),
+                                false,
+                                true,
+                                56.0,
+                            )
+                            .on_hover_text("YouGlish")
+                            .clicked()
+                            {
+                                youglish_clicked = true;
+                            }
+                            if action_btn_with_kbd(
+                                ui,
+                                &tokens,
+                                &format!("✦ {ai_label}"),
+                                Some("Ctrl+E"),
+                                false,
+                                ai_configured && !ai_loading_now,
+                                120.0,
+                            )
+                            .clicked()
+                            {
+                                ai_explain_clicked = true;
+                            }
+                            if action_btn_with_kbd(
+                                ui,
+                                &tokens,
+                                &format!("👁 {toggle_label}"),
+                                Some("Enter"),
+                                true,
+                                true,
+                                100.0,
+                            )
+                            .clicked()
+                            {
+                                toggle_clicked = true;
+                            }
+                            if action_btn_with_kbd(
+                                ui,
+                                &tokens,
+                                "‹ Previous",
+                                Some("←"),
+                                false,
+                                nav_enabled,
+                                100.0,
+                            )
+                            .clicked()
+                            {
+                                prev_clicked = true;
+                            }
+                            if action_btn_with_kbd(
+                                ui,
+                                &tokens,
+                                "Next",
+                                Some("→"),
+                                false,
+                                nav_enabled,
+                                80.0,
+                            )
+                            .clicked()
+                            {
+                                next_clicked = true;
+                            }
+                        });
+                    }
+                    if dict_clicked {
+                        let tpl = if app.data.prefs.dictionary_url.is_empty() {
+                            "https://en.wiktionary.org/wiki/{{word}}".to_string()
+                        } else {
+                            app.data.prefs.dictionary_url.clone()
+                        };
+                        crate::views::reader::open_url(
+                            &tpl.replace("{{word}}", &percent_encode(&word)),
+                        );
+                    }
+                    if youglish_clicked {
+                        crate::views::reader::open_url(&format!(
+                            "https://youglish.com/pronounce/{}/{}",
+                            percent_encode(&word),
+                            youglish_lang_name(&lang)
+                        ));
+                    }
 
                     // --- AI explanation reply (below the controls) ---
                     {
@@ -1835,11 +2121,6 @@ fn show_column(
                         app.flashcards.current_key = None;
                         app.flashcards.revealed = false;
                     }
-                    if reset_clicked {
-                        app.flashcards.current_key = None;
-                        app.flashcards.revealed = false;
-                        app.flashcards.order.clear();
-                    }
 
                     // --- Grades (production 1–5 with legend labels, shown when revealed) --
                     if app.flashcards.revealed {
@@ -1882,7 +2163,8 @@ fn show_column(
                                                     .color(fg),
                                             )
                                             .min_size(egui::vec2(btn_w, 40.0))
-                                            .fill(fill),
+                                            .fill(fill)
+                                            .stroke(egui::Stroke::new(1.0, fg.gamma_multiply(0.55))),
                                         )
                                         .clicked()
                                     {

@@ -3271,14 +3271,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         )
         .show(ui, |ui| {
             ui.vertical(|ui| {
-                // Row A: text switcher + word-step + font size + read-aloud.
+                // Row A: text switcher (with Ctrl+B chip) + compact icon toolbar (pc-reader.png).
                 ui.horizontal_wrapped(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new("Text")
-                                .small()
-                                .color(theme_tokens.muted),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                egui::RichText::new("Text")
+                                    .small()
+                                    .color(theme_tokens.muted),
+                            );
+                            paint_keycap(ui, &theme_tokens, "Ctrl+B");
+                        });
                         egui::ComboBox::from_id_salt("reader-text-select")
                             .selected_text(current_title.clone())
                             .width(220.0)
@@ -3297,30 +3301,59 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 }
                             });
                     });
-                    if ui.button("‹").on_hover_text("Previous word").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("‹").size(18.0).color(theme_tokens.ink),
+                            )
+                            .corner_radius(egui::CornerRadius::same(18))
+                            .min_size(egui::vec2(34.0, 34.0))
+                            .fill(theme_tokens.panel_strong)
+                            .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                        )
+                        .on_hover_text("Previous word")
+                        .clicked()
+                    {
                         nav_step_action.set(Some(-1));
                     }
-                    if ui.button("›").on_hover_text("Next word").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("›").size(18.0).color(theme_tokens.ink),
+                            )
+                            .corner_radius(egui::CornerRadius::same(18))
+                            .min_size(egui::vec2(34.0, 34.0))
+                            .fill(theme_tokens.panel_strong)
+                            .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                        )
+                        .on_hover_text("Next word")
+                        .clicked()
+                    {
                         nav_step_action.set(Some(1));
                     }
-                    if ui.button("A-").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("A-").color(theme_tokens.ink))
+                                .min_size(egui::vec2(36.0, 34.0))
+                                .fill(theme_tokens.panel_strong)
+                                .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                        )
+                        .on_hover_text("Decrease font size")
+                        .clicked()
+                    {
                         app.data.prefs.reader_font_size =
                             (app.data.prefs.reader_font_size - 1.0).clamp(10.0, 36.0);
                         app.save();
                     }
-                    // Same 10..=36 range as the A-/A+ buttons (the slider always
-                    // clamps its value into range, so a narrower range would undo
-                    // the buttons below 12 / above 32).
                     let mut font_changed = false;
-                    // Production slider pill: track + handle with the pixel
-                    // size as a label inside the pill's right end.
                     egui::Frame::new()
                         .fill(theme_tokens.panel_strong)
+                        .stroke(egui::Stroke::new(1.0, theme_tokens.line))
                         .corner_radius(egui::CornerRadius::same(8))
                         .inner_margin(egui::Margin::symmetric(10, 5))
                         .show(ui, |ui| {
                             ui.allocate_ui_with_layout(
-                                egui::vec2(120.0, 24.0),
+                                egui::vec2(108.0, 22.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     if ui
@@ -3349,7 +3382,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     if font_changed {
                         app.save();
                     }
-                    if ui.button("A+").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("A+").color(theme_tokens.ink))
+                                .min_size(egui::vec2(36.0, 34.0))
+                                .fill(theme_tokens.panel_strong)
+                                .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                        )
+                        .on_hover_text("Increase font size")
+                        .clicked()
+                    {
                         app.data.prefs.reader_font_size =
                             (app.data.prefs.reader_font_size + 1.0).clamp(10.0, 36.0);
                         app.save();
@@ -3364,11 +3406,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .add(
                             egui::Button::new(
                                 egui::RichText::new(tts_label)
-                                    .size(15.0)
+                                    .size(14.0)
                                     .color(theme_tokens.ink),
                             )
                             .corner_radius(egui::CornerRadius::same(18))
-                            .min_size(egui::vec2(36.0, 36.0))
+                            .min_size(egui::vec2(34.0, 34.0))
                             .fill(theme_tokens.panel_strong)
                             .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
                         )
@@ -3377,42 +3419,47 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     {
                         toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
                     }
+                    // Hide known/ignored icon button (eye-off).
+                    let hide_active = app.data.prefs.hide_known_ignored;
+                    let hide_resp = ui
+                        .add(
+                            egui::Button::new("")
+                                .corner_radius(egui::CornerRadius::same(17))
+                                .min_size(egui::vec2(34.0, 34.0))
+                                .fill(if hide_active {
+                                    theme_tokens.accent.gamma_multiply(0.18)
+                                } else {
+                                    theme_tokens.panel_strong
+                                })
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    if hide_active {
+                                        theme_tokens.accent
+                                    } else {
+                                        theme_tokens.line
+                                    },
+                                )),
+                        )
+                        .on_hover_text("Hide known/ignored");
+                    paint_toolbar_icon(
+                        ui.painter(),
+                        hide_resp.rect,
+                        ToolbarIcon::EyeOff,
+                        if hide_active {
+                            theme_tokens.accent
+                        } else {
+                            theme_tokens.ink
+                        },
+                    );
+                    if hide_resp.clicked() {
+                        app.data.prefs.hide_known_ignored = !hide_active;
+                        app.save();
+                    }
                 });
+                ui.add_space(4.0);
+                // Row B: bookmark icon (with count badge), find icon, >>/<< panel toggle,
+                // plus compact pills for Highlight new and In-text review.
                 ui.horizontal_wrapped(|ui| {
-                    let mut hide = app.data.prefs.hide_known_ignored;
-                    if ui.checkbox(&mut hide, "Hide known/ignored").changed() {
-                        app.data.prefs.hide_known_ignored = hide;
-                        app.save();
-                    }
-                    let mut highlight = app.data.prefs.highlight_new;
-                    if ui.checkbox(&mut highlight, "Highlight new").changed() {
-                        app.data.prefs.highlight_new = highlight;
-                        app.save();
-                    }
-                    let mut show_panel = app.reader.show_word_panel;
-                    if ui.checkbox(&mut show_panel, "Word panel").changed() {
-                        app.reader.show_word_panel = show_panel;
-                        app.data.prefs.reader_word_panel_visible = show_panel;
-                        app.save();
-                    }
-                    // In-text review toggle (production `inTextReview`
-                    // pref, default on). Plain 'r' does the same when no
-                    // edit is focused.
-                    let mut review_mode = app.data.prefs.in_text_review;
-                    if ui.checkbox(&mut review_mode, "In-text review").changed() {
-                        app.data.prefs.in_text_review = review_mode;
-                        app.save();
-                    }
-                    // Bookmarks (production toolbar button opens a dialog:
-                    // add-at-position form + labeled/colored list with
-                    // edit/delete/jump. The native menu carries the same
-                    // per-bookmark fields: a color dot that cycles the
-                    // production palette (amber/red/green/blue/purple — no
-                    // "none", production always stores one), a label edit
-                    // committing on focus loss/Enter, the ±20-char snippet as
-                    // the jump surface, and × delete. Row index into the
-                    // stored vec is snapshot-stable within the frame because
-                    // delete/jump are applied after the toolbar panel.
                     let bookmark_count = app
                         .data
                         .prefs
@@ -3427,18 +3474,41 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .map_or_else(Vec::new, |items| {
                             items.iter().map(|item| item.offset).collect()
                         });
-                    ui.menu_button(format!("Bookmarks ({bookmark_count})"), |ui| {
+                    let bm_btn = ui
+                        .add(
+                            egui::Button::new("")
+                                .min_size(egui::vec2(34.0, 32.0))
+                                .fill(theme_tokens.panel_strong)
+                                .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                        )
+                        .on_hover_text(format!("Bookmarks ({bookmark_count})"));
+                    paint_toolbar_icon(
+                        ui.painter(),
+                        bm_btn.rect,
+                        ToolbarIcon::Bookmark,
+                        theme_tokens.ink,
+                    );
+                    if bookmark_count > 0 {
+                        let badge_pos =
+                            egui::pos2(bm_btn.rect.right() - 6.0, bm_btn.rect.top() + 6.0);
+                        ui.painter()
+                            .circle_filled(badge_pos, 7.5, theme_tokens.accent);
+                        ui.painter().text(
+                            badge_pos,
+                            egui::Align2::CENTER_CENTER,
+                            bookmark_count.to_string(),
+                            egui::FontId::proportional(9.5),
+                            theme_tokens.accent_ink,
+                        );
+                    }
+                    egui::Popup::menu(&bm_btn).show(|ui| {
+                        ui.set_min_width(240.0);
                         if bookmark_offsets.is_empty() {
                             ui.label("No bookmarks in this text yet (B on a word adds one).");
                         }
                         for (index, &offset) in bookmark_offsets.iter().enumerate() {
                             let snippet = bookmark_snippet(&content, offset);
                             ui.horizontal(|ui| {
-                                // Dot + label edit mutate the stored item
-                                // directly (scoped borrow, dropped before
-                                // save/cycle write-back); the snippet button
-                                // and × only record cell actions for the
-                                // post-toolbar apply below.
                                 let mut cycle_color: Option<String> = None;
                                 let mut label_committed = false;
                                 {
@@ -3499,12 +3569,101 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             });
                         }
                     });
-                    if ui.button("Find").clicked() {
-                        // Mouse equivalent of F3/Ctrl+F: open + focus (a
-                        // repeated click while open just refocuses, mirroring
-                        // production toggleReaderFind).
-                        app.reader.find_open = true;
-                        app.reader.find_focus_pending = true;
+                    let find_resp = ui
+                        .add(
+                            egui::Button::new("")
+                                .min_size(egui::vec2(34.0, 32.0))
+                                .fill(if app.reader.find_open {
+                                    theme_tokens.accent.gamma_multiply(0.18)
+                                } else {
+                                    theme_tokens.panel_strong
+                                })
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    if app.reader.find_open {
+                                        theme_tokens.accent
+                                    } else {
+                                        theme_tokens.line
+                                    },
+                                )),
+                        )
+                        .on_hover_text("Find in text (Ctrl+F)");
+                    paint_toolbar_icon(
+                        ui.painter(),
+                        find_resp.rect,
+                        ToolbarIcon::Search,
+                        if app.reader.find_open {
+                            theme_tokens.accent
+                        } else {
+                            theme_tokens.ink
+                        },
+                    );
+                    if find_resp.clicked() {
+                        app.reader.find_open = !app.reader.find_open;
+                        if app.reader.find_open {
+                            app.reader.find_focus_pending = true;
+                        }
+                    }
+                    if ui.available_width() >= 200.0 && !cfg!(target_os = "android") {
+                        let panel_label = if app.reader.show_word_panel {
+                            ">>"
+                        } else {
+                            "<<"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(panel_label)
+                                        .small()
+                                        .color(theme_tokens.ink),
+                                )
+                                .min_size(egui::vec2(36.0, 32.0))
+                                .fill(theme_tokens.panel_strong)
+                                .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                            )
+                            .on_hover_text("Toggle word panel")
+                            .clicked()
+                        {
+                            app.reader.show_word_panel = !app.reader.show_word_panel;
+                            app.data.prefs.reader_word_panel_visible = app.reader.show_word_panel;
+                            app.save();
+                        }
+                    }
+                    let pill_toggle =
+                        |ui: &mut egui::Ui, label: &str, active: bool| -> egui::Response {
+                            ui.add(
+                                egui::Button::new(egui::RichText::new(label).small().color(
+                                    if active {
+                                        theme_tokens.accent
+                                    } else {
+                                        theme_tokens.muted
+                                    },
+                                ))
+                                .min_size(egui::vec2(0.0, 30.0))
+                                .fill(if active {
+                                    theme_tokens.accent.gamma_multiply(0.14)
+                                } else {
+                                    egui::Color32::TRANSPARENT
+                                })
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    if active {
+                                        theme_tokens.accent
+                                    } else {
+                                        theme_tokens.line
+                                    },
+                                )),
+                            )
+                        };
+                    if pill_toggle(ui, "Highlight new", app.data.prefs.highlight_new).clicked() {
+                        app.data.prefs.highlight_new = !app.data.prefs.highlight_new;
+                        app.save();
+                    }
+                    if pill_toggle(ui, "In-text review (r)", app.data.prefs.in_text_review)
+                        .clicked()
+                    {
+                        app.data.prefs.in_text_review = !app.data.prefs.in_text_review;
+                        app.save();
                     }
                 });
                 // Row C: text stats (production reader-meta inside the toolbar
@@ -3887,20 +4046,101 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .inner_margin(egui::Margin::same(16))
             .outer_margin(egui::Margin::same(10))
     };
-    let desktop_panel = app.reader.show_word_panel && ui.available_width() >= 700.0;
-    if app.reader.show_word_panel && ui.available_width() < 700.0 {
-        egui::Panel::bottom("reader-word-panel")
-            .default_size(420.0)
-            .min_size(240.0)
-            .resizable(true)
-            .frame(word_panel_frame())
+    let compact_reader = ui.available_width() < 700.0;
+    let desktop_panel = app.reader.show_word_panel && !compact_reader;
+    if compact_reader {
+        // Pocket bottom action bar (matching docs/screenshots/pocket-reader.png).
+        egui::Panel::bottom("pocket-reader-bar")
+            .exact_size(48.0)
+            .frame(egui::Frame::new().fill(theme_tokens.accent))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("reader-word-panel-scroll")
-                    .show(ui, |ui| {
-                        show_word_panel(app, ui, &lang, &word_positions, &tokenized);
-                    });
+                ui.horizontal_centered(|ui| {
+                    let count = 6.0;
+                    let slot_w = (ui.available_width() / count).max(40.0);
+                    let bar_btn = |ui: &mut egui::Ui, label: &str, hover: &str| -> bool {
+                        ui.add(
+                            egui::Button::new(
+                                egui::RichText::new(label)
+                                    .size(18.0)
+                                    .color(theme_tokens.accent_ink),
+                            )
+                            .fill(egui::Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::NONE)
+                            .min_size(egui::vec2(slot_w, 42.0)),
+                        )
+                        .on_hover_text(hover)
+                        .clicked()
+                    };
+                    if bar_btn(ui, "☰", "Navigation") {
+                        app.sidebar_open = !app.sidebar_open;
+                    }
+                    if bar_btn(
+                        ui,
+                        if app.data.prefs.hide_known_ignored {
+                            "⊘"
+                        } else {
+                            "◉"
+                        },
+                        "Toggle known/ignored",
+                    ) {
+                        app.data.prefs.hide_known_ignored = !app.data.prefs.hide_known_ignored;
+                        app.save();
+                    }
+                    if bar_btn(ui, if tts_busy(app) { "■" } else { "▶" }, "Read aloud") {
+                        toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
+                    }
+                    if bar_btn(ui, "‹", "Previous word") {
+                        nav_step_action.set(Some(-1));
+                    }
+                    if bar_btn(ui, "›", "Next word") {
+                        nav_step_action.set(Some(1));
+                    }
+                    if bar_btn(ui, "⚑", "Add/toggle bookmark") {
+                        if let Some(ord) = app.reader.nav_ordinal {
+                            if let Some(&(p_idx, t_idx)) = word_positions.get(ord) {
+                                let off = paragraph_char_offsets[p_idx]
+                                    + tokenized[p_idx][t_idx].char_start;
+                                let list = app
+                                    .data
+                                    .prefs
+                                    .reader_bookmarks
+                                    .entry(text_id.clone())
+                                    .or_default();
+                                if let Some(pos) = list.iter().position(|b| b.offset == off) {
+                                    list.remove(pos);
+                                } else {
+                                    list.push(crate::model::BookmarkItem::new(off));
+                                }
+                                app.save();
+                            }
+                        }
+                    }
+                });
             });
+        // Pocket word-panel bottom sheet: only opens when a word IS selected.
+        if app.selected_word_key.is_some() && app.reader.show_word_panel {
+            egui::Panel::bottom("reader-word-panel")
+                .default_size(390.0)
+                .min_size(220.0)
+                .resizable(true)
+                .frame(word_panel_frame())
+                .show(ui, |ui| {
+                    // Sheet grab handle.
+                    let (handle_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 10.0),
+                        egui::Sense::hover(),
+                    );
+                    let pill =
+                        egui::Rect::from_center_size(handle_rect.center(), egui::vec2(44.0, 4.0));
+                    ui.painter()
+                        .rect_filled(pill, egui::CornerRadius::same(2), theme_tokens.line);
+                    egui::ScrollArea::vertical()
+                        .id_salt("reader-word-panel-scroll")
+                        .show(ui, |ui| {
+                            show_word_panel(app, ui, &lang, &word_positions, &tokenized);
+                        });
+                });
+        }
     }
 
     // Advance TTS synthesis playback / read-along highlighting before
@@ -4077,7 +4317,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let (clicked, dblclicked, header_page) = ui
         .horizontal(|ui| {
             let doc_width_raw = if desktop_panel {
-                (ui.available_width() - (word_panel_width + 12.0)).max(240.0)
+                (ui.available_width() - (word_panel_width + 20.0)).max(240.0)
             } else {
                 ui.available_width()
             };
@@ -4745,20 +4985,102 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 )
                 .inner;
             if desktop_panel {
-                // Scrollable so long AI explanations / notes don't clip
-                // at the panel bottom (seen with a live LLM response).
+                // Draggable vertical resizer between reading pane and word panel.
+                let (split_rect, split_resp) =
+                    ui.allocate_exact_size(egui::vec2(8.0, row_height), egui::Sense::drag());
+                let split_hovered = split_resp.hovered() || split_resp.dragged();
+                if split_hovered {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                let grip_color = if split_hovered {
+                    theme_tokens.accent
+                } else {
+                    theme_tokens.line.gamma_multiply(0.55)
+                };
+                let grip = egui::Rect::from_center_size(
+                    split_rect.center(),
+                    egui::vec2(if split_hovered { 3.0 } else { 1.0 }, 56.0),
+                );
+                ui.painter()
+                    .rect_filled(grip, egui::CornerRadius::same(2), grip_color);
+                if split_resp.dragged() {
+                    let next = (app.data.prefs.reader_sidebar_width as f32
+                        - split_resp.drag_delta().x)
+                        .round() as i64;
+                    app.data.prefs.reader_sidebar_width =
+                        crate::model::clamp_reader_sidebar_width(next);
+                }
+                if split_resp.drag_stopped() {
+                    app.save();
+                }
+
+                // Right column: scrollable word panel card + keyboard shortcuts card.
                 ui.allocate_ui_with_layout(
                     egui::vec2(word_panel_width, row_height),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        word_panel_frame().show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("reader-word-panel-scroll-right")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    show_word_panel(app, ui, &lang, &word_positions, &tokenized);
+                        let shortcuts_h = if row_height > 560.0 { 196.0 } else { 0.0 };
+                        let panel_h = (row_height - shortcuts_h - if shortcuts_h > 0.0 { 8.0 } else { 0.0 }).max(200.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(word_panel_width, panel_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                word_panel_frame().show(ui, |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("reader-word-panel-scroll-right")
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            show_word_panel(
+                                                app,
+                                                ui,
+                                                &lang,
+                                                &word_positions,
+                                                &tokenized,
+                                            );
+                                        });
                                 });
-                        });
+                            },
+                        );
+                        if shortcuts_h > 0.0 {
+                            egui::Frame::new()
+                                .fill(theme_tokens.panel)
+                                .stroke(egui::Stroke::new(1.0, theme_tokens.line))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(14, 10))
+                                .outer_margin(egui::Margin::symmetric(10, 0))
+                                .show(ui, |ui| {
+                                    ui.set_width((word_panel_width - 48.0).max(160.0));
+                                    let hint_row = |ui: &mut egui::Ui, keys: &[&str], desc: &str| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            for (i, k) in keys.iter().enumerate() {
+                                                if i > 0 {
+                                                    ui.label(
+                                                        egui::RichText::new("+")
+                                                            .size(10.0)
+                                                            .color(theme_tokens.muted),
+                                                    );
+                                                }
+                                                paint_keycap(ui, &theme_tokens, k);
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(desc)
+                                                    .size(11.0)
+                                                    .color(theme_tokens.muted),
+                                            );
+                                        });
+                                    };
+                                    hint_row(ui, &["Ctrl", "Enter"], "enter / return to text");
+                                    hint_row(ui, &["←", "→"], "navigate words");
+                                    hint_row(ui, &["Ctrl", "Space"], "read sentence");
+                                    hint_row(ui, &["I"], "add image");
+                                    hint_row(ui, &["Ctrl", "C"], "copy word");
+                                    hint_row(ui, &["Shift", "←/→"], "select multiple words");
+                                    hint_row(ui, &["Shift", "Space"], "continuous TTS");
+                                    hint_row(ui, &["B"], "toggle bookmark");
+                                    hint_row(ui, &["F6"], "switch text / word panel");
+                                });
+                        }
                     },
                 );
             }
@@ -5788,23 +6110,139 @@ fn paint_panel_action_icon(
     }
 }
 
-/// One 38px word-panel action button with its painted icon (the
-/// production `.word-actions` secondary buttons).
+#[derive(Debug, Clone, Copy)]
+enum ToolbarIcon {
+    EyeOff,
+    Bookmark,
+    Search,
+}
+
+fn paint_toolbar_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    icon: ToolbarIcon,
+    color: egui::Color32,
+) {
+    let center = rect.center();
+    let stroke = egui::Stroke::new(1.5, color);
+    match icon {
+        ToolbarIcon::EyeOff => {
+            painter.circle_stroke(center, 4.5, stroke);
+            painter.line_segment(
+                [
+                    center + egui::vec2(-8.0, 0.0),
+                    center + egui::vec2(-4.5, 0.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [center + egui::vec2(4.5, 0.0), center + egui::vec2(8.0, 0.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    center + egui::vec2(-6.5, -6.5),
+                    center + egui::vec2(6.5, 6.5),
+                ],
+                stroke,
+            );
+        }
+        ToolbarIcon::Bookmark => {
+            let pts = vec![
+                center + egui::vec2(-5.5, -7.0),
+                center + egui::vec2(5.5, -7.0),
+                center + egui::vec2(5.5, 7.0),
+                center + egui::vec2(0.0, 3.0),
+                center + egui::vec2(-5.5, 7.0),
+                center + egui::vec2(-5.5, -7.0),
+            ];
+            painter.add(egui::Shape::line(pts, stroke));
+        }
+        ToolbarIcon::Search => {
+            painter.circle_stroke(center + egui::vec2(-1.5, -1.5), 5.0, stroke);
+            painter.line_segment(
+                [center + egui::vec2(2.2, 2.2), center + egui::vec2(6.8, 6.8)],
+                stroke,
+            );
+        }
+    }
+}
+
+fn paint_keycap(ui: &mut egui::Ui, tokens: &crate::app::ThemeTokens, label: &str) {
+    egui::Frame::new()
+        .fill(tokens.panel_strong)
+        .stroke(egui::Stroke::new(1.0, tokens.line))
+        .corner_radius(egui::CornerRadius::same(3))
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(label).size(10.0).color(tokens.muted));
+        });
+}
+
+/// One word-panel action button with its painted icon and optional shortcut badge.
 fn panel_action_button(
     ui: &mut egui::Ui,
     tokens: &crate::app::ThemeTokens,
     icon: PanelActionIcon,
     hover: &str,
 ) -> egui::Response {
+    let kbd = match icon {
+        PanelActionIcon::Dictionary => Some("M"),
+        PanelActionIcon::Speaker => Some("Space"),
+        PanelActionIcon::YouGlish => Some("Y"),
+        PanelActionIcon::Delete => Some("X"),
+        _ => None,
+    };
+    let min_w = match kbd {
+        Some("Space") => 78.0,
+        Some(_) => 58.0,
+        None => 38.0,
+    };
     let response = ui
         .add(
             egui::Button::new("")
                 .fill(tokens.panel_strong)
                 .stroke(egui::Stroke::new(1.0, tokens.line))
-                .min_size(egui::vec2(38.0, 38.0)),
+                .min_size(egui::vec2(min_w, 36.0)),
         )
         .on_hover_text(hover);
-    paint_panel_action_icon(ui.painter(), response.rect, icon, tokens.ink);
+    if let Some(badge) = kbd {
+        let icon_rect = egui::Rect::from_min_size(
+            egui::pos2(response.rect.left() + 2.0, response.rect.top()),
+            egui::vec2(28.0, response.rect.height()),
+        );
+        paint_panel_action_icon(ui.painter(), icon_rect, icon, tokens.ink);
+        let galley = ui.painter().layout_no_wrap(
+            badge.to_string(),
+            egui::FontId::proportional(9.5),
+            tokens.muted,
+        );
+        let bw = galley.size().x + 8.0;
+        let br = egui::Rect::from_min_max(
+            egui::pos2(
+                response.rect.right() - 6.0 - bw,
+                response.rect.center().y - 8.5,
+            ),
+            egui::pos2(response.rect.right() - 6.0, response.rect.center().y + 8.5),
+        );
+        ui.painter()
+            .rect_filled(br, egui::CornerRadius::same(3), tokens.bg);
+        ui.painter().rect_stroke(
+            br,
+            egui::CornerRadius::same(3),
+            egui::Stroke::new(0.8, tokens.line),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            br.center(),
+            egui::Align2::CENTER_CENTER,
+            badge,
+            egui::FontId::proportional(9.5),
+            tokens.muted,
+        );
+    } else {
+        paint_panel_action_icon(ui.painter(), response.rect, icon, tokens.ink);
+    }
     response
 }
 
@@ -5934,33 +6372,59 @@ fn show_word_panel(
             return;
         };
 
-        // Eyebrow (current status) + big word heading (production
-        // word-panel header).
-        ui.label(
-            egui::RichText::new(entry.status.as_str().to_uppercase())
+        // Eyebrow (current status) + circular × close button + big word heading.
+        let mut close_panel_word = false;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(entry.status.as_str().to_uppercase())
+                        .small()
+                        .strong()
+                        .color(tokens.muted),
+                );
+                ui.label(
+                    egui::RichText::new(crate::views::flashcards::format_headword(
+                        &entry.word,
+                        &entry.article,
+                    ))
+                    .size(28.0)
+                    .strong()
+                    .font(crate::app::heading_font(28.0, &app.data.prefs.theme))
+                    .color(tokens.ink),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("×").size(16.0).color(tokens.ink))
+                            .corner_radius(egui::CornerRadius::same(16))
+                            .min_size(egui::vec2(30.0, 30.0))
+                            .fill(tokens.panel_strong)
+                            .stroke(egui::Stroke::new(1.0, tokens.line)),
+                    )
+                    .on_hover_text("Close word panel")
+                    .clicked()
+                {
+                    close_panel_word = true;
+                }
+            });
+        });
+        if close_panel_word {
+            let _ = do_save;
+            app.selected_word_key = None;
+            return;
+        }
+        if !entry.source_title.trim().is_empty() {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} · {}",
+                    entry.status.as_str(),
+                    entry.source_title
+                ))
                 .small()
-                .strong()
                 .color(tokens.muted),
-        );
-        ui.label(
-            egui::RichText::new(crate::views::flashcards::format_headword(
-                &entry.word,
-                &entry.article,
-            ))
-            .size(30.0)
-            .strong()
-            .font(crate::app::heading_font(30.0, &app.data.prefs.theme))
-            .color(tokens.ink),
-        );
-        ui.label(
-            egui::RichText::new(format!(
-                "{} · {}",
-                entry.status.as_str(),
-                entry.source_title
-            ))
-            .small()
-            .color(tokens.muted),
-        );
+            );
+        }
         ui.add_space(6.0);
 
         // AI auto-trigger (production `aiExplanationAutoTrigger`):
@@ -6118,18 +6582,41 @@ fn show_word_panel(
                                 } else {
                                     (egui::Color32::TRANSPARENT, tokens.line, tokens.ink)
                                 };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(format!("{label}  {}", index + 1))
-                                                .color(text_color),
-                                        )
-                                        .fill(fill)
-                                        .stroke(egui::Stroke::new(1.0, stroke_color))
-                                        .min_size(egui::vec2(status_col_width, 36.0)),
+                                let resp = ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new(label.as_str()).color(text_color),
                                     )
-                                    .clicked()
-                                {
+                                    .fill(fill)
+                                    .stroke(egui::Stroke::new(1.0, stroke_color))
+                                    .min_size(egui::vec2(status_col_width, 36.0)),
+                                );
+                                // Inline keycap badge (1-4) inside the button's right edge.
+                                let br = egui::Rect::from_min_max(
+                                    egui::pos2(
+                                        resp.rect.right() - 24.0,
+                                        resp.rect.center().y - 9.0,
+                                    ),
+                                    egui::pos2(resp.rect.right() - 6.0, resp.rect.center().y + 9.0),
+                                );
+                                ui.painter().rect_filled(
+                                    br,
+                                    egui::CornerRadius::same(3),
+                                    tokens.panel_strong,
+                                );
+                                ui.painter().rect_stroke(
+                                    br,
+                                    egui::CornerRadius::same(3),
+                                    egui::Stroke::new(0.8, tokens.line),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    br.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    (index + 1).to_string(),
+                                    egui::FontId::proportional(10.0),
+                                    tokens.muted,
+                                );
+                                if resp.clicked() {
                                     if entry.status != *status {
                                         status_sound = Some(*status);
                                     }
