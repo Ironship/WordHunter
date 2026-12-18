@@ -452,6 +452,12 @@ pub struct Prefs {
     /// slider 0–100% in steps of 5). Stored raw; clamped at use.
     #[serde(default = "default_sound_volume")]
     pub status_sound_volume: f32,
+    /// Completed in-text review guesses (production
+    /// `inTextReviewCompletedGuesses`): the "What does this word mean?"
+    /// prompt is shown only while this is below
+    /// `IN_TEXT_REVIEW_PROMPT_COMPLETION_LIMIT` (3).
+    #[serde(default)]
+    pub in_text_review_completed_guesses: i64,
 }
 
 fn default_anki_statuses() -> Vec<String> {
@@ -518,6 +524,7 @@ impl Default for Prefs {
             skipped_version: String::new(),
             privacy_choice_made: false,
             status_sound_volume: default_sound_volume(),
+            in_text_review_completed_guesses: 0,
         }
     }
 }

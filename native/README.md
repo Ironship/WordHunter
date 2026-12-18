@@ -249,7 +249,7 @@ and production-format ZIPs can be exchanged (see Export / Settings rows).
 | Library — Wikipedia/Wikinews Discover | Implemented | MediaWiki sources in the same Discover view (toggle next to Gutenberg): production `mediawiki.ts` search/article-text requests ported verbatim, production `mw-{profile}-{source}-{apiLang}-{pageId}` book ids, dedup against the library, article plain text added as a book. Sort select follows production (disabled for Wikipedia, enabled for Wikinews via the ported gsrsort branches); Load more appends deduped pages. |
 | Reader — highlighting by status | Implemented | Learning words amber-underlined; New words red-underlined when the `highlight_new` preference is on; Known plain; Ignored dimmed; known/ignored can be dimmed instead of hidden; selected word gets accent background/underline (`views/reader.rs`). |
 | Reader — word panel | Implemented | Clickable words open the panel with status, translation/note/example editing and dictionary/context actions. |
-| Reader — in-text grading | Implemented | Due words show Again/Hard/Good/Easy grade buttons (labelled 1/3/4/5) in the panel; in-text review mode grades due words inline with keyboard 1–5. No separate show-answer reveal step (see Known limitations). |
+| Reader — in-text grading | Implemented | Due words show Again/Hard/Good/Easy grade buttons (labelled 1/3/4/5) in the panel; in-text review mode masks the translation behind the production prompt + Show answer (Enter) reveal, then grades 1–5 with the production legend and a "Review recorded." state (keyboard Enter/1–5 mirrored; the completed-guesses prompt limit is persisted). |
 | Reader — bookmarks | Implemented | Per-text `BookmarkItem`s (offset + label + production color palette) in `Prefs.reader_bookmarks`; `B` toggles at the selected word, toolbar Bookmarks menu with color cycling, label editing, jump and delete (`views/reader.rs`, `model.rs`). |
 | Reader — find in text | Implemented | Find bar (F3 / Ctrl+F / toolbar Find) with match counter, Enter/Shift+Enter and prev/next stepping, match highlighting and current-match indication (`views/reader.rs`). |
 | Reader — TTS read-along | Desktop-only | Microsoft Edge TTS (`edge-tts-rust`) + `rodio` playback, both under `cfg(not(target_os = "android"))`; Android stubs error. Read-along highlight advances across sentences on a synthesis worker thread. Current `tts.rs` explicitly forces MP3 output (`DEFAULT_OUTPUT_FORMAT_MP3`) after the WebM/Opus failure recorded in "Live probes" below. |
@@ -344,10 +344,14 @@ Consolidated from the sections above (the "Live probes" subsection under
   removable via the card × or the vocab editor). PDF page text can be
   corrected per page from the reader, but production's sentence-mode
   correction and word-geometry reconciliation are not ported. The
-  production in-panel show-answer reveal flow is only partly mirrored
-  (in-text review grading exists via panel buttons/keys, but there is no
-  separate reveal step). Smart suggestions (German article / separable
-  verbs) are ported, and accepting an article suggestion now stores it.
+  production in-panel show-answer flow is mirrored (masked prompt with
+  Show answer/Enter reveal, read-only revealed translation, numeric 1–5
+  grades with legend, "Review recorded." state, and the
+  `inTextReviewCompletedGuesses` prompt limit persisted and mapped both
+  ways in production ZIPs); the `inTextReview` mode toggle itself stays
+  session-only in the reader toolbar instead of a persisted pref.
+  Smart suggestions (German article / separable verbs) are ported, and
+  accepting an article suggestion now stores it.
 - External-tool features are desktop-only and not bundled with the native
   binary: OCR needs system `tesseract` + `pdftoppm` or a found
   `wordhunter-paddleocr` runner, MOBI/AZW needs Calibre `ebook-convert`,

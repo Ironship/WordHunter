@@ -105,11 +105,11 @@ pub struct ReaderState {
     /// Vocabulary key whose in-text answer was revealed for the current
     /// selection; reset by every `select_word`.
     pub review_revealed_for: Option<String>,
-    /// A review grade was just recorded in the panel/keyboard path; the
-    /// `show()` advance step (which has the document locals) selects the
-    /// next in-text-due word after the current ordinal, or reports the
-    /// review complete for this text.
-    pub review_advance_pending: bool,
+    /// Vocabulary key graded in-text for the current selection
+    /// (production `inTextReviewCompleted`): the panel then shows the
+    /// recorded state instead of the grade row. Reset by every
+    /// `select_word`, like the reveal state.
+    pub review_completed_for: Option<String>,
     /// Manual PDF page override `(text_id, 1-based page)` set by the page
     /// ‹ › buttons; ignored when its text id differs from the open text
     /// (mirrors the find/visual per-text id guards) and cleared on text
@@ -222,7 +222,7 @@ impl Default for ReaderState {
             translate_pending_for: None,
             in_review_mode: false,
             review_revealed_for: None,
-            review_advance_pending: false,
+            review_completed_for: None,
             pdf_page_override: None,
             ocr_correction_open: false,
             ocr_correction_text_id: None,
@@ -732,6 +732,11 @@ fn valid_date_part(value: &str) -> &str {
         ""
     }
 }
+
+/// Production `IN_TEXT_REVIEW_PROMPT_COMPLETION_LIMIT`
+/// (`src/web/js/constants.ts`): the in-text "what does this word mean?"
+/// prompt is shown only until this many guesses were completed.
+const IN_TEXT_REVIEW_PROMPT_COMPLETION_LIMIT: i64 = 3;
 
 fn is_in_text_review_due(entry: &WordEntry) -> bool {
     if entry.status != VocabStatus::Learning {
@@ -1755,10 +1760,21 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 {
                     app.reader.review_revealed_for = Some(key.clone());
                 }
-                if due && app.reader.review_revealed_for.as_deref() == Some(key.as_str()) {
+                if due
+                    && app.reader.review_revealed_for.as_deref() == Some(key.as_str())
+                    && app.reader.review_completed_for.as_deref() != Some(key.as_str())
+                {
                     if let Some(quality) = keys.review_digit {
                         apply_review_grade(app, &lang, &key, quality);
-                        app.reader.review_advance_pending = true;
+                        // Production parity: record the completed state on
+                        // this word (panel shows "Review recorded.") and
+                        // count the guess toward the prompt limit; the
+                        // selection stays put (no auto-advance).
+                        app.reader.review_completed_for = Some(key.clone());
+                        app.data.prefs.in_text_review_completed_guesses =
+                            (app.data.prefs.in_text_review_completed_guesses.max(0) + 1)
+                                .min(IN_TEXT_REVIEW_PROMPT_COMPLETION_LIMIT);
+                        app.save();
                         review_digit_consumed = true;
                         app.set_status("Review recorded.");
                     }
@@ -2355,48 +2371,45 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     } else {
                         text_kind.trim().to_uppercase()
                     };
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
+                    // Title block (eyebrow + title + author), shared by the
+                    // wide and compact arrangements below.
+                    let mut title_block = |ui: &mut egui::Ui| {
+                        ui.label(
+                            egui::RichText::new(&eyebrow)
+                                .small()
+                                .strong()
+                                .color(theme_tokens.muted),
+                        );
+                        ui.label(
+                            egui::RichText::new(current_title.clone())
+                                .size(20.0)
+                                .strong()
+                                .font(crate::app::heading_font(20.0, &app.data.prefs.theme))
+                                .color(theme_tokens.ink),
+                        );
+                        if !author.is_empty() {
                             ui.label(
-                                egui::RichText::new(eyebrow)
+                                egui::RichText::new(author.clone())
                                     .small()
-                                    .strong()
                                     .color(theme_tokens.muted),
                             );
-                            ui.label(
-                                egui::RichText::new(current_title.clone())
-                                    .size(20.0)
-                                    .strong()
-                                    .font(crate::app::heading_font(20.0, &app.data.prefs.theme))
-                                    .color(theme_tokens.ink),
-                            );
-                            if !author.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(author.clone())
-                                        .small()
-                                        .color(theme_tokens.muted),
-                                );
-                            }
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                            // Right-to-left: the unique count ends up rightmost.
-                            // Production stacks each percentage over its label.
-                            ui.label(
-                                egui::RichText::new(
-                                    app.t("reader.uniqueSummary")
-                                        .replace("{n}", &unique_total.to_string()),
-                                )
-                                .small()
-                                .color(theme_tokens.muted),
-                            );
+                        }
+                    };
+                    if ui.available_width() < 620.0 {
+                        // Compact (Pocket): the right-aligned stats group is
+                        // wider than the space next to the title and used to
+                        // overflow leftwards over it. Stack the stats under
+                        // the title instead (narrower stat blocks).
+                        ui.vertical(&mut title_block);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
                             for (frac, label_key, color) in [
-                                (new_frac, "reader.statsNew", theme_tokens.amber),
-                                (learning_frac, "reader.statsLearning", theme_tokens.blue),
                                 (known_frac, "reader.statsKnownIgnored", theme_tokens.green),
+                                (learning_frac, "reader.statsLearning", theme_tokens.blue),
+                                (new_frac, "reader.statsNew", theme_tokens.amber),
                             ] {
-                                ui.add_space(14.0);
                                 ui.allocate_ui_with_layout(
-                                    egui::vec2(94.0, 40.0),
+                                    egui::vec2(76.0, 40.0),
                                     egui::Layout::top_down(egui::Align::Min),
                                     |ui| {
                                         ui.label(
@@ -2412,9 +2425,59 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         );
                                     },
                                 );
+                                ui.add_space(6.0);
                             }
+                            ui.label(
+                                egui::RichText::new(
+                                    app.t("reader.uniqueSummary")
+                                        .replace("{n}", &unique_total.to_string()),
+                                )
+                                .small()
+                                .color(theme_tokens.muted),
+                            );
                         });
-                    });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.vertical(&mut title_block);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                // Right-to-left: the unique count ends up
+                                // rightmost. Production stacks each
+                                // percentage over its label.
+                                ui.label(
+                                    egui::RichText::new(
+                                        app.t("reader.uniqueSummary")
+                                            .replace("{n}", &unique_total.to_string()),
+                                    )
+                                    .small()
+                                    .color(theme_tokens.muted),
+                                );
+                                for (frac, label_key, color) in [
+                                    (new_frac, "reader.statsNew", theme_tokens.amber),
+                                    (learning_frac, "reader.statsLearning", theme_tokens.blue),
+                                    (known_frac, "reader.statsKnownIgnored", theme_tokens.green),
+                                ] {
+                                    ui.add_space(14.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(94.0, 40.0),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!("{}%", pct(frac)))
+                                                    .strong()
+                                                    .size(15.0)
+                                                    .color(color),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(app.t(label_key))
+                                                    .small()
+                                                    .color(theme_tokens.muted),
+                                            );
+                                        },
+                                    );
+                                }
+                            });
+                        });
+                    }
                     ui.add_space(4.0);
                     // Production: the segmented bar sits under the stats at
                     // the right, roughly half the card width (not full-bleed).
@@ -2679,48 +2742,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             show_word_panel(app, ui, &lang, &word_positions, &tokenized);
                         });
                 });
-        }
-    }
-
-    // In-text review advance: a grade recorded this frame (panel buttons
-    // or keyboard 1-5) moves the selection to the next word token after
-    // the current ordinal whose entry is in-text-due (production
-    // `isInTextReviewDue`, checked against the live profile so the just
-    // graded word — possibly repeated later in the text — is skipped).
-    // Runs here, after the panel, where the document locals exist.
-    if app.reader.review_advance_pending {
-        app.reader.review_advance_pending = false;
-        let target =
-            resolve_current_ordinal(app, &word_positions, &tokenized).and_then(|current| {
-                let profile = app.data.profiles.get(&lang);
-                ((current + 1)..word_positions.len()).find(|&ordinal| {
-                    let (p_idx, t_idx) = word_positions[ordinal];
-                    let Some(token_key) = tokenized[p_idx][t_idx].key.as_deref() else {
-                        return false;
-                    };
-                    profile
-                        .and_then(|profile| profile.vocab.get(token_key))
-                        .map_or(false, is_in_text_review_due)
-                })
-            });
-        match target {
-            Some(ordinal) => {
-                select_ordinal(
-                    app,
-                    &text_id,
-                    &title,
-                    &lang,
-                    &paragraphs,
-                    &paragraph_char_offsets,
-                    &word_positions,
-                    &tokenized,
-                    ordinal,
-                );
-            }
-            None => {
-                app.reader.review_revealed_for = None;
-                app.set_status("Review complete for this text.");
-            }
         }
     }
 
@@ -3583,6 +3604,7 @@ fn select_word(
     app.reader.pending_delete_key = None;
     // In-text review starts unrevealed for every new selection.
     app.reader.review_revealed_for = None;
+    app.reader.review_completed_for = None;
     app.reader.show_word_panel = true;
     app.reader.position_chars = click.paragraph_char_offset;
     if let Some(ordinal) = click.ordinal {
@@ -3755,6 +3777,13 @@ fn show_word_panel(
     let translate_loading_snapshot = app.reader.translate_loading;
     let in_review_mode_snapshot = app.reader.in_review_mode;
     let review_revealed = app.reader.review_revealed_for.as_deref() == Some(key.as_str());
+    let review_completed = app.reader.review_completed_for.as_deref() == Some(key.as_str());
+    let in_text_prompt_label = app.t("sm2.inTextPrompt");
+    let show_answer_label = app.t("sm2.showAnswer");
+    let in_text_rating_label = app.t("sm2.inTextRating");
+    let in_text_recorded_label = app.t("sm2.inTextRecorded");
+    let grade_labels: [String; 5] = std::array::from_fn(|i| app.t(&format!("sm2.grade{}", i + 1)));
+    let review_guesses_snapshot = app.data.prefs.in_text_review_completed_guesses;
     // Smart suggestion (production word-panel suggestion item) computed
     // from an owned snapshot BEFORE the mutable entry borrow below (the
     // separable-verb check scans the vocab, which cannot run while the
@@ -3964,47 +3993,72 @@ fn show_word_panel(
 
         // In-text review masking (production word-panel.ts
         // renderInTextReview): review mode on + in-text-due + not yet
-        // revealed replaces the translation editor with a hidden marker
-        // and a Reveal prompt (Enter works too, see the keyboard flow).
+        // revealed replaces the whole translation item with the prompt
+        // + Show answer button (Enter works too, see the keyboard flow).
         let review_due = is_in_text_review_due(entry);
         let review_masked = in_review_mode_snapshot && review_due && !review_revealed;
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(&translation_label)
-                    .small()
-                    .color(tokens.muted),
-            );
-            if ui
-                .add_enabled(
-                    !translate_loading_snapshot,
-                    egui::Button::new("Auto-translate"),
-                )
-                .clicked()
-            {
-                translate_request_word = Some(entry.word.clone());
-            }
-            if translate_loading_snapshot {
-                ui.spinner();
-            }
-        });
+        // In the masked state production renders only the prompt + Show
+        // answer (no translation label/Auto-translate row to peek around).
+        if !review_masked {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(&translation_label)
+                        .small()
+                        .color(tokens.muted),
+                );
+                if ui
+                    .add_enabled(
+                        !translate_loading_snapshot,
+                        egui::Button::new("Auto-translate"),
+                    )
+                    .clicked()
+                {
+                    translate_request_word = Some(entry.word.clone());
+                }
+                if translate_loading_snapshot {
+                    ui.spinner();
+                }
+            });
+        }
         if review_masked {
-            ui.label(
-                egui::RichText::new("••• (hidden)")
-                    .italics()
-                    .color(tokens.muted),
-            );
-            ui.add_space(4.0);
+            // Production prompt ("What does this word mean? ..."), shown
+            // only until the completed-guess limit; afterwards just the
+            // Show answer button.
+            if review_guesses_snapshot < IN_TEXT_REVIEW_PROMPT_COMPLETION_LIMIT {
+                ui.label(
+                    egui::RichText::new(&in_text_prompt_label)
+                        .small()
+                        .color(tokens.muted),
+                );
+                ui.add_space(4.0);
+            }
             if ui
                 .add(
-                    egui::Button::new(egui::RichText::new("Show answer (Enter)").color(tokens.ink))
-                        .fill(egui::Color32::TRANSPARENT)
-                        .stroke(egui::Stroke::new(1.0, tokens.line))
-                        .min_size(egui::vec2(ui.available_width(), 38.0)),
+                    egui::Button::new(
+                        egui::RichText::new(format!("{show_answer_label} (Enter)"))
+                            .color(tokens.ink),
+                    )
+                    .fill(egui::Color32::TRANSPARENT)
+                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                    .min_size(egui::vec2(ui.available_width(), 38.0)),
                 )
                 .clicked()
             {
                 reveal_requested = true;
             }
+        } else if in_review_mode_snapshot
+            && review_due
+            && review_revealed
+            && !entry.translation.trim().is_empty()
+        {
+            // Revealed answer as read-only text (production
+            // renderInTextReview); the editor below stays for empty
+            // translations and outside in-text review.
+            ui.label(
+                egui::RichText::new(format!("{translation_label}: {}", entry.translation))
+                    .strong()
+                    .color(tokens.ink),
+            );
         } else {
             let translation_response = ui.add(
                 egui::TextEdit::singleline(&mut entry.translation)
@@ -4123,28 +4177,45 @@ fn show_word_panel(
         if review_masked {
             // Answer still hidden: no grade row yet (production shows
             // only the Show-answer prompt until reveal).
-        } else if in_review_mode_snapshot && review_due && review_revealed {
-            // In-text review grades 1-5 (production sm2.grade1-5
-            // meanings, entered as direct SM2/FSRS quality 1..=5):
-            // 1 wrong, but feels familiar; 2 wrong, recall after hint;
-            // 3 correct, hard; 4 correct, slight hesitation;
-            // 5 perfect recall.
+        } else if review_completed {
+            // Grade recorded this selection (production
+            // `inTextReviewCompleted`): stays on the word until the user
+            // clicks another one.
             ui.separator();
-            ui.label("How well did you recall it? (1–5)");
+            ui.label(
+                egui::RichText::new(&in_text_recorded_label)
+                    .small()
+                    .color(tokens.muted),
+            );
+        } else if in_review_mode_snapshot && review_due && review_revealed {
+            // In-text review grades 1-5 (production sm2.grade1-5,
+            // entered as direct SM2/FSRS quality 1..=5): numeric grade
+            // buttons with the meaning legend below, like production.
+            ui.separator();
+            ui.label(&in_text_rating_label);
             ui.horizontal_wrapped(|ui| {
-                for (quality, meaning) in [
-                    (1, "wrong, but feels familiar"),
-                    (2, "wrong, recall after hint"),
-                    (3, "correct, hard"),
-                    (4, "correct, slight hesitation"),
-                    (5, "perfect recall"),
-                ] {
-                    if ui.button(format!("{quality} — {meaning}")).clicked() {
+                for quality in 1..=5 {
+                    if ui
+                        .button(quality.to_string())
+                        .on_hover_text(grade_labels[(quality - 1) as usize].clone())
+                        .clicked()
+                    {
                         grade = Some(quality);
                         grade_via_review = true;
                     }
                 }
             });
+            for quality in 1..=5 {
+                let raw = &grade_labels[(quality - 1) as usize];
+                let meaning = raw
+                    .split_once(" — ")
+                    .map(|(_, m)| m.trim())
+                    .unwrap_or(raw.as_str());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(quality.to_string()).strong());
+                    ui.label(meaning.to_string());
+                });
+            }
             ui.label(format!("Next review: {}", entry.next_date));
         } else if srs::is_due(entry) {
             ui.separator();
@@ -4210,8 +4281,12 @@ fn show_word_panel(
             crate::tts::play_review_grade_sound(quality);
         }
         if grade_via_review {
-            // The show() advance step selects the next in-text-due word.
-            app.reader.review_advance_pending = true;
+            // Production parity: stay on the word in the recorded state
+            // and count the guess toward the prompt limit (cap 3).
+            app.reader.review_completed_for = Some(key.clone());
+            app.data.prefs.in_text_review_completed_guesses =
+                (app.data.prefs.in_text_review_completed_guesses.max(0) + 1)
+                    .min(IN_TEXT_REVIEW_PROMPT_COMPLETION_LIMIT);
         }
     }
     if speak_requested {
@@ -5084,6 +5159,7 @@ fn apply_separable_suggestion(
     app.selected_word_key = Some(key);
     app.reader.pending_delete_key = None;
     app.reader.review_revealed_for = None;
+    app.reader.review_completed_for = None;
     app.reader.show_word_panel = true;
     app.save();
     app.set_status(format!("Selected suggested word: {suggested}"));
