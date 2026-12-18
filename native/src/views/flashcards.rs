@@ -13,7 +13,7 @@
 //! production), applied through the same `srs::apply_review` path.
 
 use crate::app::WordHunterApp;
-use crate::model::{now_iso, WordEntry};
+use crate::model::{now_iso, VocabStatus, WordEntry};
 use crate::srs;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -716,6 +716,295 @@ fn tr(app: &WordHunterApp, key: &str, fallback: &str) -> String {
         fallback.to_string()
     } else {
         text
+    }
+}
+
+fn bin_labels_fallback(app: &WordHunterApp, key: &str, fallback: &[&str]) -> Vec<String> {
+    let parts: Vec<String> = app.t(key).split('|').map(|s| s.to_string()).collect();
+    if parts.len() == fallback.len() {
+        parts
+    } else {
+        fallback.iter().map(|s| s.to_string()).collect()
+    }
+}
+
+/// Review-section chart + upcoming-reviews list (production
+/// `vocabulary/review-chart.ts`): a persisted chart-type selector
+/// (`reviewGraphType`), the chart itself, and the next-30 due list
+/// with per-row removal back to Ignored (`removeFromSrs`), gated by
+/// the persisted `reviewUpcomingVisible` toggle.
+fn review_chart_section(
+    app: &mut WordHunterApp,
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+    queue: &[String],
+) {
+    use crate::model::WordEntry;
+    let today_days = crate::model::days_since_epoch();
+    let auto_add_learning_only = app.data.prefs.auto_add_learning_only;
+    let entries: Vec<(String, WordEntry)> = app
+        .data
+        .profile()
+        .map(|p| {
+            p.vocab
+                .iter()
+                .map(|(k, e)| (k.clone(), e.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let entry_values: Vec<WordEntry> = entries.iter().map(|(_, e)| e.clone()).collect();
+    let queue_entries: Vec<WordEntry> = entries
+        .iter()
+        .filter(|(_, e)| crate::srs::is_in_review_queue(e, auto_add_learning_only))
+        .map(|(_, e)| e.clone())
+        .collect();
+
+    ui.add_space(14.0);
+    ui.separator();
+    ui.add_space(8.0);
+    // Chart type selector (persisted in reviewGraphType).
+    let chart_types: [(&str, &str); 5] = [
+        ("heatmap", "settings.reviewGraphHeatmap"),
+        ("dueForecast", "settings.reviewGraphDue"),
+        ("intervals", "settings.reviewGraphIntervals"),
+        ("easeDistribution", "settings.reviewGraphEase"),
+        ("repetitions", "settings.reviewGraphReps"),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new(app.t("settings.reviewGraphType"))
+                .strong()
+                .color(tokens.ink),
+        );
+        for (code, key) in chart_types {
+            let selected = app.data.prefs.review_graph_type == code;
+            let btn = egui::Button::new(egui::RichText::new(app.t(key)).color(if selected {
+                tokens.accent_ink
+            } else {
+                tokens.ink
+            }))
+            .fill(if selected {
+                tokens.accent
+            } else {
+                tokens.panel_strong
+            });
+            if ui.add(btn).clicked() {
+                app.data.prefs.review_graph_type = code.to_string();
+                app.save();
+            }
+        }
+    });
+    ui.add_space(6.0);
+    let month_labels: Vec<String> = app
+        .t("graphs.monthLabels")
+        .split('|')
+        .map(|s| s.to_string())
+        .collect();
+    match app.data.prefs.review_graph_type.as_str() {
+        "dueForecast" => {
+            let (bins, _, _) = crate::views::graphs::due_forecast_bins(
+                &entry_values,
+                today_days,
+                false,
+                auto_add_learning_only,
+                &app.t("graphs.overdue"),
+                &app.t("graphs.today"),
+                &month_labels,
+                tokens,
+                21,
+            );
+            crate::views::graphs::paint_bar_chart(ui, tokens, &bins, 160.0);
+        }
+        "intervals" => {
+            let labels = bin_labels_fallback(
+                app,
+                "graphs.binIntervalLabels",
+                &["0", "1-3", "4-7", "8-14", "15-30", "31-90", "90+"],
+            );
+            let bins = crate::views::graphs::interval_bins(&queue_entries, &labels, tokens.blue);
+            crate::views::graphs::paint_bar_chart(ui, tokens, &bins, 160.0);
+        }
+        "easeDistribution" => {
+            let labels = bin_labels_fallback(
+                app,
+                "graphs.binEaseLabels",
+                &["1.4-1.6", "1.7-2.0", "2.1-2.5", "2.6-3.0", ">3.0"],
+            );
+            let bins = crate::views::graphs::ease_bins(
+                &queue_entries,
+                &labels,
+                &app.t("graphs.leeches"),
+                &[
+                    tokens.red,
+                    tokens.blue,
+                    tokens.blue,
+                    tokens.blue,
+                    tokens.blue,
+                    tokens.green,
+                ],
+                tokens.blue,
+            );
+            crate::views::graphs::paint_bar_chart(ui, tokens, &bins, 160.0);
+        }
+        "repetitions" => {
+            let labels = bin_labels_fallback(
+                app,
+                "graphs.binRepsLabels",
+                &["0", "1", "2-3", "4-7", "8-15", "15+"],
+            );
+            let bins = crate::views::graphs::repetition_bins(&queue_entries, &labels, tokens.green);
+            crate::views::graphs::paint_bar_chart(ui, tokens, &bins, 160.0);
+        }
+        _ => {
+            // Heatmap (default): shared Graphs heatmap over the
+            // recorded review days.
+            const FALLBACK_MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            let months: [&str; 12] = std::array::from_fn(|i| {
+                month_labels
+                    .get(i)
+                    .map(|s| s.as_str())
+                    .unwrap_or(FALLBACK_MONTHS[i])
+            });
+            let reviews = app
+                .data
+                .profile()
+                .map(|p| p.reviews_by_day.clone())
+                .unwrap_or_default();
+            crate::views::graphs::heatmap(ui, &reviews, today_days, 364, &months);
+        }
+    }
+
+    // Upcoming-reviews list (persisted visibility toggle).
+    ui.add_space(10.0);
+    let delta_of = |e: &WordEntry| -> i64 {
+        crate::model::iso_to_days(&e.next_date)
+            .map(|d| d - today_days)
+            .unwrap_or(0)
+    };
+    let in_queue = |e: &WordEntry| crate::srs::is_in_review_queue(e, auto_add_learning_only);
+    let upcoming_total = entries.iter().filter(|(_, e)| in_queue(e)).count();
+    let upcoming_visible = app.data.prefs.review_upcoming_visible;
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(app.t("vocab.upcomingHeading"))
+                .strong()
+                .color(tokens.ink),
+        );
+        let toggle_label = if upcoming_visible {
+            format!("▾ {}", app.t("vocab.upcomingHeading"))
+        } else {
+            format!("▸ {} ({})", app.t("vocab.upcomingHeading"), upcoming_total)
+        };
+        if ui.button(toggle_label).clicked() {
+            app.data.prefs.review_upcoming_visible = !upcoming_visible;
+            app.save();
+        }
+    });
+    if upcoming_visible {
+        let mut due: Vec<&(String, WordEntry)> = entries
+            .iter()
+            .filter(|(_, e)| in_queue(e) && delta_of(e) <= 0)
+            .collect();
+        due.sort_by_key(|(k, _)| queue.iter().position(|q| q == k).unwrap_or(usize::MAX));
+        let mut future: Vec<&(String, WordEntry)> = entries
+            .iter()
+            .filter(|(_, e)| in_queue(e) && delta_of(e) > 0)
+            .collect();
+        future.sort_by_key(|(_, e)| delta_of(e));
+        let ordered: Vec<&(String, WordEntry)> = due.into_iter().chain(future).collect();
+        let total = ordered.len();
+        let mut remove_key: Option<String> = None;
+        if total == 0 {
+            ui.label(egui::RichText::new(app.t("vocab.upcomingEmpty")).color(tokens.muted));
+        } else {
+            for (key, entry) in ordered.iter().take(30) {
+                let delta = delta_of(entry);
+                let when = if delta < 0 {
+                    app.t("vocab.upcomingOverdue")
+                        .replace("{days}", &(-delta).to_string())
+                } else if delta == 0 {
+                    app.t("vocab.upcomingToday")
+                } else if delta == 1 {
+                    app.t("vocab.upcomingTomorrow")
+                } else {
+                    app.t("vocab.upcomingInDays")
+                        .replace("{days}", &delta.to_string())
+                };
+                let meta =
+                    if app.data.prefs.srs_algorithm == "fsrs" || entry.srs_algorithm == "fsrs" {
+                        app.t("vocab.fsrsMeta")
+                            .replace("{stability}", &format!("{:.2}", entry.stability))
+                            .replace("{difficulty}", &format!("{:.2}", entry.difficulty))
+                    } else {
+                        app.t("vocab.sm2Meta")
+                            .replace("{efactor}", &format!("{:.2}", entry.efactor))
+                    };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(entry.word.clone())
+                            .strong()
+                            .color(tokens.ink),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {} · {} · {} {}",
+                            entry.next_date,
+                            when,
+                            meta,
+                            app.t("vocab.repetitionsAbbr"),
+                            entry.repetition
+                        ))
+                        .small()
+                        .color(tokens.muted),
+                    );
+                    if ui
+                        .button("×")
+                        .on_hover_text(app.t("vocab.upcomingRemoveTitle"))
+                        .clicked()
+                    {
+                        remove_key = Some(key.clone());
+                    }
+                });
+            }
+            if total > 30 {
+                ui.label(
+                    egui::RichText::new(
+                        app.t("vocab.upcomingMore")
+                            .replace("{count}", &(total - 30).to_string()),
+                    )
+                    .small()
+                    .color(tokens.muted),
+                );
+            }
+        }
+        if let Some(key) = remove_key {
+            // Production removeFromSrs: ignore the entry (kept, but out
+            // of the queue), sound if newly ignored, reset selection.
+            let mut changed = false;
+            {
+                let profile = app.data.profile_mut();
+                if let Some(entry) = profile.vocab.get_mut(&key) {
+                    if entry.status != VocabStatus::Ignored {
+                        entry.status = VocabStatus::Ignored;
+                        entry.updated_at = crate::model::now_iso();
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                app.flashcards.order.retain(|k| k != &key);
+                if app.flashcards.current_key.as_deref() == Some(key.as_str()) {
+                    app.flashcards.current_key = None;
+                    app.flashcards.revealed = false;
+                }
+                app.save();
+                if app.data.prefs.status_sounds_enabled {
+                    crate::tts::play_status_sound(VocabStatus::Ignored);
+                }
+            }
+        }
     }
 }
 
@@ -1596,6 +1885,9 @@ fn show_column(
             app.set_status(format!("{recorded} {word} — {next_due}"));
         }
     }
+
+    // Review chart + upcoming reviews (production review-chart.ts).
+    review_chart_section(app, ui, &tokens, queue);
 
     // Speaker button: same desktop TTS thread pattern as vocab.rs.
     if let Some((word, speak_lang)) = speak_request {

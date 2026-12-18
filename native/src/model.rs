@@ -818,6 +818,15 @@ pub struct Prefs {
     /// `reviewReverse`, default off).
     #[serde(default)]
     pub review_reverse: bool,
+    /// Flashcards review chart type: "heatmap" (default),
+    /// "dueForecast", "intervals", "easeDistribution" or
+    /// "repetitions" (production `reviewGraphType`).
+    #[serde(default = "default_review_graph_type")]
+    pub review_graph_type: String,
+    /// Show the upcoming-reviews list in Flashcards (production
+    /// `reviewUpcomingVisible`, default off).
+    #[serde(default)]
+    pub review_upcoming_visible: bool,
     /// Translator view source/target languages (production
     /// `translationSourceLanguage`/`translationTargetLanguage`;
     /// empty = derive from learning/UI language at use).
@@ -1064,6 +1073,9 @@ fn default_true() -> bool {
 fn default_card_stats_mode() -> String {
     "percentages".to_string()
 }
+fn default_review_graph_type() -> String {
+    "heatmap".to_string()
+}
 fn default_tts_highlight_version() -> i64 {
     1
 }
@@ -1100,6 +1112,8 @@ impl Default for Prefs {
             tts_word_highlight_default_version: 1,
             removal_behavior: "ignored".to_string(),
             review_reverse: false,
+            review_graph_type: "heatmap".to_string(),
+            review_upcoming_visible: false,
             translation_source_language: String::new(),
             translation_target_language: String::new(),
             ai_explanation_effort: String::new(),

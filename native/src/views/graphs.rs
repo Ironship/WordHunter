@@ -24,7 +24,7 @@
 //! at the right edge. Undated entries count from the series start.
 
 use crate::app::WordHunterApp;
-use crate::model::{days_since_epoch, days_to_iso, iso_to_days, VocabStatus};
+use crate::model::{days_since_epoch, days_to_iso, iso_to_days, VocabStatus, WordEntry};
 use crate::srs;
 use eframe::egui;
 use std::collections::BTreeMap;
@@ -231,6 +231,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut added_by_day: BTreeMap<String, i64> = BTreeMap::new();
     let mut reviews_by_day: BTreeMap<String, i64> = BTreeMap::new();
     // CEFR series inputs: added_at days for known / known+learning entries.
+    let mut entries_snapshot: Vec<WordEntry> = Vec::new();
     let mut known_added_days: Vec<i64> = Vec::new();
     let mut known_added_undated: i64 = 0;
     let mut potential_added_days: Vec<i64> = Vec::new();
@@ -239,20 +240,32 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     if let Some(profile) = app.data.profile() {
         reviews_by_day = profile.reviews_by_day.clone();
         for w in profile.vocab.values() {
+            entries_snapshot.push(w.clone());
             if w.added_at.len() >= 10 {
                 *added_by_day
                     .entry(w.added_at[..10].to_string())
                     .or_insert(0) += 1;
             }
-            let added_day = if w.added_at.len() >= 10 {
-                iso_to_days(&w.added_at[..10])
-            } else {
-                None
+            let day_of = |s: &str| -> Option<i64> {
+                if s.len() >= 10 {
+                    iso_to_days(&s[..10])
+                } else {
+                    None
+                }
             };
+            // Production knownAt/progressAt fallback chains (no knownAt
+            // field natively): known uses updated→lastReviewed→added,
+            // progress uses updated→added→lastReviewed.
+            let known_day = day_of(&w.updated_at)
+                .or_else(|| day_of(&w.last_reviewed_at))
+                .or_else(|| day_of(&w.added_at));
+            let progress_day = day_of(&w.updated_at)
+                .or_else(|| day_of(&w.added_at))
+                .or_else(|| day_of(&w.last_reviewed_at));
             match w.status {
                 VocabStatus::Known => {
                     known += 1;
-                    match added_day {
+                    match known_day {
                         Some(day) => {
                             known_added_days.push(day);
                             potential_added_days.push(day);
@@ -263,7 +276,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     }
                 }
-                VocabStatus::Learning => match added_day {
+                VocabStatus::Learning => match progress_day {
                     Some(day) => potential_added_days.push(day),
                     None => potential_added_undated += 1,
                 },
@@ -530,6 +543,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     &reviews_by_day,
                     &added_by_day,
                 );
+
+                // --- Production chart grid (due/status/intervals/ease/
+                // repetitions/added/weekday/mature/FSRS) -------------------
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(10.0);
+                charts_grid(
+                    app,
+                    ui,
+                    &tokens,
+                    &entries_snapshot,
+                    &month_labels,
+                    today_days,
+                    selected_range,
+                );
+                ui.add_space(6.0);
 
                 // --- AI summary (production `.graphs-ai-summary` below the
                 // charts; there the button is hidden unless configured, here
@@ -1145,6 +1174,1045 @@ fn axis_date_label(iso: &str, with_year: bool) -> String {
     }
 }
 
+// --- Production chart grid (`graphs/charts.ts` renderers) ------------------
+//
+// The nine chart types below port the production canvas renderers to
+// egui painting: due forecast, status donut, interval histogram,
+// ease factors, repetitions, added over time, day of week,
+// mature-vs-young donut and the FSRS scatter. (Vocab progress is the
+// CEFR chart above.) Hover tooltips replace production's canvas
+// hot-areas; per-chart collapsible data tables are not ported (the
+// heatmap data table above remains the single table).
+
+pub(crate) struct ChartBin {
+    pub(crate) label: String,
+    pub(crate) val: i64,
+    pub(crate) color: egui::Color32,
+}
+
+/// Production `buildAxisTicks` (helpers.ts): nice-step axis ticks.
+fn build_axis_ticks(max_value: f64, tick_count: usize) -> (f64, Vec<f64>) {
+    let top = max_value.max(0.0);
+    if top <= tick_count as f64 {
+        return (
+            tick_count as f64,
+            (0..=tick_count).map(|i| i as f64).collect(),
+        );
+    }
+    let rough = top / tick_count as f64;
+    let magnitude = 10f64.powf(rough.log10().floor());
+    let mut step = magnitude * 10.0;
+    for multiplier in [1.0, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0] {
+        if multiplier * magnitude >= rough - 1e-9 {
+            step = multiplier * magnitude;
+            break;
+        }
+    }
+    if top == top.trunc() {
+        step = step.ceil().max(1.0);
+    }
+    (
+        step * tick_count as f64,
+        (0..=tick_count).map(|i| i as f64 * step).collect(),
+    )
+}
+
+fn fmt_tick(v: f64) -> String {
+    if v == v.trunc() {
+        format!("{}", v as i64)
+    } else {
+        let s = format!("{v:.6}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// One production `drawBarChart` canvas translated to egui painting
+/// (gridlines, nice axis ticks, rounded bars, value labels, hover
+/// tooltip with the bin's count).
+pub(crate) fn paint_bar_chart(
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+    bins: &[ChartBin],
+    height: f32,
+) {
+    let width = ui.available_width().max(160.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter().clone();
+    let pad_left = 44.0;
+    let pad_right = 14.0;
+    let pad_top = 26.0;
+    let pad_bottom = 30.0;
+    let plot = egui::Rect::from_min_max(
+        rect.min + egui::vec2(pad_left, pad_top),
+        rect.max - egui::vec2(pad_right, pad_bottom),
+    );
+    if plot.width() <= 0.0 || plot.height() <= 0.0 || bins.is_empty() {
+        return;
+    }
+    let max_val = bins.iter().map(|b| b.val).max().unwrap_or(0).max(1) as f64;
+    let (axis_max, ticks) = build_axis_ticks(max_val, 4);
+    for (i, tick) in ticks.iter().enumerate() {
+        let y = plot.max.y - (i as f32 / (ticks.len() - 1) as f32) * plot.height();
+        painter.line_segment(
+            [egui::pos2(plot.min.x, y), egui::pos2(plot.max.x, y)],
+            egui::Stroke::new(0.5, tokens.line.gamma_multiply(0.6)),
+        );
+        painter.text(
+            egui::pos2(plot.min.x - 6.0, y),
+            egui::Align2::RIGHT_CENTER,
+            fmt_tick(*tick),
+            egui::FontId::proportional(11.0),
+            tokens.muted,
+        );
+    }
+    painter.rect_stroke(
+        plot,
+        egui::CornerRadius::ZERO,
+        egui::Stroke::new(1.0, tokens.line),
+        egui::StrokeKind::Inside,
+    );
+    let n = bins.len() as f32;
+    let slot = plot.width() / n;
+    let bar_w = (slot - if bins.len() > 7 { 4.0 } else { 6.0 }).max(3.0);
+    let label_step = ((bins.len() as f32 * 52.0) / plot.width().max(1.0))
+        .ceil()
+        .max(1.0) as usize;
+    let mut hovered: Option<usize> = None;
+    for (i, bin) in bins.iter().enumerate() {
+        let h = (bin.val as f32 / axis_max as f32) * plot.height();
+        let x = plot.min.x + i as f32 * slot + 3.0;
+        let bar_rect = egui::Rect::from_min_max(
+            egui::pos2(x, plot.max.y - h.max(0.5)),
+            egui::pos2(x + bar_w, plot.max.y),
+        );
+        painter.rect_filled(
+            bar_rect,
+            egui::CornerRadius {
+                nw: 2,
+                ne: 2,
+                sw: 1,
+                se: 1,
+            },
+            bin.color.gamma_multiply(0.85),
+        );
+        if bin.val > 0 {
+            let ly = bar_rect.min.y - 4.0;
+            if ly >= plot.min.y + 12.0 {
+                painter.text(
+                    egui::pos2(x + bar_w / 2.0, ly),
+                    egui::Align2::CENTER_BOTTOM,
+                    bin.val.to_string(),
+                    egui::FontId::proportional(11.0),
+                    tokens.ink,
+                );
+            }
+        }
+        if i % label_step == 0 {
+            painter.text(
+                egui::pos2(x + bar_w / 2.0, plot.max.y + 8.0),
+                egui::Align2::CENTER_TOP,
+                bin.label.clone(),
+                egui::FontId::proportional(10.0),
+                tokens.muted,
+            );
+        }
+        if let Some(pos) = response.hover_pos() {
+            if bar_rect.contains(pos) {
+                hovered = Some(i);
+            }
+        }
+    }
+    if let Some(i) = hovered {
+        let bin = &bins[i];
+        if let Some(pos) = response.hover_pos() {
+            // Manual painted tooltip (like the heatmap's): egui 0.38
+            // has no free show_tooltip_at_pointer helper.
+            let text = format!("{}: {}", bin.label, bin.val);
+            let galley =
+                painter.layout_no_wrap(text.clone(), egui::FontId::proportional(12.0), tokens.ink);
+            let mut tip = egui::Rect::from_min_size(
+                pos + egui::vec2(12.0, 14.0),
+                galley.size() + egui::vec2(16.0, 10.0),
+            );
+            if tip.max.x > rect.max.x {
+                tip = tip.translate(egui::vec2(rect.max.x - tip.max.x, 0.0));
+            }
+            if tip.max.y > rect.max.y {
+                tip = tip.translate(egui::vec2(0.0, rect.max.y - tip.max.y));
+            }
+            painter.rect_filled(tip, 4.0, tokens.panel_strong);
+            painter.rect_stroke(
+                tip,
+                4.0,
+                egui::Stroke::new(1.0, tokens.line),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                tip.center(),
+                egui::Align2::CENTER_CENTER,
+                text,
+                egui::FontId::proportional(12.0),
+                tokens.ink,
+            );
+        }
+    }
+}
+
+/// One chart cell: production graph-cell frame with a centered title
+/// (and optional subtitle) above the painted chart.
+fn chart_cell(
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+    title: &str,
+    subtitle: Option<String>,
+    content: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::new()
+        .fill(tokens.panel_strong)
+        .stroke(egui::Stroke::new(1.0, tokens.line))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new(title).strong().color(tokens.ink));
+            });
+            if let Some(subtitle) = subtitle {
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new(subtitle).small().color(tokens.muted));
+                });
+            }
+            ui.add_space(6.0);
+            content(ui);
+        });
+    ui.add_space(12.0);
+}
+
+/// Production donut charts (status distribution / mature-vs-young):
+/// filled slices from -90°, panel-colored center hole with the total.
+/// Returns the clicked slice index (production's status donut opens
+/// the Vocabulary filtered to that status).
+fn paint_donut(
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+    slices: &[(String, i64, egui::Color32)],
+    inner_ratio: f32,
+    total: i64,
+    total_label: &str,
+    height: f32,
+) -> Option<usize> {
+    let width = ui.available_width().max(160.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    let painter = ui.painter().clone();
+    let center = egui::pos2(rect.center().x, rect.center().y);
+    let r = (height / 2.0 - 12.0).min(width / 2.0 - 10.0).max(10.0);
+    let ir = r * inner_ratio;
+    let total = total.max(1);
+    let mut angle = -std::f32::consts::FRAC_PI_2;
+    let mut ranges: Vec<(f32, f32)> = Vec::with_capacity(slices.len());
+    for (_, val, color) in slices {
+        let sweep = (*val).max(0) as f32 / total as f32 * std::f32::consts::TAU;
+        if sweep > 0.0 {
+            // Triangle fan (each sub-triangle is convex, unlike a
+            // >180-degree slice polygon).
+            let steps = ((sweep * 57.3).ceil() as usize).max(2);
+            // Overlapping sub-triangles (angles expanded by 40% of a
+            // step on both sides, rim +0.75px) hide the anti-aliasing
+            // seams between fan triangles.
+            let step_angle = sweep / steps as f32;
+            for k in 0..steps {
+                let a0 = angle + step_angle * (k as f32 - 0.4);
+                let a1 = angle + step_angle * ((k + 1) as f32 + 0.4);
+                let p0 = egui::pos2(
+                    center.x + (r + 0.75) * a0.cos(),
+                    center.y + (r + 0.75) * a0.sin(),
+                );
+                let p1 = egui::pos2(
+                    center.x + (r + 0.75) * a1.cos(),
+                    center.y + (r + 0.75) * a1.sin(),
+                );
+                painter.add(egui::Shape::convex_polygon(
+                    vec![center, p0, p1],
+                    *color,
+                    egui::Stroke::NONE,
+                ));
+            }
+        }
+        ranges.push((angle, angle + sweep));
+        angle += sweep;
+    }
+    painter.circle_filled(center, ir, tokens.panel_strong);
+    painter.text(
+        egui::pos2(center.x, center.y - 5.0),
+        egui::Align2::CENTER_CENTER,
+        total.to_string(),
+        egui::FontId::proportional(20.0),
+        tokens.ink,
+    );
+    painter.text(
+        egui::pos2(center.x, center.y + 15.0),
+        egui::Align2::CENTER_CENTER,
+        total_label.to_string(),
+        egui::FontId::proportional(10.0),
+        tokens.muted,
+    );
+    if response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let dx = pos.x - center.x;
+            let dy = pos.y - center.y;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if (ir..=r).contains(&dist) {
+                let mut a = dy.atan2(dx);
+                if a < -std::f32::consts::FRAC_PI_2 {
+                    a += std::f32::consts::TAU;
+                }
+                for (idx, (start, end)) in ranges.iter().enumerate() {
+                    let sa = if *start < -std::f32::consts::FRAC_PI_2 {
+                        start + std::f32::consts::TAU
+                    } else {
+                        *start
+                    };
+                    let ea = if *end < -std::f32::consts::FRAC_PI_2 {
+                        end + std::f32::consts::TAU
+                    } else {
+                        *end
+                    };
+                    if a >= sa && a <= ea && slices[idx].1 > 0 {
+                        return Some(idx);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn donut_legend(
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+    slices: &[(String, i64, egui::Color32)],
+) {
+    ui.horizontal_wrapped(|ui| {
+        for (label, val, color) in slices {
+            if *val <= 0 {
+                continue;
+            }
+            let (_, swatch) = ui.allocate_space(egui::vec2(10.0, 10.0));
+            ui.painter().rect_filled(swatch, 2.0, *color);
+            ui.label(egui::RichText::new(format!("{label}: {val}")).color(tokens.ink));
+            ui.add_space(14.0);
+        }
+    });
+}
+
+/// Production `projectDueBuckets` + all-time monthly variant: bins of
+/// upcoming reviews (with one simulated good review for due cards in
+/// recent mode), an overdue-first bin in all mode returns it first
+/// through the returned bins order (recent mode puts overdue first
+/// too), plus `(total, overdue)` counts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn due_forecast_bins(
+    entries: &[WordEntry],
+    today_days: i64,
+    all_time: bool,
+    auto_add_learning_only: bool,
+    overdue_label: &str,
+    today_label: &str,
+    month_labels: &[String],
+    tokens: &crate::app::ThemeTokens,
+    horizon: usize,
+) -> (Vec<ChartBin>, i64, i64) {
+    if all_time {
+        let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+        let mut overdue = 0i64;
+        let mut total = 0i64;
+        let mut latest = today_days;
+        for e in entries {
+            if !srs::is_in_review_queue(e, auto_add_learning_only) || e.next_date.is_empty() {
+                continue;
+            }
+            total += 1;
+            let Some(nd) = iso_to_days(&e.next_date) else {
+                continue;
+            };
+            let delta = nd - today_days;
+            if delta < 0 {
+                overdue += 1;
+                continue;
+            }
+            latest = latest.max(nd);
+            *counts.entry(days_to_iso(nd)[..7].to_string()).or_insert(0) += 1;
+        }
+        let (ty, tm) = iso_year_month(today_days);
+        let (ly, lm) = iso_year_month(latest);
+        let month_span = (ly - ty) * 12 + (lm - tm);
+        let mut bins: Vec<ChartBin> = Vec::new();
+        if month_span > 24 {
+            for year in ty..=ly {
+                let val = counts
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(&format!("{year:04}")))
+                    .map(|(_, v)| *v)
+                    .sum();
+                bins.push(ChartBin {
+                    label: year.to_string(),
+                    val,
+                    color: tokens.blue,
+                });
+            }
+        } else {
+            for offset in 0..=month_span {
+                let total_month = ty * 12 + (tm - 1) + offset;
+                let (y, m) = (total_month.div_euclid(12), total_month.rem_euclid(12) + 1);
+                let key = format!("{y:04}-{m:02}");
+                let label = if m == 1 {
+                    format!("{} {y}", month_name(month_labels, m))
+                } else {
+                    month_name(month_labels, m)
+                };
+                bins.push(ChartBin {
+                    label,
+                    val: counts.get(&key).copied().unwrap_or(0),
+                    color: tokens.blue,
+                });
+            }
+        }
+        if overdue > 0 {
+            bins.insert(
+                0,
+                ChartBin {
+                    label: overdue_label.to_string(),
+                    val: overdue,
+                    color: tokens.red,
+                },
+            );
+        }
+        (bins, total, overdue)
+    } else {
+        let mut buckets = vec![0i64; horizon];
+        let mut overdue = 0i64;
+        let mut total = 0i64;
+        for e in entries {
+            if !srs::is_in_review_queue(e, auto_add_learning_only) || e.next_date.is_empty() {
+                continue;
+            }
+            total += 1;
+            let Some(nd) = iso_to_days(&e.next_date) else {
+                continue;
+            };
+            let delta = nd - today_days;
+            if delta < 0 {
+                overdue += 1;
+            } else if delta < horizon as i64 {
+                buckets[delta as usize] += 1;
+            }
+            if delta <= 0 {
+                let (_, sim_next) = srs::simulate_next_review(e, 4, "");
+                if let Some(sd) = iso_to_days(&sim_next).map(|d| d - today_days) {
+                    if sd > 0 && sd < horizon as i64 {
+                        buckets[sd as usize] += 1;
+                    }
+                }
+            }
+        }
+        let mut bins: Vec<ChartBin> = Vec::new();
+        if overdue > 0 {
+            bins.push(ChartBin {
+                label: overdue_label.to_string(),
+                val: overdue,
+                color: tokens.red,
+            });
+        }
+        for (d, count) in buckets.iter().enumerate() {
+            bins.push(ChartBin {
+                label: if d == 0 {
+                    today_label.to_string()
+                } else {
+                    format!("+{d}")
+                },
+                val: *count,
+                color: if d == 0 { tokens.green } else { tokens.blue },
+            });
+        }
+        (bins, total, overdue)
+    }
+}
+
+fn iso_year_month(days: i64) -> (i64, i64) {
+    let iso = days_to_iso(days);
+    let year: i64 = iso.get(0..4).and_then(|s| s.parse().ok()).unwrap_or(1970);
+    let month: i64 = iso.get(5..7).and_then(|s| s.parse().ok()).unwrap_or(1);
+    (year, month)
+}
+
+fn month_name(month_labels: &[String], month: i64) -> String {
+    month_labels
+        .get((month - 1) as usize)
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub(crate) fn interval_bins(
+    entries: &[WordEntry],
+    labels: &[String],
+    color: egui::Color32,
+) -> Vec<ChartBin> {
+    let limits: [f64; 8] = [
+        f64::NEG_INFINITY,
+        0.0,
+        3.0,
+        7.0,
+        14.0,
+        30.0,
+        90.0,
+        f64::INFINITY,
+    ];
+    let mut bins: Vec<ChartBin> = labels
+        .iter()
+        .map(|label| ChartBin {
+            label: label.clone(),
+            val: 0,
+            color,
+        })
+        .collect();
+    for e in entries {
+        if e.status == VocabStatus::Ignored || e.status == VocabStatus::Known {
+            continue;
+        }
+        let interval = e.interval as f64;
+        for i in 0..bins.len() {
+            if interval >= limits[i] && interval <= limits[i + 1] {
+                bins[i].val += 1;
+                break;
+            }
+        }
+    }
+    bins
+}
+
+pub(crate) fn ease_bins(
+    entries: &[WordEntry],
+    range_labels: &[String],
+    leech_label: &str,
+    colors: &[egui::Color32],
+    default_color: egui::Color32,
+) -> Vec<ChartBin> {
+    let thresholds = [1.3, 1.6, 2.0, 2.5, 3.0, f64::INFINITY];
+    let mut labels = vec![leech_label.to_string()];
+    labels.extend(range_labels.iter().cloned());
+    let mut bins: Vec<ChartBin> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| ChartBin {
+            label: label.clone(),
+            val: 0,
+            color: colors.get(i).copied().unwrap_or(default_color),
+        })
+        .collect();
+    for e in entries {
+        if e.status == VocabStatus::Ignored
+            || e.status == VocabStatus::Known
+            || e.srs_algorithm == "fsrs"
+        {
+            continue;
+        }
+        let ease = if e.efactor.is_finite() {
+            e.efactor
+        } else {
+            2.5
+        };
+        if let Some(index) = thresholds.iter().position(|t| ease <= *t) {
+            if let Some(bin) = bins.get_mut(index) {
+                bin.val += 1;
+            }
+        }
+    }
+    bins
+}
+
+pub(crate) fn repetition_bins(
+    entries: &[WordEntry],
+    labels: &[String],
+    color: egui::Color32,
+) -> Vec<ChartBin> {
+    let limits: [f64; 7] = [f64::NEG_INFINITY, 0.0, 1.0, 3.0, 7.0, 15.0, f64::INFINITY];
+    let mut bins: Vec<ChartBin> = labels
+        .iter()
+        .map(|label| ChartBin {
+            label: label.clone(),
+            val: 0,
+            color,
+        })
+        .collect();
+    for e in entries {
+        if e.status == VocabStatus::Ignored || e.status == VocabStatus::Known {
+            continue;
+        }
+        let rep = e.repetition as f64;
+        for i in 0..bins.len() {
+            if rep >= limits[i] && rep <= limits[i + 1] {
+                bins[i].val += 1;
+                break;
+            }
+        }
+    }
+    bins
+}
+
+fn added_bins(
+    entries: &[WordEntry],
+    today_days: i64,
+    all_time: bool,
+    month_labels: &[String],
+    color: egui::Color32,
+) -> Vec<ChartBin> {
+    let dated: Vec<i64> = entries
+        .iter()
+        .filter(|e| e.status != VocabStatus::Ignored)
+        .filter_map(|e| {
+            if e.added_at.len() >= 10 {
+                iso_to_days(&e.added_at[..10])
+            } else {
+                None
+            }
+        })
+        .collect();
+    let (ty, tm) = iso_year_month(today_days);
+    if !all_time {
+        let mut bins: Vec<ChartBin> = Vec::new();
+        for back in (0..12).rev() {
+            let total_month = ty * 12 + (tm - 1) - back;
+            let (y, m) = (total_month.div_euclid(12), total_month.rem_euclid(12) + 1);
+            let val = dated
+                .iter()
+                .filter(|d| {
+                    let (ey, em) = iso_year_month(**d);
+                    ey == y && em == m
+                })
+                .count() as i64;
+            bins.push(ChartBin {
+                label: month_name(month_labels, m),
+                val,
+                color,
+            });
+        }
+        return bins;
+    }
+    if dated.is_empty() {
+        return vec![ChartBin {
+            label: month_name(month_labels, tm),
+            val: 0,
+            color,
+        }];
+    }
+    let first = *dated.iter().min().unwrap_or(&today_days);
+    let (fy, fm) = iso_year_month(first);
+    let month_span = (ty - fy) * 12 + (tm - fm);
+    if month_span > 24 {
+        return (fy..=ty)
+            .map(|y| ChartBin {
+                label: y.to_string(),
+                val: dated.iter().filter(|d| iso_year_month(**d).0 == y).count() as i64,
+                color,
+            })
+            .collect();
+    }
+    let mut bins: Vec<ChartBin> = Vec::new();
+    for offset in 0..=month_span {
+        let total_month = fy * 12 + (fm - 1) + offset;
+        let (y, m) = (total_month.div_euclid(12), total_month.rem_euclid(12) + 1);
+        let label = if m == 1 {
+            format!("{} {y}", month_name(month_labels, m))
+        } else {
+            month_name(month_labels, m)
+        };
+        bins.push(ChartBin {
+            label,
+            val: dated
+                .iter()
+                .filter(|d| iso_year_month(**d) == (y, m))
+                .count() as i64,
+            color,
+        });
+    }
+    bins
+}
+
+/// Production `countReviewsByWeekday`: reviews_by_day counts by local
+/// weekday (Sun=0), plus entries reviewed before the counter starts.
+fn weekday_counts(entries: &[WordEntry], reviews_by_day: &BTreeMap<String, i64>) -> [i64; 7] {
+    let mut counts = [0i64; 7];
+    let mut first_counted = "";
+    for (day, reviews) in reviews_by_day {
+        if *reviews > 0 {
+            if first_counted.is_empty() || day.as_str() < first_counted {
+                first_counted = day.as_str();
+            }
+            if let Some(days) = iso_to_days(day) {
+                counts[weekday_sun0(days) as usize] += *reviews;
+            }
+        }
+    }
+    for e in entries {
+        if e.status == VocabStatus::Ignored || e.last_reviewed_at.len() < 10 {
+            continue;
+        }
+        let day_str = &e.last_reviewed_at[..10];
+        if !first_counted.is_empty() && day_str >= first_counted {
+            continue;
+        }
+        if let Some(days) = iso_to_days(day_str) {
+            counts[weekday_sun0(days) as usize] += 1;
+        }
+    }
+    counts
+}
+
+fn weekday_sun0(days_since_epoch: i64) -> i64 {
+    // 1970-01-01 (day 0) was a Thursday (= 4 with Sunday = 0).
+    (days_since_epoch + 4).rem_euclid(7)
+}
+
+fn mature_young_counts(entries: &[WordEntry]) -> (i64, i64) {
+    let (mut young, mut mature) = (0i64, 0i64);
+    for e in entries {
+        if e.status == VocabStatus::Ignored {
+            continue;
+        }
+        if e.interval >= 21 {
+            mature += 1;
+        } else {
+            young += 1;
+        }
+    }
+    (young, mature)
+}
+
+fn fsrs_points(entries: &[WordEntry]) -> Vec<(f64, f64)> {
+    entries
+        .iter()
+        .filter(|e| {
+            e.status != VocabStatus::Ignored && e.srs_algorithm == "fsrs" && e.stability > 0.0
+        })
+        .map(|e| (e.stability, e.difficulty))
+        .collect()
+}
+
+fn paint_scatter(
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+    points: &[(f64, f64)],
+    height: f32,
+) {
+    let width = ui.available_width().max(160.0);
+    let (rect, _response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter().clone();
+    let pad_left = 52.0;
+    let pad_right = 20.0;
+    let pad_top = 8.0;
+    let pad_bottom = 54.0;
+    let plot = egui::Rect::from_min_max(
+        rect.min + egui::vec2(pad_left, pad_top),
+        rect.max - egui::vec2(pad_right, pad_bottom),
+    );
+    if plot.width() <= 0.0 || plot.height() <= 0.0 {
+        return;
+    }
+    let max_s = points.iter().map(|p| p.0).fold(1.0f64, f64::max);
+    let (axis_max, ticks) = build_axis_ticks(max_s, 4);
+    for (i, tick) in ticks.iter().enumerate().take(5) {
+        let y = plot.max.y - (i as f32 / 4.0) * plot.height();
+        painter.line_segment(
+            [egui::pos2(plot.min.x, y), egui::pos2(plot.max.x, y)],
+            egui::Stroke::new(0.5, tokens.line.gamma_multiply(0.6)),
+        );
+        let x = plot.min.x + (i as f32 / 4.0) * plot.width();
+        painter.line_segment(
+            [egui::pos2(x, plot.min.y), egui::pos2(x, plot.max.y)],
+            egui::Stroke::new(0.5, tokens.line.gamma_multiply(0.6)),
+        );
+        painter.text(
+            egui::pos2(plot.min.x - 6.0, y),
+            egui::Align2::RIGHT_CENTER,
+            fmt_tick(*tick),
+            egui::FontId::proportional(11.0),
+            tokens.muted,
+        );
+        painter.text(
+            egui::pos2(x, plot.max.y + 8.0),
+            egui::Align2::CENTER_TOP,
+            fmt_tick((i as f64 / 4.0) * 10.0),
+            egui::FontId::proportional(11.0),
+            tokens.muted,
+        );
+    }
+    painter.rect_stroke(
+        plot,
+        egui::CornerRadius::ZERO,
+        egui::Stroke::new(1.0, tokens.line),
+        egui::StrokeKind::Inside,
+    );
+    for &(s, d) in points {
+        let x = plot.min.x + (d / 10.0) as f32 * plot.width();
+        let y = plot.max.y - (s / axis_max) as f32 * plot.height();
+        let pos = egui::pos2(
+            x.clamp(plot.min.x, plot.max.x),
+            y.clamp(plot.min.y, plot.max.y),
+        );
+        painter.circle_filled(pos, 4.0, tokens.blue);
+        painter.circle_filled(pos, 2.5, tokens.panel_strong);
+    }
+}
+
+/// The production chart grid below the CEFR chart: due forecast,
+/// status donut, intervals, ease, repetitions, added over time, day
+/// of week, mature-vs-young and the FSRS scatter, in production order.
+fn charts_grid(
+    app: &mut WordHunterApp,
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+    entries: &[WordEntry],
+    month_labels: &[String],
+    today_days: i64,
+    selected_range: GraphRange,
+) {
+    let all_time = selected_range == GraphRange::All;
+    let auto_add_learning_only = app.data.prefs.auto_add_learning_only;
+    let bin_labels = |key: &str, fallback: &[&str]| -> Vec<String> {
+        let raw = app.t(key);
+        let parts: Vec<String> = raw.split('|').map(|s| s.to_string()).collect();
+        if parts.len() == fallback.len() {
+            parts
+        } else {
+            fallback.iter().map(|s| s.to_string()).collect()
+        }
+    };
+    let (due_bins, due_total, due_overdue) = due_forecast_bins(
+        entries,
+        today_days,
+        all_time,
+        auto_add_learning_only,
+        &app.t("graphs.overdue"),
+        &app.t("graphs.today"),
+        month_labels,
+        tokens,
+        30,
+    );
+    let due_title = {
+        let t = app.t("graphs.dueForecast");
+        if all_time {
+            let base = t.split(" (").next().unwrap_or(&t).trim_end();
+            format!("{base} · {}", app.t("graphs.rangeAll"))
+        } else {
+            t
+        }
+    };
+    let due_subtitle = app
+        .t("graphs.totalReviews")
+        .replace("{n}", &due_total.to_string())
+        .replace("{overdue}", &due_overdue.to_string());
+    let status_slices: Vec<(String, i64, egui::Color32)> = [
+        (app.t("vocab.statusNew"), VocabStatus::New, tokens.red),
+        (
+            app.t("vocab.statusLearning"),
+            VocabStatus::Learning,
+            tokens.amber,
+        ),
+        (app.t("vocab.statusKnown"), VocabStatus::Known, tokens.green),
+    ]
+    .iter()
+    .map(|(label, status, color)| {
+        let n = entries.iter().filter(|e| e.status == *status).count() as i64;
+        (label.clone(), n, *color)
+    })
+    .collect();
+    let interval_labels = bin_labels(
+        "graphs.binIntervalLabels",
+        &["0", "1–3", "4–7", "8–14", "15–30", "31–90", "90+"],
+    );
+    let interval_data = interval_bins(entries, &interval_labels, tokens.blue);
+    let ease_labels = bin_labels(
+        "graphs.binEaseLabels",
+        &["1.4-1.6", "1.7-2.0", "2.1-2.5", "2.6-3.0", ">3.0"],
+    );
+    let ease_data = ease_bins(
+        entries,
+        &ease_labels,
+        &app.t("graphs.leeches"),
+        &[
+            tokens.red,
+            tokens.blue,
+            tokens.blue,
+            tokens.blue,
+            tokens.blue,
+            tokens.green,
+        ],
+        tokens.blue,
+    );
+    let ease_total: i64 = ease_data.iter().map(|b| b.val).sum();
+    let rep_labels = bin_labels(
+        "graphs.binRepsLabels",
+        &["0", "1", "2–3", "4–7", "8–15", "15+"],
+    );
+    let rep_data = repetition_bins(entries, &rep_labels, tokens.green);
+    let added_data = added_bins(entries, today_days, all_time, month_labels, tokens.amber);
+    let added_title = {
+        let t = app.t("graphs.addedOverTime");
+        if all_time {
+            let base = t.split(" (").next().unwrap_or(&t).trim_end();
+            format!("{base} · {}", app.t("graphs.rangeAll"))
+        } else {
+            t
+        }
+    };
+    let reviews_by_day = app
+        .data
+        .profile()
+        .map(|p| p.reviews_by_day.clone())
+        .unwrap_or_default();
+    let weekday = weekday_counts(entries, &reviews_by_day);
+    let (young, mature) = mature_young_counts(entries);
+    let scatter = fsrs_points(entries);
+
+    let cols = if ui.available_width() < 760.0 { 1 } else { 2 };
+    let mut status_clicked: Option<usize> = None;
+    ui.columns(cols, |columns| {
+        for (col_offset, ui) in columns.iter_mut().enumerate().take(cols) {
+            for idx in (0..9).filter(|i| i % cols == col_offset) {
+                match idx {
+                    0 => chart_cell(ui, tokens, &due_title, Some(due_subtitle.clone()), |ui| {
+                        paint_bar_chart(ui, tokens, &due_bins, 190.0);
+                    }),
+                    1 => {
+                        let slices = status_slices.clone();
+                        let total_cards: i64 = slices.iter().map(|s| s.1).sum();
+                        let mut clicked_here = None;
+                        chart_cell(
+                            ui,
+                            tokens,
+                            &app.t("graphs.statusDistribution"),
+                            None,
+                            |ui| {
+                                clicked_here = paint_donut(
+                                    ui,
+                                    tokens,
+                                    &slices,
+                                    0.58,
+                                    total_cards,
+                                    &app.t("graphs.totalCards"),
+                                    190.0,
+                                );
+                                donut_legend(ui, tokens, &slices);
+                            },
+                        );
+                        status_clicked = clicked_here;
+                    }
+                    2 => chart_cell(ui, tokens, &app.t("graphs.intervals"), None, |ui| {
+                        paint_bar_chart(ui, tokens, &interval_data, 190.0);
+                    }),
+                    3 => {
+                        let title = app.t("graphs.easeDistribution");
+                        if ease_total == 0 {
+                            chart_cell(ui, tokens, &title, None, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(28.0);
+                                    ui.label(
+                                        egui::RichText::new(app.t("graphs.noEaseData"))
+                                            .color(tokens.muted),
+                                    );
+                                    ui.add_space(28.0);
+                                });
+                            });
+                        } else {
+                            chart_cell(ui, tokens, &title, None, |ui| {
+                                paint_bar_chart(ui, tokens, &ease_data, 190.0);
+                            });
+                        }
+                    }
+                    4 => chart_cell(ui, tokens, &app.t("graphs.repetitions"), None, |ui| {
+                        paint_bar_chart(ui, tokens, &rep_data, 190.0);
+                    }),
+                    5 => chart_cell(ui, tokens, &added_title, None, |ui| {
+                        paint_bar_chart(ui, tokens, &added_data, 190.0);
+                    }),
+                    6 => {
+                        let day_keys = [
+                            "graphs.sunday",
+                            "graphs.monday",
+                            "graphs.tuesday",
+                            "graphs.wednesday",
+                            "graphs.thursday",
+                            "graphs.friday",
+                            "graphs.saturday",
+                        ];
+                        let day_bins: Vec<ChartBin> = day_keys
+                            .iter()
+                            .enumerate()
+                            .map(|(i, key)| ChartBin {
+                                label: app.t(key),
+                                val: weekday[i],
+                                color: if i == 0 { tokens.green } else { tokens.blue },
+                            })
+                            .collect();
+                        chart_cell(ui, tokens, &app.t("graphs.dayOfWeek"), None, |ui| {
+                            paint_bar_chart(ui, tokens, &day_bins, 190.0);
+                        });
+                    }
+                    7 => {
+                        let slices: Vec<(String, i64, egui::Color32)> = vec![
+                            (app.t("graphs.young"), young, tokens.amber),
+                            (app.t("graphs.mature"), mature, tokens.green),
+                        ];
+                        let total_cards = young + mature;
+                        chart_cell(ui, tokens, &app.t("graphs.matureVsYoung"), None, |ui| {
+                            let _ = paint_donut(
+                                ui,
+                                tokens,
+                                &slices,
+                                0.55,
+                                total_cards,
+                                &app.t("graphs.totalCards"),
+                                190.0,
+                            );
+                            donut_legend(ui, tokens, &slices);
+                        });
+                    }
+                    _ => {
+                        let title = app.t("graphs.fsrsTitle");
+                        if scatter.is_empty() {
+                            chart_cell(ui, tokens, &title, None, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(28.0);
+                                    ui.label(
+                                        egui::RichText::new(app.t("graphs.noFsrsData"))
+                                            .color(tokens.muted),
+                                    );
+                                    ui.add_space(28.0);
+                                });
+                            });
+                        } else {
+                            chart_cell(ui, tokens, &title, None, |ui| {
+                                paint_scatter(ui, tokens, &scatter, 190.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(app.t("graphs.difficulty"))
+                                            .small()
+                                            .color(tokens.muted),
+                                    );
+                                });
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    });
+    if let Some(idx) = status_clicked {
+        let status = [VocabStatus::New, VocabStatus::Learning, VocabStatus::Known][idx];
+        crate::views::vocab::set_status_filter(vec![status]);
+        app.goto(crate::app::View::Vocabulary);
+    }
+}
+
 fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 + (b as f32 - a as f32) * t).round() as u8
 }
@@ -1167,7 +2235,7 @@ fn heat_color(count: i64, empty: egui::Color32) -> egui::Color32 {
 /// month-label row above the grid. Hover is resolved manually against
 /// the allocated grid rect and rendered as a small painted tooltip.
 /// The cell shrinks to fit the available width.
-fn heatmap(
+pub(crate) fn heatmap(
     ui: &mut egui::Ui,
     reviews: &BTreeMap<String, i64>,
     today_days: i64,

@@ -97,6 +97,12 @@ fn lock_state() -> std::sync::MutexGuard<'static, VocabUiState> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Set the status filter from another view (Graphs status donut click,
+/// production `state.filters.vocabStatuses = [status]`).
+pub fn set_status_filter(statuses: Vec<VocabStatus>) {
+    lock_state().status_filter = statuses;
+}
+
 fn status_label(app: &WordHunterApp, status: VocabStatus) -> String {
     match status {
         VocabStatus::New => app.t("vocab.statusNew"),

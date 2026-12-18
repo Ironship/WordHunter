@@ -587,6 +587,29 @@ fn parse_records_dir(
                 }
                 None => false,
             },
+            "reviewGraphType" => match nonempty_str(value) {
+                Some(s)
+                    if [
+                        "heatmap",
+                        "dueForecast",
+                        "intervals",
+                        "easeDistribution",
+                        "repetitions",
+                    ]
+                    .contains(&s.as_str()) =>
+                {
+                    data.prefs.review_graph_type = s;
+                    true
+                }
+                _ => false,
+            },
+            "reviewUpcomingVisible" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.review_upcoming_visible = b;
+                    true
+                }
+                None => false,
+            },
             "translationSourceLanguage" => match value {
                 Value::String(s) => {
                     data.prefs.translation_source_language = s.clone();
@@ -1249,6 +1272,11 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
         ),
         ("removalBehavior", prefs.removal_behavior.clone().into()),
         ("reviewReverse", prefs.review_reverse.into()),
+        ("reviewGraphType", prefs.review_graph_type.clone().into()),
+        (
+            "reviewUpcomingVisible",
+            prefs.review_upcoming_visible.into(),
+        ),
         (
             "inTextReviewCompletedGuesses",
             prefs.in_text_review_completed_guesses.into(),
