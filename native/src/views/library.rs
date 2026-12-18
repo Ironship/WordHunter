@@ -1666,7 +1666,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         );
                     });
                 };
-                if compact {
+                // Below ~640px of catalog width the desktop
+                // right-to-left control group overflows the card on
+                // the left (seen at 1024px windows); stack like Pocket.
+                let stacked_header = compact || ui.available_width() < 640.0;
+                if stacked_header {
                     // Pocket: stack controls under the title. The desktop
                     // right-to-left group is wider than a phone screen and
                     // paints over the title / off the left edge.
@@ -1758,7 +1762,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             // content overflow under the import panel, and
             // allocate_ui_with_layout with infinite height made this scroll
             // area render nothing at all.
-            let num_columns = if compact { 1 } else { 2 };
+            // One column when the catalog column is too narrow for
+            // two cards side by side (cover + text need ~340px each;
+            // at 1024px windows two columns overflowed under the
+            // import panel).
+            let num_columns = if compact || ui.available_width() < 760.0 {
+                1
+            } else {
+                2
+            };
             ui.columns(num_columns, |columns| {
                 for col_offset in 0..num_columns {
                     let ui = &mut columns[col_offset];

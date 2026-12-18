@@ -396,9 +396,7 @@ Consolidated from the sections above (the "Live probes" subsection under
   is registered; Japanese titles/body render in current emulator tests).
 - macOS has CI build + display screenshot verification (Library /
   Reader / Settings frames captured on the `macos-15` runner; see
-  Build) but no recorded interactive session on a physical Mac. At
-  ~1024 px window widths the Library card grid can overlap the import
-  column (visible in the CI screenshots; wider windows unaffected).
+  Build) but no recorded interactive session on a physical Mac.
   There is no account or cloud sync in the native app; it is
   local-first like production.
 
