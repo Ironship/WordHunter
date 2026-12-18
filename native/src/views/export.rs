@@ -18,21 +18,16 @@
 //! (empty for entries without one; the trailing tab is kept).
 
 use crate::app::{tokens_for, ThemeTokens, WordHunterApp};
-#[cfg(not(target_os = "android"))]
-use crate::model::{now_iso, WordEntry};
-use crate::model::{AppData, VocabStatus};
+use crate::model::{now_iso, AppData, VocabStatus, WordEntry};
 use eframe::egui;
-#[cfg(not(target_os = "android"))]
 use std::io::{Cursor, Read, Write};
+use std::path::Path;
 #[cfg(not(target_os = "android"))]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-#[cfg(not(target_os = "android"))]
 const TRANSFER_FORMAT: &str = "wordhunter-native-transfer";
-#[cfg(not(target_os = "android"))]
 const TRANSFER_DEFAULT_NAME: &str = "wordhunter-native-transfer.zip";
-#[cfg(not(target_os = "android"))]
 const PRODUCTION_DEFAULT_NAME: &str = "wordhunter-desktop-transfer.zip";
 
 #[derive(Default)]
@@ -47,6 +42,9 @@ struct ExportState {
     pending_profiles: usize,
     /// True when the pending package is a production transfer ZIP.
     pending_production: bool,
+    /// Pending bytes + status message for Android `CREATE_DOCUMENT` save.
+    #[cfg(target_os = "android")]
+    pending_android_export: Option<(Vec<u8>, String)>,
 }
 
 static STATE: OnceLock<Mutex<ExportState>> = OnceLock::new();
@@ -105,7 +103,6 @@ fn total_words(data: &AppData) -> usize {
 
 // --- Native transfer ZIP ----------------------------------------------------
 
-#[cfg(not(target_os = "android"))]
 fn build_transfer_zip(data: &AppData) -> Result<Vec<u8>, String> {
     let state_yaml = serde_yaml_ng::to_string(data).map_err(|e| e.to_string())?;
     let manifest = serde_json::to_string_pretty(&serde_json::json!({
@@ -138,7 +135,6 @@ fn build_transfer_zip(data: &AppData) -> Result<Vec<u8>, String> {
     Ok(cursor.into_inner())
 }
 
-#[cfg(not(target_os = "android"))]
 fn read_app_data_from_zip(bytes: Vec<u8>) -> Result<AppData, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let mut state_name: Option<String> = None;
@@ -160,7 +156,6 @@ fn read_app_data_from_zip(bytes: Vec<u8>) -> Result<AppData, String> {
 // --- Anki TSV (production vocab_export.rs format) ---------------------------
 
 /// Mirrors `clean_cell` in production `vocab_export/tsv.rs`.
-#[cfg(not(target_os = "android"))]
 fn clean_cell(value: &str) -> String {
     value
         .chars()
@@ -179,7 +174,6 @@ fn clean_cell(value: &str) -> String {
 
 /// Production context is the first example, else the note. The native
 /// entry stores the sentence in `context`/`example`, so prefer those.
-#[cfg(not(target_os = "android"))]
 fn entry_context(entry: &WordEntry) -> String {
     for raw in [&entry.context, &entry.example, &entry.note] {
         let cleaned = clean_cell(raw);
@@ -190,7 +184,6 @@ fn entry_context(entry: &WordEntry) -> String {
     String::new()
 }
 
-#[cfg(not(target_os = "android"))]
 fn display_word<'a>(key: &'a str, entry: &'a WordEntry) -> &'a str {
     if entry.word.trim().is_empty() {
         key
@@ -215,7 +208,6 @@ fn selected_anki_statuses(app: &WordHunterApp) -> Vec<VocabStatus> {
 /// Builds the Anki TSV for words whose status is in
 /// `prefs.anki_export_statuses` (production default
 /// `ankiExportStatuses: ["learning"]`). Returns (content, row count).
-#[cfg(not(target_os = "android"))]
 fn build_anki_tsv(app: &WordHunterApp) -> (String, usize) {
     let selected = selected_anki_statuses(app);
     let mut entries: Vec<(&String, &WordEntry)> = Vec::new();
@@ -260,7 +252,6 @@ fn build_anki_tsv(app: &WordHunterApp) -> (String, usize) {
 /// `examples`; the native single `example` field follows the WoW
 /// import precedent). Status/SRS/note are never touched; every
 /// processed row bumps `updated_at` and counts toward the toast.
-#[cfg(not(target_os = "android"))]
 fn import_anki_tsv(app: &mut WordHunterApp, path: &Path) {
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() > crate::import_formats::MAX_ANKI_IMPORT_BYTES as u64 {
@@ -368,11 +359,122 @@ fn open_tsv_path() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "android")]
-fn desktop_only_status(app: &mut WordHunterApp) {
-    app.set_status("File export/import is desktop only in the native app.");
+fn poll_android_pickers(app: &mut WordHunterApp) {
+    if let Some(outcome) = crate::android_jni::poll_document_picker_for("export-import-native") {
+        match outcome {
+            Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
+                Ok(path) => {
+                    let result = std::fs::read(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(read_app_data_from_zip);
+                    let _ = std::fs::remove_file(&path);
+                    match result {
+                        Ok(data) => {
+                            let texts = data.texts.len();
+                            let words = total_words(&data);
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "package.zip".to_string());
+                            {
+                                let mut st = state_lock();
+                                st.pending = Some(data);
+                                st.pending_texts = texts;
+                                st.pending_words = words;
+                                st.pending_name = name.clone();
+                                st.pending_profiles = 0;
+                                st.pending_production = false;
+                                st.armed = true;
+                            }
+                            app.set_status(format!(
+                                "Loaded {name} ({texts} texts · {words} words). Confirm to replace current data."
+                            ));
+                        }
+                        Err(e) => {
+                            let mut st = state_lock();
+                            st.pending = None;
+                            st.armed = false;
+                            drop(st);
+                            app.set_status(format!("Could not import ZIP package: {e}"));
+                        }
+                    }
+                }
+                Err(e) => app.set_status(format!("Could not import ZIP package: {e}")),
+            },
+            Err(_) => {}
+        }
+    }
+    if let Some(outcome) = crate::android_jni::poll_document_picker_for("export-import-prod") {
+        match outcome {
+            Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
+                Ok(path) => {
+                    let result = crate::store::import_production_zip(&path);
+                    let _ = std::fs::remove_file(&path);
+                    match result {
+                        Ok((data, report)) => {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "package.zip".to_string());
+                            {
+                                let mut st = state_lock();
+                                st.pending = Some(data);
+                                st.pending_texts = report.texts;
+                                st.pending_words = report.vocab_words;
+                                st.pending_profiles = report.profiles;
+                                st.pending_name = name.clone();
+                                st.pending_production = true;
+                                st.armed = true;
+                            }
+                            app.set_status(format!(
+                                "Loaded {name} ({} profiles · {} texts · {} words). Confirm to replace current data.",
+                                report.profiles, report.texts, report.vocab_words
+                            ));
+                        }
+                        Err(e) => {
+                            let mut st = state_lock();
+                            st.pending = None;
+                            st.pending_production = false;
+                            st.armed = false;
+                            drop(st);
+                            app.set_status(format!("Could not import production ZIP: {e}"));
+                        }
+                    }
+                }
+                Err(e) => app.set_status(format!("Could not import production ZIP: {e}")),
+            },
+            Err(_) => {}
+        }
+    }
+    if let Some(outcome) = crate::android_jni::poll_document_picker_for("export-import-anki") {
+        match outcome {
+            Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
+                Ok(path) => {
+                    import_anki_tsv(app, &path);
+                    let _ = std::fs::remove_file(&path);
+                }
+                Err(e) => app.set_status(format!("Could not import file: {e}")),
+            },
+            Err(_) => {}
+        }
+    }
+    if let Some(outcome) = crate::android_jni::poll_document_picker_for("export-save") {
+        let pending = state_lock().pending_android_export.take();
+        if let Some((bytes, ok_msg)) = pending {
+            match outcome {
+                Ok(uri) => match crate::android_jni::write_bytes_to_picker_uri(&uri, &bytes) {
+                    Ok(()) => app.set_status(ok_msg),
+                    Err(e) => app.set_status(format!("Could not save export: {e}")),
+                },
+                Err(_) => {}
+            }
+        }
+    }
 }
 
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
+    #[cfg(target_os = "android")]
+    poll_android_pickers(app);
     let tokens = tokens_for(&app.data.prefs.theme);
     egui::ScrollArea::vertical()
         .id_salt("export-scroll")
@@ -496,7 +598,25 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     if export_zip_clicked {
         #[cfg(target_os = "android")]
-        desktop_only_status(app);
+        match build_transfer_zip(&app.data) {
+            Ok(bytes) => {
+                let ok_msg = tr(
+                    app,
+                    "toast.transferExported",
+                    "WordHunter package exported.",
+                );
+                state_lock().pending_android_export = Some((bytes, ok_msg));
+                if !crate::android_jni::create_document_picker_for(
+                    "export-save",
+                    TRANSFER_DEFAULT_NAME,
+                    "application/zip",
+                ) {
+                    state_lock().pending_android_export = None;
+                    app.set_status("Could not open the save dialog.");
+                }
+            }
+            Err(e) => app.set_status(format!("Could not export transfer package: {e}")),
+        }
         #[cfg(not(target_os = "android"))]
         {
             if let Some(path) = save_path(TRANSFER_DEFAULT_NAME, &["zip"]) {
@@ -520,7 +640,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     if import_zip_clicked {
         #[cfg(target_os = "android")]
-        desktop_only_status(app);
+        if !crate::android_jni::open_document_picker_for("export-import-native", "*/*") {
+            app.set_status("Could not open the file picker.");
+        }
         #[cfg(not(target_os = "android"))]
         {
             if let Some(path) = open_zip_path() {
@@ -644,7 +766,40 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     if export_production_clicked {
         #[cfg(target_os = "android")]
-        desktop_only_status(app);
+        {
+            let data_dir = app.store.path().parent().map(|p| p.to_path_buf());
+            let tmp_zip = data_dir
+                .as_deref()
+                .unwrap_or_else(|| Path::new("."))
+                .join("tmp-prod-export.zip");
+            let built = crate::store::export_production_zip(
+                &tmp_zip,
+                &app.data,
+                data_dir.as_deref(),
+            )
+            .and_then(|count| {
+                let bytes = std::fs::read(&tmp_zip).map_err(|e| e.to_string())?;
+                Ok((count, bytes))
+            });
+            let _ = std::fs::remove_file(&tmp_zip);
+            match built {
+                Ok((count, bytes)) => {
+                    state_lock().pending_android_export = Some((
+                        bytes,
+                        format!("Exported production ZIP ({count} files)."),
+                    ));
+                    if !crate::android_jni::create_document_picker_for(
+                        "export-save",
+                        PRODUCTION_DEFAULT_NAME,
+                        "application/zip",
+                    ) {
+                        state_lock().pending_android_export = None;
+                        app.set_status("Could not open the save dialog.");
+                    }
+                }
+                Err(e) => app.set_status(format!("Could not export production ZIP: {e}")),
+            }
+        }
         #[cfg(not(target_os = "android"))]
         {
             if let Some(path) = save_path(PRODUCTION_DEFAULT_NAME, &["zip"]) {
@@ -670,7 +825,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     if import_production_clicked {
         #[cfg(target_os = "android")]
-        desktop_only_status(app);
+        if !crate::android_jni::open_document_picker_for("export-import-prod", "*/*") {
+            app.set_status("Could not open the file picker.");
+        }
         #[cfg(not(target_os = "android"))]
         {
             if let Some(path) = open_zip_path() {
@@ -736,7 +893,34 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .clicked()
         {
         #[cfg(target_os = "android")]
-        desktop_only_status(app);
+        {
+            let exported = app
+                .data
+                .profile()
+                .map(|p| serde_yaml_ng::to_string(&p.vocab).map_err(|e| e.to_string()))
+                .transpose();
+            match exported {
+                Ok(Some(yaml)) => {
+                    let default_name = format!("wordhunter-words-{current_lang}.yaml");
+                    state_lock().pending_android_export = Some((
+                        yaml.into_bytes(),
+                        format!("Exported {profile_words} words."),
+                    ));
+                    if !crate::android_jni::create_document_picker_for(
+                        "export-save",
+                        &default_name,
+                        "application/x-yaml",
+                    ) {
+                        state_lock().pending_android_export = None;
+                        app.set_status("Could not open the save dialog.");
+                    }
+                }
+                Ok(None) => {
+                    app.set_status(format!("No vocabulary profile for {current_lang} yet."))
+                }
+                Err(e) => app.set_status(format!("Could not export words: {e}")),
+            }
+        }
         #[cfg(not(target_os = "android"))]
         {
             let exported = app
@@ -806,7 +990,29 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .clicked()
         {
             #[cfg(target_os = "android")]
-            desktop_only_status(app);
+            {
+                let (tsv, count) = build_anki_tsv(app);
+                if count == 0 {
+                    app.set_status(tr(
+                        app,
+                        "toast.ankiExportEmpty",
+                        "No words match the selected export statuses.",
+                    ));
+                } else {
+                    state_lock().pending_android_export = Some((
+                        tsv.into_bytes(),
+                        format!("Exported {count} words."),
+                    ));
+                    if !crate::android_jni::create_document_picker_for(
+                        "export-save",
+                        "vocab-anki.tsv",
+                        "text/tab-separated-values",
+                    ) {
+                        state_lock().pending_android_export = None;
+                        app.set_status("Could not open the save dialog.");
+                    }
+                }
+            }
             #[cfg(not(target_os = "android"))]
             {
                 let (tsv, count) = build_anki_tsv(app);
@@ -836,7 +1042,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .clicked()
         {
             #[cfg(target_os = "android")]
-            desktop_only_status(app);
+            if !crate::android_jni::open_document_picker_for("export-import-anki", "*/*") {
+                app.set_status("Could not open the file picker.");
+            }
             #[cfg(not(target_os = "android"))]
             {
                 if let Some(path) = open_tsv_path() {

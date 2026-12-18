@@ -5517,19 +5517,42 @@ fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
 
     if app.reader.playback.is_none() && app.reader.tts_receiver.is_none() {
         if let Some(job) = app.reader.tts_queue.pop_front() {
-            let (tx, rx) = mpsc::channel();
-            app.reader.tts_receiver = Some(rx);
-            std::thread::spawn(move || {
-                let text = job.text.clone();
-                let lang = job.lang.clone();
-                let rate = job.rate.clone();
-                let use_edge = job.use_edge;
-                // Timed synthesis: same Edge call as synthesize(), plus
-                // the per-word boundary timings used for read-along.
-                let result = crate::tts::synthesize_timed(&text, &lang, &rate, use_edge)
-                    .map(|(mp3, timings)| TtsAudio { mp3, job, timings });
-                let _ = tx.send(result);
-            });
+            #[cfg(not(target_os = "android"))]
+            {
+                let (tx, rx) = mpsc::channel();
+                app.reader.tts_receiver = Some(rx);
+                std::thread::spawn(move || {
+                    let text = job.text.clone();
+                    let lang = job.lang.clone();
+                    let rate = job.rate.clone();
+                    let use_edge = job.use_edge;
+                    // Timed synthesis: same Edge call as synthesize(), plus
+                    // the per-word boundary timings used for read-along.
+                    let result = crate::tts::synthesize_timed(&text, &lang, &rate, use_edge)
+                        .map(|(mp3, timings)| TtsAudio { mp3, job, timings });
+                    let _ = tx.send(result);
+                });
+            }
+            #[cfg(target_os = "android")]
+            {
+                match crate::tts::speak_android(&job.text, &job.lang, &app.data.prefs.tts_rate) {
+                    Ok(()) => {
+                        app.reader.playback_ordinal = Some(job.token_range.0);
+                        app.reader.nav_scroll_para = Some(job.para_idx);
+                        app.reader.playback = Some(Playback {
+                            started: Instant::now(),
+                            duration: 0.0,
+                            token_range: job.token_range,
+                            timings: Vec::new(),
+                        });
+                    }
+                    Err(error) => {
+                        app.set_status(format!("Text-to-speech failed: {error}"));
+                        stop_tts(app);
+                        return;
+                    }
+                }
+            }
         }
     }
 
@@ -5646,6 +5669,11 @@ fn select_word(
                     }
                 }
             });
+        }
+        #[cfg(target_os = "android")]
+        {
+            stop_tts(app);
+            let _ = crate::tts::speak_android(&headword, lang, &app.data.prefs.tts_rate);
         }
     }
 
@@ -6862,43 +6890,90 @@ fn show_reader_image_picker(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             text
         }
     };
+    let upload_label = {
+        let text = app.t("vocab.uploadOwnImage");
+        if text == "vocab.uploadOwnImage" {
+            "Upload own image".to_string()
+        } else {
+            text
+        }
+    };
     let loading = app.reader.image_picker_loading;
     let error = app.reader.image_picker_error;
     let candidates = app.reader.image_picker_candidates.clone();
     let pick_key = app.reader.image_picker_key.clone();
     let pick_lang = app.reader.image_picker_lang.clone();
+    let apply_word_image = |app: &mut WordHunterApp, url: String| {
+        clear_reader_image_picker(app);
+        let mut applied: Option<String> = None;
+        if let (Some(key), Some(pick_lang)) = (&pick_key, &pick_lang) {
+            if let Some(entry) = app
+                .data
+                .profiles
+                .get_mut(pick_lang)
+                .and_then(|profile| profile.vocab.get_mut(key))
+            {
+                entry.image_url = url;
+                entry.updated_at = crate::model::now_iso();
+                applied = Some(if entry.word.is_empty() {
+                    key.clone()
+                } else {
+                    entry.word.clone()
+                });
+            }
+        }
+        if let Some(word_display) = applied {
+            app.save();
+            app.set_status(format!("Image added for {word_display}."));
+        }
+    };
+    #[cfg(target_os = "android")]
+    if let Some(picked) = crate::android_jni::poll_document_picker_for("reader-word-image") {
+        match picked {
+            Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
+                Ok(path) => {
+                    let encoded = crate::views::flashcards::encode_uploaded_word_image(&path);
+                    let _ = std::fs::remove_file(&path);
+                    match encoded {
+                        Ok(url) => apply_word_image(app, url),
+                        Err(e) => app.set_status(e),
+                    }
+                }
+                Err(e) => app.set_status(e),
+            },
+            Err(_) => {}
+        }
+    }
     let outcome = crate::views::flashcards::show_image_picker_window(
         ui.ctx(),
         &mut app.reader.image_picker_open,
         &title,
         &cancel_label,
+        &upload_label,
         loading,
         error,
         &candidates,
     );
     match outcome {
-        crate::views::flashcards::ImagePickerOutcome::Pick(url) => {
-            clear_reader_image_picker(app);
-            let mut applied: Option<String> = None;
-            if let (Some(key), Some(pick_lang)) = (&pick_key, &pick_lang) {
-                if let Some(entry) = app
-                    .data
-                    .profiles
-                    .get_mut(pick_lang)
-                    .and_then(|profile| profile.vocab.get_mut(key))
+        crate::views::flashcards::ImagePickerOutcome::Pick(url) => apply_word_image(app, url),
+        crate::views::flashcards::ImagePickerOutcome::UploadLocal => {
+            #[cfg(not(target_os = "android"))]
+            {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Image", &["jpg", "jpeg", "png", "webp", "gif"])
+                    .pick_file()
                 {
-                    entry.image_url = url;
-                    entry.updated_at = crate::model::now_iso();
-                    applied = Some(if entry.word.is_empty() {
-                        key.clone()
-                    } else {
-                        entry.word.clone()
-                    });
+                    match crate::views::flashcards::encode_uploaded_word_image(&path) {
+                        Ok(url) => apply_word_image(app, url),
+                        Err(e) => app.set_status(e),
+                    }
                 }
             }
-            if let Some(word_display) = applied {
-                app.save();
-                app.set_status(format!("Image added for {word_display}."));
+            #[cfg(target_os = "android")]
+            {
+                if !crate::android_jni::open_document_picker_for("reader-word-image", "image/*") {
+                    app.set_status("Could not open the file picker.");
+                }
             }
         }
         crate::views::flashcards::ImagePickerOutcome::Cancel => clear_reader_image_picker(app),

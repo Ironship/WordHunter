@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Compile MainActivity.java to classes.dex and inject it into a
   cargo-apk-built Word Hunter APK, then zipalign + re-sign.
@@ -68,7 +68,8 @@ New-Item -ItemType Directory -Force $classesDir | Out-Null
 $javaSrc = Join-Path $nativeDir "android-picker\src\com\wordhunter\app\MainActivity.java"
 & $javac -cp $androidJar -d $classesDir $javaSrc
 if ($LASTEXITCODE -ne 0) { throw "javac failed with exit code $LASTEXITCODE" }
-& $d8 --lib $androidJar --output $work (Join-Path $classesDir "com\wordhunter\app\MainActivity.class")
+$classFiles = Get-ChildItem $classesDir -Recurse -Filter "*.class" | Select-Object -ExpandProperty FullName
+& $d8 --min-api 24 --lib $androidJar --output $work @classFiles
 if ($LASTEXITCODE -ne 0) { throw "d8 failed with exit code $LASTEXITCODE" }
 $dex = Join-Path $work "classes.dex"
 Write-Host "Built dex: $dex"

@@ -184,11 +184,17 @@ fn main_activity_class<'a>(
     Ok(unsafe { JClass::from_raw(env, cls_obj.as_raw()) })
 }
 
-/// Request code shared with `MainActivity` (picker results land in
+/// Request codes shared with `MainActivity` (picker results land in
 /// its static `pickerResultUri` field; see android-picker source).
 const PICKER_REQUEST_CODE: i32 = 0xAC71;
+const PICKER_CREATE_REQUEST_CODE: i32 = 0xAC72;
 
 static PICKER_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn picker_tag_slot() -> &'static std::sync::Mutex<Option<String>> {
+    static TAG: OnceLock<std::sync::Mutex<Option<String>>> = OnceLock::new();
+    TAG.get_or_init(|| std::sync::Mutex::new(None))
+}
 
 fn read_picker_field(
     env: &mut jni::Env,
@@ -231,10 +237,8 @@ fn clear_picker_field(
 }
 
 /// Launch the system document picker (`ACTION_OPEN_DOCUMENT`) for
-/// one file of `mime` type. Returns true when the picker was shown;
-/// the outcome is then delivered through `poll_document_picker`.
-/// Requires the injected picker dex (see scripts/inject-picker-dex.ps1).
-pub fn open_document_picker(mime: &str) -> bool {
+/// one file of `mime` type, tagged so only the caller consumes it.
+pub fn open_document_picker_for(tag: &str, mime: &str) -> bool {
     let result = with_env(|env| -> Result<(), Box<dyn std::error::Error>> {
         use jni::objects::JObject;
         use jni::JValue;
@@ -251,19 +255,23 @@ pub fn open_document_picker(mime: &str) -> bool {
             &[JValue::Object(&action)],
         )?;
         let category = env.new_string("android.intent.category.OPENABLE")?;
-        let _ = env.call_method(
-            &intent,
-            jni::jni_str!("addCategory"),
-            jni::jni_sig!("(Ljava/lang/String;)Landroid/content/Intent;"),
-            &[JValue::Object(&category)],
-        )?;
+        let _ = env
+            .call_method(
+                &intent,
+                jni::jni_str!("addCategory"),
+                jni::jni_sig!("(Ljava/lang/String;)Landroid/content/Intent;"),
+                &[JValue::Object(&category)],
+            )?
+            .l()?;
         let mime_str = env.new_string(mime)?;
-        let _ = env.call_method(
-            &intent,
-            jni::jni_str!("setType"),
-            jni::jni_sig!("(Ljava/lang/String;)Landroid/content/Intent;"),
-            &[JValue::Object(&mime_str)],
-        )?;
+        let _ = env
+            .call_method(
+                &intent,
+                jni::jni_str!("setType"),
+                jni::jni_sig!("(Ljava/lang/String;)Landroid/content/Intent;"),
+                &[JValue::Object(&mime_str)],
+            )?
+            .l()?;
         env.call_method(
             &activity,
             jni::jni_str!("startActivityForResult"),
@@ -275,14 +283,122 @@ pub fn open_document_picker(mime: &str) -> bool {
     });
     match &result {
         Ok(()) => {
+            *picker_tag_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(tag.to_string());
             PICKER_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+            jlog(4, format!("open_document_picker_for tag={tag} mime={mime}"));
             true
         }
         Err(e) => {
-            jlog(6, format!("open_document_picker failed: {e}"));
+            jlog(6, format!("open_document_picker_for tag={tag} failed: {e}"));
             false
         }
     }
+}
+
+/// Launch the system save-document picker (`ACTION_CREATE_DOCUMENT`)
+/// tagged so only the caller consumes the destination URI.
+pub fn create_document_picker_for(tag: &str, default_filename: &str, mime: &str) -> bool {
+    let result = with_env(|env| -> Result<(), Box<dyn std::error::Error>> {
+        use jni::objects::JObject;
+        use jni::JValue;
+
+        let activity_raw = activity_jobject_raw()
+            .ok_or::<Box<dyn std::error::Error>>("no activity jobject".into())?;
+        let activity = unsafe { JObject::from_raw(env, activity_raw) };
+        clear_picker_field(env, &activity)?;
+        let intent_class = env.find_class(jni::jni_str!("android/content/Intent"))?;
+        let action = env.new_string("android.intent.action.CREATE_DOCUMENT")?;
+        let intent: JObject = env.new_object(
+            &intent_class,
+            jni::jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(&action)],
+        )?;
+        let category = env.new_string("android.intent.category.OPENABLE")?;
+        let _ = env
+            .call_method(
+                &intent,
+                jni::jni_str!("addCategory"),
+                jni::jni_sig!("(Ljava/lang/String;)Landroid/content/Intent;"),
+                &[JValue::Object(&category)],
+            )?
+            .l()?;
+        let mime_str = env.new_string(mime)?;
+        let _ = env
+            .call_method(
+                &intent,
+                jni::jni_str!("setType"),
+                jni::jni_sig!("(Ljava/lang/String;)Landroid/content/Intent;"),
+                &[JValue::Object(&mime_str)],
+            )?
+            .l()?;
+        let extra_title = env.new_string("android.intent.extra.TITLE")?;
+        let filename_str = env.new_string(default_filename)?;
+        let _ = env
+            .call_method(
+                &intent,
+                jni::jni_str!("putExtra"),
+                jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"),
+                &[JValue::Object(&extra_title), JValue::Object(&filename_str)],
+            )?
+            .l()?;
+        env.call_method(
+            &activity,
+            jni::jni_str!("startActivityForResult"),
+            jni::jni_sig!("(Landroid/content/Intent;I)V"),
+            &[
+                JValue::Object(&intent),
+                JValue::Int(PICKER_CREATE_REQUEST_CODE),
+            ],
+        )?
+        .v()?;
+        Ok(())
+    });
+    match &result {
+        Ok(()) => {
+            *picker_tag_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(tag.to_string());
+            PICKER_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+            jlog(
+                4,
+                format!("create_document_picker_for tag={tag} name={default_filename} mime={mime}"),
+            );
+            true
+        }
+        Err(e) => {
+            jlog(
+                6,
+                format!("create_document_picker_for tag={tag} failed: {e}"),
+            );
+            false
+        }
+    }
+}
+
+/// Launch the system document picker (`ACTION_OPEN_DOCUMENT`) for
+/// one file of `mime` type.
+pub fn open_document_picker(mime: &str) -> bool {
+    open_document_picker_for("default", mime)
+}
+
+/// Poll for the tagged document-picker outcome; returns `None` when
+/// no picker is pending or when the pending request belongs to a
+/// different tag.
+pub fn poll_document_picker_for(tag: &str) -> Option<Result<String, String>> {
+    if !PICKER_PENDING.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    let matches_tag = picker_tag_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        == Some(tag);
+    if !matches_tag {
+        return None;
+    }
+    let outcome = poll_document_picker();
+    if outcome.is_some() {
+        *picker_tag_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    outcome
 }
 
 /// Poll for the document-picker outcome: `None` while pending (or no
@@ -310,6 +426,7 @@ pub fn poll_document_picker() -> Option<Result<String, String>> {
     match polled {
         Ok(Some(uri)) => {
             PICKER_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+            *picker_tag_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
             if uri.is_empty() {
                 Some(Err("picker cancelled".to_string()))
             } else {
@@ -319,10 +436,194 @@ pub fn poll_document_picker() -> Option<Result<String, String>> {
         Ok(None) => None,
         Err(e) => {
             PICKER_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+            *picker_tag_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
             jlog(6, format!("poll_document_picker failed: {e}"));
             Some(Err(e.to_string()))
         }
     }
+}
+
+/// Write `bytes` to a `CREATE_DOCUMENT`-granted content URI via
+/// `ContentResolver.openOutputStream(uri, "wt")` (falling back to
+/// `openOutputStream(uri)`), streaming in 64 KiB chunks.
+pub fn write_bytes_to_picker_uri(uri: &str, bytes: &[u8]) -> Result<(), String> {
+    let result = with_env(|env| -> Result<(), Box<dyn std::error::Error>> {
+        use jni::objects::{JByteArray, JObject};
+        use jni::JValue;
+
+        let activity_raw = activity_jobject_raw()
+            .ok_or::<Box<dyn std::error::Error>>("no activity jobject".into())?;
+        let activity = unsafe { JObject::from_raw(env, activity_raw) };
+        let resolver: JObject = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getContentResolver"),
+                jni::jni_sig!("()Landroid/content/ContentResolver;"),
+                &[],
+            )?
+            .l()?;
+        let uri_class = env.find_class(jni::jni_str!("android/net/Uri"))?;
+        let uri_str = env.new_string(uri)?;
+        let uri_obj: JObject = env
+            .call_static_method(
+                &uri_class,
+                jni::jni_str!("parse"),
+                jni::jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"),
+                &[JValue::Object(&uri_str)],
+            )?
+            .l()?;
+        let mode_wt = env.new_string("wt")?;
+        let stream: JObject = match env.call_method(
+            &resolver,
+            jni::jni_str!("openOutputStream"),
+            jni::jni_sig!("(Landroid/net/Uri;Ljava/lang/String;)Ljava/io/OutputStream;"),
+            &[JValue::Object(&uri_obj), JValue::Object(&mode_wt)],
+        ) {
+            Ok(v) => {
+                let s = v.l()?;
+                if !s.is_null() {
+                    s
+                } else {
+                    env.call_method(
+                        &resolver,
+                        jni::jni_str!("openOutputStream"),
+                        jni::jni_sig!("(Landroid/net/Uri;)Ljava/io/OutputStream;"),
+                        &[JValue::Object(&uri_obj)],
+                    )?
+                    .l()?
+                }
+            }
+            Err(_) => {
+                env.exception_clear();
+                env.call_method(
+                    &resolver,
+                    jni::jni_str!("openOutputStream"),
+                    jni::jni_sig!("(Landroid/net/Uri;)Ljava/io/OutputStream;"),
+                    &[JValue::Object(&uri_obj)],
+                )?
+                .l()?
+            }
+        };
+        if stream.is_null() {
+            return Err("openOutputStream returned null".into());
+        }
+        let write_res = (|| -> Result<(), Box<dyn std::error::Error>> {
+            for chunk in bytes.chunks(64 * 1024) {
+                let arr: JByteArray = env.new_byte_array(chunk.len())?;
+                let signed: Vec<i8> = chunk.iter().map(|b| *b as i8).collect();
+                arr.set_region(env, 0, &signed)?;
+                env.call_method(
+                    &stream,
+                    jni::jni_str!("write"),
+                    jni::jni_sig!("([B)V"),
+                    &[JValue::Object(&arr)],
+                )?
+                .v()?;
+            }
+            env.call_method(&stream, jni::jni_str!("flush"), jni::jni_sig!("()V"), &[])?
+                .v()?;
+            Ok(())
+        })();
+        let _ = env.call_method(&stream, jni::jni_str!("close"), jni::jni_sig!("()V"), &[]);
+        write_res
+    });
+    match &result {
+        Ok(()) => jlog(
+            4,
+            format!(
+                "write_bytes_to_picker_uri ok: {uri} ({} bytes)",
+                bytes.len()
+            ),
+        ),
+        Err(e) => jlog(6, format!("write_bytes_to_picker_uri failed: {uri}: {e}")),
+    }
+    result.map_err(|e| e.to_string())
+}
+
+/// Speak `text` via Android platform `TextToSpeech` on `MainActivity`.
+pub fn speak_tts_android(text: &str, lang: &str, rate: f32) -> Result<(), String> {
+    let result = with_env(|env| -> Result<bool, Box<dyn std::error::Error>> {
+        use jni::objects::JObject;
+        use jni::JValue;
+
+        let activity_raw = activity_jobject_raw()
+            .ok_or::<Box<dyn std::error::Error>>("no activity jobject".into())?;
+        let activity = unsafe { JObject::from_raw(env, activity_raw) };
+        let text_str = env.new_string(text)?;
+        let lang_str = env.new_string(lang)?;
+        let ok = env
+            .call_method(
+                &activity,
+                jni::jni_str!("speakTts"),
+                jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;F)Z"),
+                &[
+                    JValue::Object(&text_str),
+                    JValue::Object(&lang_str),
+                    JValue::Float(rate),
+                ],
+            )?
+            .z()?;
+        Ok(ok)
+    });
+    match result {
+        Ok(true) => {
+            jlog(
+                4,
+                format!("speak_tts_android ok: lang={lang} rate={rate:.2}"),
+            );
+            Ok(())
+        }
+        Ok(false) => {
+            jlog(
+                5,
+                format!("speak_tts_android returned false: lang={lang} rate={rate:.2}"),
+            );
+            Err("Android TTS is not ready or language is unsupported.".to_string())
+        }
+        Err(e) => {
+            jlog(6, format!("speak_tts_android failed: {e}"));
+            Err(e.to_string())
+        }
+    }
+}
+
+/// Stop any ongoing Android `TextToSpeech` utterance.
+pub fn stop_tts_android() {
+    let _ = with_env(|env| -> Result<(), jni::errors::Error> {
+        use jni::objects::JObject;
+
+        if let Some(activity_raw) = activity_jobject_raw() {
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            env.call_method(
+                &activity,
+                jni::jni_str!("stopTts"),
+                jni::jni_sig!("()V"),
+                &[],
+            )?
+            .v()?;
+        }
+        Ok(())
+    });
+}
+
+/// True while Android `TextToSpeech` is actively speaking.
+pub fn is_tts_speaking_android() -> bool {
+    with_env(|env| -> Result<bool, jni::errors::Error> {
+        use jni::objects::JObject;
+
+        let Some(activity_raw) = activity_jobject_raw() else {
+            return Ok(false);
+        };
+        let activity = unsafe { JObject::from_raw(env, activity_raw) };
+        env.call_method(
+            &activity,
+            jni::jni_str!("isTtsSpeaking"),
+            jni::jni_sig!("()Z"),
+            &[],
+        )?
+        .z()
+    })
+    .unwrap_or(false)
 }
 
 fn sanitize_import_filename(name: &str) -> String {
@@ -349,10 +650,13 @@ fn extension_for_mime(mime: &str) -> &'static str {
     match mime {
         "application/pdf" => "pdf",
         "application/epub+zip" => "epub",
+        "application/zip" => "zip",
         "image/png" => "png",
         "image/jpeg" => "jpg",
         "image/webp" => "webp",
         "text/plain" => "txt",
+        "text/tab-separated-values" => "tsv",
+        "application/x-yaml" | "text/yaml" => "yaml",
         "text/x-subrip" => "srt",
         "text/vtt" => "vtt",
         _ => "bin",

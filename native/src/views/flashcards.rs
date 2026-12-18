@@ -592,13 +592,57 @@ pub(crate) enum ImagePickerOutcome {
     None,
     Cancel,
     Pick(String),
+    UploadLocal,
 }
 
+/// Encode a locally picked word image (desktop `rfd` or Android SAF
+/// copy) as a data URL: 16 MB input guard, raw passthrough when the
+/// encoded data URL is ≤ 400 KiB, else downscaled to max 1024 px and
+/// re-encoded as JPEG quality 85 (matching production
+/// `global-actions.ts` `handleUploadImageInput`).
+pub(crate) fn encode_uploaded_word_image(path: &std::path::Path) -> Result<String, String> {
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    const PASSTHROUGH_CHARS: usize = 400 * 1024;
+    const MAX_DIM: u32 = 1024;
+
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_BYTES {
+        return Err("Image is too large (max 16 MB).".to_string());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mime = crate::import_formats::mime_from_path(&path.to_string_lossy());
+    let raw_url = format!(
+        "data:{mime};base64,{}",
+        crate::import_formats::base64_encode(&bytes)
+    );
+    if raw_url.len() <= PASSTHROUGH_CHARS {
+        return Ok(raw_url);
+    }
+    let decoded =
+        image::load_from_memory(&bytes).map_err(|e| format!("Could not decode image: {e}"))?;
+    let resized = if decoded.width() > MAX_DIM || decoded.height() > MAX_DIM {
+        decoded.resize(MAX_DIM, MAX_DIM, image::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let mut jpeg = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85);
+    encoder
+        .encode_image(&resized.to_rgb8())
+        .map_err(|e| format!("Could not encode JPEG: {e}"))?;
+    Ok(format!(
+        "data:image/jpeg;base64,{}",
+        crate::import_formats::base64_encode(&jpeg)
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn show_image_picker_window(
     ctx: &egui::Context,
     open: &mut bool,
     title: &str,
     cancel_label: &str,
+    upload_label: &str,
     loading: bool,
     error: bool,
     candidates: &[String],
@@ -664,10 +708,15 @@ pub(crate) fn show_image_picker_window(
                 });
             }
             ui.add_space(6.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(cancel_label).clicked() {
-                    outcome = ImagePickerOutcome::Cancel;
+            ui.horizontal(|ui| {
+                if ui.button(upload_label).clicked() {
+                    outcome = ImagePickerOutcome::UploadLocal;
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(cancel_label).clicked() {
+                        outcome = ImagePickerOutcome::Cancel;
+                    }
+                });
             });
         });
     outcome
@@ -1931,8 +1980,10 @@ fn show_column(
         }
         #[cfg(target_os = "android")]
         {
-            let _ = (word, speak_lang);
-            app.set_status("TTS is desktop-only");
+            if let Err(e) = crate::tts::speak_android(&word, &speak_lang, &app.data.prefs.tts_rate)
+            {
+                app.set_status(format!("Text-to-speech failed: {e}"));
+            }
         }
     }
 
@@ -1942,43 +1993,87 @@ fn show_column(
     if app.flashcards.image_picker_open {
         let title = tr(app, "vocab.addImage", "Add image");
         let cancel_label = tr(app, "editBook.cancel", "Cancel");
+        let upload_label = tr(app, "vocab.uploadOwnImage", "Upload own image");
         let loading = app.flashcards.image_picker_loading;
         let error = app.flashcards.image_picker_error;
         let candidates = app.flashcards.image_picker_candidates.clone();
         let pick_key = app.flashcards.image_picker_key.clone();
         let pick_lang = app.flashcards.image_picker_lang.clone();
+        let apply_word_image = |app: &mut WordHunterApp, url: String| {
+            clear_flashcard_image_picker(app);
+            let mut applied: Option<String> = None;
+            if let (Some(key), Some(pick_lang)) = (&pick_key, &pick_lang) {
+                if let Some(entry) = app
+                    .data
+                    .profiles
+                    .get_mut(pick_lang)
+                    .and_then(|profile| profile.vocab.get_mut(key))
+                {
+                    entry.image_url = url;
+                    entry.updated_at = now_iso();
+                    applied = Some(if entry.word.is_empty() {
+                        key.clone()
+                    } else {
+                        entry.word.clone()
+                    });
+                }
+            }
+            if let Some(word_display) = applied {
+                app.save();
+                app.set_status(format!("Image added for {word_display}."));
+            }
+        };
+        #[cfg(target_os = "android")]
+        if let Some(picked) = crate::android_jni::poll_document_picker_for("flashcards-word-image")
+        {
+            match picked {
+                Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
+                    Ok(path) => {
+                        let encoded = encode_uploaded_word_image(&path);
+                        let _ = std::fs::remove_file(&path);
+                        match encoded {
+                            Ok(url) => apply_word_image(app, url),
+                            Err(e) => app.set_status(e),
+                        }
+                    }
+                    Err(e) => app.set_status(e),
+                },
+                Err(_) => {}
+            }
+        }
         let outcome = show_image_picker_window(
             ui.ctx(),
             &mut app.flashcards.image_picker_open,
             &title,
             &cancel_label,
+            &upload_label,
             loading,
             error,
             &candidates,
         );
         match outcome {
-            ImagePickerOutcome::Pick(url) => {
-                clear_flashcard_image_picker(app);
-                let mut applied: Option<String> = None;
-                if let (Some(key), Some(pick_lang)) = (&pick_key, &pick_lang) {
-                    if let Some(entry) = app
-                        .data
-                        .profiles
-                        .get_mut(pick_lang)
-                        .and_then(|profile| profile.vocab.get_mut(key))
+            ImagePickerOutcome::Pick(url) => apply_word_image(app, url),
+            ImagePickerOutcome::UploadLocal => {
+                #[cfg(not(target_os = "android"))]
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Image", &["jpg", "jpeg", "png", "webp", "gif"])
+                        .pick_file()
                     {
-                        entry.image_url = url;
-                        entry.updated_at = now_iso();
-                        applied = Some(if entry.word.is_empty() {
-                            key.clone()
-                        } else {
-                            entry.word.clone()
-                        });
+                        match encode_uploaded_word_image(&path) {
+                            Ok(url) => apply_word_image(app, url),
+                            Err(e) => app.set_status(e),
+                        }
                     }
                 }
-                if let Some(word_display) = applied {
-                    app.save();
-                    app.set_status(format!("Image added for {word_display}."));
+                #[cfg(target_os = "android")]
+                {
+                    if !crate::android_jni::open_document_picker_for(
+                        "flashcards-word-image",
+                        "image/*",
+                    ) {
+                        app.set_status("Could not open the file picker.");
+                    }
                 }
             }
             ImagePickerOutcome::Cancel => clear_flashcard_image_picker(app),

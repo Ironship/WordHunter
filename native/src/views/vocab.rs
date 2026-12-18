@@ -1021,8 +1021,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
         #[cfg(target_os = "android")]
         {
-            let _ = (word, speak_lang);
-            app.set_status("TTS is desktop-only");
+            if let Err(e) =
+                crate::tts::speak_android(&word, &speak_lang, &app.data.prefs.tts_rate)
+            {
+                app.set_status(format!("Text-to-speech failed: {e}"));
+            }
         }
     }
     if let Some(key) = confirmed_delete_key {

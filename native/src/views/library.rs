@@ -824,14 +824,11 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .color(tokens.muted),
                         );
                     }
-                    #[cfg(not(target_os = "android"))]
+                    if ui
+                        .button(tr(app, "editBook.changeCover", "Change cover"))
+                        .clicked()
                     {
-                        if ui
-                            .button(tr(app, "editBook.changeCover", "Change cover"))
-                            .clicked()
-                        {
-                            upload_clicked = true;
-                        }
+                        upload_clicked = true;
                     }
                     ui.add_space(6.0);
                     ui.label(tr(
@@ -957,10 +954,43 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 });
             }
         });
-    // Cover upload (desktop): read the picked image as a data URL,
-    // capped like production's 1.5 MB cover limit.
-    #[cfg(not(target_os = "android"))]
+    // Cover upload (desktop rfd / Android SAF): read the picked image
+    // as a data URL, capped like production's 1.5 MB cover limit.
+    #[cfg(target_os = "android")]
+    if let Some(picked) = crate::android_jni::poll_document_picker_for("edit-cover") {
+        match picked {
+            Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
+                Ok(path) => {
+                    let read = std::fs::read(&path);
+                    let _ = std::fs::remove_file(&path);
+                    match read {
+                        Ok(bytes)
+                            if (bytes.len() as u64)
+                                <= crate::import_formats::EPUB_COVER_MAX_BYTES =>
+                        {
+                            let path_str = path.to_string_lossy();
+                            cover = format!(
+                                "data:{};base64,{}",
+                                crate::import_formats::mime_from_path(&path_str),
+                                crate::import_formats::base64_encode(&bytes)
+                            );
+                        }
+                        _ => {
+                            app.set_status(tr(
+                                app,
+                                "toast.coverTooBig",
+                                "Cover is too large (max ~1.5 MB).",
+                            ));
+                        }
+                    }
+                }
+                Err(e) => app.set_status(e),
+            },
+            Err(_) => {}
+        }
+    }
     if upload_clicked {
+        #[cfg(not(target_os = "android"))]
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Cover image", &["jpg", "jpeg", "png", "webp", "gif"])
             .pick_file()
@@ -984,6 +1014,10 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ));
                 }
             }
+        }
+        #[cfg(target_os = "android")]
+        if !crate::android_jni::open_document_picker_for("edit-cover", "image/*") {
+            app.set_status("Could not open the file picker.");
         }
     }
     if remove_cover_clicked {
@@ -1745,7 +1779,7 @@ fn show_import_card(
     // Android SAF picker outcome (launched from the import button below):
     // copy the granted URI into files/imports and import it like desktop.
     #[cfg(target_os = "android")]
-    if let Some(outcome) = crate::android_jni::poll_document_picker() {
+    if let Some(outcome) = crate::android_jni::poll_document_picker_for("library-import") {
         match outcome {
             Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
                 Ok(path) => import_picked_file(app, &path),
@@ -1784,7 +1818,7 @@ fn show_import_card(
         }
         #[cfg(target_os = "android")]
         {
-            if !crate::android_jni::open_document_picker("*/*") {
+            if !crate::android_jni::open_document_picker_for("library-import", "*/*") {
                 app.set_status("Could not open the file picker.");
             }
         }

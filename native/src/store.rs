@@ -1196,7 +1196,6 @@ fn parse_records_dir(
 /// placed by envelope `kind`, books/<id>/book.yaml kept as the book wrapper
 /// the importer already understands; images are dropped) so the existing
 /// importer stays the single mapping implementation.
-#[allow(dead_code)] // desktop-only caller (export view); unused on Android
 pub fn import_production_zip(zip_path: &Path) -> Result<(AppData, ImportReport), String> {
     let file = std::fs::File::open(zip_path)
         .map_err(|e| format!("could not open ZIP {}: {e}", zip_path.display()))?;
@@ -1216,7 +1215,15 @@ pub fn import_production_zip(zip_path: &Path) -> Result<(AppData, ImportReport),
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let tmp_root = std::env::temp_dir().join(format!(
+    let tmp_base = if cfg!(target_os = "android") {
+        data_file_path()
+            .parent()
+            .map(|p| p.join("tmp"))
+            .unwrap_or_else(std::env::temp_dir)
+    } else {
+        std::env::temp_dir()
+    };
+    let tmp_root = tmp_base.join(format!(
         "wordhunter-zip-import-{}-{stamp}",
         std::process::id()
     ));

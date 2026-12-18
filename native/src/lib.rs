@@ -594,6 +594,9 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     // `create_native` path ignores in favour of the event loop passed in).
     if let Some(p) = app.internal_data_path() {
         std::env::set_var("WORDHUNTER_NATIVE_DATA", p.join("state.yaml"));
+        let tmp = p.join("tmp");
+        let _ = std::fs::create_dir_all(&tmp);
+        std::env::set_var("TMPDIR", &tmp);
     }
     // Seed the JNI bridge (ACTION_VIEW intents + PdfRenderer).
     android_jni::init(app.vm_as_ptr() as usize, app.activity_as_ptr() as usize);

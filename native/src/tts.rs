@@ -62,6 +62,16 @@ pub fn tts_rate_percent(preset: &str) -> &'static str {
     }
 }
 
+/// Production ttsRate preset → numeric rate multiplier for Android
+/// `TextToSpeech.setSpeechRate`.
+pub fn tts_rate_factor(preset: &str) -> f32 {
+    match preset {
+        "slow" => 0.75,
+        "fast" => 1.25,
+        _ => 1.0,
+    }
+}
+
 /// Blocking synthesis of `text` spoken in `lang` to MP3 bytes. Safe to call
 /// from any thread (never from the UI thread in practice: it blocks on the
 /// network). A shared tokio runtime and Edge TTS client are created once
@@ -263,6 +273,21 @@ impl TtsPlayer {
 }
 
 #[cfg(target_os = "android")]
+pub fn speak_android(text: &str, lang: &str, rate_preset: &str) -> Result<(), String> {
+    crate::android_jni::speak_tts_android(text, lang, tts_rate_factor(rate_preset))
+}
+
+#[cfg(target_os = "android")]
+pub fn stop_android() {
+    crate::android_jni::stop_tts_android();
+}
+
+#[cfg(target_os = "android")]
+pub fn is_speaking_android() -> bool {
+    crate::android_jni::is_tts_speaking_android()
+}
+
+#[cfg(target_os = "android")]
 impl TtsPlayer {
     pub fn new() -> Self {
         TtsPlayer
@@ -272,10 +297,12 @@ impl TtsPlayer {
         Err(DESKTOP_ONLY_ERROR.to_string())
     }
 
-    pub fn stop(&mut self) {}
+    pub fn stop(&mut self) {
+        stop_android();
+    }
 
     pub fn is_playing(&self) -> bool {
-        false
+        is_speaking_android()
     }
 }
 
