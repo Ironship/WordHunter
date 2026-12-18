@@ -1467,8 +1467,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let mut armed = import_armed().lock().unwrap_or_else(|e| e.into_inner());
                     if *armed {
                         ui.label(
-                            "This replaces ALL native experiment data with the \
-                     production records from the folder above.",
+                            "This replaces ALL local Word Hunter data with the \
+                             imported production store.",
                         );
                         do_import = ui.button("Confirm import").clicked();
                         if ui.button("Cancel").clicked() {
@@ -1527,14 +1527,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 let mut do_reset = false;
                 if *armed {
                     ui.label(
-                        "This replaces ALL experiment data (profiles, texts, \
-                 preferences) with the built-in seed demo data.",
+                        "This replaces ALL local data (profiles, texts, \
+                         vocabulary, settings) with default settings.",
                     );
                     do_reset = ui.button("Confirm reset").clicked();
                     if ui.button("Cancel").clicked() {
                         *armed = false;
                     }
-                } else if ui.button("Reset experiment data").clicked() {
+                } else if ui.button("Reset app data").clicked() {
                     *armed = true;
                 }
                 if do_reset {
@@ -1544,7 +1544,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     app.selected_text_id = app.data.texts.first().map(|t| t.id.clone());
                     app.save();
                     app.reload_locale();
-                    app.set_status("Experiment data reset to seed demo data.");
+                    app.set_status("App data reset to defaults.");
                     *learning_lang_draft()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = None;

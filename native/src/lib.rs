@@ -4,6 +4,7 @@ pub mod import_formats;
 mod model;
 mod srs;
 mod store;
+mod svg_assets;
 mod tokenizer;
 pub mod tts;
 mod views;
@@ -558,7 +559,7 @@ pub fn run_desktop() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([380.0, 520.0])
-        .with_title("Word Hunter — native experiment");
+        .with_title("Word Hunter");
     #[cfg(windows)]
     if let Some((x, y)) = preferred_monitor::position(1440.0, 900.0) {
         viewport = viewport.with_position(egui::pos2(x, y));
@@ -569,7 +570,7 @@ pub fn run_desktop() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Word Hunter (native experiment)",
+        "Word Hunter",
         options,
         Box::new(|cc| {
             install_system_fonts(&cc.egui_ctx);
