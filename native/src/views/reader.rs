@@ -124,6 +124,13 @@ pub struct ReaderState {
     /// (mirrors the find/visual per-text id guards) and cleared on text
     /// switch. `None` = follow the page of `position_chars`.
     pub pdf_page_override: Option<(String, u32)>,
+    /// Word-pagination page (1-based, production `readerPage`): the
+    /// rendered token slice shows `words_per_page` words starting at
+    /// `(page - 1) * words_per_page`. `page_text_id`/`page_wpp` guard
+    /// re-derivation when the text or the pref changes.
+    pub page: usize,
+    pub page_text_id: Option<String>,
+    pub page_wpp: i64,
     /// OCR page-text correction dialog (production `ocr-correction.ts`,
     /// page mode): the draft is keyed by `(text_id, page)` and only
     /// re-initialized from the page segment when that key changes, so
@@ -244,6 +251,9 @@ impl Default for ReaderState {
             review_revealed_for: None,
             review_completed_for: None,
             pdf_page_override: None,
+            page: 1,
+            page_text_id: None,
+            page_wpp: 0,
             ocr_correction_open: false,
             ocr_correction_text_id: None,
             ocr_correction_page: 0,
@@ -354,6 +364,9 @@ struct KeyPresses {
     key_r: bool,
     enter: bool,
     review_digit: Option<i32>,
+    // Word-pagination page keys (production PageUp/PageDown).
+    page_up: bool,
+    page_down: bool,
 }
 
 /// One token of a paragraph, with ranges in both bytes (for slicing the
@@ -1902,6 +1915,54 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     }
 
+    // Word pagination (production `computeTotalPages` +
+    // `computeIndexedPageSlice`): pages slice the flat token stream
+    // by word count. The page is re-derived from the saved position
+    // when the text changes; a wordsPerPage change resets to page 1
+    // (production settings-handler semantics).
+    let words_per_page = crate::model::effective_words_per_page(app.data.prefs.words_per_page);
+    let wpp_usize = words_per_page.max(1) as usize;
+    let total_pages = word_positions.len().div_ceil(wpp_usize).max(1);
+    if app.reader.page_text_id.as_deref() != Some(text_id.as_str()) {
+        let ordinal = ordinal_for_char_offset(&tokenized, &paragraph_char_offsets, saved_position)
+            .unwrap_or(0);
+        app.reader.page = ordinal / wpp_usize + 1;
+        app.reader.page_text_id = Some(text_id.clone());
+        app.reader.page_wpp = words_per_page;
+    } else if app.reader.page_wpp != words_per_page {
+        app.reader.page = 1;
+        app.reader.page_wpp = words_per_page;
+    }
+    app.reader.page = app.reader.page.clamp(1, total_pages);
+    let current_page = app.reader.page;
+    let mut para_token_starts: Vec<usize> = Vec::with_capacity(tokenized.len());
+    {
+        let mut acc = 0usize;
+        for tokens in &tokenized {
+            para_token_starts.push(acc);
+            acc += tokens.len();
+        }
+    }
+    let total_tokens: usize = para_token_starts.last().copied().unwrap_or(0)
+        + tokenized.last().map(|t| t.len()).unwrap_or(0);
+    let word_token_global: Vec<usize> = word_positions
+        .iter()
+        .map(|&(p_idx, t_idx)| para_token_starts[p_idx] + t_idx)
+        .collect();
+    let start_word = (current_page - 1) * wpp_usize;
+    let page_start_token = if start_word == 0 {
+        0
+    } else {
+        word_token_global
+            .get(start_word)
+            .copied()
+            .unwrap_or(total_tokens)
+    };
+    let page_end_token = word_token_global
+        .get(start_word + wpp_usize)
+        .copied()
+        .unwrap_or(total_tokens);
+
     // Stats row under the toolbar (production semantics): percentages are
     // over token OCCURRENCES (every Word token counts, repeats included),
     // not unique words. The "{n} unique words" label still reports the
@@ -2197,10 +2258,33 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 key_r: plain && i.key_pressed(egui::Key::R),
                 enter: plain && i.key_pressed(egui::Key::Enter),
                 review_digit,
+                page_up: plain && i.key_pressed(egui::Key::PageUp),
+                page_down: plain && i.key_pressed(egui::Key::PageDown),
             }
         });
         let count = word_positions.len();
         if count > 0 {
+            if keys.page_up {
+                let next = app.reader.page.saturating_sub(1);
+                apply_reader_page(
+                    app,
+                    &text_id,
+                    &word_positions,
+                    &tokenized,
+                    &paragraph_char_offsets,
+                    next,
+                );
+            } else if keys.page_down {
+                let next = app.reader.page + 1;
+                apply_reader_page(
+                    app,
+                    &text_id,
+                    &word_positions,
+                    &tokenized,
+                    &paragraph_char_offsets,
+                    next,
+                );
+            }
             if keys.ctrl_home || keys.ctrl_end {
                 app.reader.phrase_anchor = None;
                 let target = if keys.ctrl_home { 0 } else { count - 1 };
@@ -3627,14 +3711,46 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 egui::ScrollArea::vertical()
                                     .id_salt("reader-text-scroll")
                                     .auto_shrink([false, false])
+                                    // Reserve room for the pagination
+                                    // controls below the scroll area.
+                                    .max_height(if total_pages > 1 {
+                                        (ui.available_height() - 48.0).max(120.0)
+                                    } else {
+                                        f32::INFINITY
+                                    })
                                     .show(ui, |ui| {
                                         for (p_idx, paragraph) in paragraphs.iter().enumerate() {
                                             let tokens = &tokenized[p_idx];
+                                            // Word-pagination slice: only
+                                            // this page's token range of
+                                            // the paragraph renders
+                                            // (production token slice).
+                                            let para_start = para_token_starts[p_idx];
+                                            let lo = page_start_token
+                                                .saturating_sub(para_start)
+                                                .min(tokens.len());
+                                            let hi = page_end_token
+                                                .saturating_sub(para_start)
+                                                .min(tokens.len());
+                                            let visible_tokens = &tokens[lo..hi];
+                                            let slice_start_char = visible_tokens
+                                                .first()
+                                                .map(|t| t.char_start)
+                                                .unwrap_or(0);
+                                            let para_visible = !visible_tokens.is_empty()
+                                                || (tokens.is_empty()
+                                                    && ((para_start >= page_start_token
+                                                        && para_start < page_end_token)
+                                                        || (page_start_token == page_end_token
+                                                            && para_start == page_start_token)));
+                                            if !para_visible {
+                                                continue;
+                                            }
                                             let mut job = LayoutJob {
                                                 justify: justify_text,
                                                 ..Default::default()
                                             };
-                                            if tokens.is_empty() {
+                                            if visible_tokens.is_empty() {
                                                 // Blank paragraph: keep a row of the right height.
                                                 job.append(
                                                     " ",
@@ -3653,7 +3769,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     },
                                                 );
                                             } else {
-                                                for token in tokens {
+                                                for token in visible_tokens {
                                                     // Phrase range (anchor..=nav) and the read-along
                                                     // playback token share the selection background.
                                                     let in_phrase =
@@ -3713,9 +3829,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 label.layout_in_ui(ui);
                                             record_visual_positions(
                                                 &galley,
-                                                tokens,
+                                                visible_tokens,
                                                 p_idx,
                                                 &mut visual_positions,
+                                                slice_start_char,
                                             );
                                             if ui.is_rect_visible(response.rect) {
                                                 ui.painter().add(egui::epaint::TextShape::new(
@@ -3752,9 +3869,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     let cursor =
                                                         galley.cursor_from_pos(pos - galley_pos);
                                                     let char_idx: usize = cursor.index.into();
-                                                    if let Some(token) =
-                                                        token_at_char(tokens, char_idx)
-                                                    {
+                                                    // Galley chars are slice-local
+                                                    // under pagination; token
+                                                    // char_starts are paragraph-
+                                                    // relative.
+                                                    if let Some(token) = token_at_char(
+                                                        tokens,
+                                                        char_idx + slice_start_char,
+                                                    ) {
                                                         // Global WORD ordinal: words in previous
                                                         // paragraphs + this token's index among the
                                                         // WORD tokens of its own paragraph.
@@ -3800,7 +3922,58 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             ui.add_space(font_size * 0.35);
                                         }
                                     });
-                                app.reader.nav_scroll_para = nav_scroll_para;
+                                // Word-pagination controls (production
+                                // `paginationHtml`, shown only when the
+                                // text spans more than one page).
+                                if total_pages > 1 {
+                                    ui.add_space(10.0);
+                                    let mut page_num = current_page as i64;
+                                    let mut goto_page: Option<usize> = None;
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_enabled(current_page > 1, egui::Button::new("‹"))
+                                            .on_hover_text(app.t("reader.prevPageTitle"))
+                                            .clicked()
+                                        {
+                                            goto_page = Some(current_page - 1);
+                                        }
+                                        let jump_resp = ui.add(
+                                            egui::DragValue::new(&mut page_num)
+                                                .range(1..=total_pages as i64)
+                                                .speed(0.0),
+                                        );
+                                        if jump_resp.changed() {
+                                            goto_page = Some(page_num.max(1) as usize);
+                                        }
+                                        ui.label(format!("/ {total_pages}"));
+                                        if ui
+                                            .add_enabled(
+                                                current_page < total_pages,
+                                                egui::Button::new("›"),
+                                            )
+                                            .on_hover_text(app.t("reader.nextPageTitle"))
+                                            .clicked()
+                                        {
+                                            goto_page = Some(current_page + 1);
+                                        }
+                                    });
+                                    if let Some(target) = goto_page {
+                                        apply_reader_page(
+                                            app,
+                                            &text_id,
+                                            &word_positions,
+                                            &tokenized,
+                                            &paragraph_char_offsets,
+                                            target,
+                                        );
+                                    }
+                                }
+                                // Only an unconsumed local target wins;
+                                // a pagination change may have set a
+                                // fresh one on app.reader above.
+                                if nav_scroll_para.is_some() {
+                                    app.reader.nav_scroll_para = nav_scroll_para;
+                                }
                                 app.reader.visual_positions = visual_positions;
                                 app.reader.visual_text_id = Some(text_id.clone());
                                 (clicked, dblclicked, header_page)
@@ -3947,11 +4120,10 @@ fn token_format(
                     color = colors.ignored;
                     strikethrough = egui::Stroke::new(1.0, colors.ignored);
                 }
-                Some(VocabStatus::New) => {
-                    if highlight_new {
-                        underline = egui::Stroke::new(2.0, colors.new);
-                    }
+                Some(VocabStatus::New) if highlight_new => {
+                    underline = egui::Stroke::new(2.0, colors.new);
                 }
+                Some(VocabStatus::New) => {}
                 None => {}
             }
             // When hiding known/ignored, dim them rather than removing them:
@@ -4098,12 +4270,15 @@ fn record_visual_positions(
     tokens: &[TokenInfo],
     p_idx: usize,
     out: &mut [Option<VisualPos>],
+    start_char: usize,
 ) {
     let mut words = tokens.iter().filter(|t| t.ordinal.is_some());
     let Some(mut next_word) = words.next() else {
         return;
     };
-    let mut char_idx = 0usize;
+    // Galley chars are slice-local under pagination; token
+    // char_starts are paragraph-relative, hence the offset seed.
+    let mut char_idx = start_char;
     for (row_idx, placed) in galley.rows.iter().enumerate() {
         for glyph in &placed.row.glyphs {
             while next_word.char_start <= char_idx {
@@ -4314,6 +4489,44 @@ fn step_word_nav(
 
 /// Select the word at global `ordinal`, scrolling its paragraph into view.
 #[allow(clippy::too_many_arguments)]
+/// Change the word-pagination page (production `applyReaderPage`):
+/// clamps to the valid range, clears the word selection, moves the
+/// saved reading position to the page's first word, and scrolls it
+/// into view on the next render.
+fn apply_reader_page(
+    app: &mut WordHunterApp,
+    text_id: &str,
+    word_positions: &[(usize, usize)],
+    tokenized: &[Vec<TokenInfo>],
+    paragraph_char_offsets: &[usize],
+    next_page: usize,
+) {
+    let wpp = crate::model::effective_words_per_page(app.data.prefs.words_per_page).max(1) as usize;
+    let total_pages = word_positions.len().div_ceil(wpp).max(1);
+    let next_page = next_page.clamp(1, total_pages);
+    if next_page == app.reader.page && app.reader.page_text_id.as_deref() == Some(text_id) {
+        return;
+    }
+    app.reader.page = next_page;
+    app.reader.page_text_id = Some(text_id.to_string());
+    app.reader.page_wpp = wpp as i64;
+    app.selected_word_key = None;
+    app.reader.nav_ordinal = None;
+    app.reader.review_revealed_for = None;
+    app.reader.review_completed_for = None;
+    app.reader.phrase_anchor = None;
+    let start_word = (next_page - 1) * wpp;
+    if let Some(&(p_idx, t_idx)) = word_positions.get(start_word) {
+        app.reader.nav_scroll_para = Some(p_idx);
+        let pos = paragraph_char_offsets[p_idx] + tokenized[p_idx][t_idx].char_start;
+        app.reader.position_chars = pos;
+        if let Some(doc) = app.data.text_mut(text_id) {
+            doc.position_chars = pos;
+        }
+    }
+    app.save();
+}
+
 fn select_ordinal(
     app: &mut WordHunterApp,
     text_id: &str,
@@ -4325,6 +4538,12 @@ fn select_ordinal(
     tokenized: &[Vec<TokenInfo>],
     ordinal: usize,
 ) {
+    // Keep the pagination page in sync with keyboard/find/bookmark
+    // navigation targets (production re-derives the page on jump).
+    let wpp = crate::model::effective_words_per_page(app.data.prefs.words_per_page).max(1) as usize;
+    app.reader.page = ordinal / wpp + 1;
+    app.reader.page_text_id = Some(text_id.to_string());
+    app.reader.page_wpp = wpp as i64;
     let (p_idx, t_idx) = word_positions[ordinal];
     let token = &tokenized[p_idx][t_idx];
     let click = ClickedWord {
