@@ -32,7 +32,7 @@ use crate::app::{tokens_for, View, WordHunterApp};
 use crate::model::{now_iso, TextDoc};
 use eframe::egui;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::mpsc::Receiver;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -287,6 +287,25 @@ struct DiscoverState {
     pending_download: Option<Receiver<Result<DownloadOutcome, String>>>,
     downloading_id: Option<i64>,
     mw_downloading_id: Option<String>,
+    /// Bulk-add selection (`gut:<id>` / `mw:<id>` keys; production
+    /// keeps selected ids across searches, resolving them against
+    /// the current results at add time).
+    selected: HashSet<String>,
+    /// Pending bulk-add downloads (sequential, production
+    /// `addSelected`); `bulk_total > 0` marks an active run.
+    bulk_queue: VecDeque<BulkDownload>,
+    bulk_total: usize,
+    bulk_added: usize,
+    /// A bulk download failed; the next `show()` frame advances the
+    /// queue (poll runs under an immutable borrow).
+    bulk_failed_pending: bool,
+}
+
+/// One queued bulk-add download (book snapshot + MW learning lang).
+#[derive(Clone)]
+enum BulkDownload {
+    Gutendex(GutendexBook),
+    MediaWiki(MediaWikiBook, String),
 }
 
 /// Reset paging (new search, source change, sort change).
@@ -902,6 +921,120 @@ fn start_mediawiki_download(book: MediaWikiBook, learning_language: String) {
     st.status = "Downloading…".to_string();
 }
 
+/// Stored text id for a queued bulk item (dedupe check).
+fn bulk_item_book_id(item: &BulkDownload) -> String {
+    match item {
+        BulkDownload::Gutendex(book) => format!("gutendex-{}", book.id),
+        BulkDownload::MediaWiki(book, learning_language) => {
+            mediawiki_book_id(book.source, &book.api_lang, &book.mw_id, learning_language)
+        }
+    }
+}
+
+/// Selection key for a result book (production selects by String(id)).
+fn bulk_selection_key_gut(book_id: i64) -> String {
+    format!("gut:{book_id}")
+}
+
+fn bulk_selection_key_mw(book_id: &str) -> String {
+    format!("mw:{book_id}")
+}
+
+/// Start a bulk-add run over the current selection (production
+/// `addSelected`): resolve keys against the current results (stale
+/// ids count as skipped), then download sequentially.
+fn start_bulk(app: &mut WordHunterApp) {
+    let (selected, results, mw_results) = {
+        let st = state_lock();
+        (
+            st.selected.clone(),
+            st.results.clone(),
+            st.mw_results.clone(),
+        )
+    };
+    if selected.is_empty() {
+        return;
+    }
+    let mut queue: VecDeque<BulkDownload> = VecDeque::new();
+    let learning_language = app.current_lang();
+    for key in &selected {
+        if let Some(id) = key.strip_prefix("gut:") {
+            if let Ok(n) = id.parse::<i64>() {
+                if let Some(book) = results.iter().find(|b| b.id == n) {
+                    queue.push_back(BulkDownload::Gutendex(book.clone()));
+                }
+            }
+        } else if let Some(id) = key.strip_prefix("mw:") {
+            if let Some(book) = mw_results.iter().find(|b| b.id == id) {
+                queue.push_back(BulkDownload::MediaWiki(
+                    book.clone(),
+                    learning_language.clone(),
+                ));
+            }
+        }
+    }
+    {
+        let mut st = state_lock();
+        st.bulk_queue = queue;
+        st.bulk_total = selected.len();
+        st.bulk_added = 0;
+        st.bulk_failed_pending = false;
+    }
+    process_next_bulk(app);
+}
+
+/// Advance the bulk queue: skip already-in-library books (counted
+/// as skipped via total-added at finish), start the next download,
+/// or finish with the production outcome toast.
+fn process_next_bulk(app: &mut WordHunterApp) {
+    loop {
+        let item = state_lock().bulk_queue.pop_front();
+        let Some(item) = item else {
+            finish_bulk(app);
+            return;
+        };
+        let book_id = bulk_item_book_id(&item);
+        if app.data.texts.iter().any(|t| t.id == book_id) {
+            continue;
+        }
+        match item {
+            BulkDownload::Gutendex(book) => start_download(book),
+            BulkDownload::MediaWiki(book, learning_language) => {
+                start_mediawiki_download(book, learning_language)
+            }
+        }
+        return;
+    }
+}
+
+fn finish_bulk(app: &mut WordHunterApp) {
+    let (total, added) = {
+        let mut st = state_lock();
+        let totals = (st.bulk_total, st.bulk_added);
+        st.bulk_total = 0;
+        st.bulk_added = 0;
+        totals
+    };
+    if total == 0 {
+        return;
+    }
+    let skipped = total.saturating_sub(added);
+    let message = if added == 0 {
+        tr(app, "toast.addedNone", "No new books selected.")
+    } else if skipped == 0 {
+        tr(app, "toast.addedMany", "Added {n} books.").replace("{n}", &added.to_string())
+    } else {
+        tr(
+            app,
+            "toast.addedManyWithSkipped",
+            "Added {added} books. Skipped {skipped} (already in library).",
+        )
+        .replace("{added}", &added.to_string())
+        .replace("{skipped}", &skipped.to_string())
+    };
+    app.set_status(message);
+}
+
 /// Polls pending receivers; returns a finished download for the caller to
 /// insert into `app.data` outside the state lock.
 fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
@@ -1034,7 +1167,13 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
                 let mut st = state_lock();
                 st.downloading_id = None;
                 st.mw_downloading_id = None;
-                st.status = format!("Download failed: {e}");
+                if st.bulk_total > 0 {
+                    // Bulk run: count as skipped (total-added at
+                    // finish) and let show() advance the queue.
+                    st.bulk_failed_pending = true;
+                } else {
+                    st.status = format!("Download failed: {e}");
+                }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 state_lock().pending_download = Some(rx);
@@ -1043,7 +1182,11 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
                 let mut st = state_lock();
                 st.downloading_id = None;
                 st.mw_downloading_id = None;
-                st.status = "Download failed: worker stopped.".to_string();
+                if st.bulk_total > 0 {
+                    st.bulk_failed_pending = true;
+                } else {
+                    st.status = "Download failed: worker stopped.".to_string();
+                }
             }
         }
     }
@@ -1077,9 +1220,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let active_source = state_lock().source;
 
     // --- Poll background workers -------------------------------------------
+    let mut bulk_inserted = false;
+    let mut bulk_sel_key: Option<String> = None;
     if let Some(outcome) = poll_pending(app) {
         match outcome {
             DownloadOutcome::Gutendex { book, content } => {
+                bulk_sel_key = Some(bulk_selection_key_gut(book.id));
                 let lang = app.current_lang();
                 let book_id = format!("gutendex-{}", book.id);
                 if app.data.texts.iter().any(|t| t.id == book_id) {
@@ -1108,15 +1254,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         pdf_ocr_pages: Vec::new(),
                         pdf_ocr_engine: String::new(),
                     });
-                    app.selected_text_id = Some(book_id);
+                    bulk_inserted = true;
                     app.save();
-                    app.set_status(format!(
-                        "{}: {}",
-                        tr(app, "toast.textAdded", "Text added to library").trim_end_matches('.'),
-                        title
-                    ));
-                    app.goto(View::Reader);
-                    return;
+                    if state_lock().bulk_total == 0 {
+                        app.selected_text_id = Some(book_id);
+                        app.set_status(format!(
+                            "{}: {}",
+                            tr(app, "toast.textAdded", "Text added to library")
+                                .trim_end_matches('.'),
+                            title
+                        ));
+                        app.goto(View::Reader);
+                        return;
+                    }
                 }
             }
             DownloadOutcome::MediaWiki {
@@ -1124,6 +1274,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 content,
                 learning_language,
             } => {
+                bulk_sel_key = Some(bulk_selection_key_mw(&book.id));
                 // Production `addMediaWikiArticle`/`importMediaWikiArticle`:
                 // source name fills both author and source (native `kind`).
                 let source_name = mediawiki_source_name(app, book.source);
@@ -1157,17 +1308,40 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         pdf_ocr_pages: Vec::new(),
                         pdf_ocr_engine: String::new(),
                     });
-                    app.selected_text_id = Some(book_id);
+                    bulk_inserted = true;
                     app.save();
-                    app.set_status(format!(
-                        "{}: {}",
-                        tr(app, "toast.textAdded", "Text added to library").trim_end_matches('.'),
-                        title
-                    ));
-                    app.goto(View::Reader);
-                    return;
+                    if state_lock().bulk_total == 0 {
+                        app.selected_text_id = Some(book_id);
+                        app.set_status(format!(
+                            "{}: {}",
+                            tr(app, "toast.textAdded", "Text added to library")
+                                .trim_end_matches('.'),
+                            title
+                        ));
+                        app.goto(View::Reader);
+                        return;
+                    }
                 }
             }
+        }
+    }
+
+    // Bulk-add continuation (production addSelected loop): count
+    // the insertion, drop its selection key, and advance the queue; stay
+    // on Discover instead of navigating into the Reader.
+    if state_lock().bulk_total > 0 {
+        let mut st = state_lock();
+        if bulk_inserted {
+            st.bulk_added += 1;
+            if let Some(key) = &bulk_sel_key {
+                st.selected.remove(key);
+            }
+        }
+        let failed = st.bulk_failed_pending;
+        st.bulk_failed_pending = false;
+        drop(st);
+        if bulk_sel_key.is_some() || failed {
+            process_next_bulk(app);
         }
     }
 
@@ -1465,6 +1639,78 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ui.label(egui::RichText::new(status).small().color(tokens.muted));
                 }
             }
+            // Bulk-add toolbar (production discover-select-all /
+            // -clear / -add-selected): select-all covers the current
+            // results page only, like production toggleAll.
+            let (sel_count, bulk_running, has_any_results) = {
+                let st = state_lock();
+                (
+                    st.selected.len(),
+                    st.bulk_total > 0,
+                    !st.results.is_empty() || !st.mw_results.is_empty(),
+                )
+            };
+            if has_any_results {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !bulk_running,
+                            egui::Button::new(tr(app, "discover.selectAll", "Select all")),
+                        )
+                        .clicked()
+                    {
+                        let mut st = state_lock();
+                        if st.source == DiscoverSource::Gutenberg {
+                            for book in &st.results.clone() {
+                                st.selected.insert(bulk_selection_key_gut(book.id));
+                            }
+                        } else {
+                            for book in &st.mw_results.clone() {
+                                st.selected.insert(bulk_selection_key_mw(&book.id));
+                            }
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            !bulk_running && sel_count > 0,
+                            egui::Button::new(tr(app, "discover.clearSelection", "Clear")),
+                        )
+                        .clicked()
+                    {
+                        state_lock().selected.clear();
+                    }
+                    if ui
+                        .add_enabled(
+                            !bulk_running && sel_count > 0 && !is_downloading,
+                            egui::Button::new(
+                                egui::RichText::new(tr(
+                                    app,
+                                    "discover.addSelected",
+                                    "Add selected",
+                                ))
+                                .strong()
+                                .color(tokens.accent_ink),
+                            )
+                            .fill(tokens.accent),
+                        )
+                        .clicked()
+                    {
+                        start_bulk(app);
+                    }
+                    if sel_count == 0 {
+                        ui.label(
+                            egui::RichText::new(tr(
+                                app,
+                                "discover.selectionHint",
+                                "Tick books to add several at once.",
+                            ))
+                            .small()
+                            .color(tokens.muted),
+                        );
+                    }
+                });
+            }
         });
     if search_clicked {
         let (query, source, sort, level) = {
@@ -1498,7 +1744,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     ui.add_space(10.0);
 
     // --- Results -------------------------------------------------------------
-    let (current_source, results, searched, mw_results, mw_searched, mw_results_source, has_more) = {
+    let (
+        current_source,
+        results,
+        searched,
+        mw_results,
+        mw_searched,
+        mw_results_source,
+        has_more,
+        selected_snapshot,
+    ) = {
         let st = state_lock();
         (
             st.source,
@@ -1508,6 +1763,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             st.mw_searched,
             st.mw_results_source,
             st.has_more,
+            st.selected.clone(),
         )
     };
     let downloading_id = state_lock().downloading_id;
@@ -1565,6 +1821,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let this_downloading =
                         mw_downloading_id.as_deref() == Some(book.id.as_str());
                     let source_name = mediawiki_source_name(app, book.source);
+                    let sel_key = bulk_selection_key_mw(&book.id);
+                    let mut checked = selected_snapshot.contains(&sel_key);
 
                     egui::Frame::new()
                         .fill(tokens.panel)
@@ -1573,6 +1831,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    let mut st = state_lock();
+                                    if checked {
+                                        st.selected.insert(sel_key.clone());
+                                    } else {
+                                        st.selected.remove(&sel_key);
+                                    }
+                                }
                                 draw_cover_tile(
                                 ui,
                                 &book.id,
@@ -1682,6 +1948,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
             for book in &results {
                 let gutendex_id = format!("gutendex-{}", book.id);
+                let sel_key = bulk_selection_key_gut(book.id);
+                let mut checked = selected_snapshot.contains(&sel_key);
                 let in_library = app.data.texts.iter().any(|t| t.id == gutendex_id);
                 let this_downloading = downloading_id == Some(book.id);
                 let authors = author_names(book);
@@ -1696,6 +1964,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            if ui.checkbox(&mut checked, "").changed() {
+                                let mut st = state_lock();
+                                if checked {
+                                    st.selected.insert(sel_key.clone());
+                                } else {
+                                    st.selected.remove(&sel_key);
+                                }
+                            }
                             draw_cover_tile(
                                 ui,
                                 &gutendex_id,
