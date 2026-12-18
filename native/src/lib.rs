@@ -311,13 +311,202 @@ pub fn install_system_fonts(ctx: &egui::Context) {
     set_app_fonts(ctx, false);
 }
 
+/// Windows monitor lookup for the default window placement: find the
+/// monitor whose EDID instance id / description matches the preferred
+/// needle (by default Acer, EDID manufacturer code `ACR`) and center the
+/// window in its work area. Override the needle with
+/// `WORDHUNTER_NATIVE_MONITOR` (case-insensitive substring, e.g. `SAM` for
+/// Samsung, `DELD0D9` for a specific Dell) or disable the placement with
+/// `WORDHUNTER_NATIVE_NO_PREFERRED_MONITOR=1`. Without a match the OS
+/// default placement is kept. Desktop Windows only; other platforms are
+/// unchanged.
+#[cfg(windows)]
+mod preferred_monitor {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfoExW {
+        cb_size: u32,
+        monitor: Rect,
+        work: Rect,
+        flags: u32,
+        device: [u16; 32],
+    }
+
+    #[repr(C)]
+    struct DisplayDeviceW {
+        cb: u32,
+        name: [u16; 32],
+        string: [u16; 128],
+        state_flags: u32,
+        id: [u16; 128],
+        key: [u16; 128],
+    }
+
+    extern "system" {
+        fn EnumDisplayMonitors(
+            hdc: *mut c_void,
+            clip: *const Rect,
+            callback: extern "system" fn(*mut c_void, *mut c_void, *const Rect, *mut c_void) -> i32,
+            data: *mut c_void,
+        ) -> i32;
+        fn GetMonitorInfoW(hmonitor: *mut c_void, info: *mut MonitorInfoExW) -> i32;
+        fn EnumDisplayDevicesW(
+            device: *const u16,
+            dev_num: u32,
+            display_device: *mut DisplayDeviceW,
+            flags: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "shcore")]
+    extern "system" {
+        fn GetDpiForMonitor(
+            hmonitor: *mut c_void,
+            dpi_type: u32,
+            dpi_x: *mut u32,
+            dpi_y: *mut u32,
+        ) -> i32;
+    }
+
+    struct Search {
+        needles: Vec<String>,
+        // (work left, top, right, bottom, effective dpi x)
+        found: Option<(i32, i32, i32, i32, u32)>,
+    }
+
+    fn wide_to_string(value: &[u16]) -> String {
+        let end = value.iter().position(|&c| c == 0).unwrap_or(value.len());
+        String::from_utf16_lossy(&value[..end])
+    }
+
+    extern "system" fn enumerate(
+        hmonitor: *mut c_void,
+        _hdc: *mut c_void,
+        _rect: *const Rect,
+        data: *mut c_void,
+    ) -> i32 {
+        unsafe {
+            let search = &mut *(data as *mut Search);
+            let mut info = MonitorInfoExW {
+                cb_size: std::mem::size_of::<MonitorInfoExW>() as u32,
+                monitor: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                work: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                flags: 0,
+                device: [0; 32],
+            };
+            if GetMonitorInfoW(hmonitor, &mut info) == 0 {
+                return 1;
+            }
+            let device_name = wide_to_string(&info.device);
+            let mut haystack = device_name.clone();
+            if !device_name.is_empty() {
+                let mut dd = DisplayDeviceW {
+                    cb: std::mem::size_of::<DisplayDeviceW>() as u32,
+                    name: [0; 32],
+                    string: [0; 128],
+                    state_flags: 0,
+                    id: [0; 128],
+                    key: [0; 128],
+                };
+                let device_wide: Vec<u16> = device_name
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                // EDD_GET_DEVICE_INTERFACE_NAME (1): `id` is the
+                // `\\?\DISPLAY#<EDID>#...` interface path.
+                if EnumDisplayDevicesW(device_wide.as_ptr(), 0, &mut dd, 1) != 0 {
+                    haystack.push(' ');
+                    haystack.push_str(&wide_to_string(&dd.id));
+                    haystack.push(' ');
+                    haystack.push_str(&wide_to_string(&dd.string));
+                }
+            }
+            let haystack = haystack.to_lowercase();
+            if search
+                .needles
+                .iter()
+                .any(|n| !n.is_empty() && haystack.contains(n.as_str()))
+            {
+                let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+                let _ = GetDpiForMonitor(hmonitor, 0, &mut dpi_x, &mut dpi_y);
+                search.found = Some((
+                    info.work.left,
+                    info.work.top,
+                    info.work.right,
+                    info.work.bottom,
+                    dpi_x.max(72),
+                ));
+            }
+            1
+        }
+    }
+
+    /// Logical (point) position centering a window of the given inner size
+    /// on the preferred monitor, or `None` to keep the OS default.
+    pub fn position(inner_w: f32, inner_h: f32) -> Option<(f32, f32)> {
+        if std::env::var_os("WORDHUNTER_NATIVE_NO_PREFERRED_MONITOR").is_some() {
+            return None;
+        }
+        let needles = match std::env::var("WORDHUNTER_NATIVE_MONITOR") {
+            Ok(v) if !v.trim().is_empty() => vec![v.trim().to_lowercase()],
+            _ => vec!["acr".to_string(), "acer".to_string()],
+        };
+        let mut search = Search {
+            needles,
+            found: None,
+        };
+        unsafe {
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                enumerate,
+                &mut search as *mut Search as *mut c_void,
+            );
+        }
+        let (left, top, right, bottom, dpi) = search.found?;
+        let scale = dpi as f32 / 96.0;
+        let work_left = left as f32 / scale;
+        let work_top = top as f32 / scale;
+        let work_w = (right - left) as f32 / scale;
+        let work_h = (bottom - top) as f32 / scale;
+        let x = work_left + ((work_w - inner_w) / 2.0).max(8.0);
+        let y = work_top + ((work_h - inner_h) / 2.0).max(8.0);
+        Some((x, y))
+    }
+}
+
 /// Desktop entry point (called by the thin binary in `main.rs`).
 pub fn run_desktop() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([380.0, 520.0])
+        .with_title("Word Hunter — native experiment");
+    #[cfg(windows)]
+    if let Some((x, y)) = preferred_monitor::position(1440.0, 900.0) {
+        viewport = viewport.with_position(egui::pos2(x, y));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([380.0, 520.0])
-            .with_title("Word Hunter — native experiment"),
+        viewport,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };

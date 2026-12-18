@@ -379,6 +379,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         // Word source first (rightmost), then Search, so the
                         // left-to-right order matches the production header
                         // (export icons are not ported: no backing action).
+                        // Each field gets a fixed-width allocation: in the
+                        // bare RTL layout the search column collapsed to a
+                        // few px (label wrapping per character, field down
+                        // to a "..." stub) because egui sized the vertical
+                        // from its label before the TextEdit was added.
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(208.0, 52.0),
+                            egui::Layout::left_to_right(egui::Align::Min),
+                            |ui| {
                         ui.vertical(|ui| {
                             ui.label(
                                 egui::RichText::new(app.t("vocab.wordSource"))
@@ -421,10 +430,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 state.source_filter = choice;
                             }
                         });
+                            },
+                        );
+                        ui.add_space(12.0);
                         // Label above the field, like the production header.
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(222.0, 52.0),
+                            egui::Layout::left_to_right(egui::Align::Min),
+                            |ui| {
                         ui.vertical(|ui| {
                             ui.label(
-                                egui::RichText::new("Search:")
+                                egui::RichText::new("Search")
                                     .small()
                                     .strong()
                                     .color(tokens.muted),
@@ -435,6 +451,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     .desired_width(210.0),
                             );
                         });
+                            },
+                        );
                     },
                 );
             });
@@ -589,14 +607,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     .size(15.0)
                                     .strong().font(crate::app::heading_font(15.0, &app.data.prefs.theme))
                                     .color(word_color);
-                                    if ui
-                                        .add(
-                                            egui::Label::new(word_text)
-                                                .truncate()
-                                                .sense(egui::Sense::click()),
-                                        )
-                                        .clicked()
-                                    {
+                                    let response = ui.add(
+                                        egui::Label::new(word_text)
+                                            .truncate()
+                                            .sense(egui::Sense::click()),
+                                    );
+                                    // Pad to the nominal column width: inside
+                                    // the scroll area the row's
+                                    // allocate_ui_with_layout cells advance
+                                    // the cursor by their CONTENT width
+                                    // (measured: the word cell collapsed to
+                                    // the text width), which shifted every
+                                    // later column left of its header. The
+                                    // trailing spacer makes the cell's
+                                    // content width match COL_WORD either way.
+                                    ui.add_space(
+                                        (COL_WORD - response.rect.width()).max(0.0),
+                                    );
+                                    if response.clicked() {
                                         clicked_key = Some(row.key.clone());
                                     }
                                 },
@@ -618,7 +646,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         )
                                         .size()
                                         .x;
-                                    ui.add_space(((COL_STATUS - text_w - 18.0) / 2.0).max(0.0));
+                                    let slack = ((COL_STATUS - text_w - 18.0) / 2.0).max(0.0);
+                                    ui.add_space(slack);
                                     // Painted at a fixed height: a Frame here
                                     // stretches to the full row height.
                                     let pill_w = text_w + 18.0;
@@ -640,6 +669,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         egui::FontId::proportional(14.0),
                                         status_color,
                                     );
+                                    // Trailing slack (see the word cell):
+                                    // pads the cell content back out to
+                                    // COL_STATUS so later columns stay under
+                                    // their headers.
+                                    ui.add_space(slack);
                                 },
                             );
                             // Translation cell (bold, wraps within the column).
@@ -647,15 +681,21 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 egui::vec2(COL_TRANSLATION, row_h),
                                 egui::Layout::left_to_right(egui::Align::Min),
                                 |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(row.translation.clone())
-                                                .strong()
-                                                .color(tokens.ink),
+                                    let response = ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(row.translation.clone())
+                                                    .strong()
+                                                    .color(tokens.ink),
+                                            )
+                                            .wrap(),
                                         )
-                                        .wrap(),
-                                    )
-                                    .on_hover_text(truncate(&row.translation, 200));
+                                        .on_hover_text(truncate(&row.translation, 200));
+                                    // Pad to COL_TRANSLATION (see word cell);
+                                    // zero when the label wrapped full-width.
+                                    ui.add_space(
+                                        (COL_TRANSLATION - response.rect.width()).max(0.0),
+                                    );
                                 },
                             );
                             // Example cell (flexible width computed above, wraps).
@@ -664,15 +704,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 egui::Layout::left_to_right(egui::Align::Min),
                                 |ui| {
                                     ui.add_space(10.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(row.example.clone())
-                                                .size(13.0)
-                                                .color(tokens.muted),
+                                    let response = ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(row.example.clone())
+                                                    .size(13.0)
+                                                    .color(tokens.muted),
+                                            )
+                                            .wrap(),
                                         )
-                                        .wrap(),
-                                    )
-                                    .on_hover_text(truncate(&row.example, 400));
+                                        .on_hover_text(truncate(&row.example, 400));
+                                    // Pad to the computed example width (see
+                                    // word cell) so the actions stay pinned
+                                    // to the card's right edge.
+                                    ui.add_space(
+                                        (example_w - 10.0 - response.rect.width()).max(0.0),
+                                    );
                                 },
                             );
                             // Actions cell (right-aligned): edit / speak /

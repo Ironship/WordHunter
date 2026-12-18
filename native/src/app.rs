@@ -343,6 +343,13 @@ pub struct WordHunterApp {
 pub const SUPPORTED_LOCALES: &[&str] =
     &["pl", "en", "de", "es", "fr", "it", "uk", "ru", "ja", "zh"];
 
+/// Learning-language (profile) codes offered by production
+/// (`LEARNING_LANGUAGES` in `src/web/js/constants.ts`, same order as the
+/// settings template's learning-language `<option>` list).
+pub const LEARNING_LANGUAGES: &[&str] = &[
+    "en", "de", "es", "it", "fr", "pl", "uk", "ru", "ja", "zh", "la", "grc", "other",
+];
+
 /// Display name for a locale code, from the production settings
 /// template's locale `<option>` labels; unknown codes show themselves.
 pub fn locale_display_name(code: &str) -> &str {
@@ -357,6 +364,9 @@ pub fn locale_display_name(code: &str) -> &str {
         "ru" => "Russian",
         "ja" => "Japanese",
         "zh" => "Chinese (Simplified)",
+        "la" => "Latin",
+        "grc" => "Ancient Greek",
+        "other" => "Other",
         other => other,
     }
 }
@@ -388,6 +398,54 @@ fn locale_json(locale: &str) -> Option<&'static str> {
     }
 }
 
+/// Production locale strings are authored for `innerHTML` and may carry
+/// simple markup (`<code>`, `<kbd>`, `<strong>`, `<br>`) plus `&amp;`
+/// entities. egui paints plain text, so strip the tags at load time:
+/// `<br...>` becomes a newline, other tags are dropped keeping their inner
+/// text, and a `<` that does not open a plausible tag is kept literally
+/// (e.g. the `<< Word panel` settings string).
+fn strip_markup(s: &str) -> String {
+    if !s.contains('<') && !s.contains("&amp;") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let tag_end = after.find('>');
+        let is_tag = match tag_end {
+            Some(end) => {
+                let tag = &after[..end];
+                !tag.contains('<')
+                    && tag
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '/')
+            }
+            None => false,
+        };
+        if is_tag {
+            let end = tag_end.unwrap();
+            let tag = &after[..end];
+            let name = tag
+                .trim_start_matches('/')
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .next()
+                .unwrap_or("");
+            if name.eq_ignore_ascii_case("br") {
+                out.push('\n');
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push('<');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out.replace("&amp;", "&")
+}
+
 fn flatten(value: &serde_json::Value, prefix: &str, out: &mut HashMap<String, String>) {
     match value {
         serde_json::Value::Object(map) => {
@@ -401,7 +459,7 @@ fn flatten(value: &serde_json::Value, prefix: &str, out: &mut HashMap<String, St
             }
         }
         serde_json::Value::String(s) => {
-            out.insert(prefix.to_string(), s.clone());
+            out.insert(prefix.to_string(), strip_markup(s));
         }
         _ => {}
     }
@@ -1136,7 +1194,9 @@ fn paint_nav_icon(painter: &egui::Painter, center: egui::Pos2, view: View, color
 
 /// Tiny painted flags (production shows flag images next to the language
 /// codes). Simplified tricolors/crosses — enough to read as flags at 22px.
-fn paint_flag(painter: &egui::Painter, rect: egui::Rect, code: &str) {
+/// Covers every production flag code (`src/web/flags/*.svg`): the 10 app
+/// locales plus the `la`/`grc`/`other` learning-language profiles.
+pub(crate) fn paint_flag(painter: &egui::Painter, rect: egui::Rect, code: &str) {
     let upper = code.to_uppercase();
     let fill = |r: egui::Rect, col: egui::Color32| {
         painter.rect_filled(r, egui::CornerRadius::ZERO, col);
@@ -1175,11 +1235,68 @@ fn paint_flag(painter: &egui::Painter, rect: egui::Rect, code: &str) {
             fill(sub(0.0, 0.75, 1.0, 1.0), c(0xaa151b));
         }
         "EN" | "GB" => {
+            // Union Jack (production `flags/en.svg`): navy field, white and
+            // red diagonals, white-aproned red cross. The red diagonals are
+            // centered rather than offset-clipped as in the SVG; at 22px the
+            // difference is invisible and the charge still reads as the UK
+            // flag instead of a plain cross.
             fill(rect, c(0x012169));
-            fill(sub(0.42, 0.0, 0.58, 1.0), c(0xffffff));
-            fill(sub(0.0, 0.42, 1.0, 0.58), c(0xffffff));
-            fill(sub(0.45, 0.0, 0.55, 1.0), c(0xc8102e));
-            fill(sub(0.0, 0.45, 1.0, 0.55), c(0xc8102e));
+            let white_diag = egui::Stroke::new(h * 0.30, c(0xffffff));
+            painter.line_segment([rect.left_top(), rect.right_bottom()], white_diag);
+            painter.line_segment([rect.right_top(), rect.left_bottom()], white_diag);
+            let red_diag = egui::Stroke::new(h * 0.17, c(0xc8102e));
+            painter.line_segment([rect.left_top(), rect.right_bottom()], red_diag);
+            painter.line_segment([rect.right_top(), rect.left_bottom()], red_diag);
+            fill(sub(0.40, 0.0, 0.60, 1.0), c(0xffffff));
+            fill(sub(0.0, 0.34, 1.0, 0.66), c(0xffffff));
+            fill(sub(0.44, 0.0, 0.56, 1.0), c(0xc8102e));
+            fill(sub(0.0, 0.42, 1.0, 0.58), c(0xc8102e));
+        }
+        "LA" => {
+            // Latin (production `flags/la.svg`): Roman eagle on dark red.
+            fill(rect, c(0x960400));
+            let gold = c(0xfabf41);
+            painter.circle_filled(rect.center(), h * 0.20, gold);
+            fill(sub(0.22, 0.36, 0.78, 0.50), gold);
+            fill(sub(0.40, 0.62, 0.60, 0.75), gold);
+        }
+        "GRC" => {
+            // Ancient Greek (production `flags/grc.svg`): owl on orange.
+            fill(rect, c(0xf28a00));
+            let center = rect.center() + egui::vec2(0.0, -h * 0.04);
+            painter.circle_filled(center, h * 0.25, c(0x2b2118));
+            painter.circle_filled(
+                center + egui::vec2(-w * 0.09, -h * 0.05),
+                h * 0.05,
+                c(0xffffff),
+            );
+            painter.circle_filled(
+                center + egui::vec2(w * 0.09, -h * 0.05),
+                h * 0.05,
+                c(0xffffff),
+            );
+        }
+        "OTHER" => {
+            // Other language (production `flags/other.svg`): globe glyph.
+            fill(rect, c(0xe8f0f8));
+            let ring = egui::Stroke::new(1.4, c(0x32658a));
+            let center = rect.center();
+            let radius = h * 0.30;
+            painter.circle_stroke(center, radius, ring);
+            painter.line_segment(
+                [
+                    center + egui::vec2(-radius, 0.0),
+                    center + egui::vec2(radius, 0.0),
+                ],
+                ring,
+            );
+            painter.line_segment(
+                [
+                    center + egui::vec2(0.0, -radius),
+                    center + egui::vec2(0.0, radius),
+                ],
+                ring,
+            );
         }
         "JA" => {
             fill(rect, c(0xffffff));

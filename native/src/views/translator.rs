@@ -4,7 +4,7 @@
 //! provider from Settings) on a worker thread. Dictionary/Google browser
 //! links remain as secondary actions.
 
-use crate::app::{tokens_for, WordHunterApp};
+use crate::app::{locale_display_name, paint_flag, tokens_for, WordHunterApp};
 use eframe::egui;
 use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -77,11 +77,24 @@ fn open_url(url: &str) -> bool {
 
 fn lang_combo(ui: &mut egui::Ui, id: &str, current: &str) -> Option<String> {
     let mut picked = None;
+    // Flag next to the select, as in production; codes outside the
+    // translator list fall back to the `other` globe (production:
+    // `TRANSLATOR_LANGUAGES.includes(fCode) ? fCode : OTHER_PROFILE_ID`).
+    let flag_code = if LANG_CODES.contains(&current) {
+        current
+    } else {
+        "other"
+    };
+    let (flag_rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 15.0), egui::Sense::hover());
+    paint_flag(ui.painter(), flag_rect, flag_code);
     egui::ComboBox::from_id_salt(id)
-        .selected_text(current.to_string())
+        .selected_text(locale_display_name(current).to_string())
         .show_ui(ui, |ui| {
             for code in LANG_CODES {
-                if ui.selectable_label(current == code, code).clicked() {
+                if ui
+                    .selectable_label(current == code, locale_display_name(code))
+                    .clicked()
+                {
                     picked = Some(code.to_string());
                 }
             }

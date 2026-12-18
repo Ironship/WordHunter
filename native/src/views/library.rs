@@ -885,28 +885,39 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             if chars > 160 && !description.is_empty() {
                 description.push('…');
             }
-            // Unique words + status percentages over the unique set,
-            // classified against the profile of the text's own language
-            // (no profile => everything counts as new).
-            let mut unique: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for token in t.content.split_whitespace() {
-                unique.insert(crate::tokenizer::vocabulary_word_key(token, &t.language));
-            }
+            // Unique words + status percentages, production `getTextStats`
+            // semantics: tokenizer-based (CJK texts without spaces segment
+            // correctly — `split_whitespace` collapsed them to a handful of
+            // "words"), percentages over token OCCURRENCES, unique = distinct
+            // normalized keys. Classified against the profile of the text's
+            // own language (no profile => everything counts as new).
             let profile = app.data.profiles.get(&t.language);
-            let (mut known, mut learning) = (0usize, 0usize);
-            for key in &unique {
-                match profile.and_then(|p| p.vocab.get(key)).map(|e| e.status) {
-                    Some(VocabStatus::Known | VocabStatus::Ignored) => known += 1,
-                    Some(VocabStatus::Learning) => learning += 1,
-                    _ => {}
-                }
-            }
+            let mut unique: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let (mut occurrences, mut known, mut learning) = (0usize, 0usize, 0usize);
+            crate::tokenizer::for_each_token(
+                &t.content,
+                &t.language,
+                Some("modern"),
+                |kind, token| {
+                    if kind != crate::tokenizer::TokenKind::Word {
+                        return;
+                    }
+                    occurrences += 1;
+                    let key = crate::tokenizer::vocabulary_word_key(token, &t.language);
+                    match profile.and_then(|p| p.vocab.get(&key)).map(|e| e.status) {
+                        Some(VocabStatus::Known | VocabStatus::Ignored) => known += 1,
+                        Some(VocabStatus::Learning) => learning += 1,
+                        _ => {}
+                    }
+                    unique.insert(key);
+                },
+            );
             let unique_words = unique.len();
-            let (known_pct, learning_pct, new_pct) = if unique_words == 0 {
+            let (known_pct, learning_pct, new_pct) = if occurrences == 0 {
                 (0, 0, 0)
             } else {
-                let known_pct = known * 100 / unique_words;
-                let learning_pct = learning * 100 / unique_words;
+                let known_pct = known * 100 / occurrences;
+                let learning_pct = learning * 100 / occurrences;
                 (
                     known_pct,
                     learning_pct,
@@ -925,7 +936,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 cover_url: t.cover_url.clone(),
                 kind: t.kind.clone(),
                 description,
-                words: t.content.split_whitespace().count(),
+                words: occurrences,
                 unique_words,
                 known_pct,
                 learning_pct,

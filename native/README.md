@@ -49,6 +49,14 @@ with `WORDHUNTER_NATIVE_DATA`). It is **not** compatible with the production
 `records/v1` YAML store yet — wiring the native UI to the existing Rust store
 modules is the follow-up integration step.
 
+On multi-monitor Windows setups the desktop window opens centered on the
+Acer monitor (matched by EDID instance id) by default, so it does not cover
+the primary display. Override the match substring with
+`WORDHUNTER_NATIVE_MONITOR` (e.g. `SAM` for Samsung) or restore the OS
+default placement with `WORDHUNTER_NATIVE_NO_PREFERRED_MONITOR=1`. Without
+a matching monitor the OS default placement is kept; other platforms are
+unchanged.
+
 ## Scope of the oneshot
 
 Implemented: app shell (navigation, 5 themes, EN/PL i18n from the existing
@@ -255,8 +263,8 @@ and production-format ZIPs can be exchanged (see Export / Settings rows).
 | Export — production-format ZIP | Implemented (import and export) | Import: production transfer ZIP (`manifest.yaml` + per-record YAML) or zipped `records/v1` tree, replacing all native data after confirm; book images in the package are not imported. Export: `store::export_production_zip` is implemented in `store.rs` behind the `sha2` dep (already in `Cargo.toml`) — `manifest.yaml`, `words/<sha256(key)>.yaml`, `records/<sha256(key)>.yaml`, `books/<id>/book.yaml`, no book images. Both directions use desktop file dialogs. |
 | Settings | Implemented | 5 themes (`familiar`, `alt`, `classic-light`, `classic-dark`, `pixel`); UI locales: all 10 production JSON files are embedded (`app.rs` `include_str!`) with per-key English fallback; production-data import reads the Tauri app's `records/v1` directory read-only and overwrites native `state.yaml` after confirm (`views/settings.rs`). Production ships 10 locale JSON files in `src/web/i18n/`. |
 | AI explain | Implemented (configurable endpoint) | Settings holds an OpenAI-compatible endpoint, model and API key (`prefs.ai_endpoint`/`ai_model`/`ai_api_key`; empty endpoint disables). The reader word panel's "Explain with AI" button (Ctrl+E) POSTs chat-completions JSON with a Bearer key when set. The wire contract was verified against a mock server in "Live probes" below; that probe did not click through the in-app button. |
-| Update checker | Implemented | GitHub latest-release check with production semver comparison and dialog (Later / Skip this version / Don't remind me again / See what's new); startup check gated by `privacyChoiceMade` + `disableUpdateCheck`, manual check in Settings. Current version is the native crate version (`0.1.0`), which lags production release tags, so the dialog may offer an "update" until the native version is bumped in step. |
-| Status sounds | Implemented (desktop) | Production status/grade motifs synthesized in `tts.rs` (sine/triangle WAV, one-shot rodio sink on a thread), gated by `statusSoundsEnabled` (default on, mapped both ways in production ZIP prefs); no-op stubs on Android. The production volume pref is not ported (fixed production-default level). |
+| Update checker | Implemented | GitHub latest-release check with production semver comparison and dialog (Later / Skip this version / Don't remind me again / See what's new); startup check gated by `privacyChoiceMade` + `disableUpdateCheck`, manual check in Settings. The native crate version (`1.2.0-rc.1`) tracks the production version in `src-tauri/tauri.conf.json`, so the comparison baseline matches production. |
+| Status sounds | Implemented (desktop) | Production status/grade motifs synthesized in `tts.rs` (sine/triangle WAV, one-shot rodio sink on a thread), gated by `statusSoundsEnabled` (default on, mapped both ways in production ZIP prefs); no-op stubs on Android. The production `statusSoundVolume` pref is ported (0–1, 5% steps in Settings with preview on change, applied live in `tts.rs`, mapped both ways in production ZIP prefs). |
 | Pocket first-run onboarding | Implemented (Android only) | Language picker dialog on first launch (app locale + learning-language profile), mirroring production `languageOnboardingDone`; persisted in prefs and mapped both ways in production ZIP prefs (`app.rs` `show_onboarding_window`). Desktop never shows it. |
 | Android Pocket | Implemented | Compact layout under 700px width: hamburger drawer navigation in the header (no bottom tab bar, mirroring production Pocket), app-private internal data dir, `cargo-apk` APK (see Build / Android above). Desktop-only on Android: file dialogs and therefore file import (including OCR, MOBI/AZW, YouTube captions reached from Library), export/save dialogs (native ZIP, words YAML, Anki TSV, production ZIP import/export from the Export view), TTS. |
 | Accounts / cloud | None (local-first in both) | No account, login or cloud-sync feature in the native code (grep finds only std sync primitives and `*.sync-conflict-*` filename skipping when reading production records). Native data is the local `state.yaml` store; production data stays in its local `records/v1` store and only crosses over via the explicit imports/exports above. |
@@ -346,9 +354,9 @@ Consolidated from the sections above (the "Live probes" subsection under
   YouTube captions need `yt-dlp` (and freeze the UI while downloading).
   On Android these, the `rfd` file dialogs (hence Library file import and
   Export save/open dialogs) and TTS return desktop-only errors/stubs.
-  Import simplifications vs production: no EPUB cover/author extraction,
-  no OCR page-image/word-box overlays, no yt-dlp timeout machinery or
-  watch-page scraping, Discover downloads capped at 8 MB.
+  Import simplifications vs production: no OCR page-image/word-box
+  overlays, no yt-dlp timeout machinery or watch-page scraping, Discover
+  downloads capped at 8 MB.
 - TTS needs network access to the Edge TTS service and is desktop-only.
   "Live probes" below recorded rodio failing on the WebM/Opus audio that
   `edge-tts-rust` 0.1.7 then defaulted to; current `tts.rs` forces MP3

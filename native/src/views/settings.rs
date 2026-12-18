@@ -7,7 +7,10 @@
 //! `.panel` sections with stacked eyebrow/heading headers and a
 //! `settings-body` of label-left/control-right `setting-row`s).
 
-use crate::app::{locale_display_name, tokens_for, ThemeTokens, WordHunterApp, SUPPORTED_LOCALES};
+use crate::app::{
+    locale_display_name, paint_flag, tokens_for, ThemeTokens, WordHunterApp, LEARNING_LANGUAGES,
+    SUPPORTED_LOCALES,
+};
 use crate::model::VocabStatus;
 use eframe::egui;
 use std::sync::{Mutex, OnceLock};
@@ -221,6 +224,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             label_row(ui, tokens, "Interface language", |ui| {
                 let current = app.data.prefs.locale.clone();
                 let mut chosen: Option<String> = None;
+                let (flag_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(22.0, 15.0), egui::Sense::hover());
+                paint_flag(ui.painter(), flag_rect, &current);
                 egui::ComboBox::from_id_salt("settings-locale")
                     .selected_text(locale_display_name(&current).to_string())
                     .show_ui(ui, |ui| {
@@ -249,6 +255,42 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     // --- Learning language --------------------------------------------------
     section_card(ui, tokens, "Learning language", false, |ui| {
+        // Production parity: named dropdown of the 13 learning languages
+        // (plus any extra imported profile codes) with the current
+        // profile's flag, mirroring the production settings select.
+        // Selecting a language creates its profile if needed.
+        label_row(ui, tokens, "Learning language (profile)", |ui| {
+            let current = app.data.prefs.learning_language.clone();
+            let mut chosen: Option<String> = None;
+            let (flag_rect, _) =
+                ui.allocate_exact_size(egui::vec2(22.0, 15.0), egui::Sense::hover());
+            paint_flag(ui.painter(), flag_rect, &current);
+            egui::ComboBox::from_id_salt("settings-learning-language")
+                .selected_text(locale_display_name(&current).to_string())
+                .show_ui(ui, |ui| {
+                    let mut codes: Vec<&str> = LEARNING_LANGUAGES.to_vec();
+                    for code in app.data.profiles.keys() {
+                        if !codes.contains(&code.as_str()) {
+                            codes.push(code.as_str());
+                        }
+                    }
+                    for code in codes {
+                        let label = locale_display_name(code);
+                        if ui.selectable_label(current == code, label).clicked() {
+                            chosen = Some(code.to_string());
+                        }
+                    }
+                });
+            if let Some(code) = chosen {
+                if code != app.data.prefs.learning_language {
+                    app.data.ensure_profile(&code, locale_display_name(&code));
+                    app.data.prefs.learning_language = code.clone();
+                    app.save();
+                    app.set_status(format!("Learning language: {code}"));
+                }
+            }
+        });
+        ui.add_space(4.0);
         // Horizontal wrapper: a bare right-to-left with_layout in this
         // vertical (justified) card stretches to the remaining height and
         // vertically centers the row mid-card.
