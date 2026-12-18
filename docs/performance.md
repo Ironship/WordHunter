@@ -81,6 +81,28 @@ halves cold start and cuts save latency below the 1 s target; remaining
 cold-start cost is dominated by WebView2/store load rather than frontend
 normalization (2.6 ms for 1,000 records in Node).
 
+## Native egui measurements (release store, 1,017 vocab records)
+
+Measured 19.12.2026 via an out-of-repo scratch benchmark crate against
+`native/src/store.rs` (`--release`, Windows, synthetic 1,017-entry German
+vocabulary + 5 texts, `state.yaml` size 622,950 bytes):
+
+| Path | Cold / Initial (ms) | Warm median (5 runs, ms) | Warm runs (ms) |
+| --- | ---: | ---: | --- |
+| `Store::save` (`state.yaml` only) | 18.51 | 17.35 | 17.58 / 17.42 / 17.35 / 17.09 / 17.06 |
+| `Store::load` (`state.yaml` only) | 39.45 | 31.68 | 31.87 / 31.68 / 31.75 / 31.64 / 31.49 |
+| `Store::save` with live mirror (`WORDHUNTER_NATIVE_RECORDS_DIR`) | 1,169.95 | 7,252.25 | 7,180.44 / 7,398.96 / 7,252.25 / 7,212.33 / 9,390.52 |
+
+Raw data: `docs/performance-native-1000.json`. Compared to the Tauri
+release portable save round-trip (222 ms warm / 529 ms cold), native
+`state.yaml`-only saves are **~13× faster warm (17.35 ms)** and **~29×
+faster cold (18.51 ms)**. Note that the opt-in live production-records
+mirror (`write_live_records_tree`) currently re-scans and atomically
+rewrites all ~1,000+ hash-named YAML files on every save (~7.25 s warm),
+making it suitable for interoperability sync rather than high-frequency
+default saves; dirty-record tracking would eliminate that overhead if
+live-mirror mode becomes the primary store.
+
 ## Targets and findings
 
 Targets for the 1.2.x line (desktop release build, 1,000 records):

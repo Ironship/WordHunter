@@ -1,0 +1,37 @@
+{
+  "build": "release (native egui store, Windows)",
+  "liveMirror": {
+    "saveInitialFullMs": 1169.95,
+    "saveUpdateMedianMs": 7252.25,
+    "saveUpdateRunsMs": [
+      7180.44,
+      7398.96,
+      7252.25,
+      7212.33,
+      9390.52
+    ]
+  },
+  "stateOnly": {
+    "loadColdMs": 39.45,
+    "loadWarmMedianMs": 31.68,
+    "loadWarmRunsMs": [
+      31.87,
+      31.68,
+      31.75,
+      31.64,
+      31.49
+    ],
+    "saveColdMs": 18.51,
+    "saveWarmMedianMs": 17.35,
+    "saveWarmRunsMs": [
+      17.58,
+      17.42,
+      17.35,
+      17.09,
+      17.06
+    ]
+  },
+  "stateYamlBytes": 622950,
+  "texts": 5,
+  "vocabRecords": 1017
+}
