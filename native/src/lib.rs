@@ -71,6 +71,24 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
                 "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
             ],
         ),
+        (
+            "reader-serif-bold",
+            &[
+                r"C:\Windows\Fonts\georgiab.ttf",
+                r"C:\Windows\Fonts\timesbd.ttf",
+                "/System/Library/Fonts/Supplemental/Georgia Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+            ],
+        ),
+        (
+            "reader-serif-italic",
+            &[
+                r"C:\Windows\Fonts\georgiai.ttf",
+                r"C:\Windows\Fonts\timesi.ttf",
+                "/System/Library/Fonts/Supplemental/Georgia Italic.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf",
+            ],
+        ),
     ];
 
     let mut fonts = egui::FontDefinitions::default();
@@ -148,6 +166,8 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
 
     let mut loaded_cjk: Vec<String> = Vec::new();
     let mut reader_serif_loaded = false;
+    let mut reader_serif_bold_loaded = false;
+    let mut reader_serif_italic_loaded = false;
 
     for (name, paths) in candidates {
         let mut loaded = false;
@@ -176,6 +196,10 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
                     list.push(name.to_string());
                 }
             }
+        } else if *name == "reader-serif-bold" {
+            reader_serif_bold_loaded = loaded;
+        } else if *name == "reader-serif-italic" {
+            reader_serif_italic_loaded = loaded;
         } else if *name == "reader-serif" {
             reader_serif_loaded = loaded;
             // Reader serif body: the loaded face first, CJK fallbacks
@@ -225,6 +249,38 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
             .families
             .insert(egui::FontFamily::Name(name.into()), family);
     };
+
+    // Reader-serif bold/italic companions for **bold** / *italic*
+    // format markers: system Georgia/Times faces when present,
+    // falling back to the regular serif chain otherwise.
+    insert_named(
+        &mut fonts,
+        "reader-serif-bold",
+        named_family(
+            if reader_serif_bold_loaded {
+                &["reader-serif-bold"]
+            } else {
+                &[]
+            },
+            std::slice::from_ref(&serif_fallback),
+            &default_proportional_chain,
+            &loaded_cjk,
+        ),
+    );
+    insert_named(
+        &mut fonts,
+        "reader-serif-italic",
+        named_family(
+            if reader_serif_italic_loaded {
+                &["reader-serif-italic"]
+            } else {
+                &[]
+            },
+            std::slice::from_ref(&serif_fallback),
+            &default_proportional_chain,
+            &loaded_cjk,
+        ),
+    );
 
     insert_named(
         &mut fonts,

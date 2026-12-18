@@ -395,6 +395,10 @@ struct TokenInfo {
     /// Vocab repetition count (0 when untracked) for dynamic
     /// learning-color level resolution (production `getSrsLevel`).
     repetition: i64,
+    /// Inline format markers covering this token in the stripped
+    /// plain text (production `**bold**` / `*italic*` spans).
+    bold: bool,
+    italic: bool,
     /// Global WORD-token ordinal (reading order across paragraphs);
     /// `None` for non-word tokens.
     ordinal: Option<usize>,
@@ -482,11 +486,12 @@ fn percent_encode(value: &str) -> String {
 /// Translate `text` from `src_lang` to `target_lang` with the configured
 /// provider ("google" / "deepl" / "lmstudio"; empty means google).
 /// Request/response shapes mirror production `external_translator.rs`,
-/// with one simplification: LM Studio falls back to the model name
-/// "local-model" (production requires an explicit model and a
-/// local-only endpoint; neither check is applied here). DeepL endpoint
-/// (free vs paid by `:fx` suffix), language mapping and the Latin
-/// rejection mirror production.
+/// including LM Studio's local-only endpoint + explicit-model guards
+/// and the slow (180s) LM Studio timeout. Language codes keep their
+/// region suffixes (EN-GB/ZH-HANT/PT-BR), like production; only
+/// case/whitespace is normalized here. DeepL endpoint (free vs paid
+/// by `:fx` suffix), language mapping and the Latin rejection mirror
+/// production.
 pub fn translate_text(
     provider: &str,
     deepl_key: &str,
@@ -500,18 +505,10 @@ pub fn translate_text(
     if text.is_empty() {
         return Err("Nothing to translate".to_string());
     }
-    let src = src_lang
-        .split(['-', '_'])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let target = target_lang
-        .split(['-', '_'])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    // Full codes including region suffixes (production preserves
+    // them: EN-GB, ZH-HANT, PT-BR); providers map what they need.
+    let src = src_lang.trim().to_ascii_lowercase();
+    let target = target_lang.trim().to_ascii_lowercase();
     let target = if target.is_empty() {
         "en".to_string()
     } else {
@@ -539,7 +536,9 @@ fn translate_agent(timeout_secs: u64) -> ureq::Agent {
 
 /// Language names for the LM Studio prompt; unknown codes pass through.
 fn translation_language_name(code: &str) -> String {
-    let name = match code {
+    // Region-suffixed codes (en-gb, pt-br) name by primary subtag.
+    let primary = code.split(['-', '_']).next().unwrap_or(code);
+    let name = match primary {
         "en" => "English",
         "de" => "German",
         "pl" => "Polish",
@@ -685,6 +684,27 @@ fn translate_deepl(text: &str, src: &str, target: &str, deepl_key: &str) -> Resu
     }
 }
 
+/// Production `is_local_lmstudio_url`: only localhost hosts may be
+/// used (LM Studio runs on the user's own machine by design).
+fn is_local_lmstudio_endpoint(endpoint: &str) -> bool {
+    let Some(rest) = endpoint.split_once("://").map(|(_, rest)| rest) else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port
+            .rsplit_once(':')
+            .map(|(host, _)| host)
+            .unwrap_or(host_port)
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
 fn translate_lmstudio(
     text: &str,
     src: &str,
@@ -697,11 +717,13 @@ fn translate_lmstudio(
     } else {
         lm_endpoint.trim()
     };
-    let model = if lm_model.trim().is_empty() {
-        "local-model"
-    } else {
-        lm_model.trim()
-    };
+    if !is_local_lmstudio_endpoint(endpoint) {
+        return Err("LM Studio endpoint must be local".to_string());
+    }
+    let model = lm_model.trim();
+    if model.is_empty() {
+        return Err("LM Studio model is missing".to_string());
+    }
     let prompt = format!(
         "Translate the following {} text to {}. Return only the translation:\n\n{}",
         translation_language_name(src),
@@ -713,7 +735,9 @@ fn translate_lmstudio(
         "messages": [{"role": "user", "content": prompt}],
     })
     .to_string();
-    let response = translate_agent(60)
+    // A local model can take minutes before answering (production
+    // slow agent: 180 s read timeout).
+    let response = translate_agent(180)
         .post(endpoint)
         .set("Content-Type", "application/json")
         .send_string(&body)
@@ -726,6 +750,7 @@ fn translate_lmstudio(
         .and_then(|content| content.as_str())
         .unwrap_or("")
         .trim()
+        .trim_matches('"')
         .to_string();
     if translated.is_empty() {
         Err("LM Studio returned no translation".to_string())
@@ -1948,10 +1973,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             paragraph_char_offsets.push(char_offset);
             char_offset += paragraph.chars().count() + 1; // '\n'
             let mut tokens: Vec<TokenInfo> = Vec::new();
-            let mut byte_pos = 0usize;
+            // Format markers are stripped before tokenization
+            // (production `tokenizeTextWithFormats`); token ranges
+            // are mapped back to original paragraph coordinates via
+            // the strip char map so offsets/bookmarks/TTS stay in
+            // original-text space.
+            let stripped = tokenizer::strip_format_markers(paragraph);
+            let mut byte_of_char: Vec<usize> = paragraph.char_indices().map(|(b, _)| b).collect();
+            byte_of_char.push(paragraph.len());
+            let orig_total_chars = byte_of_char.len() - 1;
+            let plain_para: &str = &stripped.plain;
             let mut char_pos = 0usize;
             tokenizer::for_each_token(
-                paragraph,
+                plain_para,
                 &lang,
                 Some(&word_detection_algorithm),
                 |kind, token| {
@@ -1972,10 +2006,34 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     } else {
                         (None, None, 0)
                     };
-                    // Byte ranges are into the paragraph; for images the
-                    // display reconstructs the original `[IMG:…]` text, so
-                    // use the display length (not the stripped token length).
-                    let byte_len = display.len();
+                    let plain_start = char_pos;
+                    let plain_end = char_pos + char_len;
+                    let orig_start = stripped
+                        .char_map
+                        .get(plain_start)
+                        .copied()
+                        .unwrap_or(orig_total_chars);
+                    let orig_end = if plain_end > plain_start {
+                        stripped
+                            .char_map
+                            .get(plain_end - 1)
+                            .map(|c| c + 1)
+                            .unwrap_or(orig_total_chars)
+                    } else {
+                        orig_start
+                    };
+                    let bold = tokenizer::format_span_covers(
+                        &stripped.spans,
+                        plain_start,
+                        plain_end,
+                        tokenizer::FormatKind::Bold,
+                    );
+                    let italic = tokenizer::format_span_covers(
+                        &stripped.spans,
+                        plain_start,
+                        plain_end,
+                        tokenizer::FormatKind::Italic,
+                    );
                     let ordinal = if kind == TokenKind::Word {
                         let ordinal = next_word_ordinal;
                         next_word_ordinal += 1;
@@ -1987,16 +2045,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         text: token.to_string(),
                         kind,
                         display,
-                        byte_start: byte_pos,
-                        byte_end: byte_pos + byte_len,
-                        char_start: char_pos,
-                        char_end: char_pos + char_len,
+                        byte_start: byte_of_char[orig_start.min(orig_total_chars)],
+                        byte_end: byte_of_char[orig_end.min(orig_total_chars)],
+                        char_start: orig_start,
+                        char_end: orig_end,
                         key,
                         status,
                         repetition,
+                        bold,
+                        italic,
                         ordinal,
                     });
-                    byte_pos += byte_len;
                     char_pos += char_len;
                 },
             );
@@ -2528,7 +2587,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let token = &tokenized[p_idx][t_idx];
                     let (start, end) =
                         sentence_byte_range(paragraphs[p_idx], token.byte_start, token.byte_end);
-                    let text = paragraphs[p_idx][start..end].trim().to_string();
+                    let text =
+                        tokenizer::strip_format_markers(paragraphs[p_idx][start..end].trim()).plain;
                     let range = sentence_ordinal_range(&tokenized[p_idx], start, end)
                         .unwrap_or((current, current));
                     if !text.is_empty() {
@@ -3969,6 +4029,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         token,
                                                         font_size,
                                                         reader_font_family.clone(),
+                                                        token.bold,
+                                                        token.italic,
                                                         default_color,
                                                         hide_known_ignored,
                                                         highlight_new,
@@ -4244,6 +4306,8 @@ fn token_format(
     token: &TokenInfo,
     font_size: f32,
     font_family: egui::FontFamily,
+    bold: bool,
+    italic: bool,
     default_color: egui::Color32,
     hide_known_ignored: bool,
     highlight_new: bool,
@@ -4333,8 +4397,33 @@ fn token_format(
             }
         }
     }
+    // Format-marker faces: bold companions exist for every reader
+    // family; italic only for the serif stack (Georgia Italic when
+    // present) — other families render italic text in the regular
+    // face (markers are still stripped, like production text).
+    let effective_family = if bold {
+        match &font_family {
+            egui::FontFamily::Proportional => egui::FontFamily::Name("inter-bold".into()),
+            egui::FontFamily::Name(name) if &**name == "reader-dyslexia" => {
+                egui::FontFamily::Name("reader-dyslexia-bold".into())
+            }
+            egui::FontFamily::Name(name) if &**name == "reader-serif" => {
+                egui::FontFamily::Name("reader-serif-bold".into())
+            }
+            other => other.clone(),
+        }
+    } else if italic {
+        match &font_family {
+            egui::FontFamily::Name(name) if &**name == "reader-serif" => {
+                egui::FontFamily::Name("reader-serif-italic".into())
+            }
+            other => other.clone(),
+        }
+    } else {
+        font_family.clone()
+    };
     TextFormat {
-        font_id: egui::FontId::new(font_size, font_family),
+        font_id: egui::FontId::new(font_size, effective_family),
         color,
         background,
         underline,
@@ -4777,7 +4866,7 @@ fn build_read_aloud_queue(
     let mut queue = VecDeque::new();
     for p_idx in start_para.min(paragraphs.len())..paragraphs.len() {
         for (start, end) in sentence_ranges(paragraphs[p_idx]) {
-            let text = paragraphs[p_idx][start..end].trim().to_string();
+            let text = tokenizer::strip_format_markers(paragraphs[p_idx][start..end].trim()).plain;
             if text.is_empty() {
                 continue;
             }
@@ -4989,7 +5078,14 @@ fn select_word(
         let entry = WordEntry {
             word: click.token.clone(),
             status: VocabStatus::New,
-            context: extract_sentence(&click.paragraph, click.byte_start, click.byte_end),
+            // Production stores the sentence from the stripped plain
+            // session text; strip markers here the same way.
+            context: tokenizer::strip_format_markers(&extract_sentence(
+                &click.paragraph,
+                click.byte_start,
+                click.byte_end,
+            ))
+            .plain,
             source_title: text_title.to_string(),
             added_at: now.clone(),
             updated_at: now,

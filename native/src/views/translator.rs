@@ -342,6 +342,7 @@ fn show_panels(app: &mut WordHunterApp, ui: &mut egui::Ui, tokens: &crate::app::
                 let provider_label = match app.data.prefs.translation_provider.as_str() {
                     "deepl" => "DeepL",
                     "lmstudio" => "LM Studio",
+                    "offline" => "Offline (Argos)",
                     _ => "Google",
                 };
                 ui.label(

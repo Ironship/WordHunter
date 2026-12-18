@@ -15,7 +15,7 @@ pub enum TokenKind {
 }
 
 const STRIP_PUNCTUATION: &str =
-    "\u{201e}\u{201c}\u{201d}\"\u{2018}\u{2019}.,!?;:()[]{}<>\u{00ab}\u{00bb}";
+    "\u{201e}\u{201c}\u{201d}\"\u{2018}\u{2019}.,!?;:()*[]{}<>\u{00ab}\u{00bb}";
 
 static CLASSIC_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[\p{L}\p{N}]+(?:[-'’][\p{L}\p{N}]+)*").expect("classic word pattern compiles")
@@ -23,6 +23,197 @@ static CLASSIC_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 
 static IMAGE_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[IMG:[^\]]+\]").expect("image pattern compiles"));
+
+/// Inline format kinds (production `WhFormatSpanKind`): `**bold**`
+/// and `*italic*` markdown-lite markers in book texts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatKind {
+    Bold,
+    Italic,
+}
+
+/// A format span in stripped-plain char coordinates
+/// (`start <= idx < end`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormatSpan {
+    pub start: usize,
+    pub end: usize,
+    pub kind: FormatKind,
+}
+
+/// Result of [`strip_format_markers`]: the marker-free text, the
+/// spans in its coordinates, and a per-char map from plain char
+/// index back to the original char index (native keeps original
+/// coordinates for offsets/bookmarks, unlike production's stripped
+/// session model).
+#[derive(Debug, Clone)]
+pub struct StrippedFormat {
+    pub plain: String,
+    pub spans: Vec<FormatSpan>,
+    pub char_map: Vec<usize>,
+}
+
+/// Strip `**bold**` / `*italic*` markers, mirroring production
+/// `stripFormatMarkers` (format-markers.ts): bold rule first
+/// (`\*\*([^*\n]+)\*\*`), then italic (`(?<!\*)\*([^*\n]+)\*(?!\*)`),
+/// line-scoped; unmatched/stray `*` stays verbatim; overlapping
+/// bold+italic edits resolve first-rule-wins. Implemented as a
+/// manual scan (the regex crate has no lookaround).
+pub fn strip_format_markers(text: &str) -> StrippedFormat {
+    let chars: Vec<char> = text.chars().collect();
+    let identity: Vec<usize> = (0..chars.len()).collect();
+    if !text.contains('*') {
+        return StrippedFormat {
+            plain: text.to_string(),
+            spans: Vec::new(),
+            char_map: identity,
+        };
+    }
+    #[derive(Clone, Copy)]
+    struct Edit {
+        start: usize,
+        end: usize,
+        kind: FormatKind,
+    }
+    let mut edits: Vec<Edit> = Vec::new();
+    // Bold rule.
+    {
+        let mut i = 0usize;
+        while i + 1 < chars.len() {
+            if chars[i] == '*' && chars[i + 1] == '*' {
+                let mut j = i + 2;
+                let mut found: Option<usize> = None;
+                while j < chars.len() {
+                    if chars[j] == '\n' {
+                        break;
+                    }
+                    if chars[j] == '*' {
+                        if j + 1 < chars.len() && chars[j + 1] == '*' && j > i + 2 {
+                            found = Some(j);
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                match found {
+                    Some(end) => {
+                        edits.push(Edit {
+                            start: i,
+                            end: end + 2,
+                            kind: FormatKind::Bold,
+                        });
+                        i = end + 2;
+                    }
+                    None => i += 1,
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    // Italic rule.
+    {
+        let mut i = 0usize;
+        while i < chars.len() {
+            if chars[i] == '*' && (i == 0 || chars[i - 1] != '*') {
+                let mut j = i + 1;
+                let mut found: Option<usize> = None;
+                while j < chars.len() {
+                    if chars[j] == '\n' {
+                        break;
+                    }
+                    if chars[j] == '*' {
+                        if j > i + 1 && (j + 1 >= chars.len() || chars[j + 1] != '*') {
+                            found = Some(j);
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                match found {
+                    Some(end) => {
+                        edits.push(Edit {
+                            start: i,
+                            end: end + 1,
+                            kind: FormatKind::Italic,
+                        });
+                        i = end + 1;
+                    }
+                    None => i += 1,
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if edits.is_empty() {
+        return StrippedFormat {
+            plain: text.to_string(),
+            spans: Vec::new(),
+            char_map: identity,
+        };
+    }
+    edits.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    let mut accepted: Vec<Edit> = Vec::new();
+    let mut last_end: i64 = -1;
+    for edit in edits {
+        if (edit.start as i64) >= last_end {
+            last_end = edit.end as i64;
+            accepted.push(edit);
+        }
+    }
+    let mut plain = String::with_capacity(text.len());
+    let mut char_map: Vec<usize> = Vec::with_capacity(chars.len());
+    let mut spans: Vec<FormatSpan> = Vec::new();
+    let mut cursor = 0usize;
+    // Marker width in chars per kind (both markers are 2 chars for
+    // bold, 1 for italic on each side).
+    let marker = |kind: FormatKind| match kind {
+        FormatKind::Bold => 2usize,
+        FormatKind::Italic => 1usize,
+    };
+    for edit in &accepted {
+        for (off, &ch) in chars[cursor..edit.start].iter().enumerate() {
+            plain.push(ch);
+            char_map.push(cursor + off);
+        }
+        let span_start = char_map.len();
+        let m = marker(edit.kind);
+        for (off, &ch) in chars[(edit.start + m)..(edit.end - m)].iter().enumerate() {
+            plain.push(ch);
+            char_map.push(edit.start + m + off);
+        }
+        spans.push(FormatSpan {
+            start: span_start,
+            end: char_map.len(),
+            kind: edit.kind,
+        });
+        cursor = edit.end;
+    }
+    for (off, &ch) in chars[cursor..].iter().enumerate() {
+        plain.push(ch);
+        char_map.push(cursor + off);
+    }
+    StrippedFormat {
+        plain,
+        spans,
+        char_map,
+    }
+}
+
+/// Whether `[start, end)` (plain char coords) overlaps a span of
+/// `kind` (production `spanCovers`; linear scan — spans are few
+/// and sorted/non-overlapping per paragraph).
+pub fn format_span_covers(
+    spans: &[FormatSpan],
+    start: usize,
+    end: usize,
+    kind: FormatKind,
+) -> bool {
+    spans
+        .iter()
+        .any(|span| span.kind == kind && span.start < end && start < span.end)
+}
 
 pub fn resolve_algorithm(value: Option<&str>) -> &'static str {
     match value {
