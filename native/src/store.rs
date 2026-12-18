@@ -1,19 +1,24 @@
-//! Single-file YAML persistence for the experiment.
+//! Single-file YAML persistence for the experiment, with an opt-in live
+//! production-records mirror (see `WORDHUNTER_NATIVE_RECORDS_DIR` below).
 
 use crate::model::{days_to_iso, seed_data, AppData, Profile, TextDoc, VocabStatus, WordEntry};
 use serde_yaml_ng::{Mapping, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub struct Store {
     path: PathBuf,
+    /// Opt-in live production records root (`WORDHUNTER_NATIVE_RECORDS_DIR`),
+    /// unset unless the env var is set and non-empty.
+    records_dir: Option<PathBuf>,
 }
 
 impl Store {
     pub fn new() -> Self {
         Store {
             path: data_file_path(),
+            records_dir: records_dir_from_env(),
         }
     }
 
@@ -21,7 +26,24 @@ impl Store {
         &self.path
     }
 
+    /// The live production records root, when opt-in mode is enabled.
+    #[allow(dead_code)] // diagnostics/driver accessor; load/save read the field
+    pub fn records_dir(&self) -> Option<&Path> {
+        self.records_dir.as_deref()
+    }
+
     pub fn load(&self) -> Result<AppData, String> {
+        // Live records mode: a set, existing, non-empty records directory
+        // is authoritative and is parsed with the exact same code path as
+        // the production Settings import. A missing/empty/not-a-records
+        // directory falls through to the state.yaml behavior below.
+        if let Some(records_dir) = &self.records_dir {
+            if let Ok(root) = resolve_records_root(records_dir) {
+                if records_dir_has_record_files(&root) {
+                    return load_records_dir(records_dir);
+                }
+            }
+        }
         if !self.path.exists() {
             let data = seed_data();
             let _ = self.save(&data);
@@ -32,39 +54,66 @@ impl Store {
     }
 
     pub fn save(&self, data: &AppData) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-        }
+        // state.yaml is always written first, exactly as before; a mirror
+        // failure below can never lose or roll back this write.
         let text = serde_yaml_ng::to_string(data).map_err(|e| e.to_string())?;
-        // Atomic replace: write a sibling temp file (target path with ".tmp"
-        // appended), then rename it over the target.
-        let mut tmp_os = self.path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp_path = PathBuf::from(tmp_os);
-        std::fs::write(&tmp_path, text).map_err(|e| e.to_string())?;
-        match std::fs::rename(&tmp_path, &self.path) {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                // Some platforms/filesystems refuse to rename over an
-                // existing target: remove it and retry the rename once.
-                let _ = std::fs::remove_file(&self.path);
-                std::fs::rename(&tmp_path, &self.path).map_err(|e| {
-                    format!(
-                        "rename {} -> {}: {e}",
-                        tmp_path.display(),
-                        self.path.display()
-                    )
-                })
+        write_file_atomic(&self.path, &text)?;
+        if let Some(records_dir) = &self.records_dir {
+            if let Err(e) = write_live_records_tree(records_dir, data) {
+                eprintln!(
+                    "failed to mirror live production records to {}: {e}",
+                    records_dir.display()
+                );
+                return Err(format!(
+                    "saved {} but failed to mirror production records to {}: {e}",
+                    self.path.display(),
+                    records_dir.display()
+                ));
             }
         }
+        Ok(())
     }
 }
 
 impl Default for Store {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Opt-in live records root from `WORDHUNTER_NATIVE_RECORDS_DIR` (absolute
+/// or relative; normally the production `records/v1` folder itself, but a
+/// data dir containing `records/v1` is also accepted — see
+/// `resolve_records_root`). Unset or empty/whitespace-only disables the
+/// mode entirely, leaving only the state.yaml store.
+fn records_dir_from_env() -> Option<PathBuf> {
+    match std::env::var("WORDHUNTER_NATIVE_RECORDS_DIR") {
+        Ok(v) if !v.trim().is_empty() => Some(PathBuf::from(v)),
+        _ => None,
+    }
+}
+
+/// Atomic replace: write a sibling temp file (target path with ".tmp"
+/// appended), then rename it over the target (retrying once after removing
+/// the target on platforms that refuse to rename over an existing file),
+/// creating parent directories as needed.
+fn write_file_atomic(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    std::fs::write(&tmp_path, text).map_err(|e| e.to_string())?;
+    match std::fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp_path, path)
+                .map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))
+        }
     }
 }
 
@@ -157,7 +206,21 @@ const RECORD_DIRS: [&str; 6] = ["profiles", "vocab", "texts", "prefs", "hidden",
 /// Missing per-kind subdirectories are treated as empty (production does the
 /// same; real stores, for instance, may have no `hidden/` folder), while a
 /// missing root layout is an error. Individual malformed files are skipped.
+/// The import replaces the whole `AppData` (no merging with current state).
 pub fn import_production(dir: &Path) -> Result<(AppData, ImportReport), String> {
+    parse_records_dir(dir)
+}
+
+/// Load `AppData` from a production records directory: the exact parsing
+/// path of [`import_production`] without the import report. Used by the
+/// live records mode (`Store::load`); same replace-all mapping, same
+/// "no records found" error for a layout with no profiles/texts.
+pub fn load_records_dir(dir: &Path) -> Result<AppData, String> {
+    parse_records_dir(dir).map(|(data, _report)| data)
+}
+
+/// Shared parsing core of [`import_production`] and [`load_records_dir`].
+fn parse_records_dir(dir: &Path) -> Result<(AppData, ImportReport), String> {
     let root = resolve_records_root(dir)?;
     let records = collect_records(&root);
 
@@ -813,6 +876,423 @@ fn text_export_payload(text: &TextDoc) -> Value {
     Value::Mapping(payload)
 }
 
+// ---------------------------------------------------------------------------
+// Live production records mirror.
+//
+// The production on-disk layout (src-tauri/src/store/record_files/io.rs) is
+// a flat tree under the data dir's `records/v1/`:
+//   profiles/<sha256(key)>.yaml   vocab/<sha256(key)>.yaml
+//   texts/<sha256(key)>.yaml      prefs/<sha256(key)>.yaml
+//   hidden/<sha256(key)>.yaml     books/<sha256(key)>.yaml
+// There is NO manifest and NO books/<id>/book.yaml wrapper in the live dir
+// (both exist only in the transfer ZIP); production `load_records` reads
+// only the top level of each kind dir and rejects files whose name is not
+// the SHA-256 (or legacy FNV) hash of the envelope key, so this writer
+// emits exactly those flat hash-named envelope files. No `.bak` recovery
+// siblings are written (production's atomic writer keeps one copy of the
+// previous file; loaders here and in production work without it, it is
+// only a recovery aid).
+//
+// Deletion mirrors production: deleting a record writes a tombstone
+// envelope (`deletedAt` set, `data: null`) at the same canonical path
+// instead of removing the file (`delete_text_record`/`tombstone_with_base`
+// in production io.rs/merge.rs), so the deletion propagates on sync.
+// Records of kinds this app does not model (`hidden`, unknown kinds) are
+// left untouched rather than tombstoned, and newer-format records
+// (format/schemaVersion above what production writes) are never
+// overwritten or pruned. Files for keys we (re)write or tombstone that
+// live at non-canonical paths (legacy FNV names, .json/.bak siblings,
+// nested transfer-style book wrappers) are removed or filtered so stale
+// copies cannot resurrect a record; their `.bak` siblings go with them,
+// since an orphaned `.bak` would be read as a recovery record.
+// ---------------------------------------------------------------------------
+
+/// Probe: does the resolved records root contain any record files, using
+/// the same candidate discovery as the importer (extension filter,
+/// `.sync-conflict-*` skip, `.bak` only without a primary sibling)?
+fn records_dir_has_record_files(root: &Path) -> bool {
+    let mut candidates: Vec<(PathBuf, u8, bool)> = Vec::new();
+    for name in RECORD_DIRS {
+        let dir = root.join(name);
+        if dir.is_dir() {
+            collect_candidates(&dir, name == "books", &mut candidates);
+        }
+    }
+    !candidates.is_empty()
+}
+
+/// Records root to write to for a configured records dir: an existing
+/// layout resolves exactly like the importer (data dir -> its
+/// `records/v1`, or the `records/v1` folder itself); a missing/empty dir
+/// is the records root itself, created on demand (the documented env var
+/// form, e.g. `.../WordHunter/records/v1` or a fresh copy).
+fn live_records_root(dir: &Path) -> PathBuf {
+    match resolve_records_root(dir) {
+        Ok(root) => root,
+        Err(_) => dir.to_path_buf(),
+    }
+}
+
+fn canonical_record_path(root: &Path, kind: &str, key: &str) -> PathBuf {
+    let dir_name = kind_dir_name(kind).unwrap_or("records");
+    root.join(dir_name)
+        .join(format!("{}.yaml", stable_hash_hex(key)))
+}
+
+/// Production tombstone envelope for `key`/`kind`: `data` is null and
+/// `deletedAt` == `updatedAt` (production `tombstone_with_base`).
+fn tombstone_envelope(key: &str, kind: &str, millis: u128) -> Value {
+    let mut causal = Mapping::new();
+    causal.insert(
+        EXPORT_DEVICE_ID.into(),
+        Value::Number(u64::try_from(millis).unwrap_or(u64::MAX).into()),
+    );
+    let mut envelope = Mapping::new();
+    envelope.insert("format".into(), 1i64.into());
+    envelope.insert("schemaVersion".into(), 2i64.into());
+    envelope.insert("key".into(), key.into());
+    envelope.insert("kind".into(), kind.into());
+    envelope.insert("updatedAt".into(), millis.to_string().into());
+    envelope.insert("deletedAt".into(), millis.to_string().into());
+    envelope.insert("deviceId".into(), EXPORT_DEVICE_ID.into());
+    envelope.insert("causal".into(), Value::Mapping(causal));
+    envelope.insert("data".into(), Value::Null);
+    Value::Mapping(envelope)
+}
+
+/// The full desired record set for `data`, minted with the same envelope
+/// and payload builders as the production ZIP export: key -> (kind,
+/// envelope).
+fn desired_live_records(data: &AppData, millis: u128) -> BTreeMap<String, (String, Value)> {
+    let mut desired: BTreeMap<String, (String, Value)> = BTreeMap::new();
+    for (lang, profile) in &data.profiles {
+        for (map_key, entry) in &profile.vocab {
+            let key = format!("vocab:{lang}:{map_key}");
+            desired.insert(
+                key.clone(),
+                (
+                    "vocab".to_string(),
+                    export_envelope(&key, "vocab", vocab_export_payload(map_key, entry), millis),
+                ),
+            );
+        }
+        let key = format!("profile:{lang}");
+        desired.insert(
+            key.clone(),
+            (
+                "profile".to_string(),
+                export_envelope(
+                    &key,
+                    "profile",
+                    profile_export_payload(profile, &data.prefs.dictionary_url),
+                    millis,
+                ),
+            ),
+        );
+    }
+    for (name, value) in pref_export_records(&data.prefs) {
+        let key = format!("pref:{name}");
+        desired.insert(
+            key.clone(),
+            (
+                "pref".to_string(),
+                export_envelope(&key, "pref", value, millis),
+            ),
+        );
+    }
+    for text in &data.texts {
+        let (key, kind) = if text.kind == "book" {
+            (format!("book:{}:{}", text.language, text.id), "book")
+        } else {
+            (format!("text:{}", text.id), "text")
+        };
+        desired.insert(
+            key.clone(),
+            (
+                kind.to_string(),
+                export_envelope(&key, kind, text_export_payload(text), millis),
+            ),
+        );
+    }
+    desired
+}
+
+/// One record found in an existing file, without the importer's tombstone/
+/// alias filtering (the writer needs to see tombstones and duplicates).
+struct RawRecordInfo {
+    key: String,
+    kind: String,
+    live: bool,
+    /// Envelope format/schemaVersion newer than production writes today;
+    /// such files are left completely alone.
+    foreign: bool,
+}
+
+struct ExistingRecordFile {
+    path: PathBuf,
+    records: Vec<RawRecordInfo>,
+}
+
+fn raw_records_from_value(value: &Value, bare_payload_ok: bool) -> Vec<RawRecordInfo> {
+    let key = ystr(value, "key");
+    if !key.trim().is_empty() {
+        let kind = {
+            let kind = ystr(value, "kind");
+            if kind.trim().is_empty() {
+                key.split(':').next().unwrap_or("record").to_string()
+            } else {
+                kind
+            }
+        };
+        let foreign = yget(value, "format").and_then(yi64).is_some_and(|f| f > 1)
+            || yget(value, "schemaVersion")
+                .and_then(yi64)
+                .is_some_and(|s| s > 2);
+        // Same tombstone predicate as `parse_envelope`.
+        let deleted = match yget(value, "deletedAt") {
+            Some(v) if matches!(v, Value::Number(_)) => true,
+            Some(v) if !matches!(v, Value::Null) => yvalue_str(v).is_none_or(|s| !s.is_empty()),
+            _ => false,
+        };
+        let data = yget(value, "data");
+        let alias_stub = data.is_some_and(|d| yget(d, "_wordHunterCanonicalAlias").is_some());
+        let data_missing = matches!(data, None | Some(Value::Null));
+        return vec![RawRecordInfo {
+            key,
+            kind,
+            live: !deleted && !alias_stub && !data_missing && !foreign,
+            foreign,
+        }];
+    }
+    if let Some(Value::Sequence(items)) = yget(value, "records") {
+        let mut out = Vec::new();
+        for item in items {
+            out.extend(raw_records_from_value(item, bare_payload_ok));
+        }
+        return out;
+    }
+    if bare_payload_ok && yget(value, "id").is_some() {
+        let id = ystr(value, "id");
+        let lang = first_nonempty(value, &["lang", "language"]);
+        if !id.trim().is_empty() {
+            let key = if lang.is_empty() {
+                format!("book::{id}")
+            } else {
+                format!("book:{lang}:{id}")
+            };
+            return vec![RawRecordInfo {
+                key,
+                kind: "book".to_string(),
+                live: true,
+                foreign: false,
+            }];
+        }
+    }
+    Vec::new()
+}
+
+/// Scan every candidate record file under the resolved root (same
+/// discovery as the importer), keeping the file path per record so stale
+/// non-canonical copies can be cleaned up after rewriting.
+fn scan_existing_records(root: &Path) -> Vec<ExistingRecordFile> {
+    let mut candidates: Vec<(PathBuf, u8, bool)> = Vec::new();
+    for name in RECORD_DIRS {
+        let dir = root.join(name);
+        if dir.is_dir() {
+            collect_candidates(&dir, name == "books", &mut candidates);
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::new();
+    for (path, _priority, is_book_file) in candidates {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_yaml_ng::from_str::<Value>(&text) else {
+            continue;
+        };
+        let records = raw_records_from_value(&value, is_book_file);
+        if !records.is_empty() {
+            out.push(ExistingRecordFile { path, records });
+        }
+    }
+    out
+}
+
+/// Production refuses to overwrite a newer unsupported record
+/// (`reject_future_record_at_path`); mirror that guard for canonical paths.
+fn reject_future_record(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read(path)
+        .map_err(|e| format!("could not inspect record {}: {e}", path.display()))?;
+    let Ok(value) = serde_yaml_ng::from_slice::<Value>(&raw) else {
+        return Ok(());
+    };
+    let future_format = yget(&value, "format").and_then(yi64).is_some_and(|f| f > 1);
+    let future_schema = yget(&value, "schemaVersion")
+        .and_then(yi64)
+        .is_some_and(|s| s > 2);
+    if future_format || future_schema {
+        return Err(format!(
+            "refusing to overwrite newer unsupported record {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn remove_record_file_and_backup(path: &Path) -> Result<(), String> {
+    // For a `.bak` candidate, `with_extension("bak")` is the path itself;
+    // the second removal then just hits NotFound, handled below.
+    for candidate in [path.to_path_buf(), path.with_extension("bak")] {
+        match std::fs::remove_file(&candidate) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "could not remove stale record {}: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove/filter pre-existing files for keys that were (re)written at
+/// their canonical path or tombstoned, so no stale copy (legacy name,
+/// other extension, nested book wrapper) can resurrect them. Files whose
+/// records are all already tombstones, foreign-format records, and
+/// unparseable files are left untouched.
+fn cleanup_existing_files(
+    root: &Path,
+    existing: &[ExistingRecordFile],
+    desired_keys: &BTreeSet<String>,
+    tombstone_keys: &BTreeSet<String>,
+) -> Result<(), String> {
+    for file in existing {
+        if file.records.iter().any(|r| r.foreign) {
+            continue;
+        }
+        let covered = |key: &str| desired_keys.contains(key) || tombstone_keys.contains(key);
+        if file.records.len() == 1 {
+            let record = &file.records[0];
+            if file.path == canonical_record_path(root, &record.kind, &record.key) {
+                continue;
+            }
+            if covered(&record.key) {
+                remove_record_file_and_backup(&file.path)?;
+            }
+            continue;
+        }
+        // Multi-record file: a transfer-style book wrapper. Drop the
+        // records now covered canonically; keep already-tombstoned ones.
+        let Ok(text) = std::fs::read_to_string(&file.path) else {
+            continue;
+        };
+        let Ok(value) = serde_yaml_ng::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(Value::Sequence(items)) = yget(&value, "records") else {
+            continue;
+        };
+        let mut kept: Vec<Value> = Vec::new();
+        for item in items {
+            let item_keys: Vec<String> = raw_records_from_value(item, true)
+                .into_iter()
+                .map(|r| r.key)
+                .collect();
+            if item_keys.iter().any(|k| covered(k)) {
+                continue;
+            }
+            kept.push(item.clone());
+        }
+        if kept.len() == items.len() {
+            continue;
+        }
+        if kept.is_empty() {
+            remove_record_file_and_backup(&file.path)?;
+        } else if let Value::Mapping(mut wrapper) = value {
+            for (k, v) in wrapper.iter_mut() {
+                if matches!(k, Value::String(s) if s == "records") {
+                    *v = Value::Sequence(kept.clone());
+                }
+            }
+            let text = serde_yaml_ng::to_string(&Value::Mapping(wrapper))
+                .map_err(|e| format!("could not serialize {}: {e}", file.path.display()))?;
+            write_file_atomic(&file.path, &text)?;
+        }
+    }
+    Ok(())
+}
+
+/// Regenerate the full production records tree under `records_dir` from
+/// `data` (flat `<kind-dir>/<sha256(key)>.yaml` envelopes, tombstones for
+/// records that disappeared since the last scan). Returns the number of
+/// record files written (desired records + tombstones).
+fn write_live_records_tree(records_dir: &Path, data: &AppData) -> Result<usize, String> {
+    let root = live_records_root(records_dir);
+    let millis = now_millis();
+    let desired = desired_live_records(data, millis);
+    let existing = scan_existing_records(&root);
+
+    let mut kind_by_key: BTreeMap<String, String> = BTreeMap::new();
+    let mut live_before: BTreeSet<String> = BTreeSet::new();
+    for file in &existing {
+        for record in &file.records {
+            kind_by_key
+                .entry(record.key.clone())
+                .or_insert_with(|| record.kind.clone());
+            if record.live {
+                live_before.insert(record.key.clone());
+            }
+        }
+    }
+    // Tombstone only kinds this app generates; `hidden` and unknown kinds
+    // have no native field and are preserved as-is.
+    let generated_kinds = ["profile", "vocab", "text", "book", "pref"];
+    let tombstone_keys: BTreeSet<String> = live_before
+        .iter()
+        .filter(|key| !desired.contains_key(*key))
+        .filter(|key| {
+            kind_by_key
+                .get(*key)
+                .is_some_and(|kind| generated_kinds.contains(&kind.as_str()))
+        })
+        .cloned()
+        .collect();
+    let desired_keys: BTreeSet<String> = desired.keys().cloned().collect();
+
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let mut written = 0usize;
+    for (key, (kind, envelope)) in &desired {
+        let path = canonical_record_path(&root, kind, key);
+        reject_future_record(&path)?;
+        let text = serde_yaml_ng::to_string(envelope)
+            .map_err(|e| format!("could not serialize record {key}: {e}"))?;
+        write_file_atomic(&path, &text)
+            .map_err(|e| format!("could not write record {} ({key}): {e}", path.display()))?;
+        written += 1;
+    }
+    for key in &tombstone_keys {
+        let kind = kind_by_key
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.split(':').next().unwrap_or("record").to_string());
+        let path = canonical_record_path(&root, &kind, key);
+        reject_future_record(&path)?;
+        let text = serde_yaml_ng::to_string(&tombstone_envelope(key, &kind, millis))
+            .map_err(|e| format!("could not serialize tombstone {key}: {e}"))?;
+        write_file_atomic(&path, &text)
+            .map_err(|e| format!("could not write tombstone {} ({key}): {e}", path.display()))?;
+        written += 1;
+    }
+    cleanup_existing_files(&root, &existing, &desired_keys, &tombstone_keys)?;
+    Ok(written)
+}
+
 /// Extract every entry under `root`, rejecting absolute/`..`/backslash paths
 /// and symlinks (production `validated_archive_name` rules, plus a 2 GiB
 /// total-size cap).
@@ -1338,6 +1818,9 @@ fn map_text_doc(record: &ParsedRecord) -> Option<TextDoc> {
         level: ystr(data, "level"),
         cover_url: first_nonempty(data, &["coverDataUrl", "coverUrl"]),
         content: extract_content(data),
+        // Local-only PDF source path (native model); production records
+        // carry no such path, so imported texts start without one.
+        source_path: String::new(),
         kind: if record.kind == "book" {
             "book".to_string()
         } else {

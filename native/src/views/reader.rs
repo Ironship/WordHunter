@@ -110,6 +110,11 @@ pub struct ReaderState {
     /// next in-text-due word after the current ordinal, or reports the
     /// review complete for this text.
     pub review_advance_pending: bool,
+    /// Manual PDF page override `(text_id, 1-based page)` set by the page
+    /// ‹ › buttons; ignored when its text id differs from the open text
+    /// (mirrors the find/visual per-text id guards) and cleared on text
+    /// switch. `None` = follow the page of `position_chars`.
+    pub pdf_page_override: Option<(String, u32)>,
 }
 
 /// Word-panel text fields addressable by keyboard focus shortcuts.
@@ -188,6 +193,7 @@ impl Default for ReaderState {
             in_review_mode: false,
             review_revealed_for: None,
             review_advance_pending: false,
+            pdf_page_override: None,
         }
     }
 }
@@ -770,6 +776,203 @@ fn delete_selected_word(app: &mut WordHunterApp, lang: &str) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// PDF page image (desktop): pdftoppm render + PNG decode on a worker thread,
+// egui texture created on the UI thread (flashcards.rs image-cache pattern,
+// keyed by local file identity instead of URL).
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_os = "android"))]
+use std::collections::{HashMap, HashSet};
+
+/// 1-based PDF page containing char offset `pos_chars`: 1 + the number of
+/// form-feed page separators before it (pages joined with `"\n\u{C}\n"`).
+#[cfg(not(target_os = "android"))]
+fn page_of_position(content: &str, pos_chars: usize) -> u32 {
+    1 + content
+        .chars()
+        .take(pos_chars)
+        .filter(|&c| c == '\u{C}')
+        .count() as u32
+}
+
+#[cfg(not(target_os = "android"))]
+fn pdf_total_pages(content: &str) -> u32 {
+    1 + content.chars().filter(|&c| c == '\u{C}').count() as u32
+}
+
+#[cfg(not(target_os = "android"))]
+struct PdfPageImage {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+/// `(path, 1-based page, mtime nanos since epoch, file length)`
+#[cfg(not(target_os = "android"))]
+type PdfPageKey = (String, u32, u128, u64);
+
+#[cfg(not(target_os = "android"))]
+#[derive(Default)]
+struct PdfPageCache {
+    textures: HashMap<PdfPageKey, egui::TextureHandle>,
+    pending: HashMap<PdfPageKey, mpsc::Receiver<Option<PdfPageImage>>>,
+    failed: HashSet<PdfPageKey>,
+}
+
+#[cfg(not(target_os = "android"))]
+fn pdf_page_cache() -> &'static std::sync::Mutex<PdfPageCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PdfPageCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(PdfPageCache::default()))
+}
+
+#[cfg(not(target_os = "android"))]
+fn render_and_decode_pdf_page(pdf_path: &str, page: u32) -> Option<PdfPageImage> {
+    let png = crate::import_formats::render_pdf_page_png(pdf_path, page, 150).ok()?;
+    let rgba = image::load_from_memory(&png).ok()?.to_rgba8();
+    let (width, height) = (rgba.width(), rgba.height());
+    Some(PdfPageImage {
+        width,
+        height,
+        rgba: rgba.into_raw(),
+    })
+}
+
+/// Cached texture for `key`, spawning the render+decode worker on first
+/// sight. `None` while loading or after a failure (failures never retry
+/// this session, like the flashcards cache).
+#[cfg(not(target_os = "android"))]
+fn pdf_page_texture(ui: &egui::Ui, key: &PdfPageKey) -> Option<egui::TextureHandle> {
+    let mut cache = pdf_page_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(texture) = cache.textures.get(key) {
+        return Some(texture.clone());
+    }
+    if cache.failed.contains(key) {
+        return None;
+    }
+    let mut ready: Option<Option<PdfPageImage>> = None;
+    if let Some(rx) = cache.pending.get(key) {
+        match rx.try_recv() {
+            Ok(decoded) => ready = Some(decoded),
+            Err(mpsc::TryRecvError::Empty) => {
+                ui.ctx().request_repaint_after_secs(0.25);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => ready = Some(None),
+        }
+    }
+    match ready {
+        Some(Some(decoded)) => {
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                [decoded.width as usize, decoded.height as usize],
+                &decoded.rgba,
+            );
+            let texture = ui.ctx().load_texture(
+                format!("pdf-page:{}:{}", key.0, key.1),
+                color_image,
+                egui::TextureOptions::default(),
+            );
+            cache.pending.remove(key);
+            if cache.textures.len() >= 64 {
+                if let Some(evict) = cache.textures.keys().next().cloned() {
+                    cache.textures.remove(&evict);
+                }
+            }
+            cache.textures.insert(key.clone(), texture.clone());
+            Some(texture)
+        }
+        Some(None) => {
+            cache.pending.remove(key);
+            cache.failed.insert(key.clone());
+            None
+        }
+        None => {
+            if !cache.pending.contains_key(key) {
+                let (tx, rx) = mpsc::channel();
+                cache.pending.insert(key.clone(), rx);
+                let path = key.0.clone();
+                let page = key.1;
+                std::thread::spawn(move || {
+                    let _ = tx.send(render_and_decode_pdf_page(&path, page));
+                });
+            }
+            None
+        }
+    }
+}
+
+/// Page-image header (desktop, PDF-sourced texts only): centered current
+/// page image with ‹/› override buttons and a small "Page N" caption.
+/// Renders nothing when `source_path` is empty or the file is gone.
+#[cfg(not(target_os = "android"))]
+fn show_pdf_page_header(
+    ui: &mut egui::Ui,
+    text_id: &str,
+    source_path: &str,
+    content: &str,
+    position_chars: usize,
+    pdf_page_override: &mut Option<(String, u32)>,
+    muted: egui::Color32,
+) {
+    if source_path.trim().is_empty() {
+        return;
+    }
+    let meta = match std::fs::metadata(source_path) {
+        Ok(meta) if meta.is_file() => meta,
+        _ => return,
+    };
+    let total = pdf_total_pages(content);
+    let current = match pdf_page_override {
+        Some((id, page)) if id == text_id => (*page).clamp(1, total),
+        _ => page_of_position(content, position_chars).clamp(1, total),
+    };
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key: PdfPageKey = (source_path.to_string(), current, mtime_nanos, meta.len());
+    let texture = pdf_page_texture(ui, &key);
+    ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+        if let Some(texture) = &texture {
+            let size = texture.resolution_vec2();
+            if size.x > 0.0 && size.y > 0.0 {
+                let avail_w = ui.available_width();
+                let scale = (380.0 / size.y)
+                    .min(if avail_w > 0.0 {
+                        avail_w / size.x
+                    } else {
+                        f32::INFINITY
+                    })
+                    .min(1.0);
+                let sized = egui::load::SizedTexture::new(texture.id(), size);
+                ui.add(
+                    egui::Image::new(sized)
+                        .fit_to_exact_size(egui::vec2(size.x * scale, size.y * scale)),
+                );
+                ui.add_space(6.0);
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui.button("‹").on_hover_text("Previous page").clicked() {
+                *pdf_page_override = Some((text_id.to_string(), current.saturating_sub(1).max(1)));
+            }
+            let caption = if total > 1 {
+                format!("Page {current} / {total}")
+            } else {
+                format!("Page {current}")
+            };
+            ui.label(egui::RichText::new(caption).small().color(muted));
+            if ui.button("›").on_hover_text("Next page").clicked() {
+                *pdf_page_override = Some((text_id.to_string(), (current + 1).min(total)));
+            }
+        });
+    });
+    ui.add_space(10.0);
+}
+
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let Some(text_id) = app.selected_text_id.clone() else {
         show_no_text_hint(app, ui);
@@ -778,7 +981,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     // Snapshot everything the render loop needs from `app` so the loop
     // itself only reads local data and defers mutations to a click action.
-    let (title, author, content, saved_position, text_language, text_kind) = {
+    #[allow(unused_variables)] // `source_path` is only read by the desktop page header.
+    let (title, author, content, saved_position, text_language, text_kind, source_path) = {
         let Some(text) = app.data.text(&text_id) else {
             show_no_text_hint(app, ui);
             return;
@@ -790,6 +994,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             text.position_chars,
             text.language.clone(),
             text.kind.clone(),
+            text.source_path.clone(),
         )
     };
     let theme_tokens = crate::app::tokens_for(&app.data.prefs.theme);
@@ -2087,6 +2292,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         app.reader.find_matches.clear();
         app.reader.find_current = 0;
         app.reader.find_text_id = None;
+        app.reader.pdf_page_override = None;
         switched_text = true;
     }
     // Toolbar prev/next word buttons (same step as the arrow keys).
@@ -2341,6 +2547,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             // Visual (paragraph, row, x) per word ordinal, rebuilt from this
             // frame's galley layout below and consumed by NEXT frame's ↑/↓.
             let mut visual_positions: Vec<Option<VisualPos>> = vec![None; word_positions.len()];
+            // PDF page image above the text body (desktop, PDF imports only).
+            #[cfg(not(target_os = "android"))]
+            show_pdf_page_header(
+                ui,
+                &text_id,
+                &source_path,
+                &content,
+                app.reader.position_chars,
+                &mut app.reader.pdf_page_override,
+                theme_tokens.muted,
+            );
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {

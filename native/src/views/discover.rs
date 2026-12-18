@@ -801,6 +801,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         created_at: now.clone(),
                         updated_at: now,
                         position_chars: 0,
+                        source_path: String::new(),
                     });
                     app.selected_text_id = Some(book_id);
                     app.save();
@@ -846,6 +847,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         created_at: now.clone(),
                         updated_at: now,
                         position_chars: 0,
+                        source_path: String::new(),
                     });
                     app.selected_text_id = Some(book_id);
                     app.save();

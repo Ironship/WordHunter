@@ -222,6 +222,10 @@ pub struct TextDoc {
     pub cover_url: String,
     #[serde(default)]
     pub content: String,
+    /// Local source file path (PDF imports only; "" otherwise). The
+    /// desktop reader renders the matching page image above the text.
+    #[serde(default)]
+    pub source_path: String,
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
@@ -606,6 +610,7 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
         level: String::new(),
         cover_url: String::new(),
         content: sample_ja.to_string(),
+        source_path: String::new(),
         kind: "demo".to_string(),
         created_at: now_iso(),
         updated_at: now_iso(),
@@ -674,6 +679,7 @@ schon auf das Wiedersehen und auf lange Gespräche am Küchentisch.";
         level: "A1".to_string(),
         cover_url: String::new(),
         content: sample.to_string(),
+        source_path: String::new(),
         kind: "demo".to_string(),
         created_at: now_iso(),
         updated_at: now_iso(),

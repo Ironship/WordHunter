@@ -66,6 +66,7 @@ fn add_text(
     kind: &str,
     level: &str,
     cover_url: &str,
+    source_path: &str,
 ) {
     let lang = {
         let lang = language.trim();
@@ -100,6 +101,7 @@ fn add_text(
         level: level.trim().to_string(),
         cover_url: cover_url.to_string(),
         content: content.to_string(),
+        source_path: source_path.to_string(),
         kind: kind.to_string(),
         created_at: now.clone(),
         updated_at: now,
@@ -551,6 +553,13 @@ fn show_import_card(
                                 .file_stem()
                                 .map(|s| s.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| "Untitled".to_string());
+                            // PDF imports (text layer or OCR) keep the file
+                            // path so the reader can render page images.
+                            let source_path = if extension == "pdf" {
+                                path.to_string_lossy().into_owned()
+                            } else {
+                                String::new()
+                            };
                             add_text(
                                 app,
                                 &title,
@@ -560,6 +569,7 @@ fn show_import_card(
                                 "file",
                                 "",
                                 cover.as_deref().unwrap_or(""),
+                                &source_path,
                             );
                         }
                         Err(e) => {
@@ -852,7 +862,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             app.set_status(tr(app, "toast.emptyFields", "Fill in the title and text."));
         } else {
             add_text(
-                app, &title, &author, &language, &content, "paste", &level, "",
+                app, &title, &author, &language, &content, "paste", &level, "", "",
             );
             let mut st = state_lock();
             st.new_title.clear();
@@ -891,7 +901,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             title.trim().to_string()
                         };
                         let lang = app.current_lang();
-                        add_text(app, &title, "", &lang, &text, "youtube", "", "");
+                        add_text(app, &title, "", &lang, &text, "youtube", "", "", "");
                         let mut st = state_lock();
                         st.youtube_url.clear();
                     }

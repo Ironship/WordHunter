@@ -701,25 +701,34 @@ fn decode_entity(entity: &str) -> Option<String> {
 // PDF
 // ---------------------------------------------------------------------------
 
-/// Extract the embedded text layer of a PDF with pdf-extract. Scanned/image
-/// PDFs have no text layer and fail with [`NO_TEXT_LAYER_ERROR`]; use
-/// [`pdf_text_or_ocr`] to fall back to OCR on desktop.
+/// Page separator in extracted PDF content: pages are joined with
+/// `"\n\u{C}\n"` (newline, form feed, newline) so the reader can map a
+/// character position to its PDF page (1 + the number of form feeds
+/// before it) and show the matching page image.
+pub const PDF_PAGE_SEPARATOR: &str = "\n\u{C}\n";
+
+/// Extract the embedded text layer of a PDF with pdf-extract, per page.
+/// Scanned/image PDFs have no text layer and fail with
+/// [`NO_TEXT_LAYER_ERROR`]; use [`pdf_text_or_ocr`] to fall back to OCR on
+/// desktop. Pages (including empty ones, so page numbers stay aligned with
+/// the PDF) are joined with [`PDF_PAGE_SEPARATOR`].
 pub fn pdf_text(path: &Path) -> Result<String, String> {
-    let text = pdf_extract::extract_text(path).map_err(|e| e.to_string())?;
-    if text.trim().is_empty() {
+    let pages = pdf_extract::extract_text_by_pages(path).map_err(|e| e.to_string())?;
+    if pages.iter().all(|page| page.trim().is_empty()) {
         return Err(no_text_layer_error());
     }
-    let cleaned = text
-        .lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string();
-    if cleaned.is_empty() {
-        return Err(no_text_layer_error());
-    }
-    Ok(cleaned)
+    let cleaned: Vec<String> = pages
+        .iter()
+        .map(|page| {
+            page.lines()
+                .map(str::trim_end)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_string()
+        })
+        .collect();
+    Ok(cleaned.join(PDF_PAGE_SEPARATOR))
 }
 
 const NO_TEXT_LAYER_ERROR: &str = "No embedded text layer found in this PDF \
@@ -765,7 +774,8 @@ pub fn pdf_text_or_ocr(path: &Path, lang: &str) -> Result<String, String> {
 const OCR_TOOLS_NOT_FOUND: &str = "OCR tools not found: install poppler-utils \
      (pdftoppm) and tesseract-ocr (desktop app bundles its own OCR)";
 
-/// OCR a scanned/image-only PDF to plain text (pages joined with "\n\n").
+/// OCR a scanned/image-only PDF to plain text (pages joined with
+/// [`PDF_PAGE_SEPARATOR`], blank pages kept empty so page numbers align).
 ///
 /// Desktop only: prefers system pdftoppm + tesseract, falls back to the
 /// PaddleOCR runner binary. `lang` is the profile language of the text
@@ -814,6 +824,75 @@ pub fn pdf_ocr_text(_path: &Path, _lang: &str) -> Result<String, String> {
 #[cfg(target_os = "android")]
 pub fn image_ocr_text(_path: &Path, _lang: &str) -> Result<String, String> {
     Err("OCR is desktop-only in this build.".to_string())
+}
+
+/// Render one PDF page (`page_1based`) to PNG bytes at `dpi` via pdftoppm
+/// (desktop only; the reader shows it above the extracted text). The temp
+/// render directory (PNG, and any stray PPM) is deleted before returning.
+#[cfg(not(target_os = "android"))]
+pub fn render_pdf_page_png(pdf_path: &str, page_1based: u32, dpi: u32) -> Result<Vec<u8>, String> {
+    if !pdftoppm_available() {
+        return Err(OCR_TOOLS_NOT_FOUND.to_string());
+    }
+    let tmp = make_temp_dir("pdf-page")?;
+    let result = render_pdf_page_png_inner(pdf_path, page_1based, dpi, &tmp);
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
+/// Page rendering needs the system pdftoppm the Android build cannot provide.
+#[cfg(target_os = "android")]
+pub fn render_pdf_page_png(
+    _pdf_path: &str,
+    _page_1based: u32,
+    _dpi: u32,
+) -> Result<Vec<u8>, String> {
+    Err("PDF page rendering is desktop-only in this build.".to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+fn render_pdf_page_png_inner(
+    pdf_path: &str,
+    page_1based: u32,
+    dpi: u32,
+    tmp: &Path,
+) -> Result<Vec<u8>, String> {
+    let prefix = tmp.join("page");
+    let mut command = Command::new(pdftoppm_bin());
+    command
+        .arg("-png")
+        .arg("-r")
+        .arg(dpi.to_string())
+        .arg("-f")
+        .arg(page_1based.to_string())
+        .arg("-l")
+        .arg(page_1based.to_string())
+        .arg(pdf_path)
+        .arg(&prefix)
+        .stdin(Stdio::null());
+    no_window(&mut command);
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(OCR_TOOLS_NOT_FOUND.to_string());
+        }
+        Err(e) => return Err(format!("Could not start pdftoppm: {e}")),
+    };
+    if !output.status.success() {
+        return Err(tool_failure("pdftoppm", &output));
+    }
+    // pdftoppm zero-pads the page number to the document's page-count
+    // width, so scan for the single rendered PNG instead of guessing.
+    let png = std::fs::read_dir(tmp)
+        .map_err(|e| e.to_string())?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .find(|page| {
+            page.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        })
+        .ok_or_else(|| "pdftoppm rendered no page image".to_string())?;
+    std::fs::read(&png).map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1038,12 +1117,15 @@ fn tesseract_pdf_text_inner(path: &Path, tmp: &Path, lang: &str) -> Result<Strin
     for page in &pages {
         match tesseract_image_text(&bin, page, lang) {
             Ok(text) => texts.push(text),
-            // A blank page is not a failed import; pages with text still count.
-            Err(e) if e == "OCR did not find readable text in this image" => {}
+            // A blank page is not a failed import; keep an empty entry so
+            // later pages keep their PDF page numbers.
+            Err(e) if e == "OCR did not find readable text in this image" => {
+                texts.push(String::new())
+            }
             Err(e) => return Err(e),
         }
     }
-    let text = texts.join("\n\n");
+    let text = texts.join(PDF_PAGE_SEPARATOR);
     if text.trim().is_empty() {
         return Err("OCR did not find readable text in this PDF".to_string());
     }
@@ -1289,14 +1371,13 @@ fn paddle_runner_text(json_path: &Path) -> Result<String, String> {
         .get("pages")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "PaddleOCR runner did not return a pages array".to_string())?;
+    // Keep empty entries (and no overall trim) so PDF page numbers stay
+    // aligned with `PDF_PAGE_SEPARATOR` positions in the joined text.
     let mut texts = Vec::new();
     for page in pages {
-        let text = paddle_page_text(page);
-        if !text.is_empty() {
-            texts.push(text);
-        }
+        texts.push(paddle_page_text(page));
     }
-    Ok(texts.join("\n\n").trim().to_string())
+    Ok(texts.join(PDF_PAGE_SEPARATOR))
 }
 
 #[cfg(not(target_os = "android"))]

@@ -231,7 +231,7 @@ and production-format ZIPs can be exchanged (see Export / Settings rows).
 | --- | --- | --- |
 | Library — paste, .txt/.md import | Implemented | Paste-to-add form, file import via `rfd`, search and delete (`views/library.rs`). |
 | Library — EPUB import | Implemented | `import_formats::epub_text` (ZIP/OPF/spine via the `zip` crate) with production-rule cover extraction (OPF meta/manifest cover-image → data URL, 1.5 MB cap; MOBI via Calibre-converted EPUB likewise). No author extraction. Covers also come from Gutenberg (`image/jpeg`) and Wikipedia/Wikinews thumbnails in Discover, and round-trip in production ZIPs (`coverDataUrl`/`coverUrl`). |
-| Library — PDF text layer | Implemented | Embedded text via `pdf-extract` (`pdf_text`); no text layer gives a dedicated error before OCR fallback. |
+| Library — PDF text layer | Implemented | Per-page embedded text via `pdf-extract` (`pdf_text`, pages joined with form feeds); no text layer gives a dedicated error before OCR fallback. The desktop reader shows the source PDF page image (rendered via `pdftoppm`) above the text for PDF-imported books, with prev/next page buttons. |
 | Library — scanned PDF / image OCR | Desktop-only | JPG/PNG/WebP images and scanned PDFs: prefers system `tesseract` + `pdftoppm`, otherwise falls back to a found production PaddleOCR runner binary (`wordhunter-paddleocr`, env `WORDHUNTER_PADDLEOCR_RUNNER` or next to the exe / in `src-tauri/ocr-runtime/bin/`). Android stubs return a desktop-only error. No OCR page-image/word-box overlays. |
 | Library — MOBI/AZW/AZW3 | Desktop-only | Via Calibre `ebook-convert` (`WORDHUNTER_EBOOK_CONVERT` or on PATH) converted to EPUB, then the EPUB extractor. Android stub returns a desktop-only error. |
 | Library — subtitles SRT/VTT | Implemented | `import_formats::subtitle_text`. Reachable through the file dialog, which is desktop-only on Android (see Android Pocket row). |
@@ -311,7 +311,14 @@ Consolidated from the sections above (the "Live probes" subsection under
 "Verification" below is unchanged):
 
 - Default storage is still the separate experimental native `state.yaml`
-  store, not the production `records/v1` store. Production data crosses
+  store, not the production `records/v1` store. An opt-in live mode
+  (`WORDHUNTER_NATIVE_RECORDS_DIR`) loads authoritatively from a production
+  records tree when it contains records and mirrors every save back to it
+  in the production live layout (flat `{profiles,vocab,texts,prefs,books}/
+  <sha256(key)>.yaml`, tombstones for deletions; `state.yaml` is still
+  written first as fallback). Mirror saves regenerate payloads, so
+  production-only fields are dropped — point it at a copy if the real
+  production dir must stay pristine. Production data crosses
   only through the explicit directory import (Settings), production ZIP
   import, and production ZIP export; the native ZIP and words-YAML formats
   are native-only/current-profile-only respectively, and production ZIP
