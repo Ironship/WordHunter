@@ -191,7 +191,6 @@ fn find_edit_id() -> egui::Id {
 }
 
 /// Stable egui id of the OCR correction dialog's TextEdit.
-#[cfg(not(target_os = "android"))]
 fn ocr_correction_edit_id() -> egui::Id {
     egui::Id::unique("reader-ocr-correction")
 }
@@ -411,6 +410,7 @@ fn book_image_cache() -> &'static std::sync::Mutex<BookImageCache> {
 fn book_image_texture(
     ui: &egui::Ui,
     data_dir: &std::path::Path,
+    records_dir: Option<&std::path::Path>,
     book_id: &str,
     name: &str,
 ) -> Option<egui::TextureHandle> {
@@ -459,9 +459,23 @@ fn book_image_texture(
         }
         None => {
             if !cache.pending.contains_key(&key) {
-                let Some(path) = crate::store::book_image_path(data_dir, book_id, name) else {
-                    cache.failed.insert(key.clone());
-                    return None;
+                let primary = crate::store::book_image_path(data_dir, book_id, name);
+                let path = match primary {
+                    Some(p) if p.is_file() => p,
+                    fallback => {
+                        let mirrored = records_dir.and_then(|rdir| {
+                            let live_dir = crate::store::live_data_dir_from_records_dir(rdir);
+                            crate::store::book_image_path(&live_dir, book_id, name)
+                                .filter(|p| p.is_file())
+                        });
+                        match mirrored.or(fallback) {
+                            Some(p) => p,
+                            None => {
+                                cache.failed.insert(key.clone());
+                                return None;
+                            }
+                        }
+                    }
                 };
                 let (tx, rx) = mpsc::channel();
                 cache.pending.insert(key.clone(), rx);
@@ -1203,6 +1217,7 @@ struct OcrOverlayWord {
     status: Option<VocabStatus>,
     repetition: i64,
     selected: bool,
+    bookmark_color: Option<egui::Color32>,
 }
 
 /// Reconciled word boxes for one OCR page, in page-image pixels.
@@ -1262,13 +1277,16 @@ fn ocr_target_words(text: &str, lang: &str, algorithm: &str) -> Vec<(String, usi
 /// Build the overlay boxes for the reader's current PDF page from the
 /// stored OCR page (source words reconciled to the effective page
 /// text). `None` when the book has no OCR page data for it.
-#[cfg(not(target_os = "android"))]
+#[allow(clippy::too_many_arguments)]
 fn build_ocr_overlay(
     app: &WordHunterApp,
     text_id: &str,
     content: &str,
     lang: &str,
     source_path: &str,
+    tokenized: &[Vec<TokenInfo>],
+    paragraph_char_offsets: &[usize],
+    bookmark_ordinals: &std::collections::HashMap<usize, egui::Color32>,
 ) -> Option<OcrOverlayPage> {
     if source_path.trim().is_empty() {
         return None;
@@ -1284,17 +1302,21 @@ fn build_ocr_overlay(
     if source_words.is_empty() {
         return None;
     }
-    let segment = content
-        .split('\u{C}')
-        .nth((current - 1) as usize)
-        .unwrap_or("");
+    let segments: Vec<&str> = content.split('\u{C}').collect();
+    let page_idx = (current - 1) as usize;
+    let page_char_start: usize = segments
+        .iter()
+        .take(page_idx)
+        .map(|seg| seg.chars().count() + 1)
+        .sum();
+    let segment = segments.get(page_idx).copied().unwrap_or("");
     let effective = if segment.trim().is_empty() {
         page.effective_text()
     } else {
         segment.to_string()
     };
     let targets = ocr_target_words(&effective, lang, &app.data.prefs.word_detection_algorithm);
-    let target_texts: Vec<String> = targets.into_iter().map(|(word, _)| word).collect();
+    let target_texts: Vec<String> = targets.iter().map(|(word, _)| word.clone()).collect();
     let reconciled = crate::model::reconcile_ocr_words(&source_words, &target_texts);
     if reconciled.is_empty() {
         return None;
@@ -1305,9 +1327,16 @@ fn build_ocr_overlay(
     let profile = app.data.profiles.get(lang);
     let words = reconciled
         .iter()
-        .map(|word| {
+        .enumerate()
+        .map(|(i, word)| {
             let key = tokenizer::vocabulary_word_key(&word.text, lang);
             let entry = profile.and_then(|profile| profile.vocab.get(&key));
+            let bookmark_color = targets.get(i).and_then(|(_, cs)| {
+                let global_char = page_char_start + *cs;
+                let ordinal =
+                    ordinal_for_char_offset(tokenized, paragraph_char_offsets, global_char)?;
+                bookmark_ordinals.get(&ordinal).copied()
+            });
             OcrOverlayWord {
                 x: word.x,
                 y: word.y,
@@ -1316,6 +1345,7 @@ fn build_ocr_overlay(
                 status: entry.map(|entry| entry.status),
                 repetition: entry.map(|entry| entry.repetition).unwrap_or(0),
                 selected: app.selected_word_key.as_deref() == Some(key.as_str()),
+                bookmark_color,
             }
         })
         .collect();
@@ -1583,6 +1613,15 @@ fn show_pdf_page_header(
                                 egui::StrokeKind::Inside,
                             );
                         }
+                        if let Some(bm_color) = word.bookmark_color {
+                            paint_bookmark_ribbon(
+                                ui.painter(),
+                                word_rect.right(),
+                                word_rect.top(),
+                                word_rect.height().clamp(10.0, 22.0),
+                                bm_color,
+                            );
+                        }
                     }
                     if image_response.clicked() {
                         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
@@ -1678,7 +1717,6 @@ fn show_pdf_page_header(
 
 /// Reset the OCR correction dialog state (save / cancel / window ×);
 /// the draft is dropped so a later open re-seeds from the page segment.
-#[cfg(not(target_os = "android"))]
 fn clear_ocr_correction(app: &mut WordHunterApp) {
     app.reader.ocr_correction_open = false;
     app.reader.ocr_correction_text_id = None;
@@ -1817,7 +1855,6 @@ fn pdf_sentence_seed(
 /// segment (or sentence) back and persists (production trims the
 /// corrected text and allows it to be empty; the native splice keeps
 /// the edit verbatim, empty included). Cancel / × discards.
-#[cfg(not(target_os = "android"))]
 fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     if !app.reader.ocr_correction_open {
         return;
@@ -3728,6 +3765,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         // Production jumpToReaderBookmark restores page + scroll +
         // wordIndex; native selects the word token containing the char
         // offset (nearest preceding word as fallback) and scrolls to it.
+        if is_pdf_source {
+            app.reader.pdf_page_override =
+                Some((text_id.clone(), page_of_position(&content, offset)));
+        }
         if let Some(ordinal) = ordinal_for_char_offset(&tokenized, &paragraph_char_offsets, offset)
         {
             app.reader.phrase_anchor = None;
@@ -3880,12 +3921,141 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // from the parent (vertical) Ui before entering the horizontal
     // row: inside it, `available_height()` reports only the row's
     // initial height and both cards would collapse to ~100px.
-    // OCR word overlay for the current PDF page (desktop only; built
-    // from the stored OCR page, reconciled to the corrected text).
-    #[cfg(not(target_os = "android"))]
-    let ocr_overlay_data = build_ocr_overlay(app, &text_id, &content, &lang, &source_path);
-    #[cfg(target_os = "android")]
-    let ocr_overlay_data: Option<OcrOverlayPage> = None;
+    // Bookmark tabs row (production `.reader-bookmark-tabs` /
+    // `renderReaderBookmarks`): compact scrollable strip between the
+    // toolbar card and document row, hidden when there are no bookmarks.
+    let mut tab_jump_offset: Option<usize> = None;
+    let is_pdf_with_ocr = app
+        .data
+        .text(&text_id)
+        .is_some_and(|d| !d.pdf_ocr_pages.is_empty());
+    let mut bookmark_tabs: Vec<(u32, usize, usize, String, String)> = app
+        .data
+        .prefs
+        .reader_bookmarks
+        .get(&text_id)
+        .map(|items| {
+            items
+                .iter()
+                .map(|bm| {
+                    let ord = bm.word_index.or_else(|| {
+                        ordinal_for_char_offset(&tokenized, &paragraph_char_offsets, bm.offset)
+                    });
+                    let page = if is_pdf_with_ocr || is_pdf_source {
+                        let p = page_of_position(&content, bm.offset);
+                        if p > 0 {
+                            p
+                        } else {
+                            bm.page.max(1) as u32
+                        }
+                    } else if let Some(o) = ord {
+                        (o / wpp_usize + 1) as u32
+                    } else {
+                        bm.page.max(1) as u32
+                    };
+                    let raw_label = if bm.label.trim().is_empty() {
+                        bookmark_snippet(&content, bm.offset)
+                    } else {
+                        bm.label.trim().to_string()
+                    };
+                    let label = if raw_label.chars().count() > 24 {
+                        let s: String = raw_label.chars().take(23).collect();
+                        format!("{s}…")
+                    } else {
+                        raw_label
+                    };
+                    (
+                        page,
+                        ord.unwrap_or(usize::MAX),
+                        bm.offset,
+                        label,
+                        bm.color.clone(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !bookmark_tabs.is_empty() {
+        bookmark_tabs.sort_by_key(|t| (t.0, t.1, t.2));
+        let tab_tokens = crate::app::tokens_for(&app.data.prefs.theme);
+        egui::ScrollArea::horizontal()
+            .id_salt("reader-bookmark-tabs")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (page, _ord, offset, label, color_name) in &bookmark_tabs {
+                        let bm_color = bookmark_dot_color(&tab_tokens, color_name);
+                        let fill = bm_color.gamma_multiply(0.24);
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(
+                            &format!("{page}"),
+                            0.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::proportional(11.0),
+                                color: bm_color,
+                                ..Default::default()
+                            },
+                        );
+                        job.append(
+                            &format!("  {label}"),
+                            0.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::proportional(12.0),
+                                color: tab_tokens.ink,
+                                ..Default::default()
+                            },
+                        );
+                        let resp = ui
+                            .add(
+                                egui::Button::new(job)
+                                    .fill(fill)
+                                    .stroke(egui::Stroke::new(1.0, bm_color))
+                                    .corner_radius(egui::CornerRadius::same(12)),
+                            )
+                            .on_hover_text(format!("{label} — Page {page}"));
+                        if resp.clicked() {
+                            tab_jump_offset = Some(*offset);
+                        }
+                    }
+                });
+            });
+        ui.add_space(6.0);
+    }
+    if let Some(offset) = tab_jump_offset {
+        if is_pdf_source {
+            app.reader.pdf_page_override =
+                Some((text_id.clone(), page_of_position(&content, offset)));
+        }
+        if let Some(ordinal) = ordinal_for_char_offset(&tokenized, &paragraph_char_offsets, offset)
+        {
+            app.reader.phrase_anchor = None;
+            select_ordinal(
+                app,
+                &text_id,
+                &title,
+                &lang,
+                &paragraphs,
+                &paragraph_char_offsets,
+                &word_positions,
+                &tokenized,
+                ordinal,
+            );
+        }
+    }
+
+    // OCR word overlay for the current PDF page (built from the
+    // stored OCR page, reconciled to the corrected text).
+    let ocr_overlay_data = build_ocr_overlay(
+        app,
+        &text_id,
+        &content,
+        &lang,
+        &source_path,
+        &tokenized,
+        &paragraph_char_offsets,
+        &bookmark_ordinals,
+    );
     let mut overlay_word_click: Option<usize> = None;
     let row_height = ui.available_height();
     let (clicked, dblclicked, header_page) = ui
@@ -4148,6 +4318,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         let texture = book_image_texture(
                                                             ui,
                                                             &data_dir,
+                                                            app.store.records_dir(),
                                                             &text_id,
                                                             &image_token.text,
                                                         );
@@ -4391,24 +4562,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                         .get(&tok.plain_char_end.saturating_sub(1))
                                                                         .map(|g| g.1)
                                                                         .unwrap_or(_gx1);
-                                                                    let fs = font_size;
-                                                                    let rx1 = x_end + 0.16 * fs;
-                                                                    let rx0 = rx1 - 0.48 * fs;
                                                                     let token_top = baseline - ascent;
-                                                                    let ry0 = token_top - 0.72 * fs;
-                                                                    let ry1 = ry0 + 0.76 * fs;
-                                                                    let notch_y = ry0 + 0.74 * 0.76 * fs;
-                                                                    ui.painter().add(egui::Shape::convex_polygon(
-                                                                        vec![
-                                                                            egui::pos2(rx0, ry0),
-                                                                            egui::pos2(rx1, ry0),
-                                                                            egui::pos2(rx1, ry1),
-                                                                            egui::pos2((rx0 + rx1) / 2.0, notch_y),
-                                                                            egui::pos2(rx0, ry1),
-                                                                        ],
+                                                                    paint_bookmark_ribbon(
+                                                                        ui.painter(),
+                                                                        x_end,
+                                                                        token_top,
+                                                                        font_size,
                                                                         color,
-                                                                        egui::Stroke::NONE,
-                                                                    ));
+                                                                    );
                                                                 }
                                                             }
                                                         }
@@ -4612,7 +4773,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             select_word(app, &text_id, &title, &lang, &click);
         }
     }
-    #[cfg(not(target_os = "android"))]
     if let Some(click) = dblclicked {
         // Sentence correction for the double-clicked PDF word.
         let global_byte = content
@@ -4640,7 +4800,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     // Modal-style windows last, so a click this frame (page-header
     // "Correct page text", panel image button) opens them immediately.
-    #[cfg(not(target_os = "android"))]
     show_ocr_correction_window(app, ui);
     show_reader_image_picker(app, ui);
 }
@@ -6566,6 +6725,33 @@ fn ordinal_for_char_offset(
         }
     }
     fallback
+}
+
+/// Paint a notched bookmark ribbon above a token or OCR box top-right
+/// corner (production `.reader-inline-bookmark::before`).
+fn paint_bookmark_ribbon(
+    painter: &egui::Painter,
+    x_right: f32,
+    y_top: f32,
+    scale: f32,
+    color: egui::Color32,
+) {
+    let rx1 = x_right + 0.16 * scale;
+    let rx0 = rx1 - 0.48 * scale;
+    let ry0 = y_top - 0.72 * scale;
+    let ry1 = ry0 + 0.76 * scale;
+    let notch_y = ry0 + 0.74 * 0.76 * scale;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(rx0, ry0),
+            egui::pos2(rx1, ry0),
+            egui::pos2(rx1, ry1),
+            egui::pos2((rx0 + rx1) / 2.0, notch_y),
+            egui::pos2(rx0, ry1),
+        ],
+        color,
+        egui::Stroke::NONE,
+    ));
 }
 
 /// Menu color-dot paint for a stored bookmark color name. Production
