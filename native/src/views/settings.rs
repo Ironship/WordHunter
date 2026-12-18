@@ -167,20 +167,34 @@ fn section_card<F: FnOnce(&mut egui::Ui)>(
 }
 
 /// Production `setting-row`: label on the left, control right-aligned.
+/// Below 560px the control stacks under the label instead of overflowing
+/// past the card's right edge (wide fields such as the 320px text edits
+/// would otherwise paint over the label/outside the card).
 fn label_row<F: FnOnce(&mut egui::Ui)>(
     ui: &mut egui::Ui,
     tokens: ThemeTokens,
     label: &str,
     control: F,
 ) {
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(label.to_string())
-                .size(14.0)
-                .color(tokens.ink),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
-    });
+    if ui.available_width() < 560.0 {
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new(label.to_string())
+                    .size(14.0)
+                    .color(tokens.ink),
+            );
+            control(ui);
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(label.to_string())
+                    .size(14.0)
+                    .color(tokens.ink),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
+        });
+    }
     ui.add_space(4.0);
 }
 

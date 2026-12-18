@@ -23,11 +23,12 @@ use std::sync::{Mutex, OnceLock};
 /// "refine search" hint to keep the frame cheap on huge vocabularies.
 const MAX_RENDERED_ROWS: usize = 500;
 
-/// Fixed column widths for the manual table rows (production proportions).
+/// Maximum column widths for the manual table rows (production
+/// proportions); `vocab_columns` derives the actual widths from the
+/// available card width, capped at these.
 const COL_WORD: f32 = 170.0;
 const COL_STATUS: f32 = 110.0;
 const COL_TRANSLATION: f32 = 228.0;
-const COL_ACTIONS: f32 = 168.0;
 
 #[derive(Debug)]
 struct VocabUiState {
@@ -154,10 +155,11 @@ fn icon_button(
     stroke: egui::Color32,
     fg: egui::Color32,
     draw: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32),
+    btn: f32,
 ) -> egui::Response {
     let response = ui.add(
         egui::Button::new("")
-            .min_size(egui::vec2(34.0, 34.0))
+            .min_size(egui::vec2(btn, btn))
             .fill(fill)
             .stroke(egui::Stroke::new(1.0, stroke)),
     );
@@ -316,6 +318,62 @@ fn vocab_source_field(
     });
 }
 
+/// Responsive table column widths for the word list: derived from the
+/// card's content width so the row (word/status/translation/example/
+/// actions) always fits without overflowing into clipped or off-screen
+/// territory. The example column shrinks first and is hidden below
+/// 480px; action buttons shrink from 34px to 30px below 620px. 12px is
+/// reserved for the list's scrollbar so header and rows share the same
+/// offsets.
+#[derive(Clone, Copy)]
+struct VocabCols {
+    word: f32,
+    status: f32,
+    translation: f32,
+    example: f32,
+    actions: f32,
+    btn: f32,
+}
+
+fn vocab_columns(avail: f32) -> VocabCols {
+    let avail = (avail - 12.0).max(300.0);
+    let narrow = avail < 620.0;
+    // Smallest tier (<480px, e.g. Pocket): 26px action buttons so the
+    // translation column keeps ~84px instead of breaking words apart.
+    let btn = if avail < 480.0 {
+        26.0
+    } else if narrow {
+        30.0
+    } else {
+        34.0
+    };
+    let gap = if avail < 480.0 {
+        3.0
+    } else if narrow {
+        4.0
+    } else {
+        6.0
+    };
+    let actions = 4.0 * btn + 3.0 * gap + if narrow { 0.0 } else { 14.0 };
+    let word = (avail * 0.19).clamp(48.0, COL_WORD);
+    let status = (avail * 0.12).clamp(76.0, COL_STATUS);
+    let rest = avail - word - status - actions - 10.0;
+    let (translation, example) = if avail < 480.0 {
+        (rest.max(54.0), 0.0)
+    } else {
+        let t = (rest * 0.45).clamp(90.0, COL_TRANSLATION);
+        (t, (rest - t).max(40.0))
+    };
+    VocabCols {
+        word,
+        status,
+        translation,
+        example,
+        actions,
+        btn,
+    }
+}
+
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut state = lock_state();
     let tokens = crate::app::tokens_for(&app.data.prefs.theme);
@@ -456,7 +514,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .color(tokens.muted),
                 );
             };
-            if ui.available_width() < 640.0 {
+            if ui.available_width() < 980.0 {
                 ui.vertical(|ui| {
                     title_block(ui);
                     ui.add_space(6.0);
@@ -526,7 +584,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .strong()
                         .color(tokens.muted),
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for status in VocabStatus::all() {
                         let mut checked = state.status_filter.contains(&status);
                         if ui
@@ -571,6 +629,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             });
             ui.add_space(8.0);
 
+            let cols = vocab_columns(ui.available_width());
             // Column header row (panel_strong band, production thead). Painted
             // full-width: a Frame sizes to content, which collapsed the
             // flexible example column in practice (band ended mid-card).
@@ -584,9 +643,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 let y = rect.center().y;
                 let mut x = rect.left();
                 for (label, w) in [
-                    (app.t("vocab.thWord"), COL_WORD),
-                    (app.t("vocab.thStatus"), COL_STATUS),
-                    (app.t("vocab.thTranslation"), COL_TRANSLATION),
+                    (app.t("vocab.thWord"), cols.word),
+                    (app.t("vocab.thStatus"), cols.status),
+                    (app.t("vocab.thTranslation"), cols.translation),
                 ] {
                     p.text(
                         egui::pos2(x, y),
@@ -597,6 +656,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     );
                     x += w;
                 }
+                if cols.example > 0.0 {
                 p.text(
                     egui::pos2(x, y),
                     egui::Align2::LEFT_CENTER,
@@ -604,8 +664,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     font.clone(),
                     tokens.muted,
                 );
+                }
                 p.text(
-                    egui::pos2(rect.right() - COL_ACTIONS / 2.0, y),
+                    egui::pos2(rect.right() - cols.actions / 2.0, y),
                     egui::Align2::CENTER_CENTER,
                     app.t("vocab.thActions"),
                     font,
@@ -641,16 +702,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             // Zero item spacing so cells start exactly at the
                             // painted header band's COL_* offsets.
                             ui.spacing_mut().item_spacing.x = 0.0;
-                            let example_w = (ui.available_width() - COL_WORD - COL_STATUS
-                                - COL_TRANSLATION
-                                - COL_ACTIONS - 10.0)
-                                .max(40.0);
-                            let lines = estimated_lines(&row.translation, COL_TRANSLATION, 7.0)
-                                .max(estimated_lines(&row.example, example_w, 6.0));
+                            let example_w = cols.example;
+                            let lines = estimated_lines(&row.translation, cols.translation, 7.0)
+                                .max(if example_w > 0.0 {
+                                    estimated_lines(&row.example, example_w, 6.0)
+                                } else {
+                                    1
+                                });
                             let row_h = (lines as f32 * 19.0 + 12.0).max(38.0);
                             // Word cell (plain bold label; click selects the entry).
                             ui.allocate_ui_with_layout(
-                                egui::vec2(COL_WORD, row_h),
+                                egui::vec2(cols.word, row_h),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     let marker = if is_selected { "› " } else { "" };
@@ -679,9 +741,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     // the text width), which shifted every
                                     // later column left of its header. The
                                     // trailing spacer makes the cell's
-                                    // content width match COL_WORD either way.
+                                    // content width match cols.word either way.
                                     ui.add_space(
-                                        (COL_WORD - response.rect.width()).max(0.0),
+                                        (cols.word - response.rect.width()).max(0.0),
                                     );
                                     if response.clicked() {
                                         clicked_key = Some(row.key.clone());
@@ -692,24 +754,27 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             // fill, colored border/text). Lead with half the
                             // slack left by the measured text width.
                             ui.allocate_ui_with_layout(
-                                egui::vec2(COL_STATUS, row_h),
+                                egui::vec2(cols.status, row_h),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     let pill_label = status_label(app, row.status);
+                                    let pill_font = egui::FontId::proportional(if cols.btn < 30.0 {
+                                        12.0
+                                    } else {
+                                        14.0
+                                    });
+                                    let pill_pad = if cols.btn < 30.0 { 12.0 } else { 18.0 };
                                     let text_w = ui
                                         .painter()
-                                        .layout_no_wrap(
-                                            pill_label.clone(),
-                                            egui::FontId::proportional(14.0),
-                                            status_color,
-                                        )
+                                        .layout_no_wrap(pill_label.clone(), pill_font.clone(), status_color)
                                         .size()
                                         .x;
-                                    let slack = ((COL_STATUS - text_w - 18.0) / 2.0).max(0.0);
+                                    let slack =
+                                        ((cols.status - text_w - pill_pad) / 2.0).max(0.0);
                                     ui.add_space(slack);
                                     // Painted at a fixed height: a Frame here
                                     // stretches to the full row height.
-                                    let pill_w = text_w + 18.0;
+                                    let pill_w = text_w + pill_pad;
                                     let (pill_rect, _) = ui.allocate_exact_size(
                                         egui::vec2(pill_w, 26.0),
                                         egui::Sense::hover(),
@@ -725,39 +790,40 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         pill_rect.center(),
                                         egui::Align2::CENTER_CENTER,
                                         pill_label,
-                                        egui::FontId::proportional(14.0),
+                                        pill_font,
                                         status_color,
                                     );
                                     // Trailing slack (see the word cell):
                                     // pads the cell content back out to
-                                    // COL_STATUS so later columns stay under
+                                    // cols.status so later columns stay under
                                     // their headers.
                                     ui.add_space(slack);
                                 },
                             );
                             // Translation cell (bold, wraps within the column).
                             ui.allocate_ui_with_layout(
-                                egui::vec2(COL_TRANSLATION, row_h),
+                                egui::vec2(cols.translation, row_h),
                                 egui::Layout::left_to_right(egui::Align::Min),
                                 |ui| {
+                                    let mut translation_text =
+                                        egui::RichText::new(row.translation.clone())
+                                            .strong()
+                                            .color(tokens.ink);
+                                    if cols.btn < 30.0 {
+                                        translation_text = translation_text.size(13.0);
+                                    }
                                     let response = ui
-                                        .add(
-                                            egui::Label::new(
-                                                egui::RichText::new(row.translation.clone())
-                                                    .strong()
-                                                    .color(tokens.ink),
-                                            )
-                                            .wrap(),
-                                        )
+                                        .add(egui::Label::new(translation_text).wrap())
                                         .on_hover_text(truncate(&row.translation, 200));
-                                    // Pad to COL_TRANSLATION (see word cell);
+                                    // Pad to cols.translation (see word cell);
                                     // zero when the label wrapped full-width.
                                     ui.add_space(
-                                        (COL_TRANSLATION - response.rect.width()).max(0.0),
+                                        (cols.translation - response.rect.width()).max(0.0),
                                     );
                                 },
                             );
                             // Example cell (flexible width computed above, wraps).
+                            if cols.example > 0.0 {
                             ui.allocate_ui_with_layout(
                                 egui::vec2(example_w, row_h),
                                 egui::Layout::left_to_right(egui::Align::Min),
@@ -781,23 +847,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     );
                                 },
                             );
+                            }
                             // Actions cell (right-aligned): edit / speak /
                             // dictionary / delete, single row of four.
                             ui.allocate_ui_with_layout(
-                                egui::vec2(COL_ACTIONS, row_h),
+                                egui::vec2(cols.actions, row_h),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let gap = ui.spacing().item_spacing.x;
                                     ui.add_space(
-                                        (COL_ACTIONS - (4.0 * 34.0 + 3.0 * gap)).max(0.0),
+                                        (cols.actions - (4.0 * cols.btn + 3.0 * gap)).max(0.0),
                                     );
                                     if icon_button(
                                         ui,
                                         tokens.panel_strong,
                                         tokens.line,
                                         tokens.ink,
-                                        paint_edit_icon,
+                                        paint_edit_icon, cols.btn,
                                     )
                                     .on_hover_text("Edit")
                                     .clicked()
@@ -809,7 +876,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         tokens.panel_strong,
                                         tokens.line,
                                         tokens.ink,
-                                        paint_speaker_icon,
+                                        paint_speaker_icon, cols.btn,
                                     )
                                     .on_hover_text("Speak")
                                     .clicked()
@@ -822,7 +889,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         tokens.panel_strong,
                                         tokens.line,
                                         tokens.ink,
-                                        paint_book_icon,
+                                        paint_book_icon, cols.btn,
                                     )
                                     .on_hover_text("Dictionary")
                                     .clicked()
@@ -842,7 +909,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         .strong()
                                                         .color(egui::Color32::WHITE),
                                                 )
-                                                .min_size(egui::vec2(34.0, 34.0))
+                                                .min_size(egui::vec2(cols.btn, cols.btn))
                                                 .fill(tokens.red),
                                             )
                                             .on_hover_text(app.t("vocab.btnDelete"))
@@ -855,7 +922,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         tokens.panel_strong,
                                         tokens.line,
                                         tokens.ink,
-                                        paint_trash_icon,
+                                        paint_trash_icon, cols.btn,
                                     )
                                     .on_hover_text(app.t("vocab.btnDelete"))
                                     .clicked()

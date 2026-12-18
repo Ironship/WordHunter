@@ -372,7 +372,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .color(tokens.ink),
                         );
                     });
-                    ui.add_space((ui.available_width() - 110.0).max(0.0));
+                    // Spacer pushes Range flush right; subtract the two
+                    // item spacings (title↔space, space↔range), or the
+                    // row overflows the card by 2×gap.
+                    let gap = ui.spacing().item_spacing.x;
+                    ui.add_space((ui.available_width() - 110.0 - gap * 2.0).max(0.0));
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new(app.t("graphs.range"))
@@ -422,10 +426,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     (active_srs, tokens.blue, app.t("graphs.active")),
                 ];
                 ui.horizontal(|ui| {
-                    let col_w = (ui.available_width() / 5.0).max(40.0);
+                    // Subtract the 4 inter-column item spacings: without
+                    // this the row is `avail + 4 * gap` wide and pushes
+                    // the whole card past the right edge on narrow
+                    // (Pocket) widths.
+                    let gap = ui.spacing().item_spacing.x;
+                    let col_w = ((ui.available_width() - gap * 4.0) / 5.0).max(40.0);
+                    let col_h = if col_w < 72.0 { 68.0 } else { 52.0 };
                     for (idx, (value, color, label)) in stats.iter().enumerate() {
                         let resp = ui.allocate_ui_with_layout(
-                            egui::vec2(col_w, 52.0),
+                            egui::vec2(col_w, col_h),
                             egui::Layout::top_down(egui::Align::Center),
                             |ui| {
                                 ui.label(
@@ -435,10 +445,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         .font(crate::app::heading_font(22.0, &app.data.prefs.theme))
                                         .color(*color),
                                 );
-                                ui.label(
-                                    egui::RichText::new(label.to_uppercase())
-                                        .size(10.0)
-                                        .color(tokens.muted),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(label.to_uppercase())
+                                            .size(10.0)
+                                            .color(tokens.muted),
+                                    )
+                                    .wrap(),
                                 );
                             },
                         );

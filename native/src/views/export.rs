@@ -68,6 +68,18 @@ fn tr(app: &WordHunterApp, key: &str, fallback: &str) -> String {
     }
 }
 
+/// Force a card frame to the full available width (frames otherwise
+/// shrink to their content, leaving short cards half-width on desktop).
+/// Widths below 700 keep shrink-to-content: inside a ScrollArea the
+/// reported available width can exceed the frame's inner width, and
+/// forcing it there would push the card past the right edge.
+fn full_width_spacer(ui: &mut egui::Ui) {
+    let avail = ui.available_width();
+    if avail >= 700.0 {
+        ui.allocate_exact_size(egui::vec2(avail, 0.0), egui::Sense::hover());
+    }
+}
+
 /// Production panel-card frame (`panel` fill, hairline border, radius 8).
 fn card_frame(tokens: ThemeTokens) -> egui::Frame {
     egui::Frame::new()
@@ -284,6 +296,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut export_zip_clicked = false;
     let mut import_zip_clicked = false;
     card_frame(tokens).show(ui, |ui| {
+        full_width_spacer(ui);
         section_heading(ui, tokens, "Transfer package (native format)");
         ui.label(
             egui::RichText::new(
@@ -491,6 +504,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut export_production_clicked = false;
     let mut import_production_clicked = false;
     card_frame(tokens).show(ui, |ui| {
+        full_width_spacer(ui);
         section_heading(ui, tokens, "Production format (desktop-compatible)");
         ui.label(
             egui::RichText::new(
@@ -591,6 +605,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     // --- Words only (YAML) ---------------------------------------------------
     card_frame(tokens).show(ui, |ui| {
+        full_width_spacer(ui);
         section_heading(ui, tokens, &tr(app, "transfer.wordsTitle", "Words only"));
         ui.label(
             egui::RichText::new(format!(
@@ -645,6 +660,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     // --- Anki ------------------------------------------------------------------
     card_frame(tokens).show(ui, |ui| {
+        full_width_spacer(ui);
         section_heading(ui, tokens, "Anki");
         ui.label(
             egui::RichText::new(format!(

@@ -1160,7 +1160,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 // Wikipedia only; its value passes through for Wikinews.
                 let current_sort = state_lock().sort;
                 let picked_sort = std::cell::Cell::new(None::<DiscoverSort>);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .selectable_label(
                             active_source == DiscoverSource::Gutenberg,
@@ -1290,7 +1290,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             ui.add_space(4.0);
             {
                 let mut st = state_lock();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let input_width = (ui.available_width() - 110.0).max(160.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut st.query)
