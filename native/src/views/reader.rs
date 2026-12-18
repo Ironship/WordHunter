@@ -4348,7 +4348,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                 seg_tokens
                                                                     .iter()
                                                                     .filter(|t| {
-                                                                        t.ordinal.map_or(false, |o| {
+                                                                        t.ordinal.is_some_and(|o| {
                                                                             bookmark_ordinals
                                                                                 .contains_key(&o)
                                                                         })
