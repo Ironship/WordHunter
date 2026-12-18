@@ -318,6 +318,9 @@ pub struct WordHunterApp {
     pub flashcards: FlashcardState,
     /// Compact-layout drawer state (hamburger) — ignored on desktop widths.
     pub sidebar_open: bool,
+    /// First-run language onboarding (Android/Pocket only, production
+    /// `showLanguageOnboardingIfNeeded`): true until dismissed once.
+    show_onboarding: bool,
     /// Theme string the bundled app fonts were last installed for
     /// (`crate::set_app_fonts`); reinstalled only when it changes.
     last_font_theme: Option<String>,
@@ -367,6 +370,8 @@ impl WordHunterApp {
             crate::model::seed_data()
         });
         let strings = load_strings(&data.prefs.locale);
+        let show_onboarding =
+            cfg!(target_os = "android") && !data.prefs.language_onboarding_done;
         let selected_text_id = data.texts.first().map(|t| t.id.clone());
         let mut app = WordHunterApp {
             data,
@@ -378,6 +383,7 @@ impl WordHunterApp {
             reader: ReaderState::default(),
             flashcards: FlashcardState::default(),
             sidebar_open: false,
+            show_onboarding,
             last_font_theme: None,
             strings,
         };
@@ -395,6 +401,109 @@ impl WordHunterApp {
 
     pub fn reload_locale(&mut self) {
         self.strings = load_strings(&self.data.prefs.locale);
+    }
+
+    /// Pocket first-run language onboarding (production
+    /// `renderLanguageOnboardingDialog` + `presentLanguageOnboarding`):
+    /// choose the app locale and the learning-language profile once.
+    /// Continue persists `languageOnboardingDone`; there is no cancel
+    /// (production prevents dialog cancel the same way). Rendered only
+    /// while `show_onboarding` (seeded in `new()` for Android).
+    fn show_onboarding_window(&mut self, ctx: &egui::Context) {
+        let tokens = tokens_for(&self.data.prefs.theme);
+        let mut confirmed = false;
+        let mut locale_draft = self.data.prefs.locale.clone();
+        let mut lang_draft = self.data.prefs.learning_language.clone();
+        let mut profile_codes: Vec<String> = self.data.profiles.keys().cloned().collect();
+        profile_codes.sort();
+        if !profile_codes.iter().any(|c| c == &lang_draft) {
+            profile_codes.push(lang_draft.clone());
+        }
+        egui::Window::new(self.t("onboarding.languageHeading"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.label(
+                    egui::RichText::new(self.t("onboarding.languageEyebrow"))
+                        .small()
+                        .strong()
+                        .color(tokens.muted),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(self.t("onboarding.languageHeading"))
+                        .size(20.0)
+                        .strong()
+                        .color(tokens.ink),
+                );
+                ui.add_space(4.0);
+                ui.label(self.t("onboarding.languageCopy"));
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new(self.t("settings.interfaceLanguageTitle"))
+                        .small()
+                        .color(tokens.muted),
+                );
+                egui::ComboBox::from_id_salt("onboarding-locale")
+                    .selected_text(locale_draft.clone())
+                    .show_ui(ui, |ui| {
+                        for code in ["en", "pl"] {
+                            if ui
+                                .selectable_label(locale_draft == code, code)
+                                .clicked()
+                            {
+                                locale_draft = code.to_string();
+                            }
+                        }
+                    });
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(self.t("settings.learningLanguageTitle"))
+                        .small()
+                        .color(tokens.muted),
+                );
+                egui::ComboBox::from_id_salt("onboarding-lang")
+                    .selected_text(lang_draft.clone())
+                    .show_ui(ui, |ui| {
+                        for code in &profile_codes {
+                            if ui
+                                .selectable_label(&lang_draft == code, code.clone())
+                                .clicked()
+                            {
+                                lang_draft = code.clone();
+                            }
+                        }
+                    });
+                ui.add_space(16.0);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(self.t("onboarding.continue"))
+                                .strong()
+                                .color(tokens.accent_ink),
+                        )
+                        .fill(tokens.accent)
+                        .min_size(egui::vec2(140.0, 38.0)),
+                    )
+                    .clicked()
+                {
+                    confirmed = true;
+                }
+            });
+        if confirmed {
+            self.data.prefs.locale = locale_draft;
+            self.reload_locale();
+            let code = lang_draft.trim().to_lowercase();
+            if !code.is_empty() {
+                self.data.ensure_profile(&code, &code);
+                self.data.prefs.learning_language = code;
+            }
+            self.data.prefs.language_onboarding_done = true;
+            self.show_onboarding = false;
+            self.save();
+        }
     }
 
     pub fn current_lang(&self) -> String {
@@ -1007,5 +1116,9 @@ impl eframe::App for WordHunterApp {
                     View::Help => crate::views::help::show(self, ui),
                 }
             });
+
+        if self.show_onboarding {
+            self.show_onboarding_window(ui.ctx());
+        }
     }
 }

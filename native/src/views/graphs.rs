@@ -11,6 +11,10 @@
 //!   with a log-scale axis; the estimated level comes from the known
 //!   word count (`getCurrentLevel`).
 //!
+//! The "Explain with AI" summary below the charts mirrors production
+//! `src/web/js/graphs/ai-summary.ts` (statistics serialized as plain
+//! text, stats-mode prompt from `ai_explainer.rs`'s `kind == "stats"`).
+//!
 //! Series approximation: production builds the known / known+learning
 //! series from per-entry progress dates (`knownAt || updatedAt ||
 //! lastReviewedAt || addedAt`, falling back to `updatedAt || addedAt ||
@@ -24,7 +28,7 @@ use crate::model::{days_since_epoch, days_to_iso, iso_to_days, VocabStatus};
 use crate::srs;
 use eframe::egui;
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 
 /// Production `graphRange`: `"recent" | "all"` (default `"recent"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +40,28 @@ enum GraphRange {
 fn graph_range_state() -> &'static Mutex<GraphRange> {
     static RANGE: OnceLock<Mutex<GraphRange>> = OnceLock::new();
     RANGE.get_or_init(|| Mutex::new(GraphRange::Recent))
+}
+
+/// Background "Explain with AI" summary state (production
+/// `runGraphsAiExplain`); polled each frame like the reader's
+/// `ai_receiver`.
+struct AiSummaryState {
+    loading: bool,
+    text: Option<String>,
+    error: Option<String>,
+    receiver: Option<mpsc::Receiver<Result<String, String>>>,
+}
+
+fn ai_summary_state() -> &'static Mutex<AiSummaryState> {
+    static STATE: OnceLock<Mutex<AiSummaryState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(AiSummaryState {
+            loading: false,
+            text: None,
+            error: None,
+            receiver: None,
+        })
+    })
 }
 
 /// Resolve a range to a day count. `Recent` is the production 52-week
@@ -145,6 +171,37 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     let today_days = days_since_epoch();
 
+    // Poll the AI summary worker (reader `ai_receiver` pattern).
+    let mut ai_status_error: Option<String> = None;
+    {
+        let mut state = ai_summary_state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rx) = state.receiver.take() {
+            match rx.try_recv() {
+                Ok(Ok(text)) => {
+                    state.text = Some(text);
+                    state.error = None;
+                    state.loading = false;
+                }
+                Ok(Err(error)) => {
+                    state.loading = false;
+                    state.error = Some(app.t("reader.aiExplainError"));
+                    ai_status_error = Some(format!("AI summary failed: {error}"));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    state.receiver = Some(rx);
+                    ui.ctx().request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    state.loading = false;
+                    state.error = Some(app.t("reader.aiExplainError"));
+                }
+            }
+        }
+    }
+    if let Some(message) = ai_status_error {
+        app.set_status(message);
+    }
+
     // Aggregate everything up front so the painting code only holds owned data.
     // Definitions mirror production `renderStatsSummary` (helpers.ts):
     // ignored entries are excluded everywhere; due counts in-review-queue
@@ -157,6 +214,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut due_today: i64 = 0;
     let mut tomorrow: i64 = 0;
     let mut mature: i64 = 0;
+    // Extra aggregates for the AI statistics text (production
+    // `buildGraphsSummaryText`); display values above are unchanged.
+    let mut new_count: i64 = 0;
+    let mut learning_count: i64 = 0;
+    let mut ignored_count: i64 = 0;
+    let mut due_exact: i64 = 0;
+    let mut overdue: i64 = 0;
+    let mut prompt_mature: i64 = 0;
+    let mut ease_sum: f64 = 0.0;
+    let mut ease_count: i64 = 0;
+    let mut interval_buckets = [0i64; 7];
     let mut added_by_day: BTreeMap<String, i64> = BTreeMap::new();
     let mut reviews_by_day: BTreeMap<String, i64> = BTreeMap::new();
     // CEFR series inputs: added_at days for known / known+learning entries.
@@ -199,13 +267,23 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 _ => {}
             }
             if w.status == VocabStatus::Ignored {
+                ignored_count += 1;
                 continue;
             }
             total += 1;
+            if w.status == VocabStatus::New {
+                new_count += 1;
+            } else if w.status == VocabStatus::Learning {
+                learning_count += 1;
+            }
             if srs::is_in_review_queue(w, auto_add_learning_only) && !w.next_date.is_empty() {
                 if let Some(next_days) = iso_to_days(&w.next_date) {
                     let diff = next_days - today_days;
-                    if diff <= 0 {
+                    if diff < 0 {
+                        overdue += 1;
+                        due_today += 1;
+                    } else if diff == 0 {
+                        due_exact += 1;
                         due_today += 1;
                     } else if diff == 1 {
                         tomorrow += 1;
@@ -214,7 +292,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
             if w.interval >= 21 {
                 mature += 1;
+                // Production prompt counts only non-known mature words.
+                if w.status != VocabStatus::Known {
+                    prompt_mature += 1;
+                }
             }
+            if w.efactor.is_finite() {
+                ease_sum += w.efactor;
+                ease_count += 1;
+            }
+            interval_buckets[match w.interval {
+                i64::MIN..=0 => 0,
+                1 => 1,
+                2..=3 => 2,
+                4..=7 => 3,
+                8..=14 => 4,
+                15..=30 => 5,
+                _ => 6,
+            }] += 1;
         }
     }
     let active_srs = total - known;
@@ -229,6 +324,31 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // Month labels for the heatmap (i18n `graphs.monthLabels`, `Jan|Feb|…`).
     let month_labels_raw = app.t("graphs.monthLabels");
     let month_labels: Vec<String> = month_labels_raw.split('|').map(|s| s.to_string()).collect();
+
+    // Statistics text for the AI summary (built from the aggregates above).
+    let cefr_level_str = cefr_level(known, &cefr_thresholds(&lang_prefix(app)));
+    let range_text = match selected_range {
+        GraphRange::Recent => format!("recent ({range_days} days)"),
+        GraphRange::All => format!("all ({range_days} days)"),
+    };
+    let ai_stats_text = build_ai_stats_text(
+        app,
+        total,
+        new_count,
+        learning_count,
+        known,
+        ignored_count,
+        due_exact,
+        overdue,
+        prompt_mature,
+        ease_sum,
+        ease_count,
+        &interval_buckets,
+        &reviews_by_day,
+        today_days,
+        &range_text,
+        cefr_level_str,
+    );
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -386,9 +506,232 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     &reviews_by_day,
                     &added_by_day,
                 );
+
+                // --- AI summary (production `.graphs-ai-summary` below the
+                // charts; there the button is hidden unless configured, here
+                // it stays visible but disabled without an endpoint) --------
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(10.0);
+                ai_summary_section(app, ui, &tokens, &ai_stats_text);
             });
         });
     drop(range_guard);
+}
+
+/// Serialize the current statistics as plain text for the LLM (production
+/// `buildGraphsSummaryText`, plus the native CEFR estimate and range).
+/// Activity comes from `reviews_by_day` (the native heatmap source).
+#[allow(clippy::too_many_arguments)]
+fn build_ai_stats_text(
+    app: &WordHunterApp,
+    total: i64,
+    new_count: i64,
+    learning_count: i64,
+    known: i64,
+    ignored_count: i64,
+    due_exact: i64,
+    overdue: i64,
+    prompt_mature: i64,
+    ease_sum: f64,
+    ease_count: i64,
+    interval_buckets: &[i64; 7],
+    reviews_by_day: &BTreeMap<String, i64>,
+    today_days: i64,
+    range_text: &str,
+    cefr_level_str: &str,
+) -> String {
+    let learning_language = if app.data.prefs.learning_language.trim().is_empty() {
+        app.current_lang()
+    } else {
+        app.data.prefs.learning_language.clone()
+    };
+    let srs_algorithm = if app.data.prefs.srs_algorithm.trim().is_empty() {
+        "sm2".to_string()
+    } else {
+        app.data.prefs.srs_algorithm.clone()
+    };
+    let avg_ease = if ease_count > 0 {
+        format!("{:.2}", ease_sum / ease_count as f64)
+    } else {
+        "n/a".to_string()
+    };
+    const BUCKET_LABELS: [&str; 7] = ["0", "1", "2-3", "4-7", "8-14", "15-30", "30+"];
+    let intervals = BUCKET_LABELS
+        .iter()
+        .zip(interval_buckets.iter())
+        .filter(|(_, count)| **count > 0)
+        .map(|(bucket, count)| format!("{bucket}d:{count}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut total_activity: i64 = 0;
+    let mut first_activity = "none";
+    for (day, count) in reviews_by_day {
+        if *count > 0 {
+            total_activity += count;
+            if first_activity == "none" {
+                first_activity = day;
+            }
+        }
+    }
+    let mut active_days: i64 = 0;
+    for back in 0..30 {
+        if reviews_by_day
+            .get(&days_to_iso(today_days - back))
+            .copied()
+            .unwrap_or(0)
+            > 0
+        {
+            active_days += 1;
+        }
+    }
+    let prefix = lang_prefix(app);
+    [
+        format!("Learning language: {learning_language}"),
+        format!("SRS algorithm: {srs_algorithm}"),
+        format!(
+            "Total vocabulary entries: {total} (new: {new_count}, learning: {learning_count}, known: {known}, ignored: {ignored_count})"
+        ),
+        format!("Reviews due today: {due_exact}, overdue: {overdue}"),
+        format!("Mature words (interval >= 21 days): {prompt_mature}"),
+        format!("Average ease factor: {avg_ease}"),
+        format!("Interval distribution in days: {intervals}"),
+        format!(
+            "Activity: {active_days} active days in the last 30 days, {total_activity} total recorded activity events"
+        ),
+        format!("First recorded activity: {first_activity}"),
+        format!(
+            "Estimated CEFR level: {cefr_level_str} ({})",
+            lang_display_name(app, &prefix)
+        ),
+        format!("Graph range: {range_text}"),
+    ]
+    .join("\n")
+}
+
+/// "Explain with AI" button + summary output (production
+/// `runGraphsAiExplain`): stats-mode prompt sent to the configured
+/// chat-completions endpoint on a background thread (reader ureq pattern).
+fn ai_summary_section(
+    app: &mut WordHunterApp,
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+    stats_text: &str,
+) {
+    let configured = !app.data.prefs.ai_endpoint.trim().is_empty();
+    let (loading, text, error) = {
+        let state = ai_summary_state().lock().unwrap_or_else(|e| e.into_inner());
+        (state.loading, state.text.clone(), state.error.clone())
+    };
+
+    let button = ui.add_enabled(
+        configured && !loading,
+        egui::Button::new(
+            egui::RichText::new(app.t("reader.aiExplain"))
+                .strong()
+                .color(tokens.ink),
+        )
+        .fill(tokens.panel_strong)
+        .stroke(egui::Stroke::new(1.0, tokens.line)),
+    );
+    let clicked = button.clicked();
+    if !configured {
+        button.on_hover_text(app.t("graphs.aiExplainNotConfigured"));
+    }
+
+    if clicked && configured && !loading {
+        let endpoint = app.data.prefs.ai_endpoint.clone();
+        let model = if app.data.prefs.ai_model.trim().is_empty() {
+            "gpt-4o-mini".to_string()
+        } else {
+            app.data.prefs.ai_model.clone()
+        };
+        let api_key = app.data.prefs.ai_api_key.clone();
+        // Stats-mode prompts (production `ai_explainer.rs`, kind "stats").
+        let system = format!(
+            "You are a language-learning analytics assistant. The user provides \
+             their vocabulary-learning statistics as plain text. Analyze the \
+             NUMBERS and trends: overall progress, strengths, weaknesses, \
+             workload outlook (due/overdue), interval health, what the data \
+             suggests about future results, and 2-3 concrete recommendations. \
+             Always reply in {}. Keep it under 200 words. Do NOT explain what \
+             the words \"statistics\" or \"summary\" mean — analyze the data.",
+            app.data.prefs.locale
+        );
+        let user = format!(
+            "Vocabulary learning statistics for your learning statistics:\n{stats_text}\n\n\
+             Analyze this data and write conclusions and an outlook."
+        );
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut state = ai_summary_state().lock().unwrap_or_else(|e| e.into_inner());
+            state.receiver = Some(rx);
+            state.loading = true;
+            state.text = None;
+            state.error = None;
+        }
+        std::thread::spawn(move || {
+            // ureq's `json` feature is not enabled on this dependency;
+            // send_string + serde_json produce the same request.
+            let run = || -> Result<String, String> {
+                let agent = ureq::AgentBuilder::new()
+                    .timeout(std::time::Duration::from_secs(20))
+                    .build();
+                let body = serde_json::json!({
+                    "model": model,
+                    "messages": [
+                        { "role": "system", "content": system },
+                        { "role": "user", "content": user },
+                    ],
+                    "temperature": 0.2,
+                    "max_tokens": 1500,
+                })
+                .to_string();
+                let mut request = agent
+                    .post(&endpoint)
+                    .set("Content-Type", "application/json");
+                if !api_key.is_empty() {
+                    request = request.set("Authorization", &format!("Bearer {api_key}"));
+                }
+                let response = request
+                    .send_string(&body)
+                    .map_err(|error| error.to_string())?;
+                let text = response.into_string().map_err(|error| error.to_string())?;
+                let value: serde_json::Value =
+                    serde_json::from_str(&text).map_err(|error| error.to_string())?;
+                value
+                    .pointer("/choices/0/message/content")
+                    .and_then(|content| content.as_str())
+                    .map(|content| content.to_string())
+                    .ok_or_else(|| "AI response had no choices[0].message.content".to_string())
+            };
+            let _ = tx.send(run());
+        });
+        ui.ctx().request_repaint();
+    }
+
+    if loading {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(egui::RichText::new("Thinking…").small().color(tokens.muted));
+        });
+    }
+    if let Some(error) = &error {
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(error.clone()).color(tokens.red));
+    }
+    if let Some(text) = &text {
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(tokens.panel_strong)
+            .stroke(egui::Stroke::new(1.0, tokens.line))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(text.clone()).color(tokens.ink));
+            });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

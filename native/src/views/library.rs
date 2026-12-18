@@ -1,8 +1,9 @@
 //! Library view: summary, search, text list, paste-to-add form, file import.
 
 use crate::app::{View, WordHunterApp};
-use crate::model::{now_iso, TextDoc, VocabStatus};
+use crate::model::{now_iso, TextDoc, VocabStatus, WordEntry};
 use eframe::egui;
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -111,6 +112,329 @@ fn add_text(
     app.goto(View::Reader);
 }
 
+/// Import a WordHunterWoW SavedVariables (.lua) file: vocabulary rows merged
+/// into the current (German-only, as in production) profile following
+/// `mergeWordHunterWowEntry` in `wow-addon-format.ts`. Existing entries keep
+/// their SRS scheduling; status/translation/note are only taken from the
+/// import when the imported change is at least as new as the local one (or
+/// the local field is empty). The row's quest context becomes the entry's
+/// `example` sentence (production prepends it to `examples`, which the
+/// native store maps onto the single `example` field).
+fn import_wow_addon(app: &mut WordHunterApp, path: &Path) {
+    // Production checks the size before the German-profile gate.
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > crate::import_formats::MAX_WOW_IMPORT_BYTES as u64 {
+            app.set_status(tr(
+                app,
+                "toast.wowImportTooLarge",
+                "The WordHunterWoW file is too large.",
+            ));
+            return;
+        }
+    }
+    if app.current_lang() != "de" {
+        app.set_status(tr(
+            app,
+            "toast.wowImportGermanProfile",
+            "Select the German learning profile before importing WordHunterWoW words.",
+        ));
+        return;
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            app.set_status(format!("Could not import file: {e}"));
+            return;
+        }
+    };
+    let source = String::from_utf8_lossy(&bytes);
+    let rows = match crate::import_formats::wow_addon_entries(&source) {
+        Ok(rows) => rows,
+        Err(e) => {
+            app.set_status(e);
+            return;
+        }
+    };
+    if rows.is_empty() {
+        app.set_status(
+            tr(
+                app,
+                "toast.wowImportDone",
+                "Imported or updated {count} words from WordHunterWoW.",
+            )
+            .replace("{count}", "0"),
+        );
+        return;
+    }
+
+    // Production's resolveVocabularyKey: an existing key normalizing to the
+    // same canonical key wins over the canonical key itself.
+    let mut alias: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if let Some(profile) = app.data.profile() {
+        for key in profile.vocab.keys() {
+            let canon = crate::tokenizer::vocabulary_word_key(key, "de");
+            if !canon.is_empty() {
+                alias.entry(canon).or_insert_with(|| key.clone());
+            }
+        }
+    }
+
+    let mut changed = 0usize;
+    for row in &rows {
+        let canonical = crate::tokenizer::vocabulary_word_key(&row.word, "de");
+        if canonical.is_empty() {
+            continue;
+        }
+        let profile = app.data.profile_mut();
+        let key = if profile.vocab.contains_key(&canonical) {
+            canonical.clone()
+        } else {
+            alias
+                .get(&canonical)
+                .cloned()
+                .unwrap_or_else(|| canonical.clone())
+        };
+        let existed = profile.vocab.contains_key(&key);
+        let entry = profile.vocab.entry(key.clone()).or_insert_with(|| {
+            let mut fresh = WordEntry::default();
+            fresh.word = row.word.clone();
+            fresh
+        });
+        let before = format!("{entry:?}");
+        // Snapshots before this row's merge (production's local*Time values).
+        // The native entry has no statusUpdatedAt, so updated_at is the
+        // local status clock (production's fallback when it is unset).
+        let local_updated_at = entry.updated_at.clone();
+        let local_updated_ms = if existed {
+            wow_iso_ms(&entry.updated_at)
+        } else {
+            0
+        };
+        let local_status_ms = local_updated_ms;
+
+        let imported_status_ms = row.status_changed_at * 1000;
+        if imported_status_ms >= local_status_ms {
+            let status_iso = wow_unix_iso(row.status_changed_at);
+            if entry.status == row.status {
+                if imported_status_ms > local_updated_ms {
+                    entry.updated_at = status_iso;
+                }
+            } else {
+                let previous = entry.status;
+                entry.status = row.status;
+                if row.status == VocabStatus::Learning && previous != VocabStatus::Learning {
+                    entry.learning_started_at = status_iso.clone();
+                    // setEntryStatus -> scheduleFirstLearningReview(entry, statusIso)
+                    entry.next_date = wow_next_day(&status_iso);
+                }
+                entry.updated_at = status_iso;
+                if local_updated_ms > imported_status_ms {
+                    entry.updated_at = local_updated_at.clone();
+                }
+            }
+        }
+        if !row.translation.is_empty()
+            && (row.updated_at * 1000 >= local_updated_ms || entry.translation.is_empty())
+        {
+            entry.translation = row.translation.clone();
+            entry.updated_at = wow_unix_iso(row.updated_at);
+        }
+        if !row.note.is_empty()
+            && (row.note_updated_at * 1000 >= local_updated_ms || entry.note.is_empty())
+        {
+            entry.note = row.note.clone();
+            entry.updated_at = wow_unix_iso(row.note_updated_at);
+        }
+        if row.first_seen_at > 0
+            && (entry.added_at.is_empty() || row.first_seen_at * 1000 < wow_iso_ms(&entry.added_at))
+        {
+            entry.added_at = wow_unix_iso(row.first_seen_at);
+        }
+        // lastSeenAt/encounterCount have no native WordEntry fields.
+
+        let source_context = if !row.context.is_empty() && !row.quest_title.is_empty() {
+            format!("[WoW: {}] {}", row.quest_title, row.context)
+        } else {
+            row.context.clone()
+        };
+        if let Some(sentence) = wow_sentence_for_word(&source_context, &row.word, &canonical) {
+            if entry.example != sentence {
+                entry.example = sentence;
+                entry.updated_at = now_iso();
+            }
+        }
+
+        if format!("{entry:?}") != before {
+            changed += 1;
+        }
+    }
+    app.save();
+    app.set_status(
+        tr(
+            app,
+            "toast.wowImportDone",
+            "Imported or updated {count} words from WordHunterWoW.",
+        )
+        .replace("{count}", &changed.to_string()),
+    );
+}
+
+/// Unix seconds -> `YYYY-MM-DDTHH:MM:SSZ` (production's `unixSecondsToIso`).
+fn wow_unix_iso(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        crate::model::days_to_iso(days),
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Epoch milliseconds for a stored ISO timestamp; 0 when unparseable
+/// (production's `isoTime`). Trailing timezone is ignored (native
+/// timestamps are UTC `Z`).
+fn wow_iso_ms(value: &str) -> i64 {
+    let Some((date, time)) = value.split_once('T') else {
+        return 0;
+    };
+    let Some(days) = crate::model::iso_to_days(date) else {
+        return 0;
+    };
+    let mut parts = time.split(':');
+    let hour: i64 = match parts.next().and_then(|p| p.parse().ok()) {
+        Some(hour) => hour,
+        None => return 0,
+    };
+    let minute: i64 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let sec_part = parts.next().unwrap_or("0");
+    let (sec_digits, frac) = match sec_part.split_once('.') {
+        Some((digits, frac)) => (digits, frac),
+        None => (sec_part, ""),
+    };
+    let second: i64 = sec_digits
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .unwrap_or(0);
+    let mut frac_digits: String = frac
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .take(3)
+        .collect();
+    while frac_digits.len() < 3 {
+        frac_digits.push('0');
+    }
+    let frac_ms: i64 = frac_digits.parse().unwrap_or(0);
+    (days * 86_400 + hour * 3600 + minute * 60 + second) * 1000 + frac_ms
+}
+
+/// The day after an ISO timestamp's date (scheduleFirstLearningReview).
+fn wow_next_day(iso: &str) -> String {
+    match iso.get(..10).and_then(crate::model::iso_to_days) {
+        Some(days) => crate::model::days_to_iso(days + 1),
+        None => crate::model::add_days_iso(1),
+    }
+}
+
+/// Simplified `getSentenceForWord` for German: the sentence around the
+/// first bounded (non-letter neighbors) case-insensitive match of `word`
+/// in `text` (max 100 chars each side), validated to contain a token with
+/// the word's canonical key; fallback is a ±100-char snippet around the
+/// first substring match. No quote-depth tracking.
+fn wow_sentence_for_word(text: &str, word: &str, canonical_key: &str) -> Option<String> {
+    if text.is_empty() || word.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let word_chars: Vec<char> = word.chars().collect();
+    let matches_at = |start: usize| -> bool {
+        start + word_chars.len() <= chars.len()
+            && chars[start..start + word_chars.len()]
+                .iter()
+                .zip(word_chars.iter())
+                .all(|(a, b)| a.to_lowercase().eq(b.to_lowercase()))
+    };
+    let mut index = 0;
+    while index + word_chars.len() <= chars.len() {
+        if matches_at(index) {
+            let prev_ok = index == 0 || !chars[index - 1].is_alphabetic();
+            let after = index + word_chars.len();
+            let next_ok = after >= chars.len() || !chars[after].is_alphabetic();
+            if prev_ok && next_ok {
+                let sentence = wow_extract_around(&chars, index, word_chars.len());
+                if sentence.split_whitespace().any(|token| {
+                    crate::tokenizer::vocabulary_word_key(token, "de") == canonical_key
+                }) {
+                    let sentence = sentence.trim().to_string();
+                    if !sentence.is_empty() {
+                        return Some(sentence);
+                    }
+                }
+            }
+        }
+        index += 1;
+    }
+    (0..=chars.len().saturating_sub(word_chars.len()))
+        .find(|&start| matches_at(start))
+        .map(|start| {
+            let from = start.saturating_sub(100);
+            let to = (start + word_chars.len() + 100).min(chars.len());
+            chars[from..to]
+                .iter()
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .filter(|snippet| !snippet.is_empty())
+}
+
+fn wow_extract_around(chars: &[char], index: usize, word_len: usize) -> String {
+    let is_end_punct = |c: char| matches!(c, '.' | '!' | '?' | '。' | '！' | '？');
+    let mut start = index;
+    let mut back = 0usize;
+    while start > 0 && back < 100 {
+        let c = chars[start - 1];
+        if is_end_punct(c) {
+            break;
+        }
+        if (c == '\n' || c == '\r') && start > 1 && chars[start - 2] == '\n' {
+            break;
+        }
+        start -= 1;
+        back += 1;
+    }
+    if back >= 100 && start > 0 {
+        let window = start.saturating_sub(30);
+        if let Some(pos) = chars[window..start].iter().rposition(|c| *c == ' ') {
+            start = window + pos + 1;
+        }
+    }
+    let mut end = index + word_len;
+    let mut forward = 0usize;
+    while end < chars.len() && forward < 100 {
+        let c = chars[end];
+        if c == '\n' && end + 1 < chars.len() && matches!(chars[end + 1], '\n' | '\r') {
+            end += 1;
+            break;
+        }
+        if is_end_punct(c) {
+            end += 1;
+            break;
+        }
+        end += 1;
+        forward += 1;
+    }
+    if forward >= 100 {
+        if let Some(pos) = chars[end..].iter().take(30).position(|c| *c == ' ') {
+            end += pos;
+        }
+    }
+    chars[start..end].iter().collect()
+}
+
 /// One colored percentage + muted label pair in a book card's stats row
 /// (production `.card-stat` layout, single-line form).
 fn stat_label(
@@ -181,40 +505,46 @@ fn show_import_card(
                 .add_filter("Subtitles", &["srt", "vtt"])
                 .add_filter("Images (OCR)", &["jpg", "jpeg", "png", "webp"])
                 .add_filter("Ebooks", &["mobi", "azw", "azw3"])
+                .add_filter("WordHunterWoW SavedVariables", &["lua"])
                 .pick_file()
             {
                 let extension = path
                     .extension()
                     .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
                     .unwrap_or_default();
-                // Same language `add_text` below gives the new TextDoc, so
-                // OCR (PDF fallback / images) recognizes in that language.
-                let lang = app.current_lang();
-                let content: Result<String, String> = match extension.as_str() {
-                    "epub" => crate::import_formats::epub_text(&path),
-                    // Text layer first; scanned PDFs fall back to OCR here.
-                    "pdf" => crate::import_formats::pdf_text_or_ocr(&path, &lang),
-                    "jpg" | "jpeg" | "png" | "webp" => {
-                        crate::import_formats::image_ocr_text(&path, &lang)
-                    }
-                    "mobi" | "azw" | "azw3" => crate::import_formats::mobi_text(&path),
-                    "srt" | "vtt" => crate::import_formats::subtitle_text(&path),
-                    _ => std::fs::read_to_string(&path)
-                        .map_err(|e| format!("Could not import file: {e}")),
-                };
-                match content {
-                    Ok(content) if content.trim().is_empty() => {
-                        app.set_status("Imported file is empty.");
-                    }
-                    Ok(content) => {
-                        let title = path
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Untitled".to_string());
-                        add_text(app, &title, "", &lang, &content, "file", "");
-                    }
-                    Err(e) => {
-                        app.set_status(e);
+                if extension == "lua" {
+                    // WordHunterWoW SavedVariables: vocabulary rows, not a text.
+                    import_wow_addon(app, &path);
+                } else {
+                    // Same language `add_text` below gives the new TextDoc, so
+                    // OCR (PDF fallback / images) recognizes in that language.
+                    let lang = app.current_lang();
+                    let content: Result<String, String> = match extension.as_str() {
+                        "epub" => crate::import_formats::epub_text(&path),
+                        // Text layer first; scanned PDFs fall back to OCR here.
+                        "pdf" => crate::import_formats::pdf_text_or_ocr(&path, &lang),
+                        "jpg" | "jpeg" | "png" | "webp" => {
+                            crate::import_formats::image_ocr_text(&path, &lang)
+                        }
+                        "mobi" | "azw" | "azw3" => crate::import_formats::mobi_text(&path),
+                        "srt" | "vtt" => crate::import_formats::subtitle_text(&path),
+                        _ => std::fs::read_to_string(&path)
+                            .map_err(|e| format!("Could not import file: {e}")),
+                    };
+                    match content {
+                        Ok(content) if content.trim().is_empty() => {
+                            app.set_status("Imported file is empty.");
+                        }
+                        Ok(content) => {
+                            let title = path
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "Untitled".to_string());
+                            add_text(app, &title, "", &lang, &content, "file", "");
+                        }
+                        Err(e) => {
+                            app.set_status(e);
+                        }
                     }
                 }
             }
@@ -310,7 +640,7 @@ fn show_import_card(
 
     ui.add_space(10.0);
     ui.label(
-        egui::RichText::new("UTF-8 text, subtitles, .epub, PDFs and images (OCR) are supported.")
+        egui::RichText::new("UTF-8 text, subtitles, .epub, PDFs, images (OCR) and WordHunterWoW (.lua) are supported.")
             .small()
             .color(tokens.muted),
     );

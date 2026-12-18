@@ -412,6 +412,16 @@ pub struct Prefs {
     /// Reader body font family: "serif" (default), "sans", or "dyslexia".
     #[serde(default = "default_reader_font")]
     pub reader_font_family: String,
+    /// First-run language onboarding already dismissed (production
+    /// `languageOnboardingDone`). The Pocket dialog shows at startup on
+    /// Android while this is false; desktop never shows it.
+    #[serde(default)]
+    pub language_onboarding_done: bool,
+    /// Short feedback sounds after rating a flashcard or changing a word
+    /// status (production `statusSoundsEnabled`, default on). Desktop-only
+    /// playback; see `tts::play_status_sound` / `play_review_grade_sound`.
+    #[serde(default = "default_true")]
+    pub status_sounds_enabled: bool,
 }
 
 fn default_anki_statuses() -> Vec<String> {
@@ -469,6 +479,8 @@ impl Default for Prefs {
             reader_bookmarks: BTreeMap::new(),
             anki_export_statuses: default_anki_statuses(),
             reader_font_family: default_reader_font(),
+            language_onboarding_done: false,
+            status_sounds_enabled: true,
         }
     }
 }

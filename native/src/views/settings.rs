@@ -376,6 +376,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     app.save();
                 }
             });
+            label_row(ui, tokens, &app.t("settings.statusSounds"), |ui| {
+                let r = ui.checkbox(&mut app.data.prefs.status_sounds_enabled, "");
+                if r.changed() {
+                    app.save();
+                    // Production preview: enabling the toggle plays the
+                    // "new" motif once (preference-controls.ts).
+                    if app.data.prefs.status_sounds_enabled {
+                        crate::tts::play_status_sound(VocabStatus::New);
+                    }
+                }
+            });
+            muted_note(ui, tokens, app.t("settings.statusSoundsHint"));
         },
     );
 

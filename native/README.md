@@ -236,23 +236,27 @@ and production-format ZIPs can be exchanged (see Export / Settings rows).
 | Library — MOBI/AZW/AZW3 | Desktop-only | Via Calibre `ebook-convert` (`WORDHUNTER_EBOOK_CONVERT` or on PATH) converted to EPUB, then the EPUB extractor. Android stub returns a desktop-only error. |
 | Library — subtitles SRT/VTT | Implemented | `import_formats::subtitle_text`. Reachable through the file dialog, which is desktop-only on Android (see Android Pocket row). |
 | Library — YouTube captions | Desktop-only | Via external `yt-dlp` (`WORDHUNTER_YTDLP`), run synchronously (the UI freezes while it downloads). Android stub returns a desktop-only error. No watch-page scraping, no yt-dlp timeout machinery. |
+| Library — WoW addon import | Implemented (desktop file dialog) | `.lua` SavedVariables export (`WordHunterWoWExport = "WHWn|…"`, V1–V3) parsed in `import_formats::wow_addon_entries` and merged into the `de` profile with production's resolve/merge rules (status/timestamp clocks, quest sentence as example); 8 MiB cap, strict validation aborts the whole import. Post-import auto-translation of missing translations is not ported (reader's translate worker is not reusable from the library). |
 | Library — Gutenberg Discover | Implemented | `View::Discover`: Gutendex search by query + current learning language, download plain text and add to the library (8 MB cap). |
+| Library — Wikipedia/Wikinews Discover | Implemented | MediaWiki sources in the same Discover view (toggle next to Gutenberg): production `mediawiki.ts` search/article-text requests ported verbatim, production `mw-{profile}-{source}-{apiLang}-{pageId}` book ids, dedup against the library, article plain text added as a book. No pagination/sort UI (same limitation as Gutendex here). |
 | Reader — highlighting by status | Implemented | Learning words amber-underlined; New words red-underlined when the `highlight_new` preference is on; Known plain; Ignored dimmed; known/ignored can be dimmed instead of hidden; selected word gets accent background/underline (`views/reader.rs`). |
 | Reader — word panel | Implemented | Clickable words open the panel with status, translation/note/example editing and dictionary/context actions. |
-| Reader — in-text grading | Implemented (panel buttons) | Due words show Again/Hard/Good/Easy grade buttons (labelled 1/3/4/5) in the panel. There is no production-style show-answer reveal flow, so plain Enter and 1–5 keyboard in-text review grades are not replicated (see Known limitations). |
-| Reader — bookmarks | Absent | Deliberately not implemented: native `Prefs` has no reader-bookmarks field, and a session-only bookmark would be fake parity (`reader.rs` keyboard comment; grep finds no bookmark feature). |
-| Reader — find in text | Absent | No reader find UI; F3/Shift+F3 find-next/prev are not implemented (the `find` hits in `reader.rs` are internal token lookups, not user find). |
+| Reader — in-text grading | Implemented | Due words show Again/Hard/Good/Easy grade buttons (labelled 1/3/4/5) in the panel; in-text review mode grades due words inline with keyboard 1–5. No separate show-answer reveal step (see Known limitations). |
+| Reader — bookmarks | Implemented | Per-text `BookmarkItem`s (offset + label + production color palette) in `Prefs.reader_bookmarks`; `B` toggles at the selected word, toolbar Bookmarks menu with color cycling, label editing, jump and delete (`views/reader.rs`, `model.rs`). |
+| Reader — find in text | Implemented | Find bar (F3 / Ctrl+F / toolbar Find) with match counter, Enter/Shift+Enter and prev/next stepping, match highlighting and current-match indication (`views/reader.rs`). |
 | Reader — TTS read-along | Desktop-only | Microsoft Edge TTS (`edge-tts-rust`) + `rodio` playback, both under `cfg(not(target_os = "android"))`; Android stubs error. Read-along highlight advances across sentences on a synthesis worker thread. Current `tts.rs` explicitly forces MP3 output (`DEFAULT_OUTPUT_FORMAT_MP3`) after the WebM/Opus failure recorded in "Live probes" below. |
 | Vocabulary / Word Base | Implemented | Searchable, status-filterable word list with editor (translation/note/example, SRS fields); at most 500 rows rendered at once, the rest behind a refine-search hint (`views/vocab.rs`). |
 | Flashcards SRS | Implemented | SM-2 and FSRS-style scheduler ported in `src/srs.rs` (`calculateSM2`/`calculateFSRS` ports, algorithm selectable in Settings); due queue, reverse cards and keyboard grading in `views/flashcards.rs`. |
-| Graphs | Implemented, fixed ranges | Stat cards, status-distribution bars, 26-week review heatmap, and 14-day bar charts for reviews and words added (`views/graphs.rs`). No range controls/selectors — the windows are hard-coded. |
-| Translator | Links only | No internal dictionary or offline translation: the typed text is handed to the configured dictionary URL and to Google Translate in the system browser (`views/translator.rs`). |
+| Graphs | Implemented | Stat cards with dividers, review heatmap with 5-step legend, CEFR chart inside the same card, Recent/All range dropdown, production-style data-table toggle, and an AI summary button (production stats prompt over the configured OpenAI-compatible endpoint; disabled until an endpoint is set) (`views/graphs.rs`). |
+| Translator | Implemented (external providers) | Typed text is translated in-app via the configured provider (Google unofficial endpoint, DeepL API key, or local LM Studio/OpenAI-compatible endpoint — `translate_text` in `views/reader.rs`, used by `views/translator.rs`); dictionary/Google Translate browser links remain as secondary actions. No offline dictionary. |
 | Export — native ZIP | Implemented | Native-only transfer ZIP: one `state.yaml` holding the whole native `AppData`, plus `manifest.json`. Labelled in the view as not the production format. Desktop-only file dialogs. |
 | Export — words YAML | Implemented | Current profile's vocabulary exported as a YAML file. Desktop-only file dialog. |
 | Export — Anki TSV | Implemented | Production TSV format (header directives, word/translation/context/article columns), learning words only (production default); the article column is empty because the native model has no article field. Desktop-only file dialog. |
 | Export — production-format ZIP | Implemented (import and export) | Import: production transfer ZIP (`manifest.yaml` + per-record YAML) or zipped `records/v1` tree, replacing all native data after confirm; book images in the package are not imported. Export: `store::export_production_zip` is implemented in `store.rs` behind the `sha2` dep (already in `Cargo.toml`) — `manifest.yaml`, `words/<sha256(key)>.yaml`, `records/<sha256(key)>.yaml`, `books/<id>/book.yaml`, no book images. Both directions use desktop file dialogs. |
 | Settings | Implemented | 5 themes (`familiar`, `alt`, `classic-light`, `classic-dark`, `pixel`); UI locales en/pl only — just those two production JSON files are embedded (`app.rs` `include_str!`), the other 8 production locales fall back to English; production-data import reads the Tauri app's `records/v1` directory read-only and overwrites native `state.yaml` after confirm (`views/settings.rs`). Production ships 10 locale JSON files in `src/web/i18n/`. |
 | AI explain | Implemented (configurable endpoint) | Settings holds an OpenAI-compatible endpoint, model and API key (`prefs.ai_endpoint`/`ai_model`/`ai_api_key`; empty endpoint disables). The reader word panel's "Explain with AI" button (Ctrl+E) POSTs chat-completions JSON with a Bearer key when set. The wire contract was verified against a mock server in "Live probes" below; that probe did not click through the in-app button. |
+| Status sounds | Implemented (desktop) | Production status/grade motifs synthesized in `tts.rs` (sine/triangle WAV, one-shot rodio sink on a thread), gated by `statusSoundsEnabled` (default on, mapped both ways in production ZIP prefs); no-op stubs on Android. The production volume pref is not ported (fixed production-default level). |
+| Pocket first-run onboarding | Implemented (Android only) | Language picker dialog on first launch (app locale + learning-language profile), mirroring production `languageOnboardingDone`; persisted in prefs and mapped both ways in production ZIP prefs (`app.rs` `show_onboarding_window`). Desktop never shows it. |
 | Android Pocket | Implemented | Compact layout under 700px width: hamburger drawer navigation in the header (no bottom tab bar, mirroring production Pocket), app-private internal data dir, `cargo-apk` APK (see Build / Android above). Desktop-only on Android: file dialogs and therefore file import (including OCR, MOBI/AZW, YouTube captions reached from Library), export/save dialogs (native ZIP, words YAML, Anki TSV, production ZIP import/export from the Export view), TTS. |
 | Accounts / cloud | None (local-first in both) | No account, login or cloud-sync feature in the native code (grep finds only std sync primitives and `*.sync-conflict-*` filename skipping when reading production records). Native data is the local `state.yaml` store; production data stays in its local `records/v1` store and only crosses over via the explicit imports/exports above. |
 
@@ -317,11 +321,12 @@ Consolidated from the sections above (the "Live probes" subsection under
   "Not in scope" list (OCR/PDF, EPUB/MOBI/subtitles/YouTube, Gutenberg,
   Edge TTS/read-along, AI explainer, ZIP transfer, Android packaging) has
   since landed per the feature table — read that paragraph as history.
-- Reader gaps: bookmarks and find-in-text are absent (no `Prefs` field /
-  no find UI). Also absent, per the `reader.rs` keyboard comment: image
-  search/add (no image field on native `WordEntry`), the production
-  show-answer reveal flow (plain Enter, 1–5 keyboard in-text review
-  grades), and smart suggestions.
+- Reader gaps: image attachments on words are absent (no image field on
+  native `WordEntry`; `i` opens Wikipedia image search in the browser),
+  and the production in-panel show-answer reveal flow is only partly
+  mirrored (in-text review grading exists via panel buttons/keys, but
+  there is no separate reveal step). Smart suggestions (German article /
+  separable verbs) are ported.
 - External-tool features are desktop-only and not bundled with the native
   binary: OCR needs system `tesseract` + `pdftoppm` or a found
   `wordhunter-paddleocr` runner, MOBI/AZW needs Calibre `ebook-convert`,
@@ -336,19 +341,16 @@ Consolidated from the sections above (the "Live probes" subsection under
   `edge-tts-rust` 0.1.7 then defaulted to; current `tts.rs` forces MP3
   output, which the probe verified decodes — in-app playback still wants
   an end-to-end re-check on a real desktop.
-- Graphs use fixed windows only (26-week heatmap, 14-day charts); there
-  are no range controls. The vocabulary list renders at most 500 rows and
-  hides the rest behind a refine-search hint.
-- Translator performs no translation itself (external dictionary/Google
-  links only, no offline/internal dictionary). AI explain sends the word
+- The vocabulary list renders at most 500 rows and hides the rest behind
+  a refine-search hint.
+- Translator relies on external providers (Google/DeepL/LM Studio over the
+  network; no offline/internal dictionary). AI explain sends the word
   and its context to whatever OpenAI-compatible endpoint is configured in
   Settings; with no endpoint configured it is disabled.
 - Localization: only en/pl UI strings are embedded; the other 8 production
   locales fall back to English in the native build. CJK glyphs rely on a
-  system font fallback — the Android runtime test above recorded Japanese
-  tofu on the emulator (its desktop font paths miss Android's
-  `/system/fonts/NotoSansCJK-Regular.ttc`) and some Pocket layout clipping
-  on that build; re-test the current APK build before relying on either.
+  system font fallback (on Android, `/system/fonts/NotoSansCJK-Regular.ttc`
+  is registered; Japanese titles/body render in current emulator tests).
 - macOS is untested (see Build). There is no account or cloud sync in the
   native app; it is local-first like production.
 

@@ -726,6 +726,9 @@ fn show_column(
             app.flashcards.current_key = None;
             app.flashcards.revealed = false;
             app.save();
+            if app.data.prefs.status_sounds_enabled {
+                crate::tts::play_review_grade_sound(quality);
+            }
             let recorded = app.t("sm2.inTextRecorded");
             let next_due = app.t("sm2.nextDue").replace("{date}", &next_date);
             app.set_status(format!("{recorded} {word} — {next_due}"));

@@ -1,6 +1,7 @@
 //! Import formats for the native build: EPUB, PDF (text layer, with an OCR
 //! fallback for scanned PDFs on desktop), SRT/VTT subtitles, YouTube
-//! captions (via yt-dlp on desktop) and MOBI/AZW via Calibre (desktop).
+//! captions (via yt-dlp on desktop), MOBI/AZW via Calibre (desktop) and
+//! WordHunterWoW SavedVariables (.lua) vocabulary exports.
 //!
 //! Mirrors the production implementations in `src-tauri` (`ebook/`,
 //! `subtitles.rs`, `youtube_captions.rs`, `pdf_text_layer.rs`, `pdf_ocr/`)
@@ -1519,4 +1520,225 @@ fn youtube_captions_inner(
 #[cfg(target_os = "android")]
 pub fn youtube_captions_text(_url: &str) -> Result<String, String> {
     Err("YouTube captions are desktop-only in this build.".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// WordHunterWoW SavedVariables (.lua) vocabulary import
+// ---------------------------------------------------------------------------
+
+/// Production cap (`wow-addon-import.ts`): larger files are rejected before
+/// parsing.
+pub const MAX_WOW_IMPORT_BYTES: usize = 8 * 1024 * 1024;
+
+/// One record of a WordHunterWoW export (production's `WordHunterWowRow`);
+/// timestamps/counts are unix seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WowAddonRow {
+    pub word: String,
+    pub status: crate::model::VocabStatus,
+    pub status_changed_at: i64,
+    pub updated_at: i64,
+    pub translation: String,
+    pub note: String,
+    pub note_updated_at: i64,
+    pub context: String,
+    pub quest_id: String,
+    pub quest_title: String,
+    pub first_seen_at: i64,
+    pub last_seen_at: i64,
+    pub encounter_count: i64,
+}
+
+/// Parse a WordHunterWoW SavedVariables file into vocabulary rows, mirroring
+/// production's `parseWordHunterWowSavedVariables` (`wow-addon-format.ts`):
+/// the `WordHunterWoWExport = "WHWn|..."` payload (V1: 8 fields, V2: 10
+/// with note fields, V3: 13 with first/last-seen and encounter count;
+/// V1 also tolerates a legacy 9th timestamp field, validated then ignored),
+/// percent-encoded fields (`decodeURIComponent` + NFC), trimmed; empty
+/// words are skipped. Pure text parsing, so no platform gating.
+pub fn wow_addon_entries(source: &str) -> Result<Vec<WowAddonRow>, String> {
+    if source.len() > MAX_WOW_IMPORT_BYTES {
+        return Err("The WordHunterWoW file is too large.".to_string());
+    }
+    let Some(payload) = wow_export_payload(source) else {
+        return Err("WordHunterWoWExport was not found".to_string());
+    };
+    // Production's SAFE_PAYLOAD charset gate.
+    let safe = payload.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'_' | b'.' | b'~' | b'%' | b'|' | b',' | b';' | b':' | b'-'
+            )
+    });
+    let (expected, is_v1, is_v3) = if payload.starts_with("WHW3|") {
+        (13, false, true)
+    } else if payload.starts_with("WHW2|") {
+        (10, false, false)
+    } else if payload.starts_with("WHW1|") {
+        (8, true, false)
+    } else {
+        (0, false, false)
+    };
+    if expected == 0 || !safe {
+        return Err("WordHunterWoW export has an unsupported format".to_string());
+    }
+
+    let records = &payload[5..];
+    let mut rows = Vec::new();
+    if records.is_empty() {
+        return Ok(rows);
+    }
+    for record in records.split(';') {
+        let fields: Vec<&str> = record.split(',').collect();
+        let legacy_v1 = is_v1 && fields.len() == 9;
+        if fields.len() != expected && !legacy_v1 {
+            return Err("WordHunterWoW export contains an invalid record".to_string());
+        }
+        if legacy_v1 {
+            wow_timestamp(fields[8])?;
+        }
+        let status = match fields[1] {
+            "new" => crate::model::VocabStatus::New,
+            "learning" => crate::model::VocabStatus::Learning,
+            "known" => crate::model::VocabStatus::Known,
+            "ignored" => crate::model::VocabStatus::Ignored,
+            _ => return Err("WordHunterWoW export contains an invalid status".to_string()),
+        };
+        let word = wow_decode_field(fields[0])?.trim().to_string();
+        if word.is_empty() {
+            continue;
+        }
+        let has_notes = !is_v1;
+        rows.push(WowAddonRow {
+            word,
+            status,
+            status_changed_at: wow_timestamp(fields[2])?,
+            updated_at: wow_timestamp(fields[3])?,
+            translation: wow_decode_field(fields[4])?.trim().to_string(),
+            note: if has_notes {
+                wow_decode_field(fields[5])?.trim().to_string()
+            } else {
+                String::new()
+            },
+            note_updated_at: if has_notes {
+                wow_timestamp(fields[6])?
+            } else {
+                0
+            },
+            context: wow_decode_field(fields[if has_notes { 7 } else { 5 }])?
+                .trim()
+                .to_string(),
+            quest_id: wow_decode_field(fields[if has_notes { 8 } else { 6 }])?
+                .trim()
+                .to_string(),
+            quest_title: wow_decode_field(fields[if has_notes { 9 } else { 7 }])?
+                .trim()
+                .to_string(),
+            first_seen_at: if is_v3 { wow_timestamp(fields[10])? } else { 0 },
+            last_seen_at: if is_v3 { wow_timestamp(fields[11])? } else { 0 },
+            encounter_count: if is_v3 { wow_count(fields[12])? } else { 0 },
+        });
+    }
+    Ok(rows)
+}
+
+/// The quoted payload of a line-start `WordHunterWoWExport = "..."`
+/// assignment (production's regex), tolerant of whitespace layout.
+fn wow_export_payload(source: &str) -> Option<String> {
+    let chars: Vec<char> = source.chars().collect();
+    let name: Vec<char> = "WordHunterWoWExport".chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if i == 0 || chars[i - 1] == '\n' {
+            let mut j = i;
+            while j < chars.len() && matches!(chars[j], ' ' | '\t' | '\r') {
+                j += 1;
+            }
+            if chars[j..].starts_with(&name[..]) {
+                let mut k = j + name.len();
+                while k < chars.len() && chars[k].is_whitespace() {
+                    k += 1;
+                }
+                if k < chars.len() && chars[k] == '=' {
+                    k += 1;
+                    while k < chars.len() && chars[k].is_whitespace() {
+                        k += 1;
+                    }
+                    if k < chars.len() && chars[k] == '"' {
+                        let start = k + 1;
+                        let mut end = start;
+                        while end < chars.len() && chars[end] != '"' {
+                            end += 1;
+                        }
+                        if end < chars.len() {
+                            return Some(chars[start..end].iter().collect());
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+const WOW_DECODE_ERROR: &str = "WordHunterWoW export contains an invalid percent-encoded field";
+
+/// Production's `decodeField`: strict percent-decoding (malformed `%XX` or
+/// non-UTF-8 bytes are an error, like `decodeURIComponent`), NFC-normalized.
+fn wow_decode_field(value: &str) -> Result<String, String> {
+    use unicode_normalization::UnicodeNormalization;
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = bytes
+                .get(i + 1)
+                .and_then(|b| (*b as char).to_digit(16))
+                .ok_or_else(|| WOW_DECODE_ERROR.to_string())?;
+            let lo = bytes
+                .get(i + 2)
+                .and_then(|b| (*b as char).to_digit(16))
+                .ok_or_else(|| WOW_DECODE_ERROR.to_string())?;
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).map_err(|_| WOW_DECODE_ERROR.to_string())?;
+    Ok(decoded.nfc().collect())
+}
+
+fn wow_timestamp(value: &str) -> Result<i64, String> {
+    wow_number(
+        value,
+        10_000_000_000,
+        "WordHunterWoW export contains an invalid timestamp",
+    )
+}
+
+fn wow_count(value: &str) -> Result<i64, String> {
+    wow_number(
+        value,
+        1_000_000_000,
+        "WordHunterWoW export contains an invalid encounter count",
+    )
+}
+
+/// JS `Number(value)` integer check within the payload charset (decimal,
+/// also tolerates exponents like `1e3`); empty means 0, as in JS.
+fn wow_number(value: &str, max: i64, message: &str) -> Result<i64, String> {
+    let parsed = if value.is_empty() {
+        0.0
+    } else {
+        value.parse::<f64>().map_err(|_| message.to_string())?
+    };
+    if !parsed.is_finite() || parsed.fract() != 0.0 || parsed < 0.0 || parsed > max as f64 {
+        return Err(message.to_string());
+    }
+    Ok(parsed as i64)
 }

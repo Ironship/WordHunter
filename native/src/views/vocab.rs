@@ -9,8 +9,9 @@
 //!
 //! Visual layout mirrors the production word-base table
 //! (`docs/screenshots/pc-word-base.png`): the word list lives in a card
-//! frame with a header (eyebrow/title + search), status filter chips, a
-//! column-header row and manual rows with a status pill and icon actions.
+//! frame with a header (eyebrow/title + search + word-source dropdown),
+//! status filter checkboxes and an Add word button, a column-header row
+//! and manual rows with a status pill and icon actions.
 
 use crate::app::WordHunterApp;
 use crate::model::{now_iso, VocabStatus, WordEntry};
@@ -28,11 +29,19 @@ const COL_STATUS: f32 = 110.0;
 const COL_TRANSLATION: f32 = 228.0;
 const COL_ACTIONS: f32 = 168.0;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct VocabUiState {
     search: String,
-    /// `None` = all statuses.
-    filter: Option<VocabStatus>,
+    /// Selected word source (`WordEntry::source_title`); `None` = all texts.
+    /// Entries with an empty source (added manually) only match `None`.
+    source_filter: Option<String>,
+    /// Statuses shown in the list; defaults to all four checked. None
+    /// checked shows zero rows (production checkbox-filter semantics).
+    status_filter: Vec<VocabStatus>,
+    /// Add-word mode: the editor card collects a new entry instead of
+    /// editing the selected one.
+    adding: bool,
+    editor_word: String,
     editor_translation: String,
     editor_note: String,
     editor_example: String,
@@ -43,8 +52,26 @@ struct VocabUiState {
     armed_delete_key: Option<String>,
 }
 
+impl Default for VocabUiState {
+    fn default() -> Self {
+        VocabUiState {
+            search: String::new(),
+            source_filter: None,
+            status_filter: VocabStatus::all().to_vec(),
+            adding: false,
+            editor_word: String::new(),
+            editor_translation: String::new(),
+            editor_note: String::new(),
+            editor_example: String::new(),
+            last_synced_key: None,
+            armed_delete_key: None,
+        }
+    }
+}
+
 impl VocabUiState {
     fn clear_editor(&mut self) {
+        self.editor_word.clear();
         self.editor_translation.clear();
         self.editor_note.clear();
         self.editor_example.clear();
@@ -245,6 +272,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         ));
     }
 
+    // Distinct non-empty word sources in the profile, for the source
+    // dropdown (empty-source entries are only shown under "All texts").
+    let mut source_titles: Vec<String> = Vec::new();
+    if let Some(profile) = app.data.profile() {
+        for entry in profile.vocab.values() {
+            if !entry.source_title.is_empty() && !source_titles.contains(&entry.source_title) {
+                source_titles.push(entry.source_title.clone());
+            }
+        }
+    }
+    source_titles.sort();
+
     // Filtered rows (snapshot clones; BTreeMap iteration is key-ordered).
     let variants: Vec<String> = tokenizer::normalize_search_variants(&state.search)
         .into_iter()
@@ -254,8 +293,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut rows: Vec<VocabRow> = Vec::new();
     if let Some(profile) = app.data.profile() {
         for (key, entry) in &profile.vocab {
-            if let Some(wanted) = state.filter {
-                if entry.status != wanted {
+            if !state.status_filter.contains(&entry.status) {
+                continue;
+            }
+            if let Some(wanted) = &state.source_filter {
+                if entry.source_title != *wanted {
                     continue;
                 }
             }
@@ -291,6 +333,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     // Row actions collected while rendering, applied after the widgets.
     let mut clicked_key: Option<String> = None;
+    let mut add_word_clicked = false;
     let mut speak_request: Option<(String, String)> = None;
     let mut dictionary_url_to_open: Option<String> = None;
     let mut confirmed_delete_key: Option<String> = None;
@@ -327,6 +370,51 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 ui.with_layout(
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
+                        // Word source first (rightmost), then Search, so the
+                        // left-to-right order matches the production header
+                        // (export icons are not ported: no backing action).
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(app.t("vocab.wordSource"))
+                                    .small()
+                                    .strong()
+                                    .color(tokens.muted),
+                            );
+                            let mut chosen: Option<Option<String>> = None;
+                            egui::ComboBox::from_id_salt("vocab-source-filter")
+                                .selected_text(
+                                    state
+                                        .source_filter
+                                        .clone()
+                                        .unwrap_or_else(|| app.t("vocab.allTexts")),
+                                )
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            state.source_filter.is_none(),
+                                            app.t("vocab.allTexts"),
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen = Some(None);
+                                    }
+                                    for title in &source_titles {
+                                        if ui
+                                            .selectable_label(
+                                                state.source_filter.as_deref()
+                                                    == Some(title.as_str()),
+                                                title.clone(),
+                                            )
+                                            .clicked()
+                                        {
+                                            chosen = Some(Some(title.clone()));
+                                        }
+                                    }
+                                });
+                            if let Some(choice) = chosen {
+                                state.source_filter = choice;
+                            }
+                        });
                         // Label above the field, like the production header.
                         ui.vertical(|ui| {
                             ui.label(
@@ -338,7 +426,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             ui.add(
                                 egui::TextEdit::singleline(&mut state.search)
                                     .hint_text(app.t("vocab.searchPlaceholder"))
-                                    .desired_width(240.0),
+                                    .desired_width(210.0),
                             );
                         });
                     },
@@ -346,8 +434,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             });
             ui.add_space(6.0);
 
-            // Status filter chips (existing single-select filter state) under
-            // a "Status" label, like the production header's second row.
+            // Status multi-select checkboxes under a "Status" label, like
+            // the production header's second row (none checked = no rows).
             ui.vertical(|ui| {
                 ui.label(
                     egui::RichText::new(app.t("vocab.thStatus"))
@@ -356,22 +444,45 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .color(tokens.muted),
                 );
                 ui.horizontal(|ui| {
-                    if ui.selectable_label(state.filter.is_none(), "All").clicked() {
-                        state.filter = None;
-                    }
                     for status in VocabStatus::all() {
-                        let selected = state.filter == Some(status);
+                        let mut checked = state.status_filter.contains(&status);
                         if ui
-                            .selectable_label(selected, status_label(app, status))
-                            .clicked()
+                            .checkbox(&mut checked, status_label(app, status))
+                            .changed()
                         {
-                            state.filter = Some(status);
+                            if checked {
+                                if !state.status_filter.contains(&status) {
+                                    state.status_filter.push(status);
+                                }
+                            } else {
+                                state.status_filter.retain(|s| *s != status);
+                            }
                         }
                     }
                     ui.label(
                         egui::RichText::new(format!("{total_filtered} / {total} words"))
                             .small()
                             .color(tokens.muted),
+                    );
+                    // "+ Add word" accent button at the right end of the row.
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(app.t("vocab.addWord"))
+                                            .strong()
+                                            .color(tokens.accent_ink),
+                                    )
+                                    .min_size(egui::vec2(104.0, 36.0))
+                                    .fill(tokens.accent),
+                                )
+                                .clicked()
+                            {
+                                add_word_clicked = true;
+                            }
+                        },
                     );
                 });
             });
@@ -654,7 +765,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     if let Some(key) = clicked_key {
         state.armed_delete_key = None;
+        state.adding = false;
         app.selected_word_key = Some(key);
+    }
+    if add_word_clicked {
+        state.adding = true;
+        state.clear_editor();
+        // Force the buffer sync to reload once add mode is left.
+        state.last_synced_key = None;
+        app.selected_word_key = None;
     }
     if let Some(url) = dictionary_url_to_open {
         crate::views::reader::open_url(&url);
@@ -702,12 +821,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     ui.add_space(12.0);
 
     // --- Detail / editor for the selected entry ---------------------------
-    // Sync editor buffers when the selection (or language profile) changes.
+    // Sync editor buffers when the selection (or language profile) changes;
+    // add mode owns the buffers, so it is never synced over.
     let sync_id = app
         .selected_word_key
         .as_ref()
         .map(|key| format!("{lang}:{key}"));
-    if state.last_synced_key != sync_id {
+    if !state.adding && state.last_synced_key != sync_id {
         state.last_synced_key = sync_id.clone();
         state.clear_editor();
         if let (Some(key), Some(profile)) = (&app.selected_word_key, app.data.profile()) {
@@ -730,7 +850,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     // Editor card; the closure returns the clicked actions for the apply
     // step below (widgets are done by then; mutation via profile_mut).
-    let (pending_status, save_clicked, ignore_clicked, delete_clicked) =
+    let (pending_status, save_clicked, ignore_clicked, delete_clicked, add_save_clicked, add_cancel_clicked) =
         egui::Frame::new()
             .fill(tokens.panel)
             .stroke(egui::Stroke::new(1.0, tokens.line))
@@ -741,43 +861,69 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 let mut save_clicked = false;
                 let mut ignore_clicked = false;
                 let mut delete_clicked = false;
+                let mut add_save_clicked = false;
+                let mut add_cancel_clicked = false;
 
+                let editor_heading = if state.adding {
+                    app.t("vocab.addWordTitle")
+                } else {
+                    "EDIT WORD".to_string()
+                };
                 ui.label(
-                    egui::RichText::new("EDIT WORD")
+                    egui::RichText::new(editor_heading)
                         .small()
                         .strong()
                         .color(tokens.muted),
                 );
-                let Some((key, entry)) = selected.as_ref() else {
-                    ui.label("Select a word from the list to edit it.");
-                    return (pending_status, save_clicked, ignore_clicked, delete_clicked);
-                };
-
-                let word_display = if entry.word.is_empty() {
-                    key.clone()
+                let edit_entry = if state.adding {
+                    None
                 } else {
-                    entry.word.clone()
+                    selected.as_ref()
                 };
-                ui.label(
-                    egui::RichText::new(word_display)
-                        .size(18.0)
-                        .strong().font(crate::app::heading_font(18.0, &app.data.prefs.theme))
-                        .color(tokens.ink),
-                );
-                ui.add_space(6.0);
+                if state.adding {
+                    ui.add_space(6.0);
+                    ui.label(app.t("vocab.addWordLabel"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.editor_word)
+                            .desired_width(ui.available_width()),
+                    );
+                } else if let Some((key, entry)) = edit_entry {
+                    let word_display = if entry.word.is_empty() {
+                        key.clone()
+                    } else {
+                        entry.word.clone()
+                    };
+                    ui.label(
+                        egui::RichText::new(word_display)
+                            .size(18.0)
+                            .strong().font(crate::app::heading_font(18.0, &app.data.prefs.theme))
+                            .color(tokens.ink),
+                    );
+                    ui.add_space(6.0);
 
-                // Status buttons (applied immediately, like Ignore below).
-                ui.horizontal_wrapped(|ui| {
-                    for status in VocabStatus::all() {
-                        let selected = entry.status == status;
-                        if ui
-                            .selectable_label(selected, status_label(app, status))
-                            .clicked()
-                        {
-                            pending_status = Some(status);
+                    // Status buttons (applied immediately, like Ignore below).
+                    ui.horizontal_wrapped(|ui| {
+                        for status in VocabStatus::all() {
+                            let is_entry_status = entry.status == status;
+                            if ui
+                                .selectable_label(is_entry_status, status_label(app, status))
+                                .clicked()
+                            {
+                                pending_status = Some(status);
+                            }
                         }
-                    }
-                });
+                    });
+                } else {
+                    ui.label("Select a word from the list to edit it.");
+                    return (
+                        pending_status,
+                        save_clicked,
+                        ignore_clicked,
+                        delete_clicked,
+                        add_save_clicked,
+                        add_cancel_clicked,
+                    );
+                }
 
                 // Editable fields bound to the static editor buffers.
                 ui.label(app.t("vocab.thTranslation"));
@@ -798,58 +944,123 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .desired_width(ui.available_width()),
                 );
 
-                // Meta information (read-only).
-                let next_display = if entry.next_date.is_empty() {
-                    "—"
-                } else {
-                    entry.next_date.as_str()
-                };
-                ui.label(egui::RichText::new(format!(
-                    "Added: {} · Updated: {} · Next: {} · rep {} · interval {}d · EF {:.2} · S {:.1} · D {:.1} · {}",
-                    empty_or_dash(&entry.added_at),
-                    empty_or_dash(&entry.updated_at),
-                    next_display,
-                    entry.repetition,
-                    entry.interval,
-                    entry.efactor,
-                    entry.stability,
-                    entry.difficulty,
-                    entry.srs_algorithm,
-                ))
-                .weak()
-                .small());
-                if !entry.last_reviewed_at.is_empty() {
-                    ui.label(format!("Last reviewed: {}", entry.last_reviewed_at));
-                }
-                if !entry.learning_started_at.is_empty() {
-                    ui.label(format!("Learning since: {}", entry.learning_started_at));
-                }
-                if !entry.context.is_empty() {
-                    ui.label(format!("Context: {}", entry.context));
-                }
-                if !entry.source_title.is_empty() {
-                    ui.label(format!(
-                        "{}: {}",
-                        app.t("vocab.wordSource"),
-                        entry.source_title
-                    ));
+                if state.adding {
+                    ui.horizontal(|ui| {
+                        if ui.button(app.t("vocab.editWordConfirm")).clicked() {
+                            add_save_clicked = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            add_cancel_clicked = true;
+                        }
+                    });
+                } else if let Some((_, entry)) = edit_entry {
+                    // Meta information (read-only).
+                    let next_display = if entry.next_date.is_empty() {
+                        "—"
+                    } else {
+                        entry.next_date.as_str()
+                    };
+                    ui.label(egui::RichText::new(format!(
+                        "Added: {} · Updated: {} · Next: {} · rep {} · interval {}d · EF {:.2} · S {:.1} · D {:.1} · {}",
+                        empty_or_dash(&entry.added_at),
+                        empty_or_dash(&entry.updated_at),
+                        next_display,
+                        entry.repetition,
+                        entry.interval,
+                        entry.efactor,
+                        entry.stability,
+                        entry.difficulty,
+                        entry.srs_algorithm,
+                    ))
+                    .weak()
+                    .small());
+                    if !entry.last_reviewed_at.is_empty() {
+                        ui.label(format!("Last reviewed: {}", entry.last_reviewed_at));
+                    }
+                    if !entry.learning_started_at.is_empty() {
+                        ui.label(format!("Learning since: {}", entry.learning_started_at));
+                    }
+                    if !entry.context.is_empty() {
+                        ui.label(format!("Context: {}", entry.context));
+                    }
+                    if !entry.source_title.is_empty() {
+                        ui.label(format!(
+                            "{}: {}",
+                            app.t("vocab.wordSource"),
+                            entry.source_title
+                        ));
+                    }
+
+                    ui.horizontal(|ui| {
+                        if ui.button(app.t("vocab.editWordConfirm")).clicked() {
+                            save_clicked = true;
+                        }
+                        if ui.button(app.t("vocab.btnIgnore")).clicked() {
+                            ignore_clicked = true;
+                        }
+                        if ui.button(app.t("vocab.btnDelete")).clicked() {
+                            delete_clicked = true;
+                        }
+                    });
                 }
 
-                ui.horizontal(|ui| {
-                    if ui.button(app.t("vocab.editWordConfirm")).clicked() {
-                        save_clicked = true;
-                    }
-                    if ui.button(app.t("vocab.btnIgnore")).clicked() {
-                        ignore_clicked = true;
-                    }
-                    if ui.button(app.t("vocab.btnDelete")).clicked() {
-                        delete_clicked = true;
-                    }
-                });
-
-                (pending_status, save_clicked, ignore_clicked, delete_clicked)
+                (
+                    pending_status,
+                    save_clicked,
+                    ignore_clicked,
+                    delete_clicked,
+                    add_save_clicked,
+                    add_cancel_clicked,
+                )
             })
             .inner;
+
+    // --- Apply add-mode actions ---------------------------------------------
+    if add_cancel_clicked {
+        state.adding = false;
+        state.clear_editor();
+        return;
+    }
+    if add_save_clicked {
+        let word = state.editor_word.trim().to_string();
+        let key = tokenizer::vocabulary_word_key(&word, &lang);
+        if word.is_empty() || key.is_empty() {
+            // Stay in add mode so the typed fields are kept.
+            app.set_status("Enter a word to add");
+            return;
+        }
+        let exists = app
+            .data
+            .profile()
+            .map(|profile| profile.vocab.contains_key(&key))
+            .unwrap_or(false);
+        if exists {
+            // No duplicate: select the existing entry instead (the sync
+            // above reloads its buffers on the next frame).
+            state.adding = false;
+            state.last_synced_key = None;
+            state.clear_editor();
+            app.selected_word_key = Some(key);
+            return;
+        }
+        let now = now_iso();
+        let mut entry = WordEntry::default();
+        entry.word = word.clone();
+        entry.translation = state.editor_translation.clone();
+        entry.note = state.editor_note.clone();
+        entry.example = state.editor_example.clone();
+        entry.status = VocabStatus::New;
+        entry.added_at = now.clone();
+        entry.updated_at = now;
+        app.data.profile_mut().vocab.insert(key.clone(), entry);
+        app.save();
+        state.adding = false;
+        state.last_synced_key = None;
+        state.clear_editor();
+        app.selected_word_key = Some(key);
+        app.set_status(format!("Added: {word}"));
+        return;
+    }
 
     let Some((key, entry)) = selected else {
         return;
@@ -893,9 +1104,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         pending_status
     };
     if let Some(new_status) = new_status {
+        let mut previous_status: Option<VocabStatus> = None;
         let profile = app.data.profile_mut();
         if let Some(target) = profile.vocab.get_mut(&key) {
             let previous = target.status;
+            previous_status = Some(previous);
             target.status = new_status;
             if new_status == VocabStatus::Learning
                 && previous == VocabStatus::New
@@ -906,6 +1119,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             target.updated_at = now_iso();
         }
         app.save();
+        if previous_status.map_or(false, |previous| previous != new_status)
+            && app.data.prefs.status_sounds_enabled
+        {
+            crate::tts::play_status_sound(new_status);
+        }
         app.set_status(format!("{word_display}: {}", status_label(app, new_status)));
     }
 }

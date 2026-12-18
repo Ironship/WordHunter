@@ -344,6 +344,20 @@ pub fn import_production(dir: &Path) -> Result<(AppData, ImportReport), String> 
                 }
                 None => false,
             },
+            "languageOnboardingDone" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.language_onboarding_done = b;
+                    true
+                }
+                None => false,
+            },
+            "statusSoundsEnabled" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.status_sounds_enabled = b;
+                    true
+                }
+                None => false,
+            },
             // Production spells this highlightNewTokens; accept both.
             "highlightNewTokens" | "highlightNew" => match ybool(value) {
                 Some(b) => {
@@ -732,6 +746,11 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
         ("hideKnownIgnored", prefs.hide_known_ignored.into()),
         ("highlightNewTokens", prefs.highlight_new.into()),
         ("dictionaryUrl", prefs.dictionary_url.clone().into()),
+        (
+            "languageOnboardingDone",
+            prefs.language_onboarding_done.into(),
+        ),
+        ("statusSoundsEnabled", prefs.status_sounds_enabled.into()),
     ]
 }
 

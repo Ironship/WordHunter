@@ -1,4 +1,5 @@
-//! Discover view: Project Gutenberg catalog search via the Gutendex API.
+//! Discover view: Project Gutenberg catalog search via the Gutendex API,
+//! plus Wikipedia/Wikinews search via the MediaWiki API.
 //!
 //! Mirrors production (`src/web/js/discover/gutendex.ts` +
 //! `src/web/js/views/discover.ts`): `GET https://gutendex.com/books/` with
@@ -8,6 +9,13 @@
 //! the query is empty). Book text comes from the formats map
 //! (`text/plain; charset=utf-8`, else any `text/plain*` key), falling back
 //! to the Gutenberg cache URL as in production `book-actions/sources.ts`.
+//!
+//! The wiki sources port `src/web/js/discover/mediawiki.ts`
+//! (`searchMediaWiki`) and article import from
+//! `src/web/js/book-actions/sources.ts` (`mediaWikiArticleTextUrl`,
+//! `mediaWikiBookId`). Native has no sort/pagination controls, so wiki
+//! searches always use page 1 with the production default sort; an empty
+//! wiki query therefore hits the production `generator=random` branch.
 //!
 //! Network work runs on a background `std::thread` per request; results are
 //! handed back over an `mpsc` channel stored in the view state and polled
@@ -57,25 +65,115 @@ struct GutendexResponse {
     count: Option<usize>,
 }
 
-struct SearchOutcome {
-    count: usize,
-    results: Vec<GutendexBook>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DiscoverSource {
+    #[default]
+    Gutenberg,
+    Wikipedia,
+    Wikinews,
 }
 
-struct DownloadOutcome {
-    book: GutendexBook,
-    content: String,
+/// Production `MediaWikiSource` (`discover/mediawiki.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaWikiSource {
+    Wikipedia,
+    Wikinews,
+}
+
+impl MediaWikiSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            MediaWikiSource::Wikipedia => "wikipedia",
+            MediaWikiSource::Wikinews => "wikinews",
+        }
+    }
+
+    fn discover(self) -> DiscoverSource {
+        match self {
+            MediaWikiSource::Wikipedia => DiscoverSource::Wikipedia,
+            MediaWikiSource::Wikinews => DiscoverSource::Wikinews,
+        }
+    }
+}
+
+/// One Wikipedia/Wikinews search result (production `mapPage` in
+/// `searchMediaWiki`): `id` is the profile-less `mediaWikiBookId` and
+/// `summary` is `extract[..200] + "..."`. Cover thumbnails are not fetched
+/// in native (placeholder tiles are drawn instead).
+#[derive(Debug, Clone)]
+struct MediaWikiBook {
+    id: String,
+    mw_id: String,
+    api_lang: String,
+    title: String,
+    source: MediaWikiSource,
+    summary: String,
+}
+
+#[derive(Deserialize)]
+struct MediaWikiQuery {
+    #[serde(default)]
+    pages: Option<BTreeMap<String, MediaWikiRawPage>>,
+}
+
+#[derive(Deserialize)]
+struct MediaWikiResponse {
+    #[serde(default)]
+    query: Option<MediaWikiQuery>,
+}
+
+#[derive(Deserialize)]
+struct MediaWikiRawPage {
+    #[serde(default)]
+    pageid: Option<serde_json::Value>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    extract: Option<String>,
+    #[serde(default)]
+    index: Option<i64>,
+}
+
+enum SearchOutcome {
+    Gutendex {
+        count: usize,
+        results: Vec<GutendexBook>,
+    },
+    MediaWiki {
+        count: usize,
+        results: Vec<MediaWikiBook>,
+    },
+}
+
+enum DownloadOutcome {
+    Gutendex {
+        book: GutendexBook,
+        content: String,
+    },
+    MediaWiki {
+        book: MediaWikiBook,
+        content: String,
+        /// Learning language captured when the download started
+        /// (production `importMediaWikiArticle` profiles the stored id).
+        learning_language: String,
+    },
 }
 
 #[derive(Default)]
 struct DiscoverState {
     query: String,
+    source: DiscoverSource,
     results: Vec<GutendexBook>,
+    mw_results: Vec<MediaWikiBook>,
+    mw_results_source: Option<MediaWikiSource>,
     searched: bool,
+    mw_searched: bool,
+    search_is_mediawiki: bool,
     status: String,
     pending_search: Option<Receiver<Result<SearchOutcome, String>>>,
     pending_download: Option<Receiver<Result<DownloadOutcome, String>>>,
     downloading_id: Option<i64>,
+    mw_downloading_id: Option<String>,
 }
 
 static STATE: OnceLock<Mutex<DiscoverState>> = OnceLock::new();
@@ -134,6 +232,136 @@ fn search_url(query: &str, language: &str) -> String {
     params.push("sort=popular".to_string());
     params.push("page=1".to_string());
     format!("{GUTENDEX_URL}?{}", params.join("&"))
+}
+
+/// Production `mediaWikiDomain`.
+fn mediawiki_domain(source: MediaWikiSource) -> &'static str {
+    match source {
+        MediaWikiSource::Wikinews => "wikinews.org",
+        MediaWikiSource::Wikipedia => "wikipedia.org",
+    }
+}
+
+/// Production `mediaWikiLang(source, lang)`: `lang || "en"`. Callers pass
+/// the base learning language (`split("-")[0]`, as in `gutendex_language`);
+/// missing editions are handled by `mediawiki_edition_exists` in the UI.
+fn mediawiki_lang(lang: &str) -> String {
+    if lang.is_empty() {
+        "en".to_string()
+    } else {
+        lang.to_string()
+    }
+}
+
+/// Production `mediaWikiEditionExists` + `MISSING_EDITIONS`: there is no
+/// Ancient Greek Wikipedia and no Latin/Ancient Greek Wikinews.
+fn mediawiki_edition_exists(source: MediaWikiSource, lang: &str) -> bool {
+    match source {
+        MediaWikiSource::Wikipedia => lang != "grc",
+        MediaWikiSource::Wikinews => lang != "la" && lang != "grc",
+    }
+}
+
+/// Production `mediaWikiSourceName` (localized).
+fn mediawiki_source_name(app: &WordHunterApp, source: MediaWikiSource) -> String {
+    match source {
+        MediaWikiSource::Wikipedia => tr(app, "discover.sourceWikipedia", "Wikipedia"),
+        MediaWikiSource::Wikinews => tr(app, "discover.sourceWikinews", "Wikinews"),
+    }
+}
+
+/// JS `replace(/[^...]+/g, "-")`: each maximal run of excluded characters
+/// becomes one `-`; kept characters (including `-`) do not merge with runs.
+fn sanitize_id_part(input: &str, lower: bool, keep_upper: bool) -> String {
+    let mut out = String::new();
+    let mut in_run = false;
+    for ch in input.chars() {
+        let c = if lower { ch.to_ascii_lowercase() } else { ch };
+        let valid = c.is_ascii_lowercase()
+            || c.is_ascii_digit()
+            || c == '-'
+            || (keep_upper && c.is_ascii_uppercase());
+        if valid {
+            in_run = false;
+            out.push(c);
+        } else if !in_run {
+            in_run = true;
+            out.push('-');
+        }
+    }
+    out
+}
+
+/// Production `mediaWikiBookId` verbatim.
+fn mediawiki_book_id(
+    source: MediaWikiSource,
+    api_lang: &str,
+    page_id: &str,
+    profile_id: &str,
+) -> String {
+    let lang_src = if api_lang.is_empty() { "en" } else { api_lang };
+    let language = sanitize_id_part(lang_src, true, false);
+    let id = sanitize_id_part(page_id, false, true);
+    let profile = sanitize_id_part(profile_id, true, false);
+    let profile_namespace = if profile.is_empty() {
+        String::new()
+    } else {
+        format!("{profile}-")
+    };
+    format!("mw-{profile_namespace}{}-{language}-{id}", source.as_str())
+}
+
+/// Production `searchMediaWiki` URL. Native has no sort/pagination
+/// controls, so callers pass page 1, the production default sort and no
+/// continuation token; the `newest` (recentchanges) branch is ported for
+/// parity even though no UI selects it.
+fn mediawiki_search_url(
+    source: MediaWikiSource,
+    api_lang: &str,
+    query: &str,
+    page: u32,
+    sort: &str,
+    continue_token: Option<&str>,
+) -> String {
+    let base = format!("https://{api_lang}.{}/w/api.php", mediawiki_domain(source));
+    let query = query.trim();
+    if !query.is_empty() {
+        let sort_param = match sort {
+            "newest" => "&gsrsort=create_timestamp_desc",
+            "oldest" => "&gsrsort=create_timestamp_asc",
+            _ => "",
+        };
+        let offset = page.saturating_sub(1) * 10;
+        format!(
+            "{base}?action=query&generator=search&gsrsearch={}&gsroffset={offset}&gsrlimit=10{sort_param}&prop=pageimages|extracts&exintro=1&explaintext=1&pithumbsize=300&utf8=&format=json&origin=*",
+            percent_encode(query)
+        )
+    } else if sort == "newest" {
+        let current_continue = if page == 1 { None } else { continue_token };
+        let continue_param = match current_continue {
+            Some(token) if !token.is_empty() => {
+                format!("&grccontinue={}", percent_encode(token))
+            }
+            _ => String::new(),
+        };
+        format!(
+            "{base}?action=query&generator=recentchanges&grctype=new&grcnamespace=0&grclimit=10{continue_param}&prop=pageimages|extracts&exintro=1&explaintext=1&pithumbsize=300&format=json&origin=*"
+        )
+    } else {
+        format!(
+            "{base}?action=query&generator=random&grnnamespace=0&grnlimit=10&prop=pageimages|extracts&exintro=1&explaintext=1&pithumbsize=300&format=json&origin=*"
+        )
+    }
+}
+
+/// Production `mediaWikiArticleTextUrl` (plain-text extracts API request).
+fn mediawiki_article_text_url(source: MediaWikiSource, api_lang: &str, page_id: &str) -> String {
+    let lang = if api_lang.is_empty() { "en" } else { api_lang };
+    format!(
+        "https://{lang}.{}/w/api.php?action=query&prop=extracts&explaintext=1&exsectionformat=plain&pageids={}&format=json&origin=*",
+        mediawiki_domain(source),
+        percent_encode(page_id)
+    )
 }
 
 fn pick_text_url(book: &GutendexBook) -> String {
@@ -207,16 +435,65 @@ fn first_author(book: &GutendexBook) -> String {
 }
 
 /// Runs on a background thread: GET the Gutendex search page and parse it.
+/// No explicit headers, mirroring the existing native requests (production
+/// browser fetches likewise set no User-Agent).
 fn fetch_search(url: String) -> Result<SearchOutcome, String> {
     let resp = ureq::get(&url).call().map_err(|e| e.to_string())?;
     let body = resp.into_string().map_err(|e| e.to_string())?;
     let parsed: GutendexResponse =
         serde_json::from_str(&body).map_err(|e| format!("Invalid Gutendex response: {e}"))?;
     let count = parsed.count.unwrap_or_else(|| parsed.results.len());
-    Ok(SearchOutcome {
+    Ok(SearchOutcome::Gutendex {
         count,
         results: parsed.results,
     })
+}
+
+/// Runs on a background thread: GET one MediaWiki search page and map it
+/// (production `searchMediaWiki` + `mapPage`).
+fn fetch_mediawiki_search(
+    url: String,
+    source: MediaWikiSource,
+    api_lang: String,
+) -> Result<SearchOutcome, String> {
+    let resp = ureq::get(&url).call().map_err(|e| e.to_string())?;
+    let body = resp.into_string().map_err(|e| e.to_string())?;
+    let parsed: MediaWikiResponse =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid MediaWiki response: {e}"))?;
+    let mut pages: Vec<MediaWikiRawPage> = parsed
+        .query
+        .and_then(|q| q.pages)
+        .map(|map| map.into_values().collect())
+        .unwrap_or_default();
+    // query.pages is keyed by page id; generator=search puts the relevance
+    // rank in each page's `index` (production sorts ascending by it).
+    pages.sort_by_key(|p| p.index.unwrap_or(i64::MAX));
+    let results = pages
+        .into_iter()
+        .map(|p| {
+            let mw_id = match &p.pageid {
+                Some(serde_json::Value::Number(n)) => n.to_string(),
+                Some(serde_json::Value::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let summary = match p.extract.as_deref() {
+                Some(extract) if !extract.is_empty() => {
+                    format!("{}...", extract.chars().take(200).collect::<String>())
+                }
+                _ => String::new(),
+            };
+            MediaWikiBook {
+                id: mediawiki_book_id(source, &api_lang, &mw_id, ""),
+                mw_id,
+                api_lang: api_lang.clone(),
+                title: p.title.unwrap_or_default(),
+                source,
+                summary,
+            }
+        })
+        .collect::<Vec<_>>();
+    let count = results.len();
+    Ok(SearchOutcome::MediaWiki { count, results })
 }
 
 /// Runs on a background thread: download a book's plain text (capped).
@@ -237,7 +514,51 @@ fn fetch_book_text(book: GutendexBook, url: String) -> Result<DownloadOutcome, S
     if content.trim().is_empty() {
         return Err("Downloaded text is empty.".to_string());
     }
-    Ok(DownloadOutcome { book, content })
+    Ok(DownloadOutcome::Gutendex { book, content })
+}
+
+/// Runs on a background thread: fetch one article's plain text via the
+/// extracts API (`mediaWikiArticleTextUrl`), capped at `MAX_TEXT_BYTES`.
+fn fetch_mediawiki_text(
+    book: MediaWikiBook,
+    learning_language: String,
+    url: String,
+) -> Result<DownloadOutcome, String> {
+    let resp = ureq::get(&url).call().map_err(|e| e.to_string())?;
+    let reader = resp.into_reader();
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_TEXT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    let data: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid MediaWiki response: {e}"))?;
+    // Production: query.pages[pageId].extract, trimmed; empty is an error.
+    let extract = data
+        .get("query")
+        .and_then(|q| q.get("pages"))
+        .and_then(|pages| pages.get(&book.mw_id))
+        .and_then(|page| page.get("extract"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let mut content = extract.trim().to_string();
+    if content.is_empty() {
+        return Err(format!(
+            "No text for {} page {}",
+            book.source.as_str(),
+            book.mw_id
+        ));
+    }
+    if content.len() as u64 > MAX_TEXT_BYTES {
+        content =
+            String::from_utf8_lossy(&content.as_bytes()[..MAX_TEXT_BYTES as usize]).into_owned();
+    }
+    Ok(DownloadOutcome::MediaWiki {
+        book,
+        content,
+        learning_language,
+    })
 }
 
 fn start_search(query: String, language: String) {
@@ -248,8 +569,26 @@ fn start_search(query: String, language: String) {
     });
     let mut st = state_lock();
     st.pending_search = Some(rx);
+    st.search_is_mediawiki = false;
     st.results.clear();
     st.searched = false;
+    st.status.clear();
+}
+
+fn start_mediawiki_search(query: String, api_lang: String, source: MediaWikiSource) {
+    // Page 1, production default sort, no continuation token (see
+    // `mediawiki_search_url`); `api_lang` is already `mediaWikiLang`-derived.
+    let url = mediawiki_search_url(source, &api_lang, &query, 1, "popular", None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(fetch_mediawiki_search(url, source, api_lang));
+    });
+    let mut st = state_lock();
+    st.pending_search = Some(rx);
+    st.search_is_mediawiki = true;
+    st.mw_results.clear();
+    st.mw_results_source = Some(source);
+    st.mw_searched = false;
     st.status.clear();
 }
 
@@ -266,6 +605,19 @@ fn start_download(book: GutendexBook) {
     st.status = "Downloading…".to_string();
 }
 
+fn start_mediawiki_download(book: MediaWikiBook, learning_language: String) {
+    let url = mediawiki_article_text_url(book.source, &book.api_lang, &book.mw_id);
+    let downloading_id = book.id.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(fetch_mediawiki_text(book, learning_language, url));
+    });
+    let mut st = state_lock();
+    st.pending_download = Some(rx);
+    st.mw_downloading_id = Some(downloading_id);
+    st.status = "Downloading…".to_string();
+}
+
 /// Polls pending receivers; returns a finished download for the caller to
 /// insert into `app.data` outside the state lock.
 fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
@@ -275,10 +627,21 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
     if let Some(rx) = search_rx {
         match rx.try_recv() {
             Ok(Ok(outcome)) => {
-                let count = outcome.count;
+                let count = match &outcome {
+                    SearchOutcome::Gutendex { count, .. } => *count,
+                    SearchOutcome::MediaWiki { count, .. } => *count,
+                };
                 let mut st = state_lock();
-                st.results = outcome.results;
-                st.searched = true;
+                match outcome {
+                    SearchOutcome::Gutendex { results, .. } => {
+                        st.results = results;
+                        st.searched = true;
+                    }
+                    SearchOutcome::MediaWiki { results, .. } => {
+                        st.mw_results = results;
+                        st.mw_searched = true;
+                    }
+                }
                 let query = st.query.trim().to_string();
                 st.status = if query.is_empty() {
                     format!("{count} · (popular)")
@@ -288,8 +651,13 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
             }
             Ok(Err(e)) => {
                 let mut st = state_lock();
-                st.results.clear();
-                st.searched = true;
+                if st.search_is_mediawiki {
+                    st.mw_results.clear();
+                    st.mw_searched = true;
+                } else {
+                    st.results.clear();
+                    st.searched = true;
+                }
                 st.status = format!(
                     "{} {e}",
                     tr(app, "discover.error", "Could not fetch results. Try again.")
@@ -300,7 +668,11 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 let mut st = state_lock();
-                st.searched = true;
+                if st.search_is_mediawiki {
+                    st.mw_searched = true;
+                } else {
+                    st.searched = true;
+                }
                 st.status = tr(app, "discover.error", "Could not fetch results. Try again.");
             }
         }
@@ -312,12 +684,14 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
             Ok(Ok(outcome)) => {
                 let mut st = state_lock();
                 st.downloading_id = None;
+                st.mw_downloading_id = None;
                 st.status.clear();
                 downloaded = Some(outcome);
             }
             Ok(Err(e)) => {
                 let mut st = state_lock();
                 st.downloading_id = None;
+                st.mw_downloading_id = None;
                 st.status = format!("Download failed: {e}");
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -326,6 +700,7 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 let mut st = state_lock();
                 st.downloading_id = None;
+                st.mw_downloading_id = None;
                 st.status = "Download failed: worker stopped.".to_string();
             }
         }
@@ -337,38 +712,106 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let tokens = tokens_for(&app.data.prefs.theme);
     let language = gutendex_language(app);
+    let wiki_api_lang = mediawiki_lang(&language);
+
+    // Production `syncDiscoverSources`: a wiki source with no edition for
+    // the learning language falls back to Gutenberg.
+    {
+        let mut st = state_lock();
+        let missing = match st.source {
+            DiscoverSource::Wikipedia => {
+                !mediawiki_edition_exists(MediaWikiSource::Wikipedia, &language)
+            }
+            DiscoverSource::Wikinews => {
+                !mediawiki_edition_exists(MediaWikiSource::Wikinews, &language)
+            }
+            DiscoverSource::Gutenberg => false,
+        };
+        if missing {
+            st.source = DiscoverSource::Gutenberg;
+        }
+    }
+    let active_source = state_lock().source;
 
     // --- Poll background workers -------------------------------------------
     if let Some(outcome) = poll_pending(app) {
-        let lang = app.current_lang();
-        let book_id = format!("gutendex-{}", outcome.book.id);
-        if app.data.texts.iter().any(|t| t.id == book_id) {
-            state_lock().status = tr(app, "discover.added", "In library");
-        } else {
-            let title = outcome.book.title.clone();
-            let now = now_iso();
-            app.data.ensure_profile(&lang, &lang);
-            app.data.texts.push(TextDoc {
-                id: book_id.clone(),
-                title: title.clone(),
-                author: first_author(&outcome.book),
-                language: lang,
-                level: String::new(),
-                content: outcome.content,
-                kind: "gutenberg".to_string(),
-                created_at: now.clone(),
-                updated_at: now,
-                position_chars: 0,
-            });
-            app.selected_text_id = Some(book_id);
-            app.save();
-            app.set_status(format!(
-                "{}: {}",
-                tr(app, "toast.textAdded", "Text added to library"),
-                title
-            ));
-            app.goto(View::Reader);
-            return;
+        match outcome {
+            DownloadOutcome::Gutendex { book, content } => {
+                let lang = app.current_lang();
+                let book_id = format!("gutendex-{}", book.id);
+                if app.data.texts.iter().any(|t| t.id == book_id) {
+                    state_lock().status = tr(app, "discover.added", "In library");
+                } else {
+                    let title = book.title.clone();
+                    let now = now_iso();
+                    app.data.ensure_profile(&lang, &lang);
+                    app.data.texts.push(TextDoc {
+                        id: book_id.clone(),
+                        title: title.clone(),
+                        author: first_author(&book),
+                        language: lang,
+                        level: String::new(),
+                        content,
+                        kind: "gutenberg".to_string(),
+                        created_at: now.clone(),
+                        updated_at: now,
+                        position_chars: 0,
+                    });
+                    app.selected_text_id = Some(book_id);
+                    app.save();
+                    app.set_status(format!(
+                        "{}: {}",
+                        tr(app, "toast.textAdded", "Text added to library"),
+                        title
+                    ));
+                    app.goto(View::Reader);
+                    return;
+                }
+            }
+            DownloadOutcome::MediaWiki {
+                book,
+                content,
+                learning_language,
+            } => {
+                // Production `addMediaWikiArticle`/`importMediaWikiArticle`:
+                // source name fills both author and source (native `kind`).
+                let source_name = mediawiki_source_name(app, book.source);
+                let book_id =
+                    mediawiki_book_id(book.source, &book.api_lang, &book.mw_id, &learning_language);
+                if app.data.texts.iter().any(|t| t.id == book_id) {
+                    state_lock().status = tr(app, "discover.added", "In library");
+                } else {
+                    let title = if book.title.trim().is_empty() {
+                        tr(app, "library.untitled", "Untitled")
+                    } else {
+                        book.title.clone()
+                    };
+                    let now = now_iso();
+                    app.data
+                        .ensure_profile(&learning_language, &learning_language);
+                    app.data.texts.push(TextDoc {
+                        id: book_id.clone(),
+                        title: title.clone(),
+                        author: source_name.clone(),
+                        language: learning_language,
+                        level: "custom".to_string(),
+                        content,
+                        kind: source_name,
+                        created_at: now.clone(),
+                        updated_at: now,
+                        position_chars: 0,
+                    });
+                    app.selected_text_id = Some(book_id);
+                    app.save();
+                    app.set_status(format!(
+                        "{}: {}",
+                        tr(app, "toast.textAdded", "Text added to library"),
+                        title
+                    ));
+                    app.goto(View::Reader);
+                    return;
+                }
+            }
         }
     }
 
@@ -403,20 +846,83 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 .small()
                 .color(tokens.muted),
             );
-            if language.is_empty() {
-                ui.label(
-                    egui::RichText::new("Searching Project Gutenberg (gutendex.com) — no language filter.")
+            ui.add_space(8.0);
+            {
+                let mut clicked_source: Option<DiscoverSource> = None;
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(
+                            active_source == DiscoverSource::Gutenberg,
+                            tr(app, "discover.sourceGutenberg", "Gutenberg"),
+                        )
+                        .clicked()
+                    {
+                        clicked_source = Some(DiscoverSource::Gutenberg);
+                    }
+                    for (source, key, fallback) in [
+                        (
+                            MediaWikiSource::Wikipedia,
+                            "discover.sourceWikipedia",
+                            "Wikipedia",
+                        ),
+                        (
+                            MediaWikiSource::Wikinews,
+                            "discover.sourceWikinews",
+                            "Wikinews",
+                        ),
+                    ] {
+                        let exists = mediawiki_edition_exists(source, &language);
+                        let resp = ui.add_enabled_ui(exists, |ui| {
+                            ui.selectable_label(
+                                active_source == source.discover(),
+                                tr(app, key, fallback),
+                            )
+                        });
+                        if exists && resp.inner.clicked() {
+                            clicked_source = Some(source.discover());
+                        }
+                    }
+                });
+                if let Some(source) = clicked_source {
+                    state_lock().source = source;
+                }
+            }
+            match active_source {
+                DiscoverSource::Gutenberg => {
+                    if language.is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "Searching Project Gutenberg (gutendex.com) — no language filter.",
+                            )
+                            .small()
+                            .color(tokens.muted),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Searching Project Gutenberg (gutendex.com) · language filter: {language}"
+                            ))
+                            .small()
+                            .color(tokens.muted),
+                        );
+                    }
+                }
+                DiscoverSource::Wikipedia | DiscoverSource::Wikinews => {
+                    let source = if active_source == DiscoverSource::Wikipedia {
+                        MediaWikiSource::Wikipedia
+                    } else {
+                        MediaWikiSource::Wikinews
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Searching {} · language filter: {}",
+                            mediawiki_source_name(app, source),
+                            wiki_api_lang
+                        ))
                         .small()
                         .color(tokens.muted),
-                );
-            } else {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Searching Project Gutenberg (gutendex.com) · language filter: {language}"
-                    ))
-                    .small()
-                    .color(tokens.muted),
-                );
+                    );
+                }
             }
             ui.add_space(8.0);
             ui.label(
@@ -466,11 +972,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
-                    ui.label(tr(
-                        app,
-                        "discover.loading",
-                        "Searching the Project Gutenberg catalog…",
-                    ));
+                    let loading_text = match active_source {
+                        DiscoverSource::Gutenberg => tr(
+                            app,
+                            "discover.loading",
+                            "Searching the Project Gutenberg catalog…",
+                        ),
+                        DiscoverSource::Wikipedia => format!(
+                            "Searching {}…",
+                            mediawiki_source_name(app, MediaWikiSource::Wikipedia)
+                        ),
+                        DiscoverSource::Wikinews => format!(
+                            "Searching {}…",
+                            mediawiki_source_name(app, MediaWikiSource::Wikinews)
+                        ),
+                    };
+                    ui.label(loading_text);
                 });
             }
             if is_downloading {
@@ -489,22 +1006,169 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         });
     if search_clicked {
-        let query = state_lock().query.clone();
-        start_search(query, language.clone());
+        let (query, source) = {
+            let st = state_lock();
+            (st.query.clone(), st.source)
+        };
+        match source {
+            DiscoverSource::Gutenberg => start_search(query, language.clone()),
+            DiscoverSource::Wikipedia => {
+                start_mediawiki_search(query, wiki_api_lang.clone(), MediaWikiSource::Wikipedia)
+            }
+            DiscoverSource::Wikinews => {
+                start_mediawiki_search(query, wiki_api_lang.clone(), MediaWikiSource::Wikinews)
+            }
+        }
     }
     ui.add_space(10.0);
 
     // --- Results -------------------------------------------------------------
-    let (results, searched) = {
+    let (current_source, results, searched, mw_results, mw_searched, mw_results_source) = {
         let st = state_lock();
-        (st.results.clone(), st.searched)
+        (
+            st.source,
+            st.results.clone(),
+            st.searched,
+            st.mw_results.clone(),
+            st.mw_searched,
+            st.mw_results_source,
+        )
     };
     let downloading_id = state_lock().downloading_id;
+    let mw_downloading_id = state_lock().mw_downloading_id.clone();
+    let learning_language_now = app.current_lang();
 
     let mut download_request: Option<GutendexBook> = None;
+    let mut mw_download_request: Option<(MediaWikiBook, String)> = None;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            if current_source != DiscoverSource::Gutenberg {
+                let source = if current_source == DiscoverSource::Wikipedia {
+                    MediaWikiSource::Wikipedia
+                } else {
+                    MediaWikiSource::Wikinews
+                };
+                if mw_results_source != Some(source) || !mw_searched {
+                    if !is_searching {
+                        ui.label(tr(
+                            app,
+                            "discover.emptyPromptMediaWiki",
+                            &format!(
+                                "Enter a phrase and click “Search” to query {}.",
+                                mediawiki_source_name(app, source)
+                            ),
+                        ));
+                    }
+                    return;
+                }
+                if mw_results.is_empty() {
+                    if !is_searching {
+                        ui.label(tr(app, "discover.noResults", "No results for the given phrase."));
+                    }
+                    return;
+                }
+                for book in &mw_results {
+                    // Native TextDoc has no source_url, so id equality is the
+                    // proxy for production's id-or-sourceUrl library check;
+                    // accept both the stored profiled id and the
+                    // profile-less search-result id (`book.id`).
+                    let stored_id = mediawiki_book_id(
+                        book.source,
+                        &book.api_lang,
+                        &book.mw_id,
+                        &learning_language_now,
+                    );
+                    let in_library = app
+                        .data
+                        .texts
+                        .iter()
+                        .any(|t| t.id == stored_id || t.id == book.id);
+                    let this_downloading =
+                        mw_downloading_id.as_deref() == Some(book.id.as_str());
+                    let source_name = mediawiki_source_name(app, book.source);
+
+                    egui::Frame::new()
+                        .fill(tokens.panel)
+                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                draw_cover_tile(ui, &book.id, &book.title);
+                                ui.add_space(12.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(if book.title.trim().is_empty() {
+                                            "—".to_string()
+                                        } else {
+                                            book.title.clone()
+                                        })
+                                        .strong()
+                                        .font(crate::app::heading_font(16.0, &app.data.prefs.theme))
+                                        .size(16.0)
+                                        .color(tokens.ink),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(source_name.clone())
+                                            .size(13.0)
+                                            .color(tokens.muted),
+                                    );
+                                    let meta =
+                                        format!("{source_name} · {}", book.api_lang);
+                                    ui.label(
+                                        egui::RichText::new(meta).small().color(tokens.muted),
+                                    );
+                                    if !book.summary.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(book.summary.clone())
+                                                .small()
+                                                .color(tokens.muted),
+                                        );
+                                    }
+                                    ui.add_space(6.0);
+                                    if in_library {
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Button::new(tr(
+                                                app,
+                                                "discover.added",
+                                                "In library",
+                                            )),
+                                        );
+                                    } else if this_downloading {
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Button::new("Downloading…"),
+                                        );
+                                    } else if ui
+                                        .add_enabled(
+                                            !is_downloading,
+                                            egui::Button::new(
+                                                egui::RichText::new(tr(
+                                                    app,
+                                                    "discover.add",
+                                                    "Add",
+                                                ))
+                                                .strong()
+                                                .color(tokens.accent_ink),
+                                            )
+                                            .fill(tokens.accent),
+                                        )
+                                        .clicked()
+                                    {
+                                        mw_download_request = Some((
+                                            book.clone(),
+                                            learning_language_now.clone(),
+                                        ));
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+                return;
+            }
             if results.is_empty() {
                 if !is_searching {
                     if searched {
@@ -605,5 +1269,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     if let Some(book) = download_request {
         start_download(book);
+    }
+    if let Some((book, learning_language)) = mw_download_request {
+        start_mediawiki_download(book, learning_language);
     }
 }

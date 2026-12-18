@@ -712,12 +712,17 @@ fn apply_review_grade(app: &mut WordHunterApp, lang: &str, key: &str, quality: i
         .profiles
         .entry(lang.to_string())
         .or_insert_with(|| Profile::new(lang, lang));
+    let mut applied = false;
     if let Some(entry) = profile.vocab.get_mut(key) {
         srs::apply_review(entry, quality, &algorithm);
         entry.updated_at = crate::model::now_iso();
+        applied = true;
     }
     srs::record_review_day(profile);
     app.save();
+    if applied && app.data.prefs.status_sounds_enabled {
+        crate::tts::play_review_grade_sound(quality);
+    }
 }
 
 /// Delete the selected word's vocab entry (production
@@ -1366,6 +1371,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             if let Some(status) = keys.digit_status {
                 if let Some(key) = app.selected_word_key.clone() {
                     let mut word_label = key.clone();
+                    let mut status_changed = false;
                     {
                         let profile = app
                             .data
@@ -1373,6 +1379,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             .entry(lang.clone())
                             .or_insert_with(|| Profile::new(&lang, &lang));
                         if let Some(entry) = profile.vocab.get_mut(&key) {
+                            status_changed = entry.status != status;
                             entry.status = status;
                             if status == VocabStatus::Learning
                                 && entry.learning_started_at.is_empty()
@@ -1384,6 +1391,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     }
                     app.save();
+                    if status_changed && app.data.prefs.status_sounds_enabled {
+                        crate::tts::play_status_sound(status);
+                    }
                     app.set_status(format!("{word_label}: {}", status.as_str()));
                 }
             }
@@ -3295,6 +3305,9 @@ fn show_word_panel(
         .unwrap_or_default();
 
     let mut do_save = false;
+    // Status set by the status buttons this frame (only when it differs
+    // from the entry's previous status, like production `setWordStatus`).
+    let mut status_sound: Option<VocabStatus> = None;
     let mut grade: Option<i32> = None;
     let mut grade_via_review = false;
     let mut reveal_requested = false;
@@ -3384,6 +3397,9 @@ fn show_word_panel(
                         )
                         .clicked()
                     {
+                        if entry.status != *status {
+                            status_sound = Some(*status);
+                        }
                         entry.status = *status;
                         if *status == VocabStatus::Learning && entry.learning_started_at.is_empty()
                         {
@@ -3710,12 +3726,17 @@ fn show_word_panel(
             .profiles
             .entry(lang.to_string())
             .or_insert_with(|| Profile::new(lang, lang));
+        let mut applied = false;
         if let Some(entry) = profile.vocab.get_mut(&key) {
             srs::apply_review(entry, quality, &srs_algorithm);
             entry.updated_at = crate::model::now_iso();
+            applied = true;
         }
         srs::record_review_day(profile);
         do_save = true;
+        if applied && app.data.prefs.status_sounds_enabled {
+            crate::tts::play_review_grade_sound(quality);
+        }
         if grade_via_review {
             // The show() advance step selects the next in-text-due word.
             app.reader.review_advance_pending = true;
@@ -3794,6 +3815,11 @@ fn show_word_panel(
     }
     if do_save {
         app.save();
+        if let Some(status) = status_sound {
+            if app.data.prefs.status_sounds_enabled {
+                crate::tts::play_status_sound(status);
+            }
+        }
         if grade.is_some() {
             app.set_status("Review recorded.");
         } else {

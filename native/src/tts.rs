@@ -7,6 +7,7 @@
 //! worker thread. Playback (`TtsPlayer`) owns the rodio output stream and
 //! sink and must only be touched from the UI thread.
 
+use crate::model::VocabStatus;
 use std::fmt;
 
 pub const DESKTOP_ONLY_ERROR: &str = "Text-to-speech is desktop-only in this build.";
@@ -241,3 +242,222 @@ impl Default for TtsPlayer {
         Self::new()
     }
 }
+
+/// One oscillator blip of a feedback tone: frequency, start offset and
+/// duration in seconds, and whether it is a triangle (vs sine) wave.
+/// Mirrors `StatusTone` in production `src/web/js/status-sounds.ts`.
+#[cfg(not(target_os = "android"))]
+#[derive(Debug, Clone, Copy)]
+struct ToneSpec {
+    frequency: f32,
+    offset: f32,
+    duration: f32,
+    triangle: bool,
+}
+
+/// Production `STATUS_TONES`: the motif played per word status.
+#[cfg(not(target_os = "android"))]
+fn status_tones(status: VocabStatus) -> &'static [ToneSpec] {
+    match status {
+        VocabStatus::New => &[ToneSpec {
+            frequency: 523.25,
+            offset: 0.0,
+            duration: 0.11,
+            triangle: false,
+        }],
+        VocabStatus::Learning => &[
+            ToneSpec {
+                frequency: 392.0,
+                offset: 0.0,
+                duration: 0.12,
+                triangle: true,
+            },
+            ToneSpec {
+                frequency: 493.88,
+                offset: 0.09,
+                duration: 0.14,
+                triangle: true,
+            },
+        ],
+        VocabStatus::Known => &[
+            ToneSpec {
+                frequency: 523.25,
+                offset: 0.0,
+                duration: 0.11,
+                triangle: false,
+            },
+            ToneSpec {
+                frequency: 659.25,
+                offset: 0.075,
+                duration: 0.12,
+                triangle: false,
+            },
+            ToneSpec {
+                frequency: 783.99,
+                offset: 0.15,
+                duration: 0.18,
+                triangle: false,
+            },
+        ],
+        VocabStatus::Ignored => &[
+            ToneSpec {
+                frequency: 369.99,
+                offset: 0.0,
+                duration: 0.13,
+                triangle: true,
+            },
+            ToneSpec {
+                frequency: 277.18,
+                offset: 0.09,
+                duration: 0.18,
+                triangle: false,
+            },
+        ],
+    }
+}
+
+/// Production `REVIEW_GRADE_TONES`: one rising sine blip per grade 1–5.
+#[cfg(not(target_os = "android"))]
+fn grade_tone(quality: i32) -> Option<&'static [ToneSpec]> {
+    // One literal table per grade (a runtime `frequency` variable would
+    // not const-promote to a `&'static` slice).
+    let tones: &[ToneSpec] = match quality {
+        1 => &[ToneSpec {
+            frequency: 329.63,
+            offset: 0.0,
+            duration: 0.08,
+            triangle: false,
+        }],
+        2 => &[ToneSpec {
+            frequency: 392.0,
+            offset: 0.0,
+            duration: 0.08,
+            triangle: false,
+        }],
+        3 => &[ToneSpec {
+            frequency: 440.0,
+            offset: 0.0,
+            duration: 0.08,
+            triangle: false,
+        }],
+        4 => &[ToneSpec {
+            frequency: 523.25,
+            offset: 0.0,
+            duration: 0.08,
+            triangle: false,
+        }],
+        5 => &[ToneSpec {
+            frequency: 659.25,
+            offset: 0.0,
+            duration: 0.08,
+            triangle: false,
+        }],
+        _ => return None,
+    };
+    Some(tones)
+}
+
+/// Mix `tones` into a short 16-bit PCM WAV in memory: 18 ms attack per
+/// tone, linear decay to silence at the tone end (production fades each
+/// oscillator out over its duration), at the production default level
+/// (volume 0.55 × master gain 0.18 ≈ 0.1).
+#[cfg(not(target_os = "android"))]
+fn render_tones_wav(tones: &[ToneSpec]) -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 44_100;
+    const AMPLITUDE: f32 = 0.1;
+    const ATTACK_SECONDS: f32 = 0.018;
+
+    let total_seconds: f32 = tones
+        .iter()
+        .map(|tone| tone.offset + tone.duration)
+        .fold(0.0, f32::max)
+        + 0.02;
+    let sample_count = (total_seconds * SAMPLE_RATE as f32).ceil() as usize;
+    let mut samples = vec![0.0f32; sample_count];
+    for tone in tones {
+        let start = (tone.offset * SAMPLE_RATE as f32) as usize;
+        let count = (tone.duration * SAMPLE_RATE as f32) as usize;
+        for (index, out) in samples.iter_mut().skip(start).take(count).enumerate() {
+            let t = index as f32 / SAMPLE_RATE as f32;
+            let angle = std::f32::consts::TAU * tone.frequency * t;
+            let wave = if tone.triangle {
+                (2.0 / std::f32::consts::PI) * angle.sin().asin()
+            } else {
+                angle.sin()
+            };
+            let attack = (t / ATTACK_SECONDS).min(1.0);
+            let decay = ((tone.duration - t) / tone.duration).max(0.0);
+            *out += wave * attack * decay * AMPLITUDE;
+        }
+    }
+
+    let data_len = (samples.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + samples.len() * 2);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for sample in samples {
+        let value = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        wav.extend_from_slice(&value.to_le_bytes());
+    }
+    wav
+}
+
+/// Play `tones` on a detached thread through a one-shot rodio sink, so
+/// the UI thread never blocks on audio. Every failure (no output
+/// device, decode error) is silently ignored.
+#[cfg(not(target_os = "android"))]
+fn play_tones(tones: &'static [ToneSpec]) {
+    if tones.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("status-sound".to_string())
+        .spawn(move || {
+            let wav = render_tones_wav(tones);
+            if let Ok((stream, handle)) = rodio::OutputStream::try_default() {
+                let _ = &stream; // keep the stream alive until playback ends
+                if let Ok(sink) = rodio::Sink::try_new(&handle) {
+                    if let Ok(source) = rodio::Decoder::new(std::io::Cursor::new(wav)) {
+                        sink.append(source);
+                        sink.sleep_until_end();
+                    }
+                }
+            }
+        });
+}
+
+/// Play the short feedback motif for a word status (production
+/// `playStatusSound`). Callers gate on `Prefs::status_sounds_enabled`.
+/// Fire-and-forget; a no-op on Android / when no audio device exists.
+#[cfg(not(target_os = "android"))]
+pub fn play_status_sound(status: VocabStatus) {
+    play_tones(status_tones(status));
+}
+
+#[cfg(target_os = "android")]
+pub fn play_status_sound(_status: VocabStatus) {}
+
+/// Play the single pitch blip for a review grade 1–5 (production
+/// `playReviewGradeSound`); unknown grades play nothing. Callers gate
+/// on `Prefs::status_sounds_enabled`. Fire-and-forget; a no-op on
+/// Android / when no audio device exists.
+#[cfg(not(target_os = "android"))]
+pub fn play_review_grade_sound(quality: i32) {
+    if let Some(tones) = grade_tone(quality) {
+        play_tones(tones);
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn play_review_grade_sound(_quality: i32) {}
