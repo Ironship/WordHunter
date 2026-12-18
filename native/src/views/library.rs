@@ -1397,6 +1397,76 @@ type FileImportResult = Result<
     String,
 >;
 
+/// Import one picked file (desktop rfd dialog or Android SAF copy)
+/// by extension dispatch, exactly like production's file import.
+fn import_picked_file(app: &mut WordHunterApp, path: &Path) {
+    let extension = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if extension == "lua" {
+        // WordHunterWoW SavedVariables: vocabulary rows, not a text.
+        import_wow_addon(app, path);
+    } else {
+        // Same language `add_text` below gives the new TextDoc, so
+        // OCR (PDF fallback / images) recognizes in that language.
+        let lang = app.current_lang();
+        let imported: FileImportResult = match extension.as_str() {
+            "epub" => crate::import_formats::epub_text_and_cover(path)
+                .map(|(text, cover, author)| (text, cover, author, Vec::new(), String::new())),
+            // Text layer first; scanned PDFs fall back to OCR
+            // (with per-page word boxes) here.
+            "pdf" => crate::import_formats::pdf_import(path, &lang)
+                .map(|(text, pages, engine)| (text, None, String::new(), pages, engine)),
+            "jpg" | "jpeg" | "png" | "webp" => crate::import_formats::image_ocr_import(path, &lang)
+                .map(|(text, pages, engine)| (text, None, String::new(), pages, engine)),
+            "mobi" | "azw" | "azw3" => crate::import_formats::mobi_text_and_cover(path)
+                .map(|(text, cover, author)| (text, cover, author, Vec::new(), String::new())),
+            "srt" | "vtt" => crate::import_formats::subtitle_text(path)
+                .map(|text| (text, None, String::new(), Vec::new(), String::new())),
+            _ => std::fs::read_to_string(path)
+                .map(|text| (text, None, String::new(), Vec::new(), String::new()))
+                .map_err(|e| format!("Could not import file: {e}")),
+        };
+        match imported {
+            Ok((content, _cover, _author, _pages, _engine)) if content.trim().is_empty() => {
+                app.set_status("Imported file is empty.");
+            }
+            Ok((content, cover, author, ocr_pages, ocr_engine)) => {
+                let title = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Untitled".to_string());
+                // PDF imports (text layer or OCR) keep the file
+                // path so the reader can render page images.
+                let source_path = if extension == "pdf" {
+                    path.to_string_lossy().into_owned()
+                } else {
+                    String::new()
+                };
+                // EPUB/MOBI carry their dc:creator here; other
+                // formats pass "" (add_text keeps it empty).
+                add_text(
+                    app,
+                    &title,
+                    &author,
+                    &lang,
+                    &content,
+                    "file",
+                    "",
+                    cover.as_deref().unwrap_or(""),
+                    &source_path,
+                    ocr_pages,
+                    &ocr_engine,
+                );
+            }
+            Err(e) => {
+                app.set_status(e);
+            }
+        }
+    }
+}
+
 /// YouTube requests for `show()` to apply (the file-import handler runs
 /// inline here, as before).
 fn show_import_card(
@@ -1426,6 +1496,19 @@ fn show_import_card(
     );
     ui.add_space(8.0);
 
+    // Android SAF picker outcome (launched from the import button below):
+    // copy the granted URI into files/imports and import it like desktop.
+    #[cfg(target_os = "android")]
+    if let Some(outcome) = crate::android_jni::poll_document_picker() {
+        match outcome {
+            Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
+                Ok(path) => import_picked_file(app, &path),
+                Err(e) => app.set_status(e),
+            },
+            Err(_) => {} // cancelled: silent, like the desktop dialog
+        }
+    }
+
     // --- Import file (full-width outlined, production file button) ----------
     if ui
         .add(
@@ -1450,88 +1533,14 @@ fn show_import_card(
                 .add_filter("WordHunterWoW SavedVariables", &["lua"])
                 .pick_file()
             {
-                let extension = path
-                    .extension()
-                    .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
-                    .unwrap_or_default();
-                if extension == "lua" {
-                    // WordHunterWoW SavedVariables: vocabulary rows, not a text.
-                    import_wow_addon(app, &path);
-                } else {
-                    // Same language `add_text` below gives the new TextDoc, so
-                    // OCR (PDF fallback / images) recognizes in that language.
-                    let lang = app.current_lang();
-                    let imported: FileImportResult = match extension.as_str() {
-                        "epub" => crate::import_formats::epub_text_and_cover(&path).map(
-                            |(text, cover, author)| {
-                                (text, cover, author, Vec::new(), String::new())
-                            },
-                        ),
-                        // Text layer first; scanned PDFs fall back to OCR
-                        // (with per-page word boxes) here.
-                        "pdf" => crate::import_formats::pdf_import(&path, &lang).map(
-                            |(text, pages, engine)| (text, None, String::new(), pages, engine),
-                        ),
-                        "jpg" | "jpeg" | "png" | "webp" => crate::import_formats::image_ocr_import(
-                            &path, &lang,
-                        )
-                        .map(|(text, pages, engine)| (text, None, String::new(), pages, engine)),
-                        "mobi" | "azw" | "azw3" => crate::import_formats::mobi_text_and_cover(
-                            &path,
-                        )
-                        .map(|(text, cover, author)| {
-                            (text, cover, author, Vec::new(), String::new())
-                        }),
-                        "srt" | "vtt" => crate::import_formats::subtitle_text(&path)
-                            .map(|text| (text, None, String::new(), Vec::new(), String::new())),
-                        _ => std::fs::read_to_string(&path)
-                            .map(|text| (text, None, String::new(), Vec::new(), String::new()))
-                            .map_err(|e| format!("Could not import file: {e}")),
-                    };
-                    match imported {
-                        Ok((content, _cover, _author, _pages, _engine))
-                            if content.trim().is_empty() =>
-                        {
-                            app.set_status("Imported file is empty.");
-                        }
-                        Ok((content, cover, author, ocr_pages, ocr_engine)) => {
-                            let title = path
-                                .file_stem()
-                                .map(|s| s.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| "Untitled".to_string());
-                            // PDF imports (text layer or OCR) keep the file
-                            // path so the reader can render page images.
-                            let source_path = if extension == "pdf" {
-                                path.to_string_lossy().into_owned()
-                            } else {
-                                String::new()
-                            };
-                            // EPUB/MOBI carry their dc:creator here; other
-                            // formats pass "" (add_text keeps it empty).
-                            add_text(
-                                app,
-                                &title,
-                                &author,
-                                &lang,
-                                &content,
-                                "file",
-                                "",
-                                cover.as_deref().unwrap_or(""),
-                                &source_path,
-                                ocr_pages,
-                                &ocr_engine,
-                            );
-                        }
-                        Err(e) => {
-                            app.set_status(e);
-                        }
-                    }
-                }
+                import_picked_file(app, &path);
             }
         }
         #[cfg(target_os = "android")]
         {
-            app.set_status("File import is desktop-only in this build.");
+            if !crate::android_jni::open_document_picker("*/*") {
+                app.set_status("Could not open the file picker.");
+            }
         }
     }
     ui.add_space(10.0);

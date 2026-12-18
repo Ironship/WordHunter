@@ -57,8 +57,10 @@ target_sdk_version = 35
 label = "Word Hunter"
 theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
 extract_native_libs = true
+has_code = true
 
 [package.metadata.android.application.activity]
+name = "com.wordhunter.app.MainActivity"
 label = "Word Hunter"
 exported = true
 

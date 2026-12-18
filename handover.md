@@ -107,9 +107,14 @@ disabled hides rows but preserves credentials), `uiScale`, `wordDetectionAlgorit
 **Android** — full app runs (aarch64 APK via cargo-apk, minSdk 24). JNI bridge (`android_jni.rs`):
 `ACTION_VIEW` intents (scheme allowlist https/http/market/mailto) used by reader dictionary/YouGlish
 and translator links; PDF page rasterization via platform `PdfRenderer` (8 Mpx cap) replacing the old
-desktop-only stub. Both verified on the x86_64 emulator (ARM translation). **Gap:** file import on
-Android is still a "desktop-only" stub — no SAF picker, so PDFs/books cannot be imported on Android
-yet (users rely on sync/transfer). Android TTS does not exist natively (`synthesize` stubs).
+desktop-only stub + the PDF page header is enabled on Android too. Both verified on the x86_64
+emulator (ARM translation). **File import works via SAF picker**: manifest activity is a custom
+`NativeActivity` subclass (`com.wordhunter.app.MainActivity`, source in `native/android-picker/`)
+that records picker results in a static field; Rust polls it, copies the granted URI into
+`<files>/imports/<display name>`, and imports through the exact desktop dispatch — **the dex must
+be injected into every APK** (`scripts/inject-picker-dex.ps1`, §5/§7), otherwise the app crashes
+on launch with ClassNotFound. Remaining gaps: other picker sites (Export ZIP import, cover upload,
+reader image picker) still use desktop dialogs; Android TTS does not exist natively (`synthesize` stubs).
 
 ## 4. Data formats & interoperability (critical — don't break)
 
@@ -152,17 +157,19 @@ $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$b\aarch64-linux-android24-clang
 $env:CC_aarch64_linux_android=$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
 $env:CXX_aarch64_linux_android="$b\aarch64-linux-android24-clang++.cmd"
 $env:AR_aarch64_linux_android="$b\llvm-ar.exe"
-$env:CARGO_APK_RELEASE_KEYSTORE="$env:TEMP\wh-keystore.jks"   # password/alias: android/android
-$env:CARGO_APK_RELEASE_KEYALIAS="android"
+$env:CARGO_APK_RELEASE_KEYSTORE="$env:TEMP\wh-keystore.jks"   # password "android"; actual keystore alias is "wh"
 $env:CARGO_APK_RELEASE_KEYSTORE_PASSWORD="android"; $env:CARGO_APK_RELEASE_KEY_PASSWORD="android"
 cargo apk build --release --manifest-path native/Cargo.toml
-# debug build: omit --release and keystore env (uses ~/.android/debug.keystore; uninstall release first — different signature)
+.\native\scripts\inject-picker-dex.ps1            # REQUIRED: compiles MainActivity.java -> classes.dex, injects, zipaligns, re-signs (release alias "wh")
+# debug build: omit --release and keystore env (uses ~/.android/debug.keystore; uninstall release first — different signature),
+# then .\native\scripts\inject-picker-dex.ps1 -Debug. Without the dex step the app crashes on launch (ClassNotFound).
 ```
 Emulator: AVD `wh_test_x86` (Google-APIs x86_64, ARM translation for aarch64 APK),
 SDK at `%LOCALAPPDATA%\Android\Sdk`, NDK 27.0.12077973. Launch:
 `emulator.exe -avd wh_test_x86 -no-window -no-audio -no-boot-anim`, then
 `adb install -r native\target\release\apk\wordhunter-native.apk` +
-`adb shell am start -n com.wordhunter.native/android.app.NativeActivity`.
+`adb shell am start -n com.wordhunter.native/com.wordhunter.app.MainActivity`
+(the manifest activity is our subclass; `android.app.NativeActivity` no longer exists as entry).
 Debug APKs are debuggable (`run-as` works; release is not). `adb root` works on this emulator.
 
 ## 6. Verification playbook (how things were actually proven)
@@ -198,6 +205,17 @@ only *called* on Android). Seeded in `android_main` from `AndroidApp::vm_as_ptr(
   cfg-gated no-op off Android. Errors otherwise vanish (callers ignore them by design).
 - The egui app thread is *not* the UI thread; `startActivity` from it works without
   `FLAG_ACTIVITY_NEW_TASK` because the context is the Activity itself.
+- **SAF picker plumbing**: the NDK glue drops `onActivityResult`, and cargo-apk's manifest schema
+  allows only one activity — so the manifest activity *is* our subclass
+  (`com.wordhunter.app.MainActivity` in `native/android-picker/`, compiled to `classes.dex` and
+  injected post-build by `scripts/inject-picker-dex.ps1`). Two gotchas that cost an hour each:
+  (1) metadata must set `has_code = true` on `[package.metadata.android.application]`, else
+  PackageManager builds the classloader with **no dex elements** (ndK-build defaults `hasCode=false`)
+  and any app class is ClassNotFound; (2) `native` is a Java keyword — the package is `com.wordhunter.app`.
+  From attached threads, `find_class` resolves against the boot classpath: load the activity class
+  through `activity.getClassLoader().loadClass(...)` (`main_activity_class` helper). Picker API:
+  `open_document_picker` / `poll_document_picker` / `copy_picker_uri_to_file` (copies into
+  `<files>/imports/`); `rfd` 0.15 has no Android backend at all.
 
 ## 8. Environment & egui quirks (the user has 3 monitors!)
 
@@ -240,8 +258,8 @@ Save round-trip at 1,017 records (Tauri): 222/529 ms. Native save timing at that
 
 1. **Retry live bulk-add E2E** when Gutendex recovers: Discover → search → Select all → Add selected →
    expect toast `Added N books.` / `…with skipped`. Do it when the user pauses mouse activity.
-2. **Android SAF file picker** (replace "desktop-only" import stub) so books can be imported on Android;
-   then verify PDF page rendering *in the Reader UI* on device (JNI render itself is proven, §7).
+2. ~~Android SAF file picker~~ **Done** (Library import; PDF rendering verified in the Reader UI on
+   Android). Remaining picker sites on Android: Export ZIP import, cover upload, reader image picker.
 3. Paste-image authoring in the book-edit dialog (`[IMG:…]` insertion, production 16 MB cap) and
    live-mirror writing of book images (ZIP paths already done).
 4. Bookmarks tabs row + OCR-overlay bookmark ribbons (inline ribbons in text body are done).

@@ -1073,12 +1073,13 @@ fn delete_selected_word(app: &mut WordHunterApp, lang: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// PDF page image (desktop): pdftoppm render + PNG decode on a worker thread,
-// egui texture created on the UI thread (flashcards.rs image-cache pattern,
-// keyed by local file identity instead of URL).
+// PDF page image: pdftoppm render on desktop, platform PdfRenderer
+// on Android (import_formats::render_pdf_page_png); PNG decode on a
+// worker thread, egui texture created on the UI thread
+// (flashcards.rs image-cache pattern, keyed by local file identity
+// instead of URL).
 // ---------------------------------------------------------------------------
 
-#[cfg(not(target_os = "android"))]
 use std::collections::{HashMap, HashSet};
 
 /// 1-based PDF page containing char offset `pos_chars`: 1 + the number of
@@ -1091,12 +1092,10 @@ fn page_of_position(content: &str, pos_chars: usize) -> u32 {
         .count() as u32
 }
 
-#[cfg(not(target_os = "android"))]
 fn pdf_total_pages(content: &str) -> u32 {
     1 + content.chars().filter(|&c| c == '\u{C}').count() as u32
 }
 
-#[cfg(not(target_os = "android"))]
 struct PdfPageImage {
     width: u32,
     height: u32,
@@ -1104,10 +1103,8 @@ struct PdfPageImage {
 }
 
 /// `(path, 1-based page, mtime nanos since epoch, file length, dpi)`
-#[cfg(not(target_os = "android"))]
 type PdfPageKey = (String, u32, u128, u64, u32);
 
-#[cfg(not(target_os = "android"))]
 #[derive(Default)]
 struct PdfPageCache {
     textures: HashMap<PdfPageKey, egui::TextureHandle>,
@@ -1115,13 +1112,11 @@ struct PdfPageCache {
     failed: HashSet<PdfPageKey>,
 }
 
-#[cfg(not(target_os = "android"))]
 fn pdf_page_cache() -> &'static std::sync::Mutex<PdfPageCache> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<PdfPageCache>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(PdfPageCache::default()))
 }
 
-#[cfg(not(target_os = "android"))]
 fn render_and_decode_pdf_page(pdf_path: &str, page: u32, dpi: u32) -> Option<PdfPageImage> {
     let png = crate::import_formats::render_pdf_page_png(pdf_path, page, dpi).ok()?;
     let rgba = image::load_from_memory(&png).ok()?.to_rgba8();
@@ -1136,7 +1131,6 @@ fn render_and_decode_pdf_page(pdf_path: &str, page: u32, dpi: u32) -> Option<Pdf
 /// Cached texture for `key`, spawning the render+decode worker on first
 /// sight. `None` while loading or after a failure (failures never retry
 /// this session, like the flashcards cache).
-#[cfg(not(target_os = "android"))]
 fn pdf_page_texture(ui: &egui::Ui, key: &PdfPageKey) -> Option<egui::TextureHandle> {
     let mut cache = pdf_page_cache()
         .lock()
@@ -1395,14 +1389,12 @@ fn resolve_overlay_word_click(
 
 /// Production PDF zoom step/clamp (pdf-ocr-renderer.ts: step 0.15,
 /// range 0.75..=3); rounded to 0.05 steps to avoid float drift.
-#[cfg(not(target_os = "android"))]
 fn adjust_pdf_zoom(current: f64, delta: f64) -> f64 {
     (((current + delta) * 20.0).round() / 20.0).clamp(0.75, 3.0)
 }
 
 /// Char range `[start, end)` of the 1-based PDF page segment in
 /// `content` (segments split on form feeds, production joining).
-#[cfg(not(target_os = "android"))]
 fn pdf_page_char_range(content: &str, page: u32) -> (usize, usize) {
     let mut start = 0usize;
     let mut current = 1u32;
@@ -1418,10 +1410,9 @@ fn pdf_page_char_range(content: &str, page: u32) -> (usize, usize) {
     (start, content.chars().count())
 }
 
-/// Page-image header (desktop, PDF-sourced texts only): centered current
+/// Page-image header (PDF-sourced texts only): centered current
 /// page image with ‹/› override buttons and a small "Page N" caption.
 /// Renders nothing when `source_path` is empty or the file is gone.
-#[cfg(not(target_os = "android"))]
 fn show_pdf_page_header(
     ui: &mut egui::Ui,
     text_id: &str,
@@ -1486,17 +1477,15 @@ fn show_pdf_page_header(
             if size.x > 0.0 && size.y > 0.0 {
                 let avail_w = ui.available_width();
                 let avail_h = ui.available_height();
-                let scale = ((380.0 * *pdf_zoom as f32) / size.y)
-                    .min(if avail_w > 0.0 {
-                        avail_w / size.x
-                    } else {
-                        f32::INFINITY
-                    })
-                    .min(if avail_h > 0.0 {
-                        avail_h / size.y
-                    } else {
-                        f32::INFINITY
-                    });
+                // NOTE: no available-height clamp — in the Pocket reader the
+                // remaining viewport height is tiny and would crush the page
+                // image to a postage stamp; the body scrolls instead.
+                let _ = avail_h;
+                let scale = ((380.0 * *pdf_zoom as f32) / size.y).min(if avail_w > 0.0 {
+                    avail_w / size.x
+                } else {
+                    f32::INFINITY
+                });
                 let sized = egui::load::SizedTexture::new(texture.id(), size);
                 let image_response = ui.add(
                     egui::Image::new(sized)
@@ -1705,7 +1694,6 @@ fn clear_ocr_correction(app: &mut WordHunterApp) {
 /// page segment: production `findPdfSentenceRange`'s fallback boundary
 /// scan (last `. ! ? 。 ！ ？`/newline before the word; first terminator
 /// run plus closing quotes/brackets after it), whitespace-trimmed.
-#[cfg(not(target_os = "android"))]
 fn pdf_sentence_range(segment: &str, word_start: usize, word_end: usize) -> Option<(usize, usize)> {
     fn is_terminator(c: char) -> bool {
         matches!(c, '.' | '!' | '?' | '。' | '！' | '？')
@@ -1771,7 +1759,6 @@ fn pdf_sentence_range(segment: &str, word_start: usize, word_end: usize) -> Opti
 
 /// Byte range of the word token containing `local_byte` in a page
 /// segment (production's page-local `wordIndex` token).
-#[cfg(not(target_os = "android"))]
 fn pdf_word_byte_range(
     segment: &str,
     local_byte: usize,
@@ -1796,7 +1783,6 @@ fn pdf_word_byte_range(
 
 /// Resolve a document-global byte offset to its PDF page segment and
 /// sentence range: `(1-based page, segment, (start, end))`.
-#[cfg(not(target_os = "android"))]
 fn pdf_sentence_seed(
     content: &str,
     global_byte: usize,
@@ -3946,8 +3932,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 // frame's galley layout below and consumed by NEXT frame's ↑/↓.
                                 let mut visual_positions: Vec<Option<VisualPos>> =
                                     vec![None; word_positions.len()];
-                                // PDF page image above the text body (desktop, PDF imports only).
-                                #[cfg(not(target_os = "android"))]
+                                // PDF page image above the text body (PDF imports only;
+                                // Android renders via the PdfRenderer JNI bridge).
                                 {
                                     let correct_label = {
                                         let label = app.t("reader.pdfCorrectText");

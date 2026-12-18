@@ -153,6 +153,412 @@ pub fn open_url_android(url: &str) -> bool {
     result.is_ok()
 }
 
+/// Load `com.wordhunter.app.MainActivity` through the activity's own
+/// classloader (attached threads resolve `find_class` against the
+/// boot classpath, which cannot see the app dex).
+fn main_activity_class<'a>(
+    env: &mut jni::Env<'a>,
+    activity: &jni::objects::JObject,
+) -> Result<jni::objects::JClass<'a>, jni::errors::Error> {
+    use jni::objects::JClass;
+    use jni::JValue;
+
+    let loader = env
+        .call_method(
+            activity,
+            jni::jni_str!("getClassLoader"),
+            jni::jni_sig!("()Ljava/lang/ClassLoader;"),
+            &[],
+        )?
+        .l()?;
+    let name = env.new_string("com.wordhunter.app.MainActivity")?;
+    let cls_obj = env
+        .call_method(
+            &loader,
+            jni::jni_str!("loadClass"),
+            jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+            &[JValue::Object(&name)],
+        )?
+        .l()?;
+    // SAFETY: loadClass just returned this class object.
+    Ok(unsafe { JClass::from_raw(env, cls_obj.as_raw()) })
+}
+
+/// Request code shared with `MainActivity` (picker results land in
+/// its static `pickerResultUri` field; see android-picker source).
+const PICKER_REQUEST_CODE: i32 = 0xAC71;
+
+static PICKER_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn read_picker_field(
+    env: &mut jni::Env,
+    activity: &jni::objects::JObject,
+) -> Result<Option<String>, jni::errors::Error> {
+    use jni::objects::JString;
+
+    let cls = main_activity_class(env, activity)?;
+    let obj = env
+        .get_static_field(
+            &cls,
+            jni::jni_str!("pickerResultUri"),
+            jni::jni_sig!("Ljava/lang/String;"),
+        )?
+        .l()?;
+    if obj.is_null() {
+        Ok(None)
+    } else {
+        // SAFETY: static field type is String (checked by signature).
+        let s: JString = unsafe { JString::from_raw(env, obj.as_raw()) };
+        Ok(Some(s.to_string()))
+    }
+}
+
+fn clear_picker_field(
+    env: &mut jni::Env,
+    activity: &jni::objects::JObject,
+) -> Result<(), jni::errors::Error> {
+    use jni::objects::JObject;
+    use jni::JValue;
+
+    let cls = main_activity_class(env, activity)?;
+    let null_obj = JObject::default();
+    env.set_static_field(
+        &cls,
+        jni::jni_str!("pickerResultUri"),
+        jni::jni_sig!("Ljava/lang/String;"),
+        JValue::Object(&null_obj),
+    )
+}
+
+/// Launch the system document picker (`ACTION_OPEN_DOCUMENT`) for
+/// one file of `mime` type. Returns true when the picker was shown;
+/// the outcome is then delivered through `poll_document_picker`.
+/// Requires the injected picker dex (see scripts/inject-picker-dex.ps1).
+pub fn open_document_picker(mime: &str) -> bool {
+    let result = with_env(|env| -> Result<(), Box<dyn std::error::Error>> {
+        use jni::objects::JObject;
+        use jni::JValue;
+
+        let activity_raw = activity_jobject_raw()
+            .ok_or::<Box<dyn std::error::Error>>("no activity jobject".into())?;
+        let activity = unsafe { JObject::from_raw(env, activity_raw) };
+        clear_picker_field(env, &activity)?;
+        let intent_class = env.find_class(jni::jni_str!("android/content/Intent"))?;
+        let action = env.new_string("android.intent.action.OPEN_DOCUMENT")?;
+        let intent: JObject = env.new_object(
+            &intent_class,
+            jni::jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(&action)],
+        )?;
+        let category = env.new_string("android.intent.category.OPENABLE")?;
+        let _ = env.call_method(
+            &intent,
+            jni::jni_str!("addCategory"),
+            jni::jni_sig!("(Ljava/lang/String;)Landroid/content/Intent;"),
+            &[JValue::Object(&category)],
+        )?;
+        let mime_str = env.new_string(mime)?;
+        let _ = env.call_method(
+            &intent,
+            jni::jni_str!("setType"),
+            jni::jni_sig!("(Ljava/lang/String;)Landroid/content/Intent;"),
+            &[JValue::Object(&mime_str)],
+        )?;
+        env.call_method(
+            &activity,
+            jni::jni_str!("startActivityForResult"),
+            jni::jni_sig!("(Landroid/content/Intent;I)V"),
+            &[JValue::Object(&intent), JValue::Int(PICKER_REQUEST_CODE)],
+        )?
+        .v()?;
+        Ok(())
+    });
+    match &result {
+        Ok(()) => {
+            PICKER_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+        Err(e) => {
+            jlog(6, format!("open_document_picker failed: {e}"));
+            false
+        }
+    }
+}
+
+/// Poll for the document-picker outcome: `None` while pending (or no
+/// picker was launched), `Some(Err(_))` when the picker was cancelled
+/// or errored, `Some(Ok(uri))` with the picked content URI. Consumes
+/// the pending state.
+pub fn poll_document_picker() -> Option<Result<String, String>> {
+    if !PICKER_PENDING.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    let polled = with_env(
+        |env| -> Result<Option<String>, Box<dyn std::error::Error>> {
+            use jni::objects::JObject;
+
+            let activity_raw = activity_jobject_raw()
+                .ok_or::<Box<dyn std::error::Error>>("no activity jobject".into())?;
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            let value = read_picker_field(env, &activity)?;
+            if value.is_some() {
+                clear_picker_field(env, &activity)?;
+            }
+            Ok(value)
+        },
+    );
+    match polled {
+        Ok(Some(uri)) => {
+            PICKER_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+            if uri.is_empty() {
+                Some(Err("picker cancelled".to_string()))
+            } else {
+                Some(Ok(uri))
+            }
+        }
+        Ok(None) => None,
+        Err(e) => {
+            PICKER_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+            jlog(6, format!("poll_document_picker failed: {e}"));
+            Some(Err(e.to_string()))
+        }
+    }
+}
+
+fn sanitize_import_filename(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        "imported-file".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn extension_for_mime(mime: &str) -> &'static str {
+    match mime {
+        "application/pdf" => "pdf",
+        "application/epub+zip" => "epub",
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "text/plain" => "txt",
+        "text/x-subrip" => "srt",
+        "text/vtt" => "vtt",
+        _ => "bin",
+    }
+}
+
+/// Copy a picker-granted content URI into the app files dir
+/// (`<files>/imports/<display name>`) and return the local path.
+/// The copy persists across process death (unlike cacheDir), so PDF
+/// books keep a valid `source_path` for page rendering.
+pub fn copy_picker_uri_to_file(uri: &str) -> Result<std::path::PathBuf, String> {
+    let result = with_env(
+        |env| -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+            use jni::objects::{JByteArray, JObject, JString};
+            use jni::JValue;
+            use std::io::Write;
+
+            let activity_raw = activity_jobject_raw()
+                .ok_or::<Box<dyn std::error::Error>>("no activity jobject".into())?;
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            let resolver: JObject = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("getContentResolver"),
+                    jni::jni_sig!("()Landroid/content/ContentResolver;"),
+                    &[],
+                )?
+                .l()?;
+            let uri_class = env.find_class(jni::jni_str!("android/net/Uri"))?;
+            let uri_str = env.new_string(uri)?;
+            let uri_obj: JObject = env
+                .call_static_method(
+                    &uri_class,
+                    jni::jni_str!("parse"),
+                    jni::jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"),
+                    &[JValue::Object(&uri_str)],
+                )?
+                .l()?;
+            let null_obj = JObject::default();
+
+            // Display name (for the extension + title), best effort.
+            let mut display_name: Option<String> = None;
+            let cursor: JObject = env
+            .call_method(
+                &resolver,
+                jni::jni_str!("query"),
+                jni::jni_sig!(
+                    "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;"
+                ),
+                &[
+                    JValue::Object(&uri_obj),
+                    JValue::Object(&null_obj),
+                    JValue::Object(&null_obj),
+                    JValue::Object(&null_obj),
+                    JValue::Object(&null_obj),
+                ],
+            )?
+            .l()?;
+            if !cursor.is_null() {
+                let col_name = env.new_string("_display_name")?;
+                let col_idx = env
+                    .call_method(
+                        &cursor,
+                        jni::jni_str!("getColumnIndex"),
+                        jni::jni_sig!("(Ljava/lang/String;)I"),
+                        &[JValue::Object(&col_name)],
+                    )?
+                    .i()?;
+                let has_row = env
+                    .call_method(
+                        &cursor,
+                        jni::jni_str!("moveToFirst"),
+                        jni::jni_sig!("()Z"),
+                        &[],
+                    )?
+                    .z()?;
+                if col_idx >= 0 && has_row {
+                    let value: JObject = env
+                        .call_method(
+                            &cursor,
+                            jni::jni_str!("getString"),
+                            jni::jni_sig!("(I)Ljava/lang/String;"),
+                            &[JValue::Int(col_idx)],
+                        )?
+                        .l()?;
+                    if !value.is_null() {
+                        // SAFETY: getString returns a String.
+                        let s: JString = unsafe { JString::from_raw(env, value.as_raw()) };
+                        display_name = Some(s.to_string());
+                    }
+                }
+                let _ = env.call_method(&cursor, jni::jni_str!("close"), jni::jni_sig!("()V"), &[]);
+            }
+            let mime: Option<String> = {
+                let obj: JObject = env
+                    .call_method(
+                        &resolver,
+                        jni::jni_str!("getType"),
+                        jni::jni_sig!("(Landroid/net/Uri;)Ljava/lang/String;"),
+                        &[JValue::Object(&uri_obj)],
+                    )?
+                    .l()?;
+                if obj.is_null() {
+                    None
+                } else {
+                    // SAFETY: getType returns a String.
+                    let s: JString = unsafe { JString::from_raw(env, obj.as_raw()) };
+                    Some(s.to_string())
+                }
+            };
+
+            let filename = match &display_name {
+                Some(name) if name.contains('.') => sanitize_import_filename(name),
+                _ => {
+                    let ext = mime.as_deref().map(extension_for_mime).unwrap_or("bin");
+                    format!("imported-file.{ext}")
+                }
+            };
+
+            // App files dir via Activity.getFilesDir().getAbsolutePath().
+            let files_obj: JObject = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("getFilesDir"),
+                    jni::jni_sig!("()Ljava/io/File;"),
+                    &[],
+                )?
+                .l()?;
+            let files_path_obj: JObject = env
+                .call_method(
+                    &files_obj,
+                    jni::jni_str!("getAbsolutePath"),
+                    jni::jni_sig!("()Ljava/lang/String;"),
+                    &[],
+                )?
+                .l()?;
+            // SAFETY: getAbsolutePath returns a String.
+            let files_path: JString = unsafe { JString::from_raw(env, files_path_obj.as_raw()) };
+            let imports_dir = std::path::PathBuf::from(files_path.to_string()).join("imports");
+            std::fs::create_dir_all(&imports_dir)?;
+
+            let stem = filename
+                .rsplit_once('.')
+                .map(|(s, _)| s.to_string())
+                .unwrap_or_else(|| filename.clone());
+            let ext = filename
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_string())
+                .unwrap_or_else(|| "bin".to_string());
+            let mut dest = imports_dir.join(&filename);
+            let mut counter = 2u32;
+            while dest.exists() {
+                dest = imports_dir.join(format!("{stem} ({counter}).{ext}"));
+                counter += 1;
+            }
+
+            let stream: JObject = env
+                .call_method(
+                    &resolver,
+                    jni::jni_str!("openInputStream"),
+                    jni::jni_sig!("(Landroid/net/Uri;)Ljava/io/InputStream;"),
+                    &[JValue::Object(&uri_obj)],
+                )?
+                .l()?;
+            if stream.is_null() {
+                return Err("openInputStream returned null".into());
+            }
+            let buf: JByteArray = env.new_byte_array(64 * 1024)?;
+            let mut file = std::fs::File::create(&dest)?;
+            let mut total: u64 = 0;
+            loop {
+                let read = env
+                    .call_method(
+                        &stream,
+                        jni::jni_str!("read"),
+                        jni::jni_sig!("([B)I"),
+                        &[JValue::Object(&buf)],
+                    )?
+                    .i()?;
+                if read < 0 {
+                    break;
+                }
+                if read > 0 {
+                    let n = read as usize;
+                    let mut chunk = vec![0i8; n];
+                    buf.get_region(env, 0, &mut chunk)?;
+                    let bytes: Vec<u8> = chunk.iter().map(|b| *b as u8).collect();
+                    file.write_all(&bytes)?;
+                    total += n as u64;
+                }
+            }
+            drop(file);
+            let _ = env.call_method(&stream, jni::jni_str!("close"), jni::jni_sig!("()V"), &[]);
+            jlog(
+                4,
+                format!(
+                    "copy_picker_uri_to_file: {uri} -> {} ({total} bytes)",
+                    dest.display()
+                ),
+            );
+            Ok(dest)
+        },
+    );
+    result.map_err(|e| e.to_string())
+}
+
 /// Maximum rendered bitmap pixels (production
 /// `ANDROID_PDF_MAX_BITMAP_PIXELS`).
 const MAX_BITMAP_PIXELS: i64 = 8_000_000;
