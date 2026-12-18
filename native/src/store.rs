@@ -390,6 +390,8 @@ fn parse_records_dir(
     // keys keep native defaults (theme/locale included).
     let mut prefs_applied = false;
     let mut ai_explanations_enabled: Option<bool> = None;
+    let mut tts_highlight_raw: Option<bool> = None;
+    let mut tts_highlight_version: Option<i64> = None;
     let mut dictionary_from_pref = false;
     for record in records.values().filter(|r| r.kind == "pref") {
         let Some(name) = record.key.strip_prefix("pref:") else {
@@ -541,6 +543,113 @@ fn parse_records_dir(
                 }
                 None => false,
             },
+            "highlightTokens" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.highlight_tokens = b;
+                    true
+                }
+                None => false,
+            },
+            "autoLearnOnClick" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.auto_learn_on_click = b;
+                    true
+                }
+                None => false,
+            },
+            // Captured transiently; resolved after the loop like
+            // production's ttsWordHighlightDefaultVersion migration.
+            "ttsWordHighlight" => match ybool(value) {
+                Some(b) => {
+                    tts_highlight_raw = Some(b);
+                    true
+                }
+                None => false,
+            },
+            "ttsWordHighlightDefaultVersion" => match yi64(value) {
+                Some(n) => {
+                    tts_highlight_version = Some(n);
+                    true
+                }
+                None => false,
+            },
+            "removalBehavior" => match nonempty_str(value) {
+                Some(s) if ["ignored", "delete"].contains(&s.as_str()) => {
+                    data.prefs.removal_behavior = s;
+                    true
+                }
+                _ => false,
+            },
+            "reviewReverse" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.review_reverse = b;
+                    true
+                }
+                None => false,
+            },
+            "translationSourceLanguage" => match value {
+                Value::String(s) => {
+                    data.prefs.translation_source_language = s.clone();
+                    true
+                }
+                _ => false,
+            },
+            "translationTargetLanguage" => match value {
+                Value::String(s) => {
+                    data.prefs.translation_target_language = s.clone();
+                    true
+                }
+                _ => false,
+            },
+            "aiExplanationEffort" => match value.as_str() {
+                Some(s) if ["", "minimal", "low", "medium", "high", "max"].contains(&s.trim()) => {
+                    data.prefs.ai_explanation_effort = s.trim().to_string();
+                    true
+                }
+                _ => false,
+            },
+            "aiExplanationModelsCache" => {
+                data.prefs.ai_explanation_models_cache = Some(value.clone());
+                true
+            }
+            "wordDetectionAlgorithm" => match nonempty_str(value) {
+                Some(s) if ["modern", "classic"].contains(&s.as_str()) => {
+                    data.prefs.word_detection_algorithm = s;
+                    true
+                }
+                _ => false,
+            },
+            "uiScale" => match yf64(value).filter(|n| n.is_finite()) {
+                Some(n) => {
+                    data.prefs.ui_scale = if n == 0.0 {
+                        100.0
+                    } else {
+                        n.round().clamp(80.0, 150.0)
+                    };
+                    true
+                }
+                None => false,
+            },
+            "lastReadTextIds" => match value {
+                Value::Mapping(map) => {
+                    let mut ids = BTreeMap::new();
+                    for (k, v) in map {
+                        if let (Some(ks), Some(vs)) = (k.as_str(), v.as_str()) {
+                            ids.insert(ks.to_string(), vs.to_string());
+                        }
+                    }
+                    data.prefs.last_read_text_ids = ids;
+                    true
+                }
+                _ => false,
+            },
+            "graphRange" => match nonempty_str(value) {
+                Some(s) if ["recent", "all"].contains(&s.as_str()) => {
+                    data.prefs.graph_range = s;
+                    true
+                }
+                _ => false,
+            },
             // Transient only: native has no enabled flag (empty endpoint
             // is the off switch); applied after the loop below.
             "aiExplanationsEnabled" => match ybool(value) {
@@ -684,6 +793,17 @@ fn parse_records_dir(
             _ => false,
         };
         prefs_applied |= applied;
+    }
+    // Production ttsWordHighlight migration: the stored boolean only
+    // counts when the version marker is 1; otherwise default true.
+    if tts_highlight_raw.is_some() || tts_highlight_version.is_some() {
+        data.prefs.tts_word_highlight = if tts_highlight_version == Some(1) {
+            tts_highlight_raw.unwrap_or(true)
+        } else {
+            true
+        };
+        data.prefs.tts_word_highlight_default_version = 1;
+        prefs_applied = true;
     }
     // Production disables AI with aiExplanationsEnabled=false while
     // still carrying its default endpoint; importing that endpoint
@@ -1096,15 +1216,22 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
             .map(|s| s.clone().into())
             .collect()
     };
-    vec![
+    let mut records = vec![
         ("theme", theme.into()),
         ("locale", prefs.locale.clone().into()),
         ("learningLanguage", prefs.learning_language.clone().into()),
         ("readerFontSize", f64::from(prefs.reader_font_size).into()),
+        ("uiScale", prefs.ui_scale.into()),
         ("srsAlgorithm", prefs.srs_algorithm.clone().into()),
+        (
+            "wordDetectionAlgorithm",
+            prefs.word_detection_algorithm.clone().into(),
+        ),
         ("autoAddLearningOnly", prefs.auto_add_learning_only.into()),
         ("hideKnownIgnored", prefs.hide_known_ignored.into()),
         ("highlightNewTokens", prefs.highlight_new.into()),
+        ("highlightTokens", prefs.highlight_tokens.into()),
+        ("autoLearnOnClick", prefs.auto_learn_on_click.into()),
         ("dictionaryUrl", prefs.dictionary_url.clone().into()),
         (
             "languageOnboardingDone",
@@ -1115,6 +1242,13 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
             "statusSoundVolume",
             f64::from(prefs.status_sound_volume.clamp(0.0, 1.0)).into(),
         ),
+        ("ttsWordHighlight", prefs.tts_word_highlight.into()),
+        (
+            "ttsWordHighlightDefaultVersion",
+            prefs.tts_word_highlight_default_version.into(),
+        ),
+        ("removalBehavior", prefs.removal_behavior.clone().into()),
+        ("reviewReverse", prefs.review_reverse.into()),
         (
             "inTextReviewCompletedGuesses",
             prefs.in_text_review_completed_guesses.into(),
@@ -1146,16 +1280,40 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
         ("aiExplanationsEnabled", ai_enabled.into()),
         ("aiExplanationEndpoint", prefs.ai_endpoint.clone().into()),
         ("aiExplanationModel", prefs.ai_model.clone().into()),
+        (
+            "aiExplanationEffort",
+            prefs.ai_explanation_effort.clone().into(),
+        ),
         ("aiExplanationApiKey", prefs.ai_api_key.clone().into()),
         (
             "translationProvider",
             prefs.translation_provider.clone().into(),
         ),
+        (
+            "translationSourceLanguage",
+            prefs.translation_source_language.clone().into(),
+        ),
+        (
+            "translationTargetLanguage",
+            prefs.translation_target_language.clone().into(),
+        ),
         ("deeplApiKey", prefs.deepl_api_key.clone().into()),
         ("lmStudioEndpoint", prefs.lmstudio_endpoint.clone().into()),
         ("lmStudioModel", prefs.lmstudio_model.clone().into()),
         ("ankiExportStatuses", Value::Sequence(anki_statuses)),
-    ]
+        ("lastReadTextIds", {
+            let mut map = Mapping::new();
+            for (lang, id) in &prefs.last_read_text_ids {
+                map.insert(lang.as_str().into(), id.clone().into());
+            }
+            Value::Mapping(map)
+        }),
+        ("graphRange", prefs.graph_range.clone().into()),
+    ];
+    if let Some(cache) = &prefs.ai_explanation_models_cache {
+        records.push(("aiExplanationModelsCache", cache.clone()));
+    }
+    records
 }
 
 fn ocr_boxes_payload(boxes: &[OcrWordBox]) -> Vec<Value> {

@@ -24,7 +24,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct FlashcardState {
     pub current_key: Option<String>,
     pub revealed: bool,
-    pub reverse: bool,
     /// Optional shuffled order of queue keys (empty = queue order).
     pub order: Vec<String>,
     /// Wikipedia image picker ("Add image", production `renderImageSearch`):
@@ -893,7 +892,7 @@ fn show_column(
             );
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let direction_label = if app.flashcards.reverse {
+            let direction_label = if app.data.prefs.review_reverse {
                 "Native → Foreign"
             } else {
                 "Foreign → Native"
@@ -902,7 +901,8 @@ fn show_column(
                 .button(direction_label)
                 .on_hover_text(app.t("vocab.reverseTooltip"));
             if direction_resp.clicked() {
-                app.flashcards.reverse = !app.flashcards.reverse;
+                app.data.prefs.review_reverse = !app.data.prefs.review_reverse;
+                app.save();
                 // Direction flipped: the visible side changes, so hide.
                 app.flashcards.revealed = false;
             }
@@ -1018,7 +1018,7 @@ fn show_column(
         }
     }
 
-    let reverse = app.flashcards.reverse;
+    let reverse = app.data.prefs.review_reverse;
     let revealed = app.flashcards.revealed;
     let word = if entry.word.is_empty() {
         current_key.clone()
@@ -1394,6 +1394,7 @@ fn show_column(
                             }
                         };
                         let api_key = app.data.prefs.ai_api_key.clone();
+                        let effort = app.data.prefs.ai_explanation_effort.clone();
                         let to_lang = app.data.prefs.locale.clone();
                         let from_lang = lang.clone();
                         let context = if !entry.context.is_empty() {
@@ -1436,6 +1437,7 @@ fn show_column(
                                 &endpoint,
                                 &model,
                                 &api_key,
+                                &effort,
                                 &system,
                                 &prompt,
                                 &tx,

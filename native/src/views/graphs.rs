@@ -37,11 +37,6 @@ enum GraphRange {
     All,
 }
 
-fn graph_range_state() -> &'static Mutex<GraphRange> {
-    static RANGE: OnceLock<Mutex<GraphRange>> = OnceLock::new();
-    RANGE.get_or_init(|| Mutex::new(GraphRange::Recent))
-}
-
 /// Background "Explain with AI" summary state (production
 /// `runGraphsAiExplain`); polled each frame like the reader's
 /// `ai_receiver`.
@@ -322,11 +317,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
     let active_srs = total - known;
 
-    // Range selection needs a mutable lock; render inside the card header.
-    let mut range_guard = graph_range_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let selected_range = *range_guard;
+    // Range selection persists in prefs (production `graphRange`).
+    let mut selected_range = if app.data.prefs.graph_range == "all" {
+        GraphRange::All
+    } else {
+        GraphRange::Recent
+    };
     let range_days = resolve_range_days(selected_range, &reviews_by_day, &added_by_day, today_days);
 
     // Month labels for the heatmap (i18n `graphs.monthLabels`, `Jan|Feb|…`).
@@ -392,7 +388,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .strong()
                                 .color(tokens.muted),
                         );
-                        let range_label = match *range_guard {
+                        let range_label = match selected_range {
                             GraphRange::Recent => app.t("graphs.rangeRecent"),
                             GraphRange::All => app.t("graphs.rangeAll"),
                         };
@@ -409,10 +405,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             )
                             .clicked()
                         {
-                            *range_guard = match *range_guard {
+                            selected_range = match selected_range {
                                 GraphRange::Recent => GraphRange::All,
                                 GraphRange::All => GraphRange::Recent,
                             };
+                            app.data.prefs.graph_range = match selected_range {
+                                GraphRange::Recent => "recent",
+                                GraphRange::All => "all",
+                            }
+                            .to_string();
+                            app.save();
                         }
                     });
                 });
@@ -538,7 +540,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 ai_summary_section(app, ui, &tokens, &ai_stats_text);
             });
         });
-    drop(range_guard);
 }
 
 /// Serialize the current statistics as plain text for the LLM (production
@@ -670,6 +671,7 @@ fn ai_summary_section(
             app.data.prefs.ai_model.clone()
         };
         let api_key = app.data.prefs.ai_api_key.clone();
+        let effort = app.data.prefs.ai_explanation_effort.clone();
         // Stats-mode prompts (production `ai_explainer.rs`, kind "stats").
         let system = format!(
             "You are a language-learning analytics assistant. The user provides \
@@ -694,7 +696,9 @@ fn ai_summary_section(
             state.error = None;
         }
         std::thread::spawn(move || {
-            crate::app::ai_explain_worker(&endpoint, &model, &api_key, &system, &user, &tx);
+            crate::app::ai_explain_worker(
+                &endpoint, &model, &api_key, &effort, &system, &user, &tx,
+            );
         });
         ui.ctx().request_repaint();
     }

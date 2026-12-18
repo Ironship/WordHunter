@@ -237,6 +237,29 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     });
 
+                    // Interface scale (production `uiScale`, percent
+                    // 80-150 in 5% steps; applied in App::ui).
+                    label_row(
+                        ui,
+                        tokens,
+                        &app.t("settings.uiScale").replace(
+                            "{n}",
+                            &format!("{}", app.data.prefs.ui_scale.round() as i32),
+                        ),
+                        |ui| {
+                            let mut scale = app.data.prefs.ui_scale;
+                            let response = ui.add(
+                                egui::Slider::new(&mut scale, 80.0..=150.0)
+                                    .step_by(5.0)
+                                    .show_value(false),
+                            );
+                            if response.changed() {
+                                app.data.prefs.ui_scale = scale;
+                                app.save();
+                            }
+                        },
+                    );
+
                     // Interface language (all production locales).
                     label_row(ui, tokens, "Interface language", |ui| {
                         let current = app.data.prefs.locale.clone();
@@ -567,6 +590,43 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             app.save();
                         }
                     });
+                    label_row(ui, tokens, &app.t("settings.highlight"), |ui| {
+                        let r = ui.checkbox(&mut app.data.prefs.highlight_tokens, "");
+                        if r.changed() {
+                            app.save();
+                        }
+                    });
+                    label_row(ui, tokens, &app.t("settings.autoLearn"), |ui| {
+                        let r = ui.checkbox(&mut app.data.prefs.auto_learn_on_click, "");
+                        if r.changed() {
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.autoLearnHint"));
+                    label_row(ui, tokens, "Word detection algorithm", |ui| {
+                        let current = app.data.prefs.word_detection_algorithm.clone();
+                        let mut chosen: Option<String> = None;
+                        egui::ComboBox::from_id_salt("settings-word-detection")
+                            .selected_text(match current.as_str() {
+                                "classic" => "Classic",
+                                "modern" => "Modern",
+                                other => other,
+                            })
+                            .show_ui(ui, |ui| {
+                                for (code, label) in [("modern", "Modern"), ("classic", "Classic")]
+                                {
+                                    if ui.selectable_label(current == code, label).clicked() {
+                                        chosen = Some(code.to_string());
+                                    }
+                                }
+                            });
+                        if let Some(code) = chosen {
+                            if code != app.data.prefs.word_detection_algorithm {
+                                app.data.prefs.word_detection_algorithm = code;
+                                app.save();
+                            }
+                        }
+                    });
                     label_row(ui, tokens, &app.t("settings.statusSounds"), |ui| {
                         let r = ui.checkbox(&mut app.data.prefs.status_sounds_enabled, "");
                         if r.changed() {
@@ -609,6 +669,40 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         },
                     );
                     muted_note(ui, tokens, app.t("settings.statusSoundsHint"));
+                    label_row(ui, tokens, &app.t("settings.ttsWordHighlight"), |ui| {
+                        let r = ui.checkbox(&mut app.data.prefs.tts_word_highlight, "");
+                        if r.changed() {
+                            app.data.prefs.tts_word_highlight_default_version = 1;
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.ttsWordHighlightHint"));
+                    label_row(ui, tokens, &app.t("settings.removalBehavior"), |ui| {
+                        let current = app.data.prefs.removal_behavior.clone();
+                        let mut chosen: Option<String> = None;
+                        egui::ComboBox::from_id_salt("settings-removal-behavior")
+                            .selected_text(match current.as_str() {
+                                "delete" => app.t("settings.removalBehaviorDelete"),
+                                _ => app.t("settings.removalBehaviorIgnored"),
+                            })
+                            .show_ui(ui, |ui| {
+                                for (code, key) in [
+                                    ("ignored", "settings.removalBehaviorIgnored"),
+                                    ("delete", "settings.removalBehaviorDelete"),
+                                ] {
+                                    if ui.selectable_label(current == code, app.t(key)).clicked() {
+                                        chosen = Some(code.to_string());
+                                    }
+                                }
+                            });
+                        if let Some(code) = chosen {
+                            if code != app.data.prefs.removal_behavior {
+                                app.data.prefs.removal_behavior = code;
+                                app.save();
+                            }
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.removalBehaviorHint"));
                 },
             );
 
@@ -740,6 +834,35 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
                 muted_note(ui, tokens, app.t("settings.aiAutoTriggerHint"));
+                label_row(ui, tokens, &app.t("settings.aiEffort"), |ui| {
+                    let current = app.data.prefs.ai_explanation_effort.clone();
+                    let mut chosen: Option<String> = None;
+                    egui::ComboBox::from_id_salt("settings-ai-effort")
+                        .selected_text(if current.is_empty() {
+                            "Default".to_string()
+                        } else {
+                            current.clone()
+                        })
+                        .show_ui(ui, |ui| {
+                            for code in ["", "minimal", "low", "medium", "high", "max"] {
+                                let label = if code.is_empty() {
+                                    "Default".to_string()
+                                } else {
+                                    code.to_string()
+                                };
+                                if ui.selectable_label(current == code, label).clicked() {
+                                    chosen = Some(code.to_string());
+                                }
+                            }
+                        });
+                    if let Some(code) = chosen {
+                        if code != app.data.prefs.ai_explanation_effort {
+                            app.data.prefs.ai_explanation_effort = code;
+                            app.save();
+                        }
+                    }
+                });
+                muted_note(ui, tokens, app.t("settings.aiEffortHint"));
                 ui.add_space(4.0);
                 muted_note(
                     ui,

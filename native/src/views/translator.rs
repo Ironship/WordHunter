@@ -152,10 +152,18 @@ fn show_panels(app: &mut WordHunterApp, ui: &mut egui::Ui, tokens: &crate::app::
             let (mut from_lang, mut to_lang, loading) = {
                 let mut st = state_lock();
                 if st.from_lang.is_none() {
-                    st.from_lang = Some(app.current_lang());
+                    st.from_lang = Some(if app.data.prefs.translation_source_language.is_empty() {
+                        app.current_lang()
+                    } else {
+                        app.data.prefs.translation_source_language.clone()
+                    });
                 }
                 if st.to_lang.is_none() {
-                    st.to_lang = Some(app.data.prefs.locale.clone());
+                    st.to_lang = Some(if app.data.prefs.translation_target_language.is_empty() {
+                        app.data.prefs.locale.clone()
+                    } else {
+                        app.data.prefs.translation_target_language.clone()
+                    });
                 }
                 (
                     st.from_lang.clone().unwrap(),
@@ -173,12 +181,18 @@ fn show_panels(app: &mut WordHunterApp, ui: &mut egui::Ui, tokens: &crate::app::
                 if let Some(picked) = lang_combo(ui, "translator-from", &from_lang) {
                     from_lang = picked;
                     state_lock().from_lang = Some(from_lang.clone());
+                    app.data.prefs.translation_source_language = from_lang.clone();
+                    app.save();
                 }
                 if ui.button("<->").clicked() {
                     std::mem::swap(&mut from_lang, &mut to_lang);
                     let mut st = state_lock();
                     st.from_lang = Some(from_lang.clone());
                     st.to_lang = Some(to_lang.clone());
+                    drop(st);
+                    app.data.prefs.translation_source_language = from_lang.clone();
+                    app.data.prefs.translation_target_language = to_lang.clone();
+                    app.save();
                 }
                 ui.label(
                     egui::RichText::new("TO")
@@ -189,6 +203,8 @@ fn show_panels(app: &mut WordHunterApp, ui: &mut egui::Ui, tokens: &crate::app::
                 if let Some(picked) = lang_combo(ui, "translator-to", &to_lang) {
                     to_lang = picked;
                     state_lock().to_lang = Some(to_lang.clone());
+                    app.data.prefs.translation_target_language = to_lang.clone();
+                    app.save();
                 }
             });
             ui.add_space(10.0);

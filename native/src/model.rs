@@ -794,6 +794,60 @@ pub struct Prefs {
     pub hide_known_ignored: bool,
     #[serde(default)]
     pub highlight_new: bool,
+    /// Color/underline word tokens by status in the reader
+    /// (production `highlightTokens`, default on).
+    #[serde(default = "default_true")]
+    pub highlight_tokens: bool,
+    /// Mark a freshly clicked unknown word as Learning right away
+    /// (production `autoLearnOnClick`, default off).
+    #[serde(default)]
+    pub auto_learn_on_click: bool,
+    /// Highlight the currently spoken word during TTS read-along
+    /// (production `ttsWordHighlight`, default on).
+    #[serde(default = "default_true")]
+    pub tts_word_highlight: bool,
+    /// Migration marker for the ttsWordHighlight default
+    /// (production `ttsWordHighlightDefaultVersion`, always 1).
+    #[serde(default = "default_tts_highlight_version")]
+    pub tts_word_highlight_default_version: i64,
+    /// Word removal behavior: "ignored" (keep entry) or "delete"
+    /// (production `removalBehavior`, preserved verbatim).
+    #[serde(default = "default_removal_behavior")]
+    pub removal_behavior: String,
+    /// Persisted flashcards reverse direction (production
+    /// `reviewReverse`, default off).
+    #[serde(default)]
+    pub review_reverse: bool,
+    /// Translator view source/target languages (production
+    /// `translationSourceLanguage`/`translationTargetLanguage`;
+    /// empty = derive from learning/UI language at use).
+    #[serde(default)]
+    pub translation_source_language: String,
+    #[serde(default)]
+    pub translation_target_language: String,
+    /// AI reasoning effort: "" (do not send) or minimal/low/medium/
+    /// high/max (production `aiExplanationEffort`).
+    #[serde(default)]
+    pub ai_explanation_effort: String,
+    /// Cached AI model list from endpoint discovery (production
+    /// `aiExplanationModelsCache`), preserved opaquely.
+    #[serde(default)]
+    pub ai_explanation_models_cache: Option<serde_yaml_ng::Value>,
+    /// Word detection algorithm: "modern" (default) or "classic"
+    /// (production `wordDetectionAlgorithm`).
+    #[serde(default = "default_word_detection_algorithm")]
+    pub word_detection_algorithm: String,
+    /// Interface zoom scale percent 80-150 (production `uiScale`).
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f64,
+    /// Last opened text per learning language (production
+    /// `lastReadTextIds`).
+    #[serde(default)]
+    pub last_read_text_ids: BTreeMap<String, String>,
+    /// Graphs heatmap range: "recent" (default) or "all"
+    /// (production `graphRange`).
+    #[serde(default = "default_graph_range")]
+    pub graph_range: String,
     #[serde(default)]
     pub dictionary_url: String,
     /// Full chat-completions URL for the reader's "Explain with AI" button;
@@ -1010,6 +1064,21 @@ fn default_true() -> bool {
 fn default_card_stats_mode() -> String {
     "percentages".to_string()
 }
+fn default_tts_highlight_version() -> i64 {
+    1
+}
+fn default_removal_behavior() -> String {
+    "ignored".to_string()
+}
+fn default_word_detection_algorithm() -> String {
+    "modern".to_string()
+}
+fn default_ui_scale() -> f64 {
+    100.0
+}
+fn default_graph_range() -> String {
+    "recent".to_string()
+}
 fn default_sound_volume() -> f32 {
     0.55
 }
@@ -1025,6 +1094,20 @@ impl Default for Prefs {
             auto_add_learning_only: true,
             hide_known_ignored: true,
             highlight_new: false,
+            highlight_tokens: true,
+            auto_learn_on_click: false,
+            tts_word_highlight: true,
+            tts_word_highlight_default_version: 1,
+            removal_behavior: "ignored".to_string(),
+            review_reverse: false,
+            translation_source_language: String::new(),
+            translation_target_language: String::new(),
+            ai_explanation_effort: String::new(),
+            ai_explanation_models_cache: None,
+            word_detection_algorithm: "modern".to_string(),
+            ui_scale: 100.0,
+            last_read_text_ids: BTreeMap::new(),
+            graph_range: "recent".to_string(),
             dictionary_url: "https://en.wiktionary.org/wiki/{{word}}".to_string(),
             ai_endpoint: String::new(),
             ai_model: String::new(),

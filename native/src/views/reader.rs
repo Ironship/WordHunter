@@ -1012,11 +1012,11 @@ struct OcrOverlayPage {
 /// Target words of a page text for OCR reconciliation (production
 /// `tokenizedWords` in `pdf-page-text.ts`): word token texts with any
 /// trailing punctuation attached, plus each word's char start.
-fn ocr_target_words(text: &str, lang: &str) -> Vec<(String, usize)> {
+fn ocr_target_words(text: &str, lang: &str, algorithm: &str) -> Vec<(String, usize)> {
     let mut words: Vec<(String, usize)> = Vec::new();
     let mut cursor = 0usize;
     let mut pending: Option<(String, usize)> = None;
-    tokenizer::for_each_token(text, lang, Some("modern"), |kind, token| {
+    tokenizer::for_each_token(text, lang, Some(algorithm), |kind, token| {
         let display_len = if kind == TokenKind::Image {
             format!("[IMG:{token}]").chars().count()
         } else {
@@ -1086,7 +1086,7 @@ fn build_ocr_overlay(
     } else {
         segment.to_string()
     };
-    let targets = ocr_target_words(&effective, lang);
+    let targets = ocr_target_words(&effective, lang, &app.data.prefs.word_detection_algorithm);
     let target_texts: Vec<String> = targets.into_iter().map(|(word, _)| word).collect();
     let reconciled = crate::model::reconcile_ocr_words(&source_words, &target_texts);
     if reconciled.is_empty() {
@@ -1147,7 +1147,7 @@ fn resolve_overlay_word_click(
         .iter()
         .map(|segment| segment.chars().count() + 1) // + form feed
         .sum();
-    let targets = ocr_target_words(segment, lang);
+    let targets = ocr_target_words(segment, lang, &app.data.prefs.word_detection_algorithm);
     let Some((_, char_start)) = targets.get(word_index) else {
         return false;
     };
@@ -1449,10 +1449,15 @@ fn pdf_sentence_range(segment: &str, word_start: usize, word_end: usize) -> Opti
 /// Byte range of the word token containing `local_byte` in a page
 /// segment (production's page-local `wordIndex` token).
 #[cfg(not(target_os = "android"))]
-fn pdf_word_byte_range(segment: &str, local_byte: usize, lang: &str) -> Option<(usize, usize)> {
+fn pdf_word_byte_range(
+    segment: &str,
+    local_byte: usize,
+    lang: &str,
+    algorithm: &str,
+) -> Option<(usize, usize)> {
     let mut offset = 0usize;
     let mut found: Option<(usize, usize)> = None;
-    tokenizer::for_each_token(segment, lang, Some("modern"), |kind, token| {
+    tokenizer::for_each_token(segment, lang, Some(algorithm), |kind, token| {
         let start = offset;
         offset += token.len();
         if found.is_none()
@@ -1473,6 +1478,7 @@ fn pdf_sentence_seed(
     content: &str,
     global_byte: usize,
     lang: &str,
+    algorithm: &str,
 ) -> Option<(u32, String, (usize, usize))> {
     let mut seg_start = 0usize;
     let mut page = 1u32;
@@ -1490,7 +1496,7 @@ fn pdf_sentence_seed(
         .map(|e| seg_start + e)
         .unwrap_or(content.len());
     let segment = &content[seg_start..seg_end];
-    let (ws, we) = pdf_word_byte_range(segment, global_byte - seg_start, lang)?;
+    let (ws, we) = pdf_word_byte_range(segment, global_byte - seg_start, lang, algorithm)?;
     let range = pdf_sentence_range(segment, ws, we)?;
     Some((page, segment.to_string(), range))
 }
@@ -1598,6 +1604,7 @@ fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let draft = app.reader.ocr_correction_draft.clone();
         let original = app.reader.ocr_correction_original.clone();
         let segment_snapshot = app.reader.ocr_correction_segment.clone();
+        let word_detection_algorithm = app.data.prefs.word_detection_algorithm.clone();
         clear_ocr_correction(app);
         let mut saved = false;
         if draft != original {
@@ -1649,11 +1656,14 @@ fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         probe.corrected_text = None;
                         let original = probe.effective_text();
                         let corrected = new_segment_for_ocr.trim().to_string();
-                        let target_words: Vec<String> =
-                            ocr_target_words(&new_segment_for_ocr, &language)
-                                .into_iter()
-                                .map(|(word, _)| word)
-                                .collect();
+                        let target_words: Vec<String> = ocr_target_words(
+                            &new_segment_for_ocr,
+                            &language,
+                            &word_detection_algorithm,
+                        )
+                        .into_iter()
+                        .map(|(word, _)| word)
+                        .collect();
                         let source_words = ocr_page.source_words();
                         ocr_page.words =
                             crate::model::reconcile_ocr_words(&source_words, &target_words);
@@ -1732,6 +1742,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     };
     let hide_known_ignored = app.data.prefs.hide_known_ignored;
     let highlight_new = app.data.prefs.highlight_new;
+    let highlight_tokens = app.data.prefs.highlight_tokens;
+    let word_detection_algorithm = app.data.prefs.word_detection_algorithm.clone();
     let mut selected_key = app.selected_word_key.clone();
 
     if app.reader.scroll_restored_for.as_deref() != Some(text_id.as_str()) {
@@ -1753,48 +1765,53 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             let mut tokens: Vec<TokenInfo> = Vec::new();
             let mut byte_pos = 0usize;
             let mut char_pos = 0usize;
-            tokenizer::for_each_token(paragraph, &lang, Some("modern"), |kind, token| {
-                let display = if kind == TokenKind::Image {
-                    format!("[IMG:{token}]")
-                } else {
-                    token.to_string()
-                };
-                let char_len = display.chars().count();
-                let (key, status) = if kind == TokenKind::Word {
-                    let key = tokenizer::vocabulary_word_key(token, &lang);
-                    let status = profile
-                        .and_then(|p| p.vocab.get(&key))
-                        .map(|entry| entry.status);
-                    (Some(key), status)
-                } else {
-                    (None, None)
-                };
-                // Byte ranges are into the paragraph; for images the
-                // display reconstructs the original `[IMG:…]` text, so
-                // use the display length (not the stripped token length).
-                let byte_len = display.len();
-                let ordinal = if kind == TokenKind::Word {
-                    let ordinal = next_word_ordinal;
-                    next_word_ordinal += 1;
-                    Some(ordinal)
-                } else {
-                    None
-                };
-                tokens.push(TokenInfo {
-                    text: token.to_string(),
-                    kind,
-                    display,
-                    byte_start: byte_pos,
-                    byte_end: byte_pos + byte_len,
-                    char_start: char_pos,
-                    char_end: char_pos + char_len,
-                    key,
-                    status,
-                    ordinal,
-                });
-                byte_pos += byte_len;
-                char_pos += char_len;
-            });
+            tokenizer::for_each_token(
+                paragraph,
+                &lang,
+                Some(&word_detection_algorithm),
+                |kind, token| {
+                    let display = if kind == TokenKind::Image {
+                        format!("[IMG:{token}]")
+                    } else {
+                        token.to_string()
+                    };
+                    let char_len = display.chars().count();
+                    let (key, status) = if kind == TokenKind::Word {
+                        let key = tokenizer::vocabulary_word_key(token, &lang);
+                        let status = profile
+                            .and_then(|p| p.vocab.get(&key))
+                            .map(|entry| entry.status);
+                        (Some(key), status)
+                    } else {
+                        (None, None)
+                    };
+                    // Byte ranges are into the paragraph; for images the
+                    // display reconstructs the original `[IMG:…]` text, so
+                    // use the display length (not the stripped token length).
+                    let byte_len = display.len();
+                    let ordinal = if kind == TokenKind::Word {
+                        let ordinal = next_word_ordinal;
+                        next_word_ordinal += 1;
+                        Some(ordinal)
+                    } else {
+                        None
+                    };
+                    tokens.push(TokenInfo {
+                        text: token.to_string(),
+                        kind,
+                        display,
+                        byte_start: byte_pos,
+                        byte_end: byte_pos + byte_len,
+                        char_start: char_pos,
+                        char_end: char_pos + char_len,
+                        key,
+                        status,
+                        ordinal,
+                    });
+                    byte_pos += byte_len;
+                    char_pos += char_len;
+                },
+            );
             tokenized.push(tokens);
         }
     }
@@ -3464,7 +3481,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     .nth(global_char)
                                                     .map(|(i, _)| i)
                                                     .unwrap_or(content.len());
-                                                pdf_sentence_seed(&content, global_byte, &lang)
+                                                pdf_sentence_seed(
+                                                    &content,
+                                                    global_byte,
+                                                    &lang,
+                                                    &app.data.prefs.word_detection_algorithm,
+                                                )
                                             });
                                         let sentence_label = {
                                             let label = app.t("reader.pdfCorrectSentence");
@@ -3556,9 +3578,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         default_color,
                                                         hide_known_ignored,
                                                         highlight_new,
+                                                        highlight_tokens,
                                                         selected_key.as_deref(),
                                                         ui.visuals().selection.bg_fill,
-                                                        in_phrase || is_playback_token,
+                                                        in_phrase
+                                                            || (is_playback_token
+                                                                && app
+                                                                    .data
+                                                                    .prefs
+                                                                    .tts_word_highlight),
                                                         find_state,
                                                         &theme_tokens,
                                                     );
@@ -3723,7 +3751,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .nth(click.paragraph_char_offset)
             .map(|(i, _)| i + click.byte_start)
             .unwrap_or(content.len());
-        if let Some((page, segment, range)) = pdf_sentence_seed(&content, global_byte, &lang) {
+        if let Some((page, segment, range)) = pdf_sentence_seed(
+            &content,
+            global_byte,
+            &lang,
+            &app.data.prefs.word_detection_algorithm,
+        ) {
             let sentence_text = segment[range.0..range.1].to_string();
             app.reader.ocr_correction_text_id = Some(text_id.clone());
             app.reader.ocr_correction_page = page;
@@ -3761,6 +3794,7 @@ fn token_format(
     default_color: egui::Color32,
     hide_known_ignored: bool,
     highlight_new: bool,
+    highlight_tokens: bool,
     selected_key: Option<&str>,
     selection_bg: egui::Color32,
     // True when this token is inside the phrase selection or is the
@@ -3776,30 +3810,34 @@ fn token_format(
     let mut background = egui::Color32::TRANSPARENT;
     let mut underline = egui::Stroke::NONE;
     if token.kind == TokenKind::Word {
-        match token.status {
-            Some(VocabStatus::Learning) => {
-                underline = egui::Stroke::new(2.0, tokens.amber);
-            }
-            Some(VocabStatus::Known) => {}
-            Some(VocabStatus::Ignored) => {
-                color = egui::Color32::from_gray(110);
-            }
-            Some(VocabStatus::New) => {
-                if highlight_new {
-                    underline = egui::Stroke::new(2.0, tokens.red);
+        // highlightTokens off (production CSS class): no status
+        // color/underline/dimming; selection & find styling below stay.
+        if highlight_tokens {
+            match token.status {
+                Some(VocabStatus::Learning) => {
+                    underline = egui::Stroke::new(2.0, tokens.amber);
                 }
+                Some(VocabStatus::Known) => {}
+                Some(VocabStatus::Ignored) => {
+                    color = egui::Color32::from_gray(110);
+                }
+                Some(VocabStatus::New) => {
+                    if highlight_new {
+                        underline = egui::Stroke::new(2.0, tokens.red);
+                    }
+                }
+                None => {}
             }
-            None => {}
-        }
-        // When hiding known/ignored, dim them rather than removing them:
-        // removing tokens would break the document layout.
-        if hide_known_ignored
-            && matches!(
-                token.status,
-                Some(VocabStatus::Known | VocabStatus::Ignored)
-            )
-        {
-            color = egui::Color32::from_gray(100);
+            // When hiding known/ignored, dim them rather than removing them:
+            // removing tokens would break the document layout.
+            if hide_known_ignored
+                && matches!(
+                    token.status,
+                    Some(VocabStatus::Known | VocabStatus::Ignored)
+                )
+            {
+                color = egui::Color32::from_gray(100);
+            }
         }
         // Find wash first (amber at 40% alpha — egui 0.38.1 has no
         // Color32::gamma; from_rgba_unmultiplied is the alpha blend the
@@ -4408,7 +4446,8 @@ fn select_word(
         .profiles
         .entry(lang.to_string())
         .or_insert_with(|| Profile::new(lang, lang));
-    if !profile.vocab.contains_key(&key) {
+    let fresh_entry = !profile.vocab.contains_key(&key);
+    if fresh_entry {
         let now = crate::model::now_iso();
         let entry = WordEntry {
             word: click.token.clone(),
@@ -4421,6 +4460,17 @@ fn select_word(
             ..WordEntry::default()
         };
         profile.vocab.insert(key.clone(), entry);
+    }
+    // autoLearnOnClick (production vocab-actions): a freshly created
+    // entry goes straight to Learning so it feeds the review queue.
+    if fresh_entry && app.data.prefs.auto_learn_on_click {
+        if let Some(entry) = profile.vocab.get_mut(&key) {
+            entry.status = VocabStatus::Learning;
+            if entry.learning_started_at.is_empty() {
+                entry.learning_started_at = crate::model::now_iso();
+            }
+            entry.updated_at = crate::model::now_iso();
+        }
     }
     // Auto-translate a newly created entry (or an existing one whose
     // translation is still empty) when the pref is on; consumed by the
@@ -4595,6 +4645,7 @@ fn show_word_panel(
     let smart_article_button = app.t("reader.smartSuggestArticleBtn");
     let srs_algorithm = app.data.prefs.srs_algorithm.clone();
     let ai_endpoint = app.data.prefs.ai_endpoint.clone();
+    let ai_effort = app.data.prefs.ai_explanation_effort.clone();
     let ai_model = app.data.prefs.ai_model.clone();
     let ai_api_key = app.data.prefs.ai_api_key.clone();
     let ai_locale = app.data.prefs.locale.clone();
@@ -5298,6 +5349,7 @@ fn show_word_panel(
                     &ai_endpoint,
                     &model,
                     &ai_api_key,
+                    &ai_effort,
                     &system,
                     &prompt,
                     &tx,

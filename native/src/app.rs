@@ -343,6 +343,9 @@ pub struct WordHunterApp {
     /// Theme string the bundled app fonts were last installed for
     /// (`crate::set_app_fonts`); reinstalled only when it changes.
     last_font_theme: Option<String>,
+    /// Last applied `uiScale` percent; the egui zoom factor is
+    /// reapplied only when the pref changes.
+    last_ui_scale: f64,
     strings: HashMap<String, String>,
     /// Pending GitHub latest-release check (background thread, polled
     /// every frame like the Discover view's workers).
@@ -649,6 +652,7 @@ pub(crate) fn ai_explain_worker(
     endpoint: &str,
     model: &str,
     api_key: &str,
+    effort: &str,
     system: &str,
     user: &str,
     tx: &std::sync::mpsc::Sender<Result<AiStreamMsg, String>>,
@@ -658,7 +662,7 @@ pub(crate) fn ai_explain_worker(
         let agent = ureq::AgentBuilder::new()
             .timeout(std::time::Duration::from_secs(90))
             .build();
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": model,
             "messages": [
                 {"role": "system", "content": system},
@@ -667,8 +671,14 @@ pub(crate) fn ai_explain_worker(
             "temperature": 0.2,
             "max_tokens": 1500,
             "stream": true,
-        })
-        .to_string();
+        });
+        // Production forwards a validated reasoning-effort level only
+        // when one is picked (ai_explainer.rs prepare_request).
+        let effort = effort.trim();
+        if ["minimal", "low", "medium", "high", "max"].contains(&effort) {
+            body["reasoning_effort"] = serde_json::json!(effort);
+        }
+        let body = body.to_string();
         let mut request = agent.post(endpoint).set("Content-Type", "application/json");
         if !api_key.is_empty() {
             request = request.set("Authorization", &format!("Bearer {api_key}"));
@@ -757,6 +767,7 @@ impl WordHunterApp {
             sidebar_open: false,
             show_onboarding,
             last_font_theme: None,
+            last_ui_scale: 0.0,
             strings,
             pending_update_check: None,
             update_check_manual: false,
@@ -1589,6 +1600,30 @@ impl eframe::App for WordHunterApp {
         }
         apply_theme(&ctx, &theme);
         let tokens = tokens_for(&theme);
+        // Interface scale (production `uiScale`, percent): apply the
+        // egui zoom factor only when the pref changes.
+        let ui_scale = self.data.prefs.ui_scale;
+        if (ui_scale - self.last_ui_scale).abs() > 0.01 {
+            ctx.set_zoom_factor((ui_scale / 100.0) as f32);
+            self.last_ui_scale = ui_scale;
+        }
+        // Track the last-read text per language (production
+        // `lastReadTextIds`); saves once per change.
+        if let Some(id) = self.selected_text_id.clone() {
+            let lang = self.data.text(&id).map(|text| {
+                if text.language.trim().is_empty() {
+                    self.data.prefs.learning_language.clone()
+                } else {
+                    text.language.clone()
+                }
+            });
+            if let Some(lang) = lang {
+                if self.data.prefs.last_read_text_ids.get(&lang) != Some(&id) {
+                    self.data.prefs.last_read_text_ids.insert(lang, id);
+                    self.save();
+                }
+            }
+        }
         self.poll_update_check(&ctx);
         crate::tts::set_status_sound_volume(self.data.prefs.status_sound_volume);
         self.handle_shortcuts(&ctx);

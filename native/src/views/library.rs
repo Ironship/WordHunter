@@ -1453,7 +1453,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             crate::tokenizer::for_each_token(
                 &t.content,
                 &t.language,
-                Some("modern"),
+                Some(app.data.prefs.word_detection_algorithm.as_str()),
                 |kind, token| {
                     if kind != crate::tokenizer::TokenKind::Word {
                         return;
