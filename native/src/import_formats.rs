@@ -781,12 +781,768 @@ fn no_text_layer_error() -> String {
     NO_TEXT_LAYER_ERROR.to_string()
 }
 
-/// Text layer first (no OCR pages), OCR fallback with word-box pages
-/// when the PDF has no text layer. Returns
-/// `(content, pdf_ocr_pages, pdf_ocr_engine)`.
+// ---------------------------------------------------------------------------
+// Text-layer overlay pages: per-page word boxes from the PDF text
+// layer itself (port of the core of production
+// `src-tauri/src/pdf_text_layer.rs::extract_overlay_pages`):
+// pdf-extract OutputDev collects glyph boxes, groups them into
+// words/lines with the plain-text merge/split alignment, and flips
+// the y axis into top-origin page points. Best-effort: any failure
+// yields `None` and the import keeps the plain text only.
+// ---------------------------------------------------------------------------
+
+const TEXT_LAYER_BOUNDS_VERSION: &str = "text-glyph-v2";
+const TL_MAX_CHARS: usize = 2_000_000;
+
+/// Per-page OCR records from a PDF's embedded text layer: page size
+/// in points, plain page text, and word/line boxes with
+/// `boundsVersion = "text-glyph-v2"` (production naming).
+pub fn pdf_text_layer_pages(path: &Path) -> Option<Vec<PdfOcrPage>> {
+    use pdf_extract::PlainTextOutput;
+    let data = std::fs::read(path).ok()?;
+    let mut document = pdf_extract::Document::load_mem(&data).ok()?;
+    if document.is_encrypted() {
+        document.decrypt("").ok()?;
+    }
+    expand_cid_width_ranges(&mut document);
+    let mut page_numbers: Vec<u32> = document.get_pages().keys().copied().collect();
+    page_numbers.sort_unstable();
+    if page_numbers.is_empty() {
+        return None;
+    }
+    let mut plain_text_by_page = Vec::with_capacity(page_numbers.len());
+    for page_num in &page_numbers {
+        let mut text = String::new();
+        {
+            let mut output = PlainTextOutput::new(&mut text);
+            pdf_extract::output_doc_page(&document, &mut output, *page_num).ok()?;
+        }
+        plain_text_by_page.push(text);
+    }
+    let mut output = TlPositionedOutput {
+        pages: Vec::new(),
+        current: None,
+        plain_text_by_page,
+        total_chars: 0,
+    };
+    for page_num in &page_numbers {
+        pdf_extract::output_doc_page(&document, &mut output, *page_num).ok()?;
+    }
+    Some(output.pages)
+}
+
+/// Port of production `expand_cid_width_ranges`: rewrite CID /W
+/// range entries into list form so pdf-extract positions glyphs
+/// correctly (range form otherwise falls back to default widths).
+fn expand_cid_width_ranges(document: &mut pdf_extract::Document) {
+    use pdf_extract::{Object, ObjectId};
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Widths {
+        InFont(ObjectId),
+        Shared(ObjectId),
+    }
+    let mut targets = document
+        .objects
+        .iter()
+        .filter_map(|(id, object)| {
+            let font = object.as_dict().ok()?;
+            let subtype = font.get(b"Subtype").ok()?.as_name().ok()?;
+            if !matches!(subtype, b"CIDFontType0" | b"CIDFontType2") {
+                return None;
+            }
+            Some(match font.get(b"W").ok()? {
+                Object::Reference(target) => Widths::Shared(*target),
+                _ => Widths::InFont(*id),
+            })
+        })
+        .collect::<Vec<_>>();
+    targets.sort();
+    targets.dedup();
+
+    let mut budget = 4 * 0x1_0000usize;
+    for target in targets {
+        let widths = match target {
+            Widths::Shared(target) => document
+                .objects
+                .get(&target)
+                .and_then(|object| object.as_array().ok()),
+            Widths::InFont(id) => document
+                .objects
+                .get(&id)
+                .and_then(|font| font.as_dict().ok())
+                .and_then(|font| font.get(b"W").ok())
+                .and_then(|widths| widths.as_array().ok()),
+        };
+        let Some(expanded) = widths.and_then(|widths| expand_width_ranges(widths, &mut budget))
+        else {
+            continue;
+        };
+        match target {
+            Widths::InFont(id) => {
+                if let Some(Object::Dictionary(font)) = document.objects.get_mut(&id) {
+                    font.set("W", Object::Array(expanded));
+                }
+            }
+            Widths::Shared(id) => {
+                document.objects.insert(id, Object::Array(expanded));
+            }
+        }
+    }
+}
+
+fn expand_width_ranges(
+    widths: &[pdf_extract::Object],
+    budget: &mut usize,
+) -> Option<Vec<pdf_extract::Object>> {
+    use pdf_extract::Object;
+
+    let code = |object: &Object| match object {
+        Object::Integer(value) => Some(*value),
+        Object::Real(value) => Some(*value as i64),
+        _ => None,
+    };
+    const MAX_WIDTHS: usize = 0x1_0000;
+    let limit = MAX_WIDTHS.min(*budget);
+    let mut expanded = Vec::with_capacity(widths.len());
+    let mut expanded_widths = 0usize;
+    let mut has_ranges = false;
+    let mut index = 0;
+    while index < widths.len() {
+        let first = code(&widths[index])?;
+        match widths.get(index + 1)? {
+            list @ Object::Array(_) => {
+                expanded.extend([Object::Integer(first), list.clone()]);
+                index += 2;
+            }
+            last => {
+                let span = code(last)?.checked_sub(first)?;
+                let width = widths.get(index + 2)?;
+                code(width)?;
+                let count = usize::try_from(span).ok()?.checked_add(1)?;
+                expanded_widths = expanded_widths.checked_add(count)?;
+                if expanded_widths > limit {
+                    return None;
+                }
+                expanded.extend([
+                    Object::Integer(first),
+                    Object::Array(vec![width.clone(); count]),
+                ]);
+                has_ranges = true;
+                index += 3;
+            }
+        }
+    }
+    if has_ranges {
+        *budget -= expanded_widths;
+    }
+    has_ranges.then_some(expanded)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TlBounds {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+impl TlBounds {
+    fn union(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+    fn width(self) -> f32 {
+        (self.right - self.left).max(1.0)
+    }
+    fn height(self) -> f32 {
+        (self.bottom - self.top).max(1.0)
+    }
+}
+
+#[derive(Clone)]
+struct TlBox {
+    text: String,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    confidence: f32,
+}
+
+struct TlWorkingPage {
+    page_num: u32,
+    width: f32,
+    height: f32,
+    chars: Vec<(String, TlBounds)>,
+    flip_ctm: pdf_extract::Transform,
+}
+
+struct TlPositionedOutput {
+    pages: Vec<PdfOcrPage>,
+    current: Option<TlWorkingPage>,
+    plain_text_by_page: Vec<String>,
+    total_chars: usize,
+}
+
+impl TlPositionedOutput {
+    fn plain_text_for_page(&self, page_num: u32) -> &str {
+        page_num
+            .checked_sub(1)
+            .and_then(|index| self.plain_text_by_page.get(index as usize))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+}
+
+impl pdf_extract::OutputDev for TlPositionedOutput {
+    fn begin_page(
+        &mut self,
+        page_num: u32,
+        media_box: &pdf_extract::MediaBox,
+        _art_box: Option<(f64, f64, f64, f64)>,
+    ) -> Result<(), pdf_extract::OutputError> {
+        let width = (media_box.urx - media_box.llx).max(1.0) as f32;
+        let height = (media_box.ury - media_box.lly).max(1.0) as f32;
+        self.current = Some(TlWorkingPage {
+            page_num,
+            width,
+            height,
+            chars: Vec::new(),
+            flip_ctm: pdf_extract::Transform::row_major(
+                1.0,
+                0.0,
+                0.0,
+                -1.0,
+                0.0,
+                f64::from(height),
+            ),
+        });
+        Ok(())
+    }
+
+    fn end_page(&mut self) -> Result<(), pdf_extract::OutputError> {
+        let Some(page) = self.current.take() else {
+            return Ok(());
+        };
+        let plain_text = self.plain_text_for_page(page.page_num).to_string();
+        let words = tl_split_words_using_plain_text(
+            tl_merge_words_using_plain_text(
+                tl_words_from_chars(&page.chars, page.width, page.height),
+                &plain_text,
+            ),
+            &plain_text,
+        );
+        let lines = tl_lines_from_words(&words);
+        let text = tl_clean_plain_page_text(&plain_text).unwrap_or_else(|| {
+            lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        let to_box = |b: &TlBox| OcrWordBox {
+            text: b.text.clone(),
+            x: f64::from(b.x),
+            y: f64::from(b.y),
+            width: f64::from(b.width),
+            height: f64::from(b.height),
+            confidence: Some(f64::from(b.confidence)),
+        };
+        self.pages.push(PdfOcrPage {
+            image_name: format!("pdf-page-{:04}.png", page.page_num),
+            width: f64::from(page.width),
+            height: f64::from(page.height),
+            text,
+            corrected_text: None,
+            words: words.iter().map(&to_box).collect(),
+            lines: lines.iter().map(&to_box).collect(),
+            bounds_version: TEXT_LAYER_BOUNDS_VERSION.to_string(),
+        });
+        Ok(())
+    }
+
+    fn output_character(
+        &mut self,
+        trm: &pdf_extract::Transform,
+        width: f64,
+        _spacing: f64,
+        font_size: f64,
+        text: &str,
+    ) -> Result<(), pdf_extract::OutputError> {
+        let Some(page) = self.current.as_mut() else {
+            return Ok(());
+        };
+        let char_count = text.chars().count();
+        if self.total_chars.saturating_add(char_count) > TL_MAX_CHARS {
+            return Ok(());
+        }
+        self.total_chars += char_count;
+        let position = trm.post_transform(&page.flip_ctm);
+        let font_height = tl_transformed_font_size(trm, font_size).max(1.0) as f32;
+        let glyph_width = (width * f64::from(font_height)).max(0.5) as f32;
+        let x = position.m31 as f32;
+        let baseline_y = position.m32 as f32;
+        let bounds = TlBounds {
+            left: x.clamp(0.0, page.width),
+            top: (baseline_y - font_height * 0.82).clamp(0.0, page.height),
+            right: (x + glyph_width).clamp(0.0, page.width),
+            bottom: (baseline_y + font_height * 0.22).clamp(0.0, page.height),
+        };
+        if bounds.right > bounds.left && bounds.bottom > bounds.top {
+            page.chars.push((text.to_string(), bounds));
+        }
+        Ok(())
+    }
+
+    fn begin_word(&mut self) -> Result<(), pdf_extract::OutputError> {
+        Ok(())
+    }
+
+    fn end_word(&mut self) -> Result<(), pdf_extract::OutputError> {
+        Ok(())
+    }
+
+    fn end_line(&mut self) -> Result<(), pdf_extract::OutputError> {
+        Ok(())
+    }
+}
+
+fn tl_transformed_font_size(transform: &pdf_extract::Transform, font_size: f64) -> f64 {
+    let sx = (transform.m11.powi(2) + transform.m12.powi(2)).sqrt();
+    let sy = (transform.m21.powi(2) + transform.m22.powi(2)).sqrt();
+    (font_size * ((sx + sy) / 2.0)).abs()
+}
+
+fn tl_word_bounds(word: &TlBox) -> TlBounds {
+    TlBounds {
+        left: word.x,
+        top: word.y,
+        right: word.x + word.width,
+        bottom: word.y + word.height,
+    }
+}
+
+fn tl_words_from_chars(
+    chars: &[(String, TlBounds)],
+    page_width: f32,
+    page_height: f32,
+) -> Vec<TlBox> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut current_bounds: Option<TlBounds> = None;
+    let mut last_bounds: Option<TlBounds> = None;
+    let mut pending_space = false;
+
+    for (text, bounds) in chars {
+        if text.chars().all(char::is_whitespace) {
+            if !current.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if let Some(previous) = last_bounds {
+            let should_break = if pending_space {
+                tl_text_space_is_word_break(&current, previous, text, *bounds)
+            } else {
+                tl_text_gap_is_word_break(&current, previous, *bounds)
+            };
+            if should_break {
+                tl_push_word(
+                    &mut words,
+                    &mut current,
+                    &mut current_bounds,
+                    page_width,
+                    page_height,
+                );
+            }
+        }
+        pending_space = false;
+        current.push_str(text);
+        current_bounds = Some(match current_bounds {
+            Some(existing) => existing.union(*bounds),
+            None => *bounds,
+        });
+        last_bounds = Some(*bounds);
+    }
+    tl_push_word(
+        &mut words,
+        &mut current,
+        &mut current_bounds,
+        page_width,
+        page_height,
+    );
+    words
+}
+
+fn tl_push_word(
+    words: &mut Vec<TlBox>,
+    current: &mut String,
+    current_bounds: &mut Option<TlBounds>,
+    page_width: f32,
+    page_height: f32,
+) {
+    let text = current.trim().to_string();
+    current.clear();
+    let Some(bounds) = current_bounds.take() else {
+        return;
+    };
+    if text.is_empty() {
+        return;
+    }
+    let side_room = (bounds.width() * 0.015).clamp(0.25, 2.0);
+    let bounds = TlBounds {
+        left: (bounds.left - side_room).max(0.0),
+        top: bounds.top.max(0.0),
+        right: (bounds.right + side_room).min(page_width),
+        bottom: bounds.bottom.min(page_height),
+    };
+    words.push(TlBox {
+        text,
+        x: bounds.left,
+        y: bounds.top,
+        width: bounds.width(),
+        height: bounds.height(),
+        confidence: 1.0,
+    });
+}
+
+fn tl_lines_from_words(words: &[TlBox]) -> Vec<TlBox> {
+    let mut lines = Vec::new();
+    let mut current_words: Vec<TlBox> = Vec::new();
+    for word in words {
+        let same_line = current_words
+            .last()
+            .map(|previous| {
+                tl_word_bounds_same_line(tl_word_bounds(previous), tl_word_bounds(word))
+            })
+            .unwrap_or(true);
+        if !same_line {
+            tl_push_line(&mut lines, &mut current_words);
+        }
+        current_words.push(word.clone());
+    }
+    tl_push_line(&mut lines, &mut current_words);
+    lines
+}
+
+fn tl_push_line(lines: &mut Vec<TlBox>, current_words: &mut Vec<TlBox>) {
+    if current_words.is_empty() {
+        return;
+    }
+    let mut bounds = tl_word_bounds(&current_words[0]);
+    let text = current_words
+        .iter()
+        .map(|word| {
+            bounds = bounds.union(tl_word_bounds(word));
+            word.text.as_str()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    lines.push(TlBox {
+        text,
+        x: bounds.left,
+        y: bounds.top,
+        width: bounds.width(),
+        height: bounds.height(),
+        confidence: 1.0,
+    });
+    current_words.clear();
+}
+
+fn tl_bounds_different_lines(previous: TlBounds, next: TlBounds) -> bool {
+    let overlap = (previous.bottom.min(next.bottom) - previous.top.max(next.top)).max(0.0);
+    let min_height = previous.height().min(next.height()).max(1.0);
+    let top_delta = (next.top - previous.top).abs();
+    overlap / min_height < 0.45 && top_delta > min_height * 0.55
+}
+
+fn tl_word_bounds_same_line(previous: TlBounds, next: TlBounds) -> bool {
+    !tl_bounds_different_lines(previous, next)
+}
+
+fn tl_horizontal_gap(previous: TlBounds, next: TlBounds) -> f32 {
+    (next.left - previous.right).max(0.0)
+}
+
+fn tl_text_space_is_word_break(
+    current: &str,
+    previous: TlBounds,
+    next_text: &str,
+    next: TlBounds,
+) -> bool {
+    if tl_bounds_different_lines(previous, next) {
+        return true;
+    }
+    let gap = tl_horizontal_gap(previous, next);
+    let false_space_gap = previous.height().min(next.height()).clamp(1.0, 48.0) * 0.16;
+    !(gap <= false_space_gap && tl_chars_can_merge_across_space(current, next_text))
+}
+
+fn tl_text_gap_is_word_break(current: &str, previous: TlBounds, next: TlBounds) -> bool {
+    if tl_bounds_different_lines(previous, next) {
+        return true;
+    }
+    let Some(previous_char) = current.chars().last() else {
+        return false;
+    };
+    let missing_space_gap = previous.height().min(next.height()).clamp(1.0, 48.0) * 0.28;
+    tl_horizontal_gap(previous, next) > missing_space_gap
+        && (previous_char.is_alphanumeric() || matches!(previous_char, '\'' | '-'))
+}
+
+fn tl_chars_can_merge_across_space(current: &str, next_text: &str) -> bool {
+    let Some(previous_char) = current.chars().last() else {
+        return false;
+    };
+    let Some(next_char) = next_text.chars().next() else {
+        return false;
+    };
+    previous_char.is_alphabetic() && next_char.is_alphabetic()
+}
+
+fn tl_clean_plain_page_text(text: &str) -> Option<String> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let cleaned = normalized
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn tl_alignment_key(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !matches!(ch, '\u{00ad}' | '\u{200b}') && ch.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn tl_normalize_for_lookup(text: &str) -> String {
+    let cleaned = text
+        .chars()
+        .filter(|ch| !matches!(ch, '\u{00ad}' | '\u{200b}'))
+        .collect::<String>();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn tl_alphanumeric_len(text: &str) -> usize {
+    text.chars().filter(|ch| ch.is_alphanumeric()).count()
+}
+
+fn tl_starts_with_lowercase(text: &str) -> bool {
+    text.chars().next().is_some_and(char::is_lowercase)
+}
+
+fn tl_ends_with_lowercase(text: &str) -> bool {
+    text.chars().last().is_some_and(char::is_lowercase)
+}
+
+fn tl_ends_with_joining_hyphen(text: &str) -> bool {
+    text.chars()
+        .last()
+        .is_some_and(|ch| matches!(ch, '-' | '\u{2010}' | '\u{2011}'))
+}
+
+fn tl_merge_words_using_plain_text(words: Vec<TlBox>, plain_text: &str) -> Vec<TlBox> {
+    let lookup_text = tl_normalize_for_lookup(plain_text);
+    if lookup_text.is_empty() || words.len() < 2 {
+        return words;
+    }
+    let mut merged: Vec<TlBox> = Vec::with_capacity(words.len());
+    for word in words {
+        if let Some(previous) = merged.last_mut() {
+            let previous_bounds = tl_word_bounds(previous);
+            let word_bounds = tl_word_bounds(&word);
+            if tl_word_bounds_same_line(previous_bounds, word_bounds)
+                && tl_should_merge(
+                    &previous.text,
+                    &word.text,
+                    previous_bounds,
+                    word_bounds,
+                    &lookup_text,
+                )
+            {
+                let bounds = previous_bounds.union(word_bounds);
+                previous.text.push_str(&word.text);
+                previous.x = bounds.left;
+                previous.y = bounds.top;
+                previous.width = bounds.width();
+                previous.height = bounds.height();
+                previous.confidence = previous.confidence.min(word.confidence);
+                continue;
+            }
+        }
+        merged.push(word);
+    }
+    merged
+}
+
+fn tl_should_merge(
+    left: &str,
+    right: &str,
+    previous: TlBounds,
+    next: TlBounds,
+    lookup_text: &str,
+) -> bool {
+    let left = left.trim();
+    let right = right.trim();
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    let left_char = left.chars().last().unwrap();
+    let right_char = right.chars().next().unwrap();
+    if !((left_char.is_alphanumeric() || matches!(left_char, '-' | '\u{2010}' | '\u{2011}'))
+        && right_char.is_alphanumeric())
+    {
+        return false;
+    }
+    let fragment_gap = tl_horizontal_gap(previous, next)
+        <= previous.height().min(next.height()).clamp(1.0, 48.0) * 0.35;
+    let can_merge = tl_ends_with_joining_hyphen(left)
+        || (fragment_gap
+            && ((tl_alphanumeric_len(left) <= 2
+                && tl_alphanumeric_len(right) >= 3
+                && tl_starts_with_lowercase(right))
+                || (tl_alphanumeric_len(right) <= 2
+                    && tl_alphanumeric_len(left) >= 3
+                    && tl_ends_with_lowercase(left))));
+    if !can_merge {
+        return false;
+    }
+    let joined = format!("{left}{right}");
+    let spaced = format!("{left} {right}");
+    let capital_initial_fragment = left.chars().count() == 1
+        && left.chars().next().is_some_and(char::is_uppercase)
+        && tl_starts_with_lowercase(right);
+    if capital_initial_fragment && lookup_text.contains(&spaced) {
+        return true;
+    }
+    lookup_text.contains(&joined) && !lookup_text.contains(&spaced)
+}
+
+struct TlPlainToken {
+    text: String,
+    key: String,
+}
+
+const TL_PLAIN_SCAN_WINDOW: usize = 64;
+const TL_PLAIN_JOIN_LIMIT: usize = 128;
+
+fn tl_plain_tokens(plain_text: &str) -> Vec<TlPlainToken> {
+    plain_text
+        .split_whitespace()
+        .filter_map(|text| {
+            let key = tl_alignment_key(text);
+            (!key.is_empty()).then(|| TlPlainToken {
+                text: text.to_string(),
+                key,
+            })
+        })
+        .collect()
+}
+
+fn tl_match_word_at(word_key: &str, tokens: &[TlPlainToken], start: usize) -> Option<Vec<String>> {
+    let mut joined = String::new();
+    let mut parts = Vec::new();
+    let end = tokens.len().min(start.saturating_add(TL_PLAIN_JOIN_LIMIT));
+    for token in &tokens[start..end] {
+        joined.push_str(&token.key);
+        parts.push(token.text.clone());
+        if joined == word_key {
+            return Some(parts);
+        }
+        if !word_key.starts_with(&joined) {
+            return None;
+        }
+    }
+    None
+}
+
+fn tl_split_words_using_plain_text(words: Vec<TlBox>, plain_text: &str) -> Vec<TlBox> {
+    let tokens = tl_plain_tokens(plain_text);
+    if tokens.is_empty() || words.is_empty() {
+        return words;
+    }
+    let mut cursor = 0usize;
+    let mut split = Vec::with_capacity(words.len());
+    for word in words {
+        let word_key = tl_alignment_key(&word.text);
+        let mut matched: Option<(usize, Vec<String>)> = None;
+        if !word_key.is_empty() {
+            let end = tokens
+                .len()
+                .min(cursor.saturating_add(TL_PLAIN_SCAN_WINDOW));
+            for start in cursor..end {
+                if let Some(parts) = tl_match_word_at(&word_key, &tokens, start) {
+                    matched = Some((start, parts));
+                    break;
+                }
+            }
+        }
+        if let Some((start, parts)) = matched {
+            cursor = start + parts.len();
+            if parts.len() <= 1 {
+                split.push(word);
+                continue;
+            }
+            let weights: Vec<f32> = parts
+                .iter()
+                .map(|part| tl_alignment_key(part).chars().count().max(1) as f32)
+                .collect();
+            let total: f32 = weights.iter().sum();
+            if total <= 0.0 {
+                split.push(word);
+                continue;
+            }
+            let mut x = word.x;
+            let right = word.x + word.width;
+            for (index, part) in parts.iter().enumerate() {
+                let width = if index + 1 == parts.len() {
+                    (right - x).max(1.0)
+                } else {
+                    (word.width * (weights[index] / total)).max(1.0)
+                };
+                split.push(TlBox {
+                    text: part.clone(),
+                    x,
+                    y: word.y,
+                    width,
+                    height: word.height,
+                    confidence: word.confidence,
+                });
+                x += width;
+            }
+        } else {
+            split.push(word);
+        }
+    }
+    split
+}
+
+/// Text layer first (with best-effort text-layer word-box pages),
+/// OCR fallback with word-box pages when the PDF has no text layer.
+/// Returns `(content, pdf_ocr_pages, pdf_ocr_engine)`.
 pub fn pdf_import(path: &Path, lang: &str) -> Result<(String, Vec<PdfOcrPage>, String), String> {
     match pdf_text(path) {
-        Ok(text) => Ok((text, Vec::new(), String::new())),
+        Ok(text) => {
+            // Attach per-page word boxes from the text layer itself
+            // (production `extract_overlay_pages`), best-effort: only
+            // when the page count aligns with the extracted segments.
+            let segment_count = text.split(PDF_PAGE_SEPARATOR).count();
+            let pages = pdf_text_layer_pages(path).filter(|pages| pages.len() == segment_count);
+            match pages {
+                Some(pages) if !pages.is_empty() => {
+                    Ok((text, pages, "pdf-text-layer+pdftoppm".to_string()))
+                }
+                _ => Ok((text, Vec::new(), String::new())),
+            }
+        }
         Err(e) if e == NO_TEXT_LAYER_ERROR => pdf_ocr_import(path, lang),
         Err(e) => Err(e),
     }
