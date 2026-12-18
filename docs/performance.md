@@ -85,23 +85,25 @@ normalization (2.6 ms for 1,000 records in Node).
 
 Measured 19.12.2026 via an out-of-repo scratch benchmark crate against
 `native/src/store.rs` (`--release`, Windows, synthetic 1,017-entry German
-vocabulary + 5 texts, `state.yaml` size 622,950 bytes):
+vocabulary + 5 texts, `state.yaml` size 623,028 bytes, incremental dirty-record
+live-mirror hash cache):
 
-| Path | Cold / Initial (ms) | Warm median (5 runs, ms) | Warm runs (ms) |
-| --- | ---: | ---: | --- |
-| `Store::save` (`state.yaml` only) | 18.51 | 17.35 | 17.58 / 17.42 / 17.35 / 17.09 / 17.06 |
-| `Store::load` (`state.yaml` only) | 39.45 | 31.68 | 31.87 / 31.68 / 31.75 / 31.64 / 31.49 |
-| `Store::save` with live mirror (`WORDHUNTER_NATIVE_RECORDS_DIR`) | 1,169.95 | 7,252.25 | 7,180.44 / 7,398.96 / 7,252.25 / 7,212.33 / 9,390.52 |
+| Path | Cold / Initial (ms) | Warm median (5 runs, ms) | Warm runs (ms) | Files written |
+| --- | ---: | ---: | --- | ---: |
+| `Store::save` (`state.yaml` only) | 17.61 | 17.32 | 17.50 / 17.43 / 17.32 / 17.21 / 17.15 | 1 |
+| `Store::load` (`state.yaml` only) | 38.43 | 31.97 | 31.97 / 31.93 / 31.94 / 32.52 / 32.45 | — |
+| `Store::save` with live mirror (no-op) | — | 45.32 | — | 0 |
+| `Store::save` with live mirror (1 word edit) | 1,208.86 | 53.94 | 53.29 / 52.96 / 55.35 / 53.94 / 53.98 | 1 |
+| `Store::save` with live mirror (1 word delete → tombstone) | — | 53.73 | — | 1 |
 
 Raw data: `docs/performance-native-1000.json`. Compared to the Tauri
 release portable save round-trip (222 ms warm / 529 ms cold), native
-`state.yaml`-only saves are **~13× faster warm (17.35 ms)** and **~29×
-faster cold (18.51 ms)**. Note that the opt-in live production-records
-mirror (`write_live_records_tree`) currently re-scans and atomically
-rewrites all ~1,000+ hash-named YAML files on every save (~7.25 s warm),
-making it suitable for interoperability sync rather than high-frequency
-default saves; dirty-record tracking would eliminate that overhead if
-live-mirror mode becomes the primary store.
+`state.yaml`-only saves are **~13× faster warm (17.32 ms)** and **~30×
+faster cold (17.61 ms)**. Adding the in-memory `LiveMirrorCache` (SHA-256 of
+each serialized record payload, excluding envelope timestamps) cut live-mirror
+warm saves from **7,252.25 ms** (rewriting all 1,094 files) down to
+**53.94 ms** (**~134× faster**, rewriting only 1 dirty file — and 0 files on
+no-op saves, 1 tombstone on deletes).
 
 ## Targets and findings
 

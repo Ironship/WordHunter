@@ -1,37 +1,44 @@
 {
-  "build": "release (native egui store, Windows)",
+  "build": "release (native egui store, Windows, incremental live mirror)",
   "liveMirror": {
-    "saveInitialFullMs": 1169.95,
-    "saveUpdateMedianMs": 7252.25,
+    "hiddenBuiltInRoundTripped": true,
+    "initialFiles": 1094,
+    "saveDeleteFilesWritten": 1,
+    "saveDeleteMs": 53.73,
+    "saveInitialFullMs": 1208.86,
+    "saveNoopFilesWritten": 0,
+    "saveNoopMs": 45.32,
+    "saveUpdateFilesWritten": 1,
+    "saveUpdateMedianMs": 53.94,
     "saveUpdateRunsMs": [
-      7180.44,
-      7398.96,
-      7252.25,
-      7212.33,
-      9390.52
+      53.29,
+      52.96,
+      55.35,
+      53.94,
+      53.98
     ]
   },
   "stateOnly": {
-    "loadColdMs": 39.45,
-    "loadWarmMedianMs": 31.68,
+    "loadColdMs": 38.43,
+    "loadWarmMedianMs": 31.97,
     "loadWarmRunsMs": [
-      31.87,
-      31.68,
-      31.75,
-      31.64,
-      31.49
+      31.97,
+      31.93,
+      31.94,
+      32.52,
+      32.45
     ],
-    "saveColdMs": 18.51,
-    "saveWarmMedianMs": 17.35,
+    "saveColdMs": 17.61,
+    "saveWarmMedianMs": 17.32,
     "saveWarmRunsMs": [
-      17.58,
-      17.42,
-      17.35,
-      17.09,
-      17.06
+      17.5,
+      17.43,
+      17.32,
+      17.21,
+      17.15
     ]
   },
-  "stateYamlBytes": 622950,
+  "stateYamlBytes": 623028,
   "texts": 5,
   "vocabRecords": 1017
 }

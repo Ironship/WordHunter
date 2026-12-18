@@ -7,14 +7,24 @@ use crate::model::{
 };
 use serde_yaml_ng::{Mapping, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+struct LiveMirrorCache {
+    root: PathBuf,
+    /// key -> (kind, sha256(kind, "\0", payload_yaml))
+    live_hashes: HashMap<String, (String, [u8; 32])>,
+    cleaned_up: bool,
+}
 
 pub struct Store {
     path: PathBuf,
     /// Opt-in live production records root (`WORDHUNTER_NATIVE_RECORDS_DIR`),
     /// unset unless the env var is set and non-empty.
     records_dir: Option<PathBuf>,
+    /// Dirty-record hash cache for incremental live-mirror saves.
+    live_cache: Mutex<Option<LiveMirrorCache>>,
 }
 
 impl Store {
@@ -22,6 +32,7 @@ impl Store {
         Store {
             path: data_file_path(),
             records_dir: records_dir_from_env(),
+            live_cache: Mutex::new(None),
         }
     }
 
@@ -44,6 +55,7 @@ impl Store {
             if let Ok(root) = resolve_records_root(records_dir) {
                 if records_dir_has_record_files(&root) {
                     let loaded = load_records_dir(records_dir)?;
+                    *self.live_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     if let Some(native_data_dir) = self.path.parent() {
                         let live_data_dir = live_data_dir_from_records_dir(records_dir);
                         if live_data_dir != native_data_dir {
@@ -77,7 +89,7 @@ impl Store {
         let text = serde_yaml_ng::to_string(data).map_err(|e| e.to_string())?;
         write_file_atomic(&self.path, &text)?;
         if let Some(records_dir) = &self.records_dir {
-            if let Err(e) = write_live_records_tree(records_dir, data) {
+            if let Err(e) = write_live_records_tree_cached(records_dir, data, &self.live_cache) {
                 eprintln!(
                     "failed to mirror live production records to {}: {e}",
                     records_dir.display()
@@ -2184,49 +2196,44 @@ fn tombstone_envelope(key: &str, kind: &str, millis: u128) -> Value {
     Value::Mapping(envelope)
 }
 
-/// The full desired record set for `data`, minted with the same envelope
-/// and payload builders as the production ZIP export: key -> (kind,
-/// envelope).
-fn desired_live_records(data: &AppData, millis: u128) -> BTreeMap<String, (String, Value)> {
+fn payload_sha256(kind: &str, payload: &Value) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(kind.as_bytes());
+    hasher.update(b"\0");
+    if let Ok(yaml) = serde_yaml_ng::to_string(payload) {
+        hasher.update(yaml.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+/// The full desired record payloads for `data` (no envelope timestamps):
+/// key -> (kind, payload).
+fn desired_live_payloads(data: &AppData) -> BTreeMap<String, (String, Value)> {
     let mut desired: BTreeMap<String, (String, Value)> = BTreeMap::new();
     for (lang, profile) in &data.profiles {
         for (map_key, entry) in &profile.vocab {
             let key = format!("vocab:{lang}:{map_key}");
             desired.insert(
-                key.clone(),
-                (
-                    "vocab".to_string(),
-                    export_envelope(&key, "vocab", vocab_export_payload(map_key, entry), millis),
-                ),
+                key,
+                ("vocab".to_string(), vocab_export_payload(map_key, entry)),
             );
         }
         let key = format!("profile:{lang}");
         desired.insert(
-            key.clone(),
+            key,
             (
                 "profile".to_string(),
-                export_envelope(
-                    &key,
-                    "profile",
-                    profile_export_payload(
-                        profile,
-                        &data.prefs.dictionary_url,
-                        &data.prefs.dictionary_mode,
-                    ),
-                    millis,
+                profile_export_payload(
+                    profile,
+                    &data.prefs.dictionary_url,
+                    &data.prefs.dictionary_mode,
                 ),
             ),
         );
     }
     for (name, value) in pref_export_records(&data.prefs) {
         let key = format!("pref:{name}");
-        desired.insert(
-            key.clone(),
-            (
-                "pref".to_string(),
-                export_envelope(&key, "pref", value, millis),
-            ),
-        );
+        desired.insert(key, ("pref".to_string(), value));
     }
     for text in &data.texts {
         let (key, kind) = if text.kind == "book" {
@@ -2234,13 +2241,7 @@ fn desired_live_records(data: &AppData, millis: u128) -> BTreeMap<String, (Strin
         } else {
             (format!("text:{}", text.id), "text")
         };
-        desired.insert(
-            key.clone(),
-            (
-                kind.to_string(),
-                export_envelope(&key, kind, text_export_payload(text), millis),
-            ),
-        );
+        desired.insert(key, (kind.to_string(), text_export_payload(text)));
     }
     desired
 }
@@ -2254,6 +2255,8 @@ struct RawRecordInfo {
     /// Envelope format/schemaVersion newer than production writes today;
     /// such files are left completely alone.
     foreign: bool,
+    /// SHA-256 of `(kind, "\0", data_yaml)` for live records.
+    data_hash: Option<[u8; 32]>,
 }
 
 struct ExistingRecordFile {
@@ -2285,11 +2288,18 @@ fn raw_records_from_value(value: &Value, bare_payload_ok: bool) -> Vec<RawRecord
         let data = yget(value, "data");
         let alias_stub = data.is_some_and(|d| yget(d, "_wordHunterCanonicalAlias").is_some());
         let data_missing = matches!(data, None | Some(Value::Null));
+        let live = !deleted && !alias_stub && !data_missing && !foreign;
+        let data_hash = if live {
+            data.map(|d| payload_sha256(&kind, d))
+        } else {
+            None
+        };
         return vec![RawRecordInfo {
             key,
             kind,
-            live: !deleted && !alias_stub && !data_missing && !foreign,
+            live,
             foreign,
+            data_hash,
         }];
     }
     if let Some(Value::Sequence(items)) = yget(value, "records") {
@@ -2313,6 +2323,7 @@ fn raw_records_from_value(value: &Value, bare_payload_ok: bool) -> Vec<RawRecord
                 kind: "book".to_string(),
                 live: true,
                 foreign: false,
+                data_hash: None,
             }];
         }
     }
@@ -2456,58 +2467,93 @@ fn cleanup_existing_files(
     Ok(())
 }
 
-/// Regenerate the full production records tree under `records_dir` from
-/// `data` (flat `<kind-dir>/<sha256(key)>.yaml` envelopes, tombstones for
-/// records that disappeared since the last scan). Returns the number of
-/// record files written (desired records + tombstones).
-fn write_live_records_tree(records_dir: &Path, data: &AppData) -> Result<usize, String> {
+/// Incrementally mirror `data` into the flat production records tree under
+/// `records_dir`, rewriting only records whose payload hash changed since the
+/// last scan/save and tombstoning removed generated-kind keys. Returns the
+/// number of record files written (dirty desired records + new tombstones).
+fn write_live_records_tree_cached(
+    records_dir: &Path,
+    data: &AppData,
+    cache_slot: &Mutex<Option<LiveMirrorCache>>,
+) -> Result<usize, String> {
     let root = live_records_root(records_dir);
     let millis = now_millis();
-    let desired = desired_live_records(data, millis);
-    let existing = scan_existing_records(&root);
+    let desired = desired_live_payloads(data);
+    let generated_kinds = ["profile", "vocab", "text", "book", "pref"];
 
-    let mut kind_by_key: BTreeMap<String, String> = BTreeMap::new();
-    let mut live_before: BTreeSet<String> = BTreeSet::new();
-    for file in &existing {
-        for record in &file.records {
-            kind_by_key
-                .entry(record.key.clone())
-                .or_insert_with(|| record.kind.clone());
-            if record.live {
-                live_before.insert(record.key.clone());
+    let mut cache_guard = cache_slot.lock().unwrap_or_else(|e| e.into_inner());
+    let cache_valid = cache_guard
+        .as_ref()
+        .is_some_and(|c| c.root == root && root.is_dir());
+
+    let mut existing_for_cleanup: Option<Vec<ExistingRecordFile>> = None;
+    let mut cache = if cache_valid {
+        cache_guard.take().unwrap()
+    } else {
+        let existing = scan_existing_records(&root);
+        let mut live_hashes: HashMap<String, (String, [u8; 32])> = HashMap::new();
+        for file in &existing {
+            for record in &file.records {
+                if record.live
+                    && file.path == canonical_record_path(&root, &record.kind, &record.key)
+                {
+                    if let Some(hash) = record.data_hash {
+                        live_hashes.insert(record.key.clone(), (record.kind.clone(), hash));
+                    }
+                } else if record.live && generated_kinds.contains(&record.kind.as_str()) {
+                    // Track non-canonical live keys with a zero hash so they get
+                    // rewritten canonically (and cleaned up) on this pass.
+                    live_hashes
+                        .entry(record.key.clone())
+                        .or_insert_with(|| (record.kind.clone(), [0u8; 32]));
+                }
             }
         }
-    }
-    // Tombstone only kinds this app generates; `hidden` and unknown kinds
-    // have no native field and are preserved as-is.
-    let generated_kinds = ["profile", "vocab", "text", "book", "pref"];
-    let tombstone_keys: BTreeSet<String> = live_before
+        existing_for_cleanup = Some(existing);
+        LiveMirrorCache {
+            root: root.clone(),
+            live_hashes,
+            cleaned_up: false,
+        }
+    };
+
+    let tombstone_keys: BTreeSet<String> = cache
+        .live_hashes
         .iter()
-        .filter(|key| !desired.contains_key(*key))
-        .filter(|key| {
-            kind_by_key
-                .get(*key)
-                .is_some_and(|kind| generated_kinds.contains(&kind.as_str()))
+        .filter(|(key, (kind, _))| {
+            !desired.contains_key(*key) && generated_kinds.contains(&kind.as_str())
         })
-        .cloned()
+        .map(|(key, _)| key.clone())
         .collect();
-    let desired_keys: BTreeSet<String> = desired.keys().cloned().collect();
 
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let mut written = 0usize;
-    for (key, (kind, envelope)) in &desired {
-        let path = canonical_record_path(&root, kind, key);
+    let mut desired_keys: BTreeSet<String> = BTreeSet::new();
+    for (key, (kind, payload)) in desired {
+        let hash = payload_sha256(&kind, &payload);
+        desired_keys.insert(key.clone());
+        let up_to_date = cache
+            .live_hashes
+            .get(&key)
+            .is_some_and(|(prev_kind, prev_hash)| prev_kind == &kind && prev_hash == &hash);
+        if up_to_date {
+            continue;
+        }
+        let path = canonical_record_path(&root, &kind, &key);
         reject_future_record(&path)?;
-        let text = serde_yaml_ng::to_string(envelope)
+        let envelope = export_envelope(&key, &kind, payload, millis);
+        let text = serde_yaml_ng::to_string(&envelope)
             .map_err(|e| format!("could not serialize record {key}: {e}"))?;
         write_file_atomic(&path, &text)
             .map_err(|e| format!("could not write record {} ({key}): {e}", path.display()))?;
+        cache.live_hashes.insert(key, (kind, hash));
         written += 1;
     }
     for key in &tombstone_keys {
-        let kind = kind_by_key
+        let kind = cache
+            .live_hashes
             .get(key)
-            .cloned()
+            .map(|(k, _)| k.clone())
             .unwrap_or_else(|| key.split(':').next().unwrap_or("record").to_string());
         let path = canonical_record_path(&root, &kind, key);
         reject_future_record(&path)?;
@@ -2515,9 +2561,16 @@ fn write_live_records_tree(records_dir: &Path, data: &AppData) -> Result<usize, 
             .map_err(|e| format!("could not serialize tombstone {key}: {e}"))?;
         write_file_atomic(&path, &text)
             .map_err(|e| format!("could not write tombstone {} ({key}): {e}", path.display()))?;
+        cache.live_hashes.remove(key);
         written += 1;
     }
-    cleanup_existing_files(&root, &existing, &desired_keys, &tombstone_keys)?;
+    if !cache.cleaned_up {
+        if let Some(existing) = existing_for_cleanup {
+            cleanup_existing_files(&root, &existing, &desired_keys, &tombstone_keys)?;
+        }
+        cache.cleaned_up = true;
+    }
+    *cache_guard = Some(cache);
     Ok(written)
 }
 
