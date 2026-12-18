@@ -309,9 +309,11 @@ Recorded WSL test (Debian 13): the release binary is ~16 MB. OCR/YouTube/
 Calibre imports additionally need their external tools (see the table
 above); they are not part of the binary.
 
-macOS: untested. No macOS build or run has been verified for this branch;
-the desktop commands above are expected to apply, but treat macOS as
-unsupported until someone records a test.
+macOS: CI-verified build + launch smoke. The `native-macos-check.yml`
+workflow (manual dispatch) runs `cargo check` + release build for
+`aarch64-apple-darwin` on a `macos-15` runner and asserts the binary
+stays alive 8 s after launch; it passed on the current code
+(2026-12-18). Interactive GUI use on a real Mac is still unrecorded.
 
 ## Known limitations
 
@@ -385,7 +387,8 @@ Consolidated from the sections above (the "Live probes" subsection under
   English fallback (production falls back per-locale instead). CJK glyphs rely on a
   system font fallback (on Android, `/system/fonts/NotoSansCJK-Regular.ttc`
   is registered; Japanese titles/body render in current emulator tests).
-- macOS is untested (see Build). There is no account or cloud sync in the
+- macOS interactive GUI use is unverified (CI covers build + launch
+  smoke only; see Build). There is no account or cloud sync in the
   native app; it is local-first like production.
 
 ## Verification
