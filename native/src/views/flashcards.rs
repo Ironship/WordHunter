@@ -5,6 +5,13 @@
 //! Session state lives in `FlashcardState` on the app: the current card key,
 //! whether the answer is revealed, reverse direction, and an optional
 //! shuffled order of queue keys.
+//!
+//! Visual layout mirrors the production review card
+//! (`docs/screenshots/pc-flashcards.png`, `vocabulary/review-card.ts`):
+//! a centered column (max ~860px), one bordered card, a centered controls
+//! row, and 1–5 grade buttons with the production legend labels. Grades
+//! are direct qualities 1–5 (`data-sm2-grade` in production), applied
+//! through the same `srs::apply_review` path as before.
 
 use crate::app::WordHunterApp;
 use crate::model::{now_iso, WordEntry};
@@ -88,7 +95,55 @@ fn mask_headword(sentence: &str, word: &str) -> String {
     out
 }
 
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Strip the leading `"1 — "` style prefix from a production grade label
+/// (`sm2.grade*` i18n strings), like the production legend rendering.
+fn grade_label_text(full: &str) -> String {
+    let mut chars = full.chars().peekable();
+    let mut saw_digit = false;
+    while let Some(&ch) = chars.peek() {
+        if ch.is_ascii_digit() {
+            saw_digit = true;
+            chars.next();
+        } else if saw_digit && (ch == ' ' || ch == '—' || ch == '–' || ch == '-') {
+            chars.next();
+            // Only treat it as the prefix when a dash follows the number.
+            if ch == '—' || ch == '–' {
+                break;
+            }
+            if chars.peek() == Some(&'—') || chars.peek() == Some(&'–') {
+                continue;
+            }
+            if !saw_digit {
+                break;
+            }
+            // Spaces after the number without a dash: keep scanning a bit
+            // is overkill; fall through to the remainder below.
+            break;
+        } else {
+            break;
+        }
+    }
+    let rest: String = chars.collect();
+    let rest = rest.trim_start_matches(['—', '–', '-', ' ']);
+    if rest.is_empty() {
+        full.to_string()
+    } else {
+        rest.to_string()
+    }
+}
+
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
+    let tokens = crate::app::tokens_for(&app.data.prefs.theme);
     // Page title/eyebrow come from the app shell header.
 
     // Build the due queue snapshot: (next_date, key) sorted ascending.
@@ -121,37 +176,54 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .t("vocab.cardCount")
         .replace("{count}", &queue.len().to_string());
 
+    // Centered column (production review column is ~780–860px wide).
+    let avail_w = ui.available_width();
+    let col_w = avail_w.min(860.0);
+    let col_margin = ((avail_w - col_w) / 2.0).max(0.0);
+
+    ui.horizontal(|ui| {
+        if col_margin > 0.0 {
+            ui.add_space(col_margin);
+        }
+        ui.vertical(|ui| {
+            ui.set_width(col_w);
+            show_column(
+                app,
+                ui,
+                tokens,
+                &queue,
+                &due_label,
+                &show_answer_label,
+                total_vocab,
+                known_count,
+            );
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_column(
+    app: &mut WordHunterApp,
+    ui: &mut egui::Ui,
+    tokens: crate::app::ThemeTokens,
+    queue: &[String],
+    due_label: &str,
+    show_answer_label: &str,
+    total_vocab: usize,
+    known_count: usize,
+) {
     let mut pending_grade: Option<i32> = None;
     let mut shuffle_clicked = false;
     let mut reset_clicked = false;
 
-    // Toolbar.
-    ui.horizontal_wrapped(|ui| {
-        ui.label(due_label.clone());
-        let reverse_response = ui.checkbox(&mut app.flashcards.reverse, "Reverse");
-        if reverse_response.changed() {
-            // Direction flipped: the visible side changes, so hide the answer.
-            app.flashcards.revealed = false;
-        }
-        reverse_response.on_hover_text(app.t("vocab.reverseTooltip"));
-        if ui.button("Shuffle").clicked() {
-            shuffle_clicked = true;
-        }
-        if ui.button("Reset session").clicked() {
-            reset_clicked = true;
-        }
+    ui.vertical_centered(|ui| {
+        ui.label(
+            egui::RichText::new(due_label.to_string())
+                .small()
+                .color(tokens.muted),
+        );
     });
-
-    if shuffle_clicked {
-        app.flashcards.order = shuffled(&queue);
-        app.flashcards.current_key = None;
-        app.flashcards.revealed = false;
-    }
-    if reset_clicked {
-        app.flashcards.current_key = None;
-        app.flashcards.revealed = false;
-        app.flashcards.order.clear();
-    }
+    ui.add_space(8.0);
 
     if queue.is_empty() {
         ui.separator();
@@ -160,6 +232,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         ui.label(format!(
             "{total_vocab} words in vocabulary · {known_count} known"
         ));
+        // Keep the direction toggle available in the empty state too.
+        let reverse_response = ui.checkbox(&mut app.flashcards.reverse, "Reverse");
+        if reverse_response.changed() {
+            app.flashcards.revealed = false;
+        }
+        reverse_response.on_hover_text(app.t("vocab.reverseTooltip"));
         return;
     }
 
@@ -197,15 +275,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     };
 
-    // Keyboard: Space reveals, 1/2/3/4 grade Again/Hard/Good/Easy.
+    // Keyboard: Space reveals, 1–5 grade with the direct production
+    // qualities (`data-sm2-grade`="1".."5" in review-card.ts).
     let (space_pressed, digit_grade) = ui.ctx().input(|input| {
         let grade = if input.key_pressed(egui::Key::Num1) {
             Some(1)
         } else if input.key_pressed(egui::Key::Num2) {
-            Some(3)
+            Some(2)
         } else if input.key_pressed(egui::Key::Num3) {
-            Some(4)
+            Some(3)
         } else if input.key_pressed(egui::Key::Num4) {
+            Some(4)
+        } else if input.key_pressed(egui::Key::Num5) {
             Some(5)
         } else {
             None
@@ -249,110 +330,268 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         entry.next_date.as_str()
     };
 
-    ui.separator();
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.vertical_centered(|ui| {
-            ui.label(egui::RichText::new(front.clone()).size(34.0));
-
-            if !revealed && !entry.example.is_empty() {
-                let shown_example = if reverse {
-                    mask_headword(&entry.example, &word)
-                } else {
-                    entry.example.clone()
-                };
-                ui.label(shown_example);
-            }
-
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} · rep {} · interval {}d · next {} · EF {:.2} · S {:.1} · D {:.1} · {}/{}",
-                    entry.status.as_str(),
-                    entry.repetition,
-                    entry.interval,
-                    next_display,
-                    entry.efactor,
-                    entry.stability,
-                    entry.difficulty,
-                    position,
-                    queue.len(),
-                ))
-                .weak()
-                .small(),
-            );
-
-            if !revealed {
-                if ui.button(show_answer_label.clone()).clicked() {
-                    app.flashcards.revealed = true;
-                }
+    // --- Flashcard (single bordered card; production stacks two offset
+    // frames behind it, which reads as one bright-blue border at this
+    // scale — kept as a single accent-bordered card). ----------------------
+    egui::Frame::new()
+        .fill(tokens.panel_strong)
+        .stroke(egui::Stroke::new(1.5, tokens.accent))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(28))
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
                 ui.label(
-                    egui::RichText::new("Space — show answer · 1–4 — grade")
-                        .weak()
-                        .small(),
+                    egui::RichText::new(front.clone())
+                        .size(34.0)
+                        .strong().font(crate::app::heading_font(34.0, &app.data.prefs.theme))
+                        .color(tokens.ink),
                 );
-            } else {
-                ui.separator();
-                if !back_main.is_empty() {
-                    ui.label(egui::RichText::new(back_main.clone()).size(22.0));
-                }
-                if !entry.note.is_empty() {
-                    ui.label(format!("Note: {}", entry.note));
-                }
-                if !entry.example.is_empty() {
-                    ui.label(entry.example.clone());
-                }
-                // Grade buttons mirror the production rating scale colors:
-                // red for 1-2, amber for 3, green for 4-5 (dark panels).
-                let tokens = crate::app::tokens_for(&app.data.prefs.theme);
-                ui.horizontal(|ui| {
-                    let grade_btn = |label: &str, fill: egui::Color32, fg: egui::Color32| {
-                        egui::Button::new(egui::RichText::new(label).strong().color(fg))
-                            .fill(fill)
-                            .min_size(egui::vec2(105.0, 34.0))
+
+                if !revealed {
+                    // Context (else example), masked when reversed, italic.
+                    let context_text = if !entry.context.is_empty() {
+                        entry.context.clone()
+                    } else {
+                        entry.example.clone()
                     };
+                    if !context_text.is_empty() {
+                        let shown = if reverse {
+                            mask_headword(&context_text, &word)
+                        } else {
+                            context_text
+                        };
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(truncate_chars(&shown, 160))
+                                .italics()
+                                .color(tokens.muted),
+                        );
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · rep {} · interval {}d · next {} · EF {:.2} · S {:.1} · D {:.1} · {}/{}",
+                        entry.status.as_str(),
+                        entry.repetition,
+                        entry.interval,
+                        next_display,
+                        entry.efactor,
+                        entry.stability,
+                        entry.difficulty,
+                        position,
+                        queue.len(),
+                    ))
+                    .weak()
+                    .small()
+                    .color(tokens.muted),
+                );
+
+                if !revealed {
+                    ui.add_space(10.0);
                     if ui
-                        .add(grade_btn(
-                            "Again · 1",
-                            egui::Color32::from_rgb(0x3a, 0x1f, 0x24),
-                            tokens.red,
-                        ))
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(show_answer_label.to_string())
+                                    .color(tokens.ink),
+                            )
+                            .min_size(egui::vec2(220.0, 36.0))
+                            .fill(egui::Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::new(1.0, tokens.line)),
+                        )
                         .clicked()
                     {
-                        pending_grade = Some(1);
+                        app.flashcards.revealed = true;
                     }
-                    if ui
-                        .add(grade_btn(
-                            "Hard · 3",
-                            egui::Color32::from_rgb(0x38, 0x2d, 0x1a),
-                            tokens.amber,
-                        ))
-                        .clicked()
-                    {
-                        pending_grade = Some(3);
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Space — show answer · 1–5 — grade")
+                            .weak()
+                            .small()
+                            .color(tokens.muted),
+                    );
+                } else {
+                    ui.add_space(8.0);
+                    if !back_main.is_empty() {
+                        ui.label(
+                            egui::RichText::new(back_main.clone())
+                                .size(22.0)
+                                .strong().font(crate::app::heading_font(22.0, &app.data.prefs.theme))
+                                .color(tokens.ink),
+                        );
                     }
-                    if ui
-                        .add(grade_btn(
-                            "Good · 4",
-                            egui::Color32::from_rgb(0x14, 0x33, 0x26),
-                            tokens.green,
-                        ))
-                        .clicked()
-                    {
-                        pending_grade = Some(4);
+                    if !entry.note.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("Note: {}", entry.note))
+                                .color(tokens.muted),
+                        );
                     }
-                    if ui
-                        .add(grade_btn(
-                            "Easy · 5",
-                            egui::Color32::from_rgb(0x1d, 0x47, 0x33),
-                            tokens.green,
-                        ))
-                        .clicked()
-                    {
-                        pending_grade = Some(5);
+                    if !entry.example.is_empty() {
+                        ui.label(
+                            egui::RichText::new(entry.example.clone()).color(tokens.muted),
+                        );
                     }
-                });
+                }
+            });
+        });
+    ui.add_space(10.0);
+
+    // --- Controls row: Prev / Reverse / Shuffle / Reset / Show·Hide / Next -
+    let queue_idx = queue.iter().position(|k| k == &current_key).unwrap_or(0);
+    let mut prev_clicked = false;
+    let mut next_clicked = false;
+    let mut toggle_clicked = false;
+    ui.vertical_centered(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            let nav_enabled = queue.len() > 1;
+            if ui
+                .add_enabled(nav_enabled, egui::Button::new("◀ Prev"))
+                .clicked()
+            {
+                prev_clicked = true;
+            }
+            let reverse_response = ui.checkbox(&mut app.flashcards.reverse, "Reverse");
+            if reverse_response.changed() {
+                // Direction flipped: the visible side changes, so hide the answer.
+                app.flashcards.revealed = false;
+            }
+            reverse_response.on_hover_text(app.t("vocab.reverseTooltip"));
+            if ui.button("Shuffle").clicked() {
+                shuffle_clicked = true;
+            }
+            if ui.button("Reset session").clicked() {
+                reset_clicked = true;
+            }
+            let toggle_label = if app.flashcards.revealed {
+                app.t("vocab.reviewHide")
+            } else {
+                app.t("vocab.reviewShow")
+            };
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new(toggle_label).color(tokens.ink))
+                        .fill(egui::Color32::TRANSPARENT)
+                        .stroke(egui::Stroke::new(1.5, tokens.accent)),
+                )
+                .clicked()
+            {
+                toggle_clicked = true;
+            }
+            if ui
+                .add_enabled(nav_enabled, egui::Button::new("Next ▶"))
+                .clicked()
+            {
+                next_clicked = true;
             }
         });
     });
+
+    if prev_clicked && !queue.is_empty() {
+        let prev_idx = (queue_idx + queue.len() - 1) % queue.len();
+        app.flashcards.current_key = Some(queue[prev_idx].clone());
+        app.flashcards.revealed = false;
+    }
+    if next_clicked && !queue.is_empty() {
+        let next_idx = (queue_idx + 1) % queue.len();
+        app.flashcards.current_key = Some(queue[next_idx].clone());
+        app.flashcards.revealed = false;
+    }
+    if toggle_clicked {
+        app.flashcards.revealed = !app.flashcards.revealed;
+        if !app.flashcards.revealed {
+            // Hiding again simply returns to the front side; any digit
+            // grade collected this frame is discarded with the reveal.
+            pending_grade = None;
+        }
+    }
+    if shuffle_clicked {
+        app.flashcards.order = shuffled(queue);
+        app.flashcards.current_key = None;
+        app.flashcards.revealed = false;
+    }
+    if reset_clicked {
+        app.flashcards.current_key = None;
+        app.flashcards.revealed = false;
+        app.flashcards.order.clear();
+    }
+
+    // --- Grades (production 1–5 with legend labels, shown when revealed) --
+    if app.flashcards.revealed {
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(app.t("sm2.prompt"))
+                .small()
+                .color(tokens.muted),
+        );
+        ui.add_space(4.0);
+        let gap = ui.spacing().item_spacing.x;
+        let avail = ui.available_width();
+        let btn_w = ((avail - gap * 4.0) / 5.0).max(44.0);
+        // (fill, text color) per production grade tint.
+        let grades: [(egui::Color32, egui::Color32); 5] = [
+            (egui::Color32::from_rgb(0x40, 0x23, 0x2a), tokens.red),
+            (egui::Color32::from_rgb(0x46, 0x30, 0x1f), tokens.red),
+            (egui::Color32::from_rgb(0x3d, 0x33, 0x1f), tokens.amber),
+            (egui::Color32::from_rgb(0x1d, 0x3a, 0x2a), tokens.green),
+            (egui::Color32::from_rgb(0x1e, 0x46, 0x34), tokens.green),
+        ];
+        ui.horizontal(|ui| {
+            for (i, (fill, fg)) in grades.iter().enumerate() {
+                let quality = (i + 1) as i32;
+                let legend = grade_label_text(&app.t(&format!("sm2.grade{quality}")));
+                ui.allocate_ui_with_layout(
+                    egui::vec2(btn_w, 58.0),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(quality.to_string())
+                                        .size(16.0)
+                                        .strong()
+                                        .font(crate::app::heading_font(16.0, &app.data.prefs.theme))
+                                        .color(*fg),
+                                )
+                                .min_size(egui::vec2(btn_w, 34.0))
+                                .fill(*fill),
+                            )
+                            .clicked()
+                        {
+                            pending_grade = Some(quality);
+                        }
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(format!("{quality} {legend}"))
+                                .small()
+                                .color(tokens.muted),
+                        );
+                    },
+                );
+            }
+        });
+
+        // Stats line under the grades (production schedule meta).
+        ui.add_space(6.0);
+        let algorithm = app.data.prefs.srs_algorithm.as_str();
+        let algo_meta = if algorithm == "fsrs" {
+            format!("FSRS S {:.2} D {:.2}", entry.stability, entry.difficulty)
+        } else {
+            format!("SM-2 EF {:.2}", entry.efactor)
+        };
+        ui.vertical_centered(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{position} / {} · next review: {} · {}",
+                    queue.len(),
+                    next_display,
+                    algo_meta
+                ))
+                .small()
+                .color(tokens.muted),
+            );
+        });
+    }
 
     // Apply a grade: schedule, record the review day, persist, advance.
     if let Some(quality) = pending_grade {

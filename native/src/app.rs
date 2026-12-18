@@ -111,6 +111,8 @@ pub struct ThemeTokens {
     pub red: egui::Color32,
     pub blue: egui::Color32,
     pub dark: bool,
+    /// Theme name (for heading_font selection in helpers without app scope).
+    pub name: &'static str,
 }
 
 fn c(hex: u32) -> egui::Color32 {
@@ -121,8 +123,19 @@ fn c(hex: u32) -> egui::Color32 {
     )
 }
 
+/// True-bold heading font (egui `RichText::strong()` is color-only and
+/// font selection is family-order based, so headings must name the bold
+/// face family registered by `set_app_fonts` in lib.rs).
+pub fn heading_font(size: f32, theme: &str) -> egui::FontId {
+    if theme == "pixel" {
+        egui::FontId::new(size, egui::FontFamily::Name("pixelify-bold".into()))
+    } else {
+        egui::FontId::new(size, egui::FontFamily::Name("inter-bold".into()))
+    }
+}
+
 pub fn tokens_for(theme: &str) -> ThemeTokens {
-    match theme {
+    let mut tokens = match theme {
         "alt" => ThemeTokens {
             bg: c(0x160b13),
             panel: c(0x21101c),
@@ -140,6 +153,7 @@ pub fn tokens_for(theme: &str) -> ThemeTokens {
             red: c(0xff9494),
             blue: c(0xe7a7da),
             dark: true,
+            name: "",
         },
         "classic-light" => ThemeTokens {
             bg: c(0xf7f9f6),
@@ -158,6 +172,7 @@ pub fn tokens_for(theme: &str) -> ThemeTokens {
             red: c(0xa4262c),
             blue: c(0x2d6b9e),
             dark: false,
+            name: "",
         },
         "classic-dark" => ThemeTokens {
             bg: c(0x0d1114),
@@ -176,6 +191,7 @@ pub fn tokens_for(theme: &str) -> ThemeTokens {
             red: c(0xe37e76),
             blue: c(0x6faae0),
             dark: true,
+            name: "",
         },
         "pixel" => ThemeTokens {
             bg: c(0x071622),
@@ -194,6 +210,7 @@ pub fn tokens_for(theme: &str) -> ThemeTokens {
             red: c(0xff8d8d),
             blue: c(0x6ad7ff),
             dark: true,
+            name: "",
         },
         // familiar (dark on desktop, as in the production screenshots)
         _ => ThemeTokens {
@@ -213,8 +230,17 @@ pub fn tokens_for(theme: &str) -> ThemeTokens {
             red: c(0xff8d8d),
             blue: c(0x65c8f5),
             dark: true,
+            name: "",
         },
-    }
+    };
+    tokens.name = match theme {
+        "alt" => "alt",
+        "classic-light" => "classic-light",
+        "classic-dark" => "classic-dark",
+        "pixel" => "pixel",
+        _ => "familiar",
+    };
+    tokens
 }
 
 pub fn theme_names() -> [&'static str; 5] {
@@ -257,8 +283,25 @@ fn apply_theme(ctx: &egui::Context, theme: &str) {
 
     let mut style = egui::Style::default();
     style.visuals = visuals;
-    style.spacing.item_spacing = egui::vec2(10.0, 7.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    // Production type scale (styles.css: body .9375rem = 15px at a 16px root,
+    // buttons 14.5px, heading 26px).
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(14.5));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, egui::FontId::proportional(11.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, heading_font(26.0, theme));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Monospace, egui::FontId::proportional(13.5));
+    style.spacing.item_spacing = egui::vec2(12.0, 10.0);
+    style.spacing.button_padding = egui::vec2(12.0, 7.0);
     style.spacing.indent = 18.0;
     style.spacing.interact_size = egui::vec2(40.0, 22.0);
     ctx.global_style_mut(|s| *s = style);
@@ -275,6 +318,9 @@ pub struct WordHunterApp {
     pub flashcards: FlashcardState,
     /// Compact-layout drawer state (hamburger) — ignored on desktop widths.
     pub sidebar_open: bool,
+    /// Theme string the bundled app fonts were last installed for
+    /// (`crate::set_app_fonts`); reinstalled only when it changes.
+    last_font_theme: Option<String>,
     strings: HashMap<String, String>,
 }
 
@@ -332,6 +378,7 @@ impl WordHunterApp {
             reader: ReaderState::default(),
             flashcards: FlashcardState::default(),
             sidebar_open: false,
+            last_font_theme: None,
             strings,
         };
         app.status = Some("Word Hunter native experiment (egui/glow)".to_string());
@@ -428,6 +475,7 @@ impl WordHunterApp {
             ui.label(
                 egui::RichText::new(self.t("app.title"))
                     .strong()
+                    .font(crate::app::heading_font(17.0, &self.data.prefs.theme))
                     .size(17.0)
                     .color(tokens.sidebar_ink),
             );
@@ -463,7 +511,7 @@ impl WordHunterApp {
             for view in View::all() {
                 let selected = self.view == view;
                 let (rect, response) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 36.0),
+                    egui::vec2(ui.available_width(), 42.0),
                     egui::Sense::click(),
                 );
                 let painter = ui.painter().clone();
@@ -472,7 +520,7 @@ impl WordHunterApp {
                     painter.rect_stroke(
                         rect,
                         egui::CornerRadius::same(6),
-                        egui::Stroke::new(1.0, tokens.accent),
+                        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(140)),
                         egui::StrokeKind::Inside,
                     );
                 } else if response.hovered() {
@@ -482,22 +530,41 @@ impl WordHunterApp {
                         tokens.sidebar_active.gamma_multiply(0.45),
                     );
                 }
+                // 20px panel padding + ~6px to the center of the 30px icon
+                // column (production sidebar metrics).
                 paint_nav_icon(
                     &painter,
-                    rect.min + egui::vec2(20.0, 18.0),
+                    rect.min + egui::vec2(26.0, 21.0),
                     view,
                     tokens.sidebar_ink,
                 );
                 painter.text(
-                    rect.min + egui::vec2(42.0, 18.0),
+                    rect.min + egui::vec2(52.0, 21.0),
                     egui::Align2::LEFT_CENTER,
                     self.t(view.i18n_key()),
                     egui::FontId::proportional(15.0),
                     tokens.sidebar_ink,
                 );
+                // Shortcut chip: translucent rounded rect sized to the text,
+                // right-aligned with an 8px inset (production .shortcut-badge).
+                let chip_galley = painter.layout_no_wrap(
+                    view.shortcut().to_string(),
+                    egui::FontId::proportional(10.0),
+                    tokens.muted,
+                );
+                let chip_width = chip_galley.size().x + 16.0;
+                let chip_rect = egui::Rect::from_min_max(
+                    egui::pos2(rect.right() - 8.0 - chip_width, rect.center().y - 9.0),
+                    egui::pos2(rect.right() - 8.0, rect.center().y + 9.0),
+                );
+                painter.rect_filled(
+                    chip_rect,
+                    egui::CornerRadius::same(4),
+                    egui::Color32::from_white_alpha(26),
+                );
                 painter.text(
-                    rect.right_center() - egui::vec2(4.0, 0.0),
-                    egui::Align2::RIGHT_CENTER,
+                    chip_rect.center(),
+                    egui::Align2::CENTER_CENTER,
                     view.shortcut(),
                     egui::FontId::proportional(10.0),
                     tokens.muted,
@@ -508,7 +575,7 @@ impl WordHunterApp {
                         self.sidebar_open = false;
                     }
                 }
-                ui.add_space(3.0);
+                ui.add_space(5.0);
             }
 
             // Theme cycle pinned to the sidebar bottom.
@@ -705,6 +772,10 @@ impl eframe::App for WordHunterApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let theme = self.data.prefs.theme.clone();
+        if self.last_font_theme.as_deref() != Some(theme.as_str()) {
+            crate::set_app_fonts(&ctx, theme == "pixel");
+            self.last_font_theme = Some(theme.clone());
+        }
         apply_theme(&ctx, &theme);
         let tokens = tokens_for(&theme);
         self.handle_shortcuts(&ctx);
@@ -715,12 +786,12 @@ impl eframe::App for WordHunterApp {
         // ---- Left sidebar (desktop column; hamburger drawer when compact) ----
         if !compact {
             egui::Panel::left("sidebar")
-                .default_size(212.0)
+                .default_size(240.0)
                 .resizable(false)
                 .frame(
                     egui::Frame::new()
                         .fill(tokens.sidebar_bg)
-                        .inner_margin(egui::Margin::same(12)),
+                        .inner_margin(egui::Margin::same(20)),
                 )
                 .show(ui, |ui| {
                     self.sidebar_content(ui, &tokens, compact);
@@ -739,7 +810,7 @@ impl eframe::App for WordHunterApp {
                         .fill(tokens.sidebar_bg)
                         .inner_margin(egui::Margin::same(12))
                         .show(ui, |ui| {
-                            ui.set_width(260.0);
+                            ui.set_width(264.0);
                             // Full-height drawer (minus frame margins) on any
                             // screen height; also drives the theme-button
                             // pinning via ui.available_height() below.
@@ -832,6 +903,7 @@ impl eframe::App for WordHunterApp {
                             egui::RichText::new(self.t(self.view.i18n_key()))
                                 .size(26.0)
                                 .strong()
+                                .font(crate::app::heading_font(26.0, &self.data.prefs.theme))
                                 .color(tokens.ink),
                         );
                     });

@@ -17,7 +17,7 @@
 //! editable in Settings). The native `WordEntry` has no article field, so
 //! the article column is empty (a trailing tab is kept).
 
-use crate::app::{tokens_for, WordHunterApp};
+use crate::app::{tokens_for, ThemeTokens, WordHunterApp};
 #[cfg(not(target_os = "android"))]
 use crate::model::{now_iso, WordEntry};
 use crate::model::{AppData, VocabStatus};
@@ -66,6 +66,25 @@ fn tr(app: &WordHunterApp, key: &str, fallback: &str) -> String {
     } else {
         s
     }
+}
+
+/// Production panel-card frame (`panel` fill, hairline border, radius 8).
+fn card_frame(tokens: ThemeTokens) -> egui::Frame {
+    egui::Frame::new()
+        .fill(tokens.panel)
+        .stroke(egui::Stroke::new(1.0, tokens.line))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(16))
+}
+
+fn section_heading(ui: &mut egui::Ui, tokens: ThemeTokens, text: &str) {
+    ui.label(
+        egui::RichText::new(text.to_string())
+            .strong()
+            .font(crate::app::heading_font(16.0, tokens.name))
+            .size(16.0)
+            .color(tokens.ink),
+    );
 }
 
 fn total_words(data: &AppData) -> usize {
@@ -258,43 +277,43 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let selected_labels: Vec<&str> = selected_statuses.iter().map(|s| s.as_str()).collect();
 
     // --- Transfer package (native format) ----------------------------------
-    ui.label(
-        egui::RichText::new("Transfer package (native format)")
-            .strong()
-            .size(17.0)
-            .color(tokens.ink),
-    );
-    ui.label(
-        egui::RichText::new(
-            "Native format — not compatible with the desktop ZIP transfer yet. \
-             The package contains state.yaml (the whole native state) plus manifest.json.",
-        )
-        .color(tokens.muted),
-    );
-    ui.add_space(6.0);
-
     let mut export_zip_clicked = false;
     let mut import_zip_clicked = false;
-    ui.horizontal(|ui| {
-        if ui
-            .add(
-                egui::Button::new(
-                    egui::RichText::new(tr(app, "transfer.exportAll", "Export everything"))
-                        .strong()
-                        .color(tokens.accent_ink),
-                )
-                .fill(tokens.accent),
+    card_frame(tokens).show(ui, |ui| {
+        section_heading(ui, tokens, "Transfer package (native format)");
+        ui.label(
+            egui::RichText::new(
+                "Native format — not compatible with the desktop ZIP transfer yet. \
+                 The package contains state.yaml (the whole native state) plus manifest.json.",
             )
-            .clicked()
-        {
-            export_zip_clicked = true;
-        }
-        if ui
-            .button(tr(app, "transfer.import", "Import package"))
-            .clicked()
-        {
-            import_zip_clicked = true;
-        }
+            .size(13.0)
+            .color(tokens.muted),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(tr(app, "transfer.exportAll", "Export everything"))
+                            .strong()
+                            .color(tokens.accent_ink),
+                    )
+                    .fill(tokens.accent),
+                )
+                .clicked()
+            {
+                export_zip_clicked = true;
+            }
+            if ui
+                .add(
+                    egui::Button::new(tr(app, "transfer.import", "Import package"))
+                        .fill(tokens.panel_strong),
+                )
+                .clicked()
+            {
+                import_zip_clicked = true;
+            }
+        });
     });
 
     // Two-step import confirm (shown once a package has been parsed).
@@ -463,37 +482,46 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
 
     ui.add_space(14.0);
-    ui.separator();
-    ui.add_space(10.0);
 
     // --- Production format (desktop-compatible) -------------------------------
-    ui.label(
-        egui::RichText::new("Production format (desktop-compatible)")
-            .strong()
-            .size(17.0)
-            .color(tokens.ink),
-    );
-    ui.label(
-        egui::RichText::new(
-            "The production WordHunter transfer ZIP (manifest.yaml plus per-record \
-             YAML files). Importing replaces all current native data, including \
-             profiles, texts, vocabulary and preferences; book images in the \
-             package are not imported (the native app has no image assets). \
-             Export writes the production layout without book images.",
-        )
-        .color(tokens.muted),
-    );
-    ui.add_space(6.0);
-
     let mut export_production_clicked = false;
     let mut import_production_clicked = false;
-    ui.horizontal(|ui| {
-        if ui.button("Export production ZIP").clicked() {
-            export_production_clicked = true;
-        }
-        if ui.button("Import production ZIP").clicked() {
-            import_production_clicked = true;
-        }
+    card_frame(tokens).show(ui, |ui| {
+        section_heading(ui, tokens, "Production format (desktop-compatible)");
+        ui.label(
+            egui::RichText::new(
+                "The production WordHunter transfer ZIP (manifest.yaml plus per-record \
+                 YAML files). Importing replaces all current native data, including \
+                 profiles, texts, vocabulary and preferences; book images in the \
+                 package are not imported (the native app has no image assets). \
+                 Export writes the production layout without book images.",
+            )
+            .size(13.0)
+            .color(tokens.muted),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new("Export production ZIP")
+                            .strong()
+                            .font(crate::app::heading_font(13.0, &app.data.prefs.theme))
+                            .color(tokens.accent_ink),
+                    )
+                    .fill(tokens.accent),
+                )
+                .clicked()
+            {
+                export_production_clicked = true;
+            }
+            if ui
+                .add(egui::Button::new("Import production ZIP").fill(tokens.panel_strong))
+                .clicked()
+            {
+                import_production_clicked = true;
+            }
+        });
     });
 
     if export_production_clicked {
@@ -556,27 +584,29 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
 
     ui.add_space(14.0);
-    ui.separator();
-    ui.add_space(10.0);
 
     // --- Words only (YAML) ---------------------------------------------------
-    ui.label(
-        egui::RichText::new(tr(app, "transfer.wordsTitle", "Words only"))
-            .strong()
-            .size(17.0)
-            .color(tokens.ink),
-    );
-    ui.label(
-        egui::RichText::new(format!(
-            "Exports the current profile ({current_lang}) vocabulary as a YAML file: {profile_words} words."
-        ))
-        .color(tokens.muted),
-    );
-    ui.add_space(6.0);
-    if ui
-        .button(tr(app, "transfer.exportWords", "Export words"))
-        .clicked()
-    {
+    card_frame(tokens).show(ui, |ui| {
+        section_heading(ui, tokens, &tr(app, "transfer.wordsTitle", "Words only"));
+        ui.label(
+            egui::RichText::new(format!(
+                "Exports the current profile ({current_lang}) vocabulary as a YAML file: {profile_words} words."
+            ))
+            .size(13.0)
+            .color(tokens.muted),
+        );
+        ui.add_space(8.0);
+        if ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new(tr(app, "transfer.exportWords", "Export words"))
+                        .strong().font(crate::app::heading_font(13.0, &app.data.prefs.theme))
+                        .color(tokens.accent_ink),
+                )
+                .fill(tokens.accent),
+            )
+            .clicked()
+        {
         #[cfg(target_os = "android")]
         desktop_only_status(app);
         #[cfg(not(target_os = "android"))]
@@ -605,61 +635,67 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 Err(e) => app.set_status(format!("Could not export words: {e}")),
             }
         }
-    }
-
+        }
+    });
     ui.add_space(14.0);
-    ui.separator();
-    ui.add_space(10.0);
 
     // --- Anki ------------------------------------------------------------------
-    ui.label(
-        egui::RichText::new("Anki")
-            .strong()
-            .size(17.0)
-            .color(tokens.ink),
-    );
-    ui.label(
-        egui::RichText::new(format!(
-            "Exports {selected_words} words with selected statuses ({}) as TSV \
-             with columns word, translation, context, article (production format).",
-            if selected_labels.is_empty() {
-                "none selected".to_string()
-            } else {
-                selected_labels.join(", ")
-            }
-        ))
-        .color(tokens.muted),
-    );
-    ui.label(
-        egui::RichText::new(tr(
-            app,
-            "settings.ankiHint",
-            "TSV exports words, translations, the first context, and optional articles.",
-        ))
-        .small()
-        .color(tokens.muted),
-    );
-    ui.add_space(6.0);
-    if ui.button("Export words to Anki (TSV)").clicked() {
-        #[cfg(target_os = "android")]
-        desktop_only_status(app);
-        #[cfg(not(target_os = "android"))]
+    card_frame(tokens).show(ui, |ui| {
+        section_heading(ui, tokens, "Anki");
+        ui.label(
+            egui::RichText::new(format!(
+                "Exports {selected_words} words with selected statuses ({}) as TSV \
+                 with columns word, translation, context, article (production format).",
+                if selected_labels.is_empty() {
+                    "none selected".to_string()
+                } else {
+                    selected_labels.join(", ")
+                }
+            ))
+            .size(13.0)
+            .color(tokens.muted),
+        );
+        ui.label(
+            egui::RichText::new(tr(
+                app,
+                "settings.ankiHint",
+                "TSV exports words, translations, the first context, and optional articles.",
+            ))
+            .small()
+            .color(tokens.muted),
+        );
+        ui.add_space(8.0);
+        if ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new("Export words to Anki (TSV)")
+                        .strong()
+                        .color(tokens.accent_ink),
+                )
+                .fill(tokens.accent),
+            )
+            .clicked()
         {
-            let (tsv, count) = build_anki_tsv(app);
-            if count == 0 {
-                app.set_status(tr(
-                    app,
-                    "toast.ankiExportEmpty",
-                    "No words match the selected export statuses.",
-                ));
-            } else if let Some(path) = save_path("vocab-anki.tsv", &["tsv", "txt"]) {
-                match std::fs::write(&path, tsv) {
-                    Ok(()) => {
-                        app.set_status(format!("Exported {count} words to {}", path.display()))
+            #[cfg(target_os = "android")]
+            desktop_only_status(app);
+            #[cfg(not(target_os = "android"))]
+            {
+                let (tsv, count) = build_anki_tsv(app);
+                if count == 0 {
+                    app.set_status(tr(
+                        app,
+                        "toast.ankiExportEmpty",
+                        "No words match the selected export statuses.",
+                    ));
+                } else if let Some(path) = save_path("vocab-anki.tsv", &["tsv", "txt"]) {
+                    match std::fs::write(&path, tsv) {
+                        Ok(()) => {
+                            app.set_status(format!("Exported {count} words to {}", path.display()))
+                        }
+                        Err(e) => app.set_status(format!("Could not export to Anki: {e}")),
                     }
-                    Err(e) => app.set_status(format!("Could not export to Anki: {e}")),
                 }
             }
         }
-    }
+    });
 }

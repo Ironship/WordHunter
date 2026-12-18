@@ -2,8 +2,12 @@
 //! and a two-step reset of the experiment data. Changes autosave immediately
 //! (like the web build), except free-text fields which have explicit Save
 //! buttons so we don't write the file on every keystroke.
+//!
+//! Cards mirror the production settings panels (`settings-view-template.ts`:
+//! `.panel` sections with stacked eyebrow/heading headers and a
+//! `settings-body` of label-left/control-right `setting-row`s).
 
-use crate::app::WordHunterApp;
+use crate::app::{tokens_for, ThemeTokens, WordHunterApp};
 use crate::model::VocabStatus;
 use eframe::egui;
 use std::sync::{Mutex, OnceLock};
@@ -125,16 +129,75 @@ fn default_production_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(APP_NAME)
 }
 
+/// One production-style settings card: panel fill, hairline border (red-tinted
+/// for the danger zone), radius 8, 18px inner margin, 16px strong heading.
+fn section_card<F: FnOnce(&mut egui::Ui)>(
+    ui: &mut egui::Ui,
+    tokens: ThemeTokens,
+    heading: &str,
+    danger: bool,
+    add: F,
+) {
+    let stroke_color = if danger {
+        tokens.red.gamma_multiply(0.6)
+    } else {
+        tokens.line
+    };
+    let title_color = if danger { tokens.red } else { tokens.ink };
+    egui::Frame::new()
+        .fill(tokens.panel)
+        .stroke(egui::Stroke::new(1.0, stroke_color))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(18))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(heading.to_string())
+                    .strong()
+                    .font(crate::app::heading_font(16.0, tokens.name))
+                    .size(16.0)
+                    .color(title_color),
+            );
+            ui.add_space(10.0);
+            add(ui);
+        });
+    ui.add_space(12.0);
+}
+
+/// Production `setting-row`: label on the left, control right-aligned.
+fn label_row<F: FnOnce(&mut egui::Ui)>(
+    ui: &mut egui::Ui,
+    tokens: ThemeTokens,
+    label: &str,
+    control: F,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(label.to_string())
+                .size(14.0)
+                .color(tokens.ink),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
+    });
+    ui.add_space(4.0);
+}
+
+fn muted_note(ui: &mut egui::Ui, tokens: ThemeTokens, text: String) {
+    ui.label(egui::RichText::new(text).small().color(tokens.muted));
+}
+
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // Page title/eyebrow come from the app shell header.
+    let tokens = tokens_for(&app.data.prefs.theme);
 
     // --- Appearance: theme + interface language ---------------------------
-    egui::CollapsingHeader::new(app.t("settings.appearanceHeading"))
-        .default_open(true)
-        .show(ui, |ui| {
+    section_card(
+        ui,
+        tokens,
+        &app.t("settings.appearanceHeading"),
+        false,
+        |ui| {
             // Theme.
-            ui.horizontal(|ui| {
-                ui.label(app.t("settings.theme"));
+            label_row(ui, tokens, &app.t("settings.theme"), |ui| {
                 let current = app.data.prefs.theme.clone();
                 let mut chosen: Option<String> = None;
                 egui::ComboBox::from_id_salt("settings-theme")
@@ -155,8 +218,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             });
 
             // Interface language (en/pl only in this experiment).
-            ui.horizontal(|ui| {
-                ui.label("Interface language");
+            label_row(ui, tokens, "Interface language", |ui| {
                 let current = app.data.prefs.locale.clone();
                 let mut chosen: Option<String> = None;
                 egui::ComboBox::from_id_salt("settings-locale")
@@ -176,77 +238,78 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 }
             });
-            ui.label(
+            muted_note(
+                ui,
+                tokens,
                 "Only English and Polish are bundled in this experiment; \
-                 other locales fall back to English.",
+                 other locales fall back to English."
+                    .to_string(),
             );
-        });
+        },
+    );
 
     // --- Learning language --------------------------------------------------
-    egui::CollapsingHeader::new("Learning language")
-        .default_open(true)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let mut draft = learning_lang_draft()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let buf = draft.get_or_insert_with(|| app.data.prefs.learning_language.clone());
-                ui.add(egui::TextEdit::singleline(buf).desired_width(80.0));
-                let typed = buf.clone();
-                drop(draft);
-                if ui.button("Add / switch profile").clicked() {
-                    let code = typed.trim().to_lowercase();
-                    if !code.is_empty() {
-                        app.data.ensure_profile(&code, &code);
-                        app.data.prefs.learning_language = code.clone();
-                        app.save();
-                        app.set_status(format!("Learning language: {code}"));
-                    }
+    section_card(ui, tokens, "Learning language", false, |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut draft = learning_lang_draft()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let buf = draft.get_or_insert_with(|| app.data.prefs.learning_language.clone());
+            ui.add(egui::TextEdit::singleline(buf).desired_width(160.0));
+            let typed = buf.clone();
+            drop(draft);
+            if ui.button("Add / switch profile").clicked() {
+                let code = typed.trim().to_lowercase();
+                if !code.is_empty() {
+                    app.data.ensure_profile(&code, &code);
+                    app.data.prefs.learning_language = code.clone();
+                    app.save();
+                    app.set_status(format!("Learning language: {code}"));
                 }
-            });
-            let codes: Vec<String> = app.data.profiles.keys().cloned().collect();
-            if codes.is_empty() {
-                ui.label("No profiles yet.");
-            } else {
-                ui.label(format!("Profiles: {}", codes.join(", ")));
             }
         });
+        ui.add_space(4.0);
+        let codes: Vec<String> = app.data.profiles.keys().cloned().collect();
+        if codes.is_empty() {
+            muted_note(ui, tokens, "No profiles yet.".to_string());
+        } else {
+            muted_note(ui, tokens, format!("Profiles: {}", codes.join(", ")));
+        }
+    });
 
     // --- Reader -------------------------------------------------------------
-    egui::CollapsingHeader::new(app.t("settings.groupReader"))
-        .default_open(true)
-        .show(ui, |ui| {
-            // Reader font family ("serif" | "sans" | "dyslexia"; consumption
-            // by the reader view is handled there).
-            ui.horizontal(|ui| {
-                ui.label("Reader font family");
-                let current = app.data.prefs.reader_font_family.clone();
-                let selected_label = match current.as_str() {
-                    "sans" => "Sans",
-                    "dyslexia" => "Dyslexia-friendly",
-                    _ => "Serif",
-                };
-                let mut chosen: Option<String> = None;
-                egui::ComboBox::from_id_salt("settings-reader-font-family")
-                    .selected_text(selected_label)
-                    .show_ui(ui, |ui| {
-                        for (code, label) in [
-                            ("serif", "Serif"),
-                            ("sans", "Sans"),
-                            ("dyslexia", "Dyslexia-friendly"),
-                        ] {
-                            if ui.selectable_label(current == code, label).clicked() {
-                                chosen = Some(code.to_string());
-                            }
+    section_card(ui, tokens, &app.t("settings.groupReader"), false, |ui| {
+        // Reader font family ("serif" | "sans" | "dyslexia"; consumption
+        // by the reader view is handled there).
+        label_row(ui, tokens, "Reader font family", |ui| {
+            let current = app.data.prefs.reader_font_family.clone();
+            let selected_label = match current.as_str() {
+                "sans" => "Sans",
+                "dyslexia" => "Dyslexia-friendly",
+                _ => "Serif",
+            };
+            let mut chosen: Option<String> = None;
+            egui::ComboBox::from_id_salt("settings-reader-font-family")
+                .selected_text(selected_label)
+                .show_ui(ui, |ui| {
+                    for (code, label) in [
+                        ("serif", "Serif"),
+                        ("sans", "Sans"),
+                        ("dyslexia", "Dyslexia-friendly"),
+                    ] {
+                        if ui.selectable_label(current == code, label).clicked() {
+                            chosen = Some(code.to_string());
                         }
-                    });
-                if let Some(code) = chosen {
-                    if code != app.data.prefs.reader_font_family {
-                        app.data.prefs.reader_font_family = code;
-                        app.save();
                     }
+                });
+            if let Some(code) = chosen {
+                if code != app.data.prefs.reader_font_family {
+                    app.data.prefs.reader_font_family = code;
+                    app.save();
                 }
-            });
+            }
+        });
+        label_row(ui, tokens, "Reader font size", |ui| {
             let size_label = format!("{:.0}px", app.data.prefs.reader_font_size);
             let resp = ui.add(
                 egui::Slider::new(&mut app.data.prefs.reader_font_size, 12.0..=32.0)
@@ -255,15 +318,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             if resp.changed() {
                 app.save();
             }
-            ui.label("Reader font size");
         });
+    });
 
     // --- Learning -----------------------------------------------------------
-    egui::CollapsingHeader::new(app.t("settings.groupLearningDisplay"))
-        .default_open(true)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("SRS algorithm");
+    section_card(
+        ui,
+        tokens,
+        &app.t("settings.groupLearningDisplay"),
+        false,
+        |ui| {
+            label_row(ui, tokens, "SRS algorithm", |ui| {
                 let current = app.data.prefs.srs_algorithm.clone();
                 let mut chosen: Option<String> = None;
                 egui::ComboBox::from_id_salt("settings-srs")
@@ -283,393 +348,395 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
             });
 
-            let r = ui.checkbox(
-                &mut app.data.prefs.auto_add_learning_only,
-                "Auto-add words as Learning only",
-            );
-            if r.changed() {
-                app.save();
-            }
-            let r = ui.checkbox(
-                &mut app.data.prefs.hide_known_ignored,
+            label_row(ui, tokens, "Auto-add words as Learning only", |ui| {
+                let r = ui.checkbox(&mut app.data.prefs.auto_add_learning_only, "");
+                if r.changed() {
+                    app.save();
+                }
+            });
+            label_row(
+                ui,
+                tokens,
                 "Hide Known / Ignored words in the reader",
+                |ui| {
+                    let r = ui.checkbox(&mut app.data.prefs.hide_known_ignored, "");
+                    if r.changed() {
+                        app.save();
+                    }
+                },
             );
-            if r.changed() {
-                app.save();
-            }
-            let r = ui.checkbox(
-                &mut app.data.prefs.highlight_new,
-                "Highlight new words in the reader",
-            );
-            if r.changed() {
-                app.save();
-            }
-        });
+            label_row(ui, tokens, "Highlight new words in the reader", |ui| {
+                let r = ui.checkbox(&mut app.data.prefs.highlight_new, "");
+                if r.changed() {
+                    app.save();
+                }
+            });
+        },
+    );
 
     // --- Anki export ----------------------------------------------------------
-    egui::CollapsingHeader::new("Anki export")
-        .default_open(true)
-        .show(ui, |ui| {
-            ui.label("Statuses included in the Anki TSV export:");
-            // Rebuilt in canonical VocabStatus::all() order on any change,
-            // so the stored vec never gains duplicates. An empty selection
-            // is allowed here; the export view then reports that no words
-            // match the selected statuses.
-            let mut selected: Vec<String> = Vec::new();
-            let mut changed = false;
-            ui.horizontal_wrapped(|ui| {
-                for status in VocabStatus::all() {
-                    let code = status.as_str();
-                    let label = match status {
-                        VocabStatus::New => "New",
-                        VocabStatus::Learning => "Learning",
-                        VocabStatus::Known => "Known",
-                        VocabStatus::Ignored => "Ignored",
-                    };
-                    let mut checked = app
-                        .data
-                        .prefs
-                        .anki_export_statuses
-                        .iter()
-                        .any(|s| s == code);
-                    if ui.checkbox(&mut checked, label).changed() {
-                        changed = true;
-                    }
-                    if checked {
-                        selected.push(code.to_string());
-                    }
+    section_card(ui, tokens, "Anki export", false, |ui| {
+        muted_note(
+            ui,
+            tokens,
+            "Statuses included in the Anki TSV export:".to_string(),
+        );
+        ui.add_space(4.0);
+        // Rebuilt in canonical VocabStatus::all() order on any change,
+        // so the stored vec never gains duplicates. An empty selection
+        // is allowed here; the export view then reports that no words
+        // match the selected statuses.
+        let mut selected: Vec<String> = Vec::new();
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            for status in VocabStatus::all() {
+                let code = status.as_str();
+                let label = match status {
+                    VocabStatus::New => "New",
+                    VocabStatus::Learning => "Learning",
+                    VocabStatus::Known => "Known",
+                    VocabStatus::Ignored => "Ignored",
+                };
+                let mut checked = app
+                    .data
+                    .prefs
+                    .anki_export_statuses
+                    .iter()
+                    .any(|s| s == code);
+                if ui.checkbox(&mut checked, label).changed() {
+                    changed = true;
                 }
-            });
-            if changed {
-                app.data.prefs.anki_export_statuses = selected;
-                app.save();
+                if checked {
+                    selected.push(code.to_string());
+                }
             }
         });
+        if changed {
+            app.data.prefs.anki_export_statuses = selected;
+            app.save();
+        }
+    });
 
     // --- Dictionary URL -------------------------------------------------------
-    egui::CollapsingHeader::new("Dictionary")
-        .default_open(true)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let mut draft = dictionary_url_draft()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let buf = draft.get_or_insert_with(|| app.data.prefs.dictionary_url.clone());
-                ui.add(
-                    egui::TextEdit::singleline(buf)
-                        .desired_width(360.0)
-                        .hint_text("https://…/{{word}}"),
-                );
-                let typed = buf.clone();
-                drop(draft);
-                if ui.button("Save").clicked() {
-                    app.data.prefs.dictionary_url = typed;
-                    app.save();
-                    app.set_status("Dictionary URL saved.");
-                }
-            });
-            ui.label("Use {{word}} as the placeholder for the looked-up word.");
+    section_card(ui, tokens, "Dictionary", false, |ui| {
+        label_row(ui, tokens, "Dictionary URL", |ui| {
+            let mut draft = dictionary_url_draft()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let buf = draft.get_or_insert_with(|| app.data.prefs.dictionary_url.clone());
+            ui.add(
+                egui::TextEdit::singleline(buf)
+                    .desired_width(320.0)
+                    .hint_text("https://…/{{word}}"),
+            );
+            let typed = buf.clone();
+            drop(draft);
+            if ui.button("Save").clicked() {
+                app.data.prefs.dictionary_url = typed;
+                app.save();
+                app.set_status("Dictionary URL saved.");
+            }
         });
+        muted_note(
+            ui,
+            tokens,
+            "Use {{word}} as the placeholder for the looked-up word.".to_string(),
+        );
+    });
 
     // --- AI explanations --------------------------------------------------------
-    egui::CollapsingHeader::new("AI explanations")
-        .default_open(true)
-        .show(ui, |ui| {
-            let mut endpoint_typed = String::new();
-            let mut model_typed = String::new();
-            let mut key_typed = String::new();
-            ui.label("Endpoint");
-            ui.horizontal(|ui| {
-                let mut draft = ai_endpoint_draft()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let buf = draft.get_or_insert_with(|| app.data.prefs.ai_endpoint.clone());
-                ui.add(
-                    egui::TextEdit::singleline(buf)
-                        .desired_width(360.0)
-                        .hint_text("https://api.openai.com/v1/chat/completions"),
-                );
-                endpoint_typed = buf.clone();
-                drop(draft);
-            });
-            ui.label("Model");
-            ui.horizontal(|ui| {
-                let mut draft = ai_model_draft().lock().unwrap_or_else(|e| e.into_inner());
-                let buf = draft.get_or_insert_with(|| app.data.prefs.ai_model.clone());
-                ui.add(
-                    egui::TextEdit::singleline(buf)
-                        .desired_width(240.0)
-                        .hint_text("gpt-4o-mini"),
-                );
-                model_typed = buf.clone();
-                drop(draft);
-            });
-            ui.label("API key");
-            ui.horizontal(|ui| {
-                let mut draft = ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner());
-                let buf = draft.get_or_insert_with(|| app.data.prefs.ai_api_key.clone());
-                ui.add(
-                    egui::TextEdit::singleline(buf)
-                        .desired_width(360.0)
-                        .password(true)
-                        .hint_text("sk-…"),
-                );
-                key_typed = buf.clone();
-                drop(draft);
-            });
-            if ui.button("Save").clicked() {
-                app.data.prefs.ai_endpoint = endpoint_typed;
-                app.data.prefs.ai_model = model_typed;
-                app.data.prefs.ai_api_key = key_typed;
-                app.save();
-                app.set_status("AI settings saved.");
-            }
-            ui.label(
-                "Sent from this device to the endpoint above by the reader's \
-                 “Explain with AI” button. Leave the endpoint empty to disable.",
+    section_card(ui, tokens, "AI explanations", false, |ui| {
+        let mut endpoint_typed = String::new();
+        let mut model_typed = String::new();
+        let mut key_typed = String::new();
+        label_row(ui, tokens, "Endpoint", |ui| {
+            let mut draft = ai_endpoint_draft()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let buf = draft.get_or_insert_with(|| app.data.prefs.ai_endpoint.clone());
+            ui.add(
+                egui::TextEdit::singleline(buf)
+                    .desired_width(320.0)
+                    .hint_text("https://api.openai.com/v1/chat/completions"),
             );
+            endpoint_typed = buf.clone();
+            drop(draft);
         });
+        label_row(ui, tokens, "Model", |ui| {
+            let mut draft = ai_model_draft().lock().unwrap_or_else(|e| e.into_inner());
+            let buf = draft.get_or_insert_with(|| app.data.prefs.ai_model.clone());
+            ui.add(
+                egui::TextEdit::singleline(buf)
+                    .desired_width(260.0)
+                    .hint_text("gpt-4o-mini"),
+            );
+            model_typed = buf.clone();
+            drop(draft);
+        });
+        label_row(ui, tokens, "API key", |ui| {
+            let mut draft = ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner());
+            let buf = draft.get_or_insert_with(|| app.data.prefs.ai_api_key.clone());
+            ui.add(
+                egui::TextEdit::singleline(buf)
+                    .desired_width(320.0)
+                    .password(true)
+                    .hint_text("sk-…"),
+            );
+            key_typed = buf.clone();
+            drop(draft);
+        });
+        if ui.button("Save").clicked() {
+            app.data.prefs.ai_endpoint = endpoint_typed;
+            app.data.prefs.ai_model = model_typed;
+            app.data.prefs.ai_api_key = key_typed;
+            app.save();
+            app.set_status("AI settings saved.");
+        }
+        ui.add_space(4.0);
+        muted_note(
+            ui,
+            tokens,
+            "Sent from this device to the endpoint above by the reader's \
+             “Explain with AI” button. Leave the endpoint empty to disable."
+                .to_string(),
+        );
+    });
 
     // --- Translator -----------------------------------------------------------
-    egui::CollapsingHeader::new("Translator")
-        .default_open(true)
-        .show(ui, |ui| {
-            // Provider: immediate-save ComboBox, like theme/SRS above.
-            ui.horizontal(|ui| {
-                ui.label("Translation provider");
-                let current = app.data.prefs.translation_provider.clone();
-                let selected_label = match current.as_str() {
-                    "deepl" => "DeepL",
-                    "lmstudio" => "LM Studio",
-                    _ => "Google",
-                };
-                let mut chosen: Option<String> = None;
-                egui::ComboBox::from_id_salt("settings-translation-provider")
-                    .selected_text(selected_label)
-                    .show_ui(ui, |ui| {
-                        for (code, label) in [
-                            ("google", "Google"),
-                            ("deepl", "DeepL"),
-                            ("lmstudio", "LM Studio"),
-                        ] {
-                            if ui.selectable_label(current == code, label).clicked() {
-                                chosen = Some(code.to_string());
-                            }
+    section_card(ui, tokens, "Translator", false, |ui| {
+        // Provider: immediate-save ComboBox, like theme/SRS above.
+        label_row(ui, tokens, "Translation provider", |ui| {
+            let current = app.data.prefs.translation_provider.clone();
+            let selected_label = match current.as_str() {
+                "deepl" => "DeepL",
+                "lmstudio" => "LM Studio",
+                _ => "Google",
+            };
+            let mut chosen: Option<String> = None;
+            egui::ComboBox::from_id_salt("settings-translation-provider")
+                .selected_text(selected_label)
+                .show_ui(ui, |ui| {
+                    for (code, label) in [
+                        ("google", "Google"),
+                        ("deepl", "DeepL"),
+                        ("lmstudio", "LM Studio"),
+                    ] {
+                        if ui.selectable_label(current == code, label).clicked() {
+                            chosen = Some(code.to_string());
                         }
-                    });
-                if let Some(code) = chosen {
-                    if code != app.data.prefs.translation_provider {
-                        app.data.prefs.translation_provider = code;
-                        app.save();
                     }
+                });
+            if let Some(code) = chosen {
+                if code != app.data.prefs.translation_provider {
+                    app.data.prefs.translation_provider = code;
+                    app.save();
                 }
-            });
-            let r = ui.checkbox(
-                &mut app.data.prefs.auto_translate_words,
-                "Auto-translate words",
-            );
+            }
+        });
+        label_row(ui, tokens, "Auto-translate words", |ui| {
+            let r = ui.checkbox(&mut app.data.prefs.auto_translate_words, "");
             if r.changed() {
                 app.save();
             }
-            // Free-text fields: drafts with one Save button, like the AI
-            // explanations section above.
-            let mut deepl_key_typed = String::new();
-            let mut lm_endpoint_typed = String::new();
-            let mut lm_model_typed = String::new();
-            ui.label("DeepL API key");
-            ui.horizontal(|ui| {
-                let mut draft = deepl_api_key_draft()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let buf = draft.get_or_insert_with(|| app.data.prefs.deepl_api_key.clone());
-                ui.add(
-                    egui::TextEdit::singleline(buf)
-                        .desired_width(360.0)
-                        .password(true)
-                        .hint_text("DeepL-Auth-Key …"),
-                );
-                deepl_key_typed = buf.clone();
-                drop(draft);
-            });
-            ui.label("LM Studio endpoint");
-            ui.horizontal(|ui| {
-                let mut draft = lmstudio_endpoint_draft()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let buf = draft.get_or_insert_with(|| app.data.prefs.lmstudio_endpoint.clone());
-                ui.add(
-                    egui::TextEdit::singleline(buf)
-                        .desired_width(360.0)
-                        .hint_text("http://127.0.0.1:1234/v1/chat/completions"),
-                );
-                lm_endpoint_typed = buf.clone();
-                drop(draft);
-            });
-            ui.label("LM Studio model");
-            ui.horizontal(|ui| {
-                let mut draft = lmstudio_model_draft()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let buf = draft.get_or_insert_with(|| app.data.prefs.lmstudio_model.clone());
-                ui.add(
-                    egui::TextEdit::singleline(buf)
-                        .desired_width(240.0)
-                        .hint_text("local-model"),
-                );
-                lm_model_typed = buf.clone();
-                drop(draft);
-            });
-            if ui.button("Save").clicked() {
-                app.data.prefs.deepl_api_key = deepl_key_typed;
-                app.data.prefs.lmstudio_endpoint = lm_endpoint_typed;
-                app.data.prefs.lmstudio_model = lm_model_typed;
-                app.save();
-                app.set_status("Translator settings saved.");
-            }
-            ui.label(
-                "Used by the reader word panel's Auto-translate button (and \
-                 automatically for words without a translation when \
-                 “Auto-translate words” is on).",
-            );
         });
+        // Free-text fields: drafts with one Save button, like the AI
+        // explanations section above.
+        let mut deepl_key_typed = String::new();
+        let mut lm_endpoint_typed = String::new();
+        let mut lm_model_typed = String::new();
+        label_row(ui, tokens, "DeepL API key", |ui| {
+            let mut draft = deepl_api_key_draft()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let buf = draft.get_or_insert_with(|| app.data.prefs.deepl_api_key.clone());
+            ui.add(
+                egui::TextEdit::singleline(buf)
+                    .desired_width(320.0)
+                    .password(true)
+                    .hint_text("DeepL-Auth-Key …"),
+            );
+            deepl_key_typed = buf.clone();
+            drop(draft);
+        });
+        label_row(ui, tokens, "LM Studio endpoint", |ui| {
+            let mut draft = lmstudio_endpoint_draft()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let buf = draft.get_or_insert_with(|| app.data.prefs.lmstudio_endpoint.clone());
+            ui.add(
+                egui::TextEdit::singleline(buf)
+                    .desired_width(320.0)
+                    .hint_text("http://127.0.0.1:1234/v1/chat/completions"),
+            );
+            lm_endpoint_typed = buf.clone();
+            drop(draft);
+        });
+        label_row(ui, tokens, "LM Studio model", |ui| {
+            let mut draft = lmstudio_model_draft()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let buf = draft.get_or_insert_with(|| app.data.prefs.lmstudio_model.clone());
+            ui.add(
+                egui::TextEdit::singleline(buf)
+                    .desired_width(260.0)
+                    .hint_text("local-model"),
+            );
+            lm_model_typed = buf.clone();
+            drop(draft);
+        });
+        if ui.button("Save").clicked() {
+            app.data.prefs.deepl_api_key = deepl_key_typed;
+            app.data.prefs.lmstudio_endpoint = lm_endpoint_typed;
+            app.data.prefs.lmstudio_model = lm_model_typed;
+            app.save();
+            app.set_status("Translator settings saved.");
+        }
+        ui.add_space(4.0);
+        muted_note(
+            ui,
+            tokens,
+            "Used by the reader word panel's Auto-translate button (and \
+             automatically for words without a translation when \
+             “Auto-translate words” is on)."
+                .to_string(),
+        );
+    });
 
     // --- Data -----------------------------------------------------------------
-    egui::CollapsingHeader::new(app.t("settings.dataEyebrow"))
-        .default_open(true)
-        .show(ui, |ui| {
-            let current = app.current_lang();
-            let path = app.store.path().display().to_string();
-            ui.label(format!("Learning language: {current}"));
-            ui.label(format!("Data file: {path}"));
-        });
+    section_card(ui, tokens, &app.t("settings.dataEyebrow"), false, |ui| {
+        let current = app.current_lang();
+        let path = app.store.path().display().to_string();
+        muted_note(ui, tokens, format!("Learning language: {current}"));
+        muted_note(ui, tokens, format!("Data file: {path}"));
+    });
 
     // --- Production data import ----------------------------------------------
-    egui::CollapsingHeader::new("Production data")
-        .default_open(true)
-        .show(ui, |ui| {
-            let path_str = {
-                let mut draft = production_dir_draft()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let buf =
-                    draft.get_or_insert_with(|| default_production_dir().display().to_string());
-                ui.add(
-                    egui::TextEdit::singleline(buf)
-                        .desired_width(360.0)
-                        .hint_text("Production data directory"),
-                );
-                buf.clone()
-            };
-            ui.label(
-                "Reads the Tauri app's records/v1 store (read-only). \
-                 Native state.yaml is overwritten after confirm.",
+    section_card(ui, tokens, "Production data", false, |ui| {
+        let mut path_str = String::new();
+        label_row(ui, tokens, "Production data directory", |ui| {
+            let mut draft = production_dir_draft()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let buf = draft.get_or_insert_with(|| default_production_dir().display().to_string());
+            ui.add(
+                egui::TextEdit::singleline(buf)
+                    .desired_width(320.0)
+                    .hint_text("Production data directory"),
             );
-            let mut do_import = false;
-            {
-                let mut armed = import_armed().lock().unwrap_or_else(|e| e.into_inner());
-                if *armed {
-                    ui.label(
-                        "This replaces ALL native experiment data with the \
-                         production records from the folder above.",
-                    );
-                    do_import = ui.button("Confirm import").clicked();
-                    if ui.button("Cancel").clicked() {
-                        *armed = false;
-                    }
-                    if do_import {
-                        *armed = false;
-                    }
-                } else if ui.button("Import production data").clicked() {
-                    *armed = true;
-                }
-            }
-            if do_import {
-                let dir = std::path::Path::new(&path_str);
-                match crate::store::import_production(dir) {
-                    Ok((data, report)) => {
-                        app.data = data;
-                        app.save();
-                        app.reload_locale();
-                        app.selected_text_id = app.data.texts.first().map(|t| t.id.clone());
-                        *learning_lang_draft()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = None;
-                        *dictionary_url_draft()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = None;
-                        *ai_endpoint_draft()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = None;
-                        *ai_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        *ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        *deepl_api_key_draft()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = None;
-                        *lmstudio_endpoint_draft()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = None;
-                        *lmstudio_model_draft()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = None;
-                        app.set_status(format!(
-                            "Imported {} texts, {} words ({} profiles).",
-                            report.texts, report.vocab_words, report.profiles
-                        ));
-                    }
-                    Err(e) => {
-                        app.set_status(format!("Production import failed: {e}"));
-                    }
-                }
-            }
+            path_str = buf.clone();
+            drop(draft);
         });
-
-    // --- Danger zone ----------------------------------------------------------
-    ui.separator();
-    egui::CollapsingHeader::new("Danger zone")
-        .default_open(false)
-        .show(ui, |ui| {
-            let mut armed = reset_armed().lock().unwrap_or_else(|e| e.into_inner());
-            let mut do_reset = false;
+        muted_note(
+            ui,
+            tokens,
+            "Reads the Tauri app's records/v1 store (read-only). \
+             Native state.yaml is overwritten after confirm."
+                .to_string(),
+        );
+        ui.add_space(6.0);
+        let mut do_import = false;
+        {
+            let mut armed = import_armed().lock().unwrap_or_else(|e| e.into_inner());
             if *armed {
                 ui.label(
-                    "This replaces ALL experiment data (profiles, texts, \
-                     preferences) with the built-in seed demo data.",
+                    "This replaces ALL native experiment data with the \
+                     production records from the folder above.",
                 );
-                do_reset = ui.button("Confirm reset").clicked();
+                do_import = ui.button("Confirm import").clicked();
                 if ui.button("Cancel").clicked() {
                     *armed = false;
                 }
-            } else if ui.button("Reset experiment data").clicked() {
+                if do_import {
+                    *armed = false;
+                }
+            } else if ui.button("Import production data").clicked() {
                 *armed = true;
             }
-            if do_reset {
-                *armed = false;
-                drop(armed);
-                app.data = crate::model::seed_data();
-                app.selected_text_id = app.data.texts.first().map(|t| t.id.clone());
-                app.save();
-                app.reload_locale();
-                app.set_status("Experiment data reset to seed demo data.");
-                *learning_lang_draft()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                *dictionary_url_draft()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                *ai_endpoint_draft()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                *ai_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
-                *ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
-                *deepl_api_key_draft()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                *lmstudio_endpoint_draft()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                *lmstudio_model_draft()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        if do_import {
+            let dir = std::path::Path::new(&path_str);
+            match crate::store::import_production(dir) {
+                Ok((data, report)) => {
+                    app.data = data;
+                    app.save();
+                    app.reload_locale();
+                    app.selected_text_id = app.data.texts.first().map(|t| t.id.clone());
+                    *learning_lang_draft()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    *dictionary_url_draft()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    *ai_endpoint_draft()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    *ai_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *deepl_api_key_draft()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    *lmstudio_endpoint_draft()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    *lmstudio_model_draft()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    app.set_status(format!(
+                        "Imported {} texts, {} words ({} profiles).",
+                        report.texts, report.vocab_words, report.profiles
+                    ));
+                }
+                Err(e) => {
+                    app.set_status(format!("Production import failed: {e}"));
+                }
             }
-        });
+        }
+    });
+
+    // --- Danger zone ----------------------------------------------------------
+    section_card(ui, tokens, "Danger zone", true, |ui| {
+        let mut armed = reset_armed().lock().unwrap_or_else(|e| e.into_inner());
+        let mut do_reset = false;
+        if *armed {
+            ui.label(
+                "This replaces ALL experiment data (profiles, texts, \
+                 preferences) with the built-in seed demo data.",
+            );
+            do_reset = ui.button("Confirm reset").clicked();
+            if ui.button("Cancel").clicked() {
+                *armed = false;
+            }
+        } else if ui.button("Reset experiment data").clicked() {
+            *armed = true;
+        }
+        if do_reset {
+            *armed = false;
+            drop(armed);
+            app.data = crate::model::seed_data();
+            app.selected_text_id = app.data.texts.first().map(|t| t.id.clone());
+            app.save();
+            app.reload_locale();
+            app.set_status("Experiment data reset to seed demo data.");
+            *learning_lang_draft()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *dictionary_url_draft()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *ai_endpoint_draft()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *ai_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *deepl_api_key_draft()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *lmstudio_endpoint_draft()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *lmstudio_model_draft()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    });
 }

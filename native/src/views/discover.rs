@@ -163,6 +163,40 @@ fn author_names(book: &GutendexBook) -> String {
         .join(", ")
 }
 
+/// Generated cover placeholder tile (64×88): tinted gradient block + book
+/// initial, hashed from the Gutendex id like the library view covers.
+fn draw_cover_tile(ui: &mut egui::Ui, seed: &str, title: &str) {
+    let (cover_rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 88.0), egui::Sense::hover());
+    let hash = seed
+        .bytes()
+        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    let base = egui::Color32::from_rgb(
+        70 + (hash % 120) as u8,
+        90 + ((hash >> 8) % 110) as u8,
+        120 + ((hash >> 16) % 110) as u8,
+    )
+    .gamma_multiply(0.85);
+    let p = ui.painter();
+    p.rect_filled(cover_rect, egui::CornerRadius::same(4), base);
+    let bottom = egui::Rect::from_min_max(
+        cover_rect.left_bottom() + egui::vec2(0.0, -18.0),
+        cover_rect.right_bottom(),
+    );
+    p.rect_filled(
+        bottom,
+        egui::CornerRadius::same(4),
+        base.gamma_multiply(0.55),
+    );
+    let initial = title.trim().chars().next().unwrap_or('?').to_string();
+    p.text(
+        cover_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        initial,
+        egui::FontId::proportional(24.0),
+        egui::Color32::WHITE,
+    );
+}
+
 fn first_author(book: &GutendexBook) -> String {
     book.authors
         .iter()
@@ -346,103 +380,119 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         ui.ctx().request_repaint();
     }
 
-    // --- Intro / heading -----------------------------------------------------
-    ui.label(
-        egui::RichText::new(tr(app, "discover.heading", "Book search"))
-            .strong()
-            .size(17.0)
-            .color(tokens.ink),
-    );
-    ui.label(
-        egui::RichText::new(tr(
-            app,
-            "discover.infoBody",
-            "Search uses the open gutendex.com API. Once added, metadata is stored locally and the text is fetched from Project Gutenberg on demand.",
-        ))
-        .small()
-        .color(tokens.muted),
-    );
-    if language.is_empty() {
-        ui.label(
-            egui::RichText::new("Searching Project Gutenberg (gutendex.com) — no language filter.")
+    // --- Top card: intro, Gutendex note, search row ---------------------------
+    let mut search_clicked = false;
+    egui::Frame::new()
+        .fill(tokens.panel)
+        .stroke(egui::Stroke::new(1.0, tokens.line))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(tr(app, "discover.heading", "Book search"))
+                    .strong().font(crate::app::heading_font(17.0, &app.data.prefs.theme))
+                    .size(17.0)
+                    .color(tokens.ink),
+            );
+            ui.label(
+                egui::RichText::new(tr(
+                    app,
+                    "discover.infoBody",
+                    "Search uses the open gutendex.com API. Once added, metadata is stored locally and the text is fetched from Project Gutenberg on demand.",
+                ))
                 .small()
                 .color(tokens.muted),
-        );
-    } else {
-        ui.label(
-            egui::RichText::new(format!(
-                "Searching Project Gutenberg (gutendex.com) · language filter: {language}"
-            ))
-            .small()
-            .color(tokens.muted),
-        );
-    }
-    ui.add_space(6.0);
-
-    // --- Search row ----------------------------------------------------------
-    let mut search_clicked = false;
-    {
-        let mut st = state_lock();
-        ui.horizontal(|ui| {
-            ui.label(tr(
-                app,
-                "discover.queryLabel",
-                "Search by author, title, topic",
-            ));
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut st.query)
-                    .hint_text(tr(
-                        app,
-                        "discover.queryPlaceholder",
-                        "e.g. Goethe, Märchen, Schiller...",
-                    ))
-                    .desired_width(ui.available_width().max(160.0)),
             );
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                search_clicked = true;
+            if language.is_empty() {
+                ui.label(
+                    egui::RichText::new("Searching Project Gutenberg (gutendex.com) — no language filter.")
+                        .small()
+                        .color(tokens.muted),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Searching Project Gutenberg (gutendex.com) · language filter: {language}"
+                    ))
+                    .small()
+                    .color(tokens.muted),
+                );
             }
-            if ui
-                .add_enabled(
-                    !is_searching,
-                    egui::Button::new(tr(app, "discover.submit", "Search")),
-                )
-                .clicked()
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(tr(
+                    app,
+                    "discover.queryLabel",
+                    "Search by author, title, topic",
+                ))
+                .small()
+                .color(tokens.muted),
+            );
+            ui.add_space(4.0);
             {
-                search_clicked = true;
+                let mut st = state_lock();
+                ui.horizontal(|ui| {
+                    let input_width = (ui.available_width() - 110.0).max(160.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut st.query)
+                            .hint_text(tr(
+                                app,
+                                "discover.queryPlaceholder",
+                                "e.g. Goethe, Märchen, Schiller...",
+                            ))
+                            .desired_width(input_width),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        search_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !is_searching,
+                            egui::Button::new(
+                                egui::RichText::new(tr(app, "discover.submit", "Search"))
+                                    .strong()
+                                    .color(tokens.accent_ink),
+                            )
+                            .fill(tokens.accent),
+                        )
+                        .clicked()
+                    {
+                        search_clicked = true;
+                    }
+                });
+            }
+
+            if is_searching {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.label(tr(
+                        app,
+                        "discover.loading",
+                        "Searching the Project Gutenberg catalog…",
+                    ));
+                });
+            }
+            if is_downloading {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.label("Downloading…");
+                });
+            }
+            {
+                let status = state_lock().status.clone();
+                if !status.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(status).small().color(tokens.muted));
+                }
             }
         });
-    }
     if search_clicked {
         let query = state_lock().query.clone();
         start_search(query, language.clone());
     }
-    ui.add_space(4.0);
-
-    if is_searching {
-        ui.horizontal(|ui| {
-            ui.add(egui::Spinner::new());
-            ui.label(tr(
-                app,
-                "discover.loading",
-                "Searching the Project Gutenberg catalog…",
-            ));
-        });
-    }
-    if is_downloading {
-        ui.horizontal(|ui| {
-            ui.add(egui::Spinner::new());
-            ui.label("Downloading…");
-        });
-    }
-    {
-        let status = state_lock().status.clone();
-        if !status.is_empty() {
-            ui.label(egui::RichText::new(status).small().color(tokens.muted));
-        }
-    }
-    ui.add_space(4.0);
-    ui.separator();
-    ui.add_space(6.0);
+    ui.add_space(10.0);
 
     // --- Results -------------------------------------------------------------
     let (results, searched) = {
@@ -479,65 +529,75 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 let languages = book.languages.join(", ");
 
                 egui::Frame::new()
-                    .fill(tokens.panel_strong)
+                    .fill(tokens.panel)
                     .stroke(egui::Stroke::new(1.0, tokens.line))
                     .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(
-                                tr(app, "discover.sourceGutenberg", "Gutenberg")
-                                    .replace("{id}", &book.id.to_string()),
-                            )
-                            .small()
-                            .strong()
-                            .color(tokens.accent),
-                        );
-                        ui.label(
-                            egui::RichText::new(if book.title.trim().is_empty() {
-                                "—".to_string()
-                            } else {
-                                book.title.clone()
-                            })
-                            .strong()
-                            .size(16.0)
-                            .color(tokens.ink),
-                        );
-                        ui.label(
-                            egui::RichText::new(if authors.is_empty() {
-                                "—".to_string()
-                            } else {
-                                authors
-                            })
-                            .color(tokens.muted),
-                        );
-                        let mut meta = downloads_text;
-                        if !languages.is_empty() {
-                            meta = format!("{meta} · {languages}");
-                        }
-                        ui.label(egui::RichText::new(meta).small().color(tokens.muted));
-                        ui.add_space(4.0);
-                        if in_library {
-                            ui.add_enabled(
-                                false,
-                                egui::Button::new(tr(app, "discover.added", "In library")),
-                            );
-                        } else if this_downloading {
-                            ui.add_enabled(false, egui::Button::new("Downloading…"));
-                        } else if ui
-                            .add_enabled(
-                                !is_downloading,
-                                egui::Button::new(
-                                    egui::RichText::new("Download")
-                                        .strong()
-                                        .color(tokens.accent_ink),
-                                )
-                                .fill(tokens.accent),
-                            )
-                            .clicked()
-                        {
-                            download_request = Some(book.clone());
-                        }
+                        ui.horizontal(|ui| {
+                            draw_cover_tile(ui, &gutendex_id, &book.title);
+                            ui.add_space(12.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(if book.title.trim().is_empty() {
+                                        "—".to_string()
+                                    } else {
+                                        book.title.clone()
+                                    })
+                                    .strong().font(crate::app::heading_font(16.0, &app.data.prefs.theme))
+                                    .size(16.0)
+                                    .color(tokens.ink),
+                                );
+                                ui.label(
+                                    egui::RichText::new(if authors.is_empty() {
+                                        "—".to_string()
+                                    } else {
+                                        authors
+                                    })
+                                    .size(13.0)
+                                    .color(tokens.muted),
+                                );
+                                let gutenberg_tag =
+                                    tr(app, "discover.sourceGutenberg", "Gutenberg #{id}")
+                                        .replace("{id}", &book.id.to_string());
+                                let mut meta = format!("{downloads_text} · {gutenberg_tag}");
+                                if !languages.is_empty() {
+                                    meta = format!("{meta} · {languages}");
+                                }
+                                ui.label(
+                                    egui::RichText::new(meta).small().color(tokens.muted),
+                                );
+                                ui.add_space(6.0);
+                                if in_library {
+                                    ui.add_enabled(
+                                        false,
+                                        egui::Button::new(tr(
+                                            app,
+                                            "discover.added",
+                                            "In library",
+                                        )),
+                                    );
+                                } else if this_downloading {
+                                    ui.add_enabled(
+                                        false,
+                                        egui::Button::new("Downloading…"),
+                                    );
+                                } else if ui
+                                    .add_enabled(
+                                        !is_downloading,
+                                        egui::Button::new(
+                                            egui::RichText::new("Download")
+                                                .strong()
+                                                .color(tokens.accent_ink),
+                                        )
+                                        .fill(tokens.accent),
+                                    )
+                                    .clicked()
+                                {
+                                    download_request = Some(book.clone());
+                                }
+                            });
+                        });
                     });
                 ui.add_space(10.0);
             }
