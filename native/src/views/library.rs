@@ -310,7 +310,8 @@ fn import_wow_addon(app: &mut WordHunterApp, path: &Path) {
         } else {
             row.context.clone()
         };
-        if let Some(sentence) = wow_sentence_for_word(&source_context, &row.word, &canonical) {
+        if let Some(sentence) = wow_sentence_for_word(&source_context, &row.word, &canonical, "de")
+        {
             if entry.example != sentence {
                 entry.example = sentence;
                 entry.updated_at = now_iso();
@@ -762,12 +763,18 @@ fn wow_next_day(iso: &str) -> String {
     }
 }
 
-/// Simplified `getSentenceForWord` for German: the sentence around the
-/// first bounded (non-letter neighbors) case-insensitive match of `word`
-/// in `text` (max 100 chars each side), validated to contain a token with
-/// the word's canonical key; fallback is a ±100-char snippet around the
-/// first substring match. No quote-depth tracking.
-fn wow_sentence_for_word(text: &str, word: &str, canonical_key: &str) -> Option<String> {
+/// Simplified `getSentenceForWord`: the sentence around the first
+/// bounded (non-letter neighbors) case-insensitive match of `word`
+/// in `text` (max 100 chars each side), validated to contain a token
+/// with the word's canonical key (WoW uses German; Anki import uses
+/// the current profile language); fallback is a ±100-char snippet
+/// around the first substring match. No quote-depth tracking.
+pub(crate) fn wow_sentence_for_word(
+    text: &str,
+    word: &str,
+    canonical_key: &str,
+    lang: &str,
+) -> Option<String> {
     if text.is_empty() || word.is_empty() {
         return None;
     }
@@ -789,7 +796,7 @@ fn wow_sentence_for_word(text: &str, word: &str, canonical_key: &str) -> Option<
             if prev_ok && next_ok {
                 let sentence = wow_extract_around(&chars, index, word_chars.len());
                 if sentence.split_whitespace().any(|token| {
-                    crate::tokenizer::vocabulary_word_key(token, "de") == canonical_key
+                    crate::tokenizer::vocabulary_word_key(token, lang) == canonical_key
                 }) {
                     let sentence = sentence.trim().to_string();
                     if !sentence.is_empty() {

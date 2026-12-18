@@ -3425,6 +3425,119 @@ pub fn youtube_captions_for_track(_url: &str, _track: &YtTrack) -> Result<String
 /// parsing.
 pub const MAX_WOW_IMPORT_BYTES: usize = 8 * 1024 * 1024;
 
+// ---------------------------------------------------------------------------
+// Anki TSV vocabulary import (production `parse_anki_tsv`, tsv.rs)
+// ---------------------------------------------------------------------------
+
+/// Production cap (`sync-actions.ts` MAX_ANKI_IMPORT_BYTES): larger
+/// files are rejected before reading/parsing.
+pub const MAX_ANKI_IMPORT_BYTES: usize = 32 * 1024 * 1024;
+
+/// One Anki TSV row (production `AnkiRow`): word, translation,
+/// context, article. No status/SRS/note columns exist in the format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnkiRow {
+    pub word: String,
+    pub translation: String,
+    pub context: String,
+    pub article: String,
+}
+
+const LOCALIZED_ANKI_WORD_HEADERS: &[&str] = &[
+    "word",
+    "słowo",
+    "wort",
+    "palabra",
+    "mot",
+    "parola",
+    "単語",
+    "单词",
+    "слово",
+];
+const LOCALIZED_ANKI_TRANSLATION_HEADERS: &[&str] = &[
+    "translation",
+    "tłumaczenie",
+    "übersetzung",
+    "traducción",
+    "traduction",
+    "traduzione",
+    "翻訳",
+    "翻译",
+    "перевод",
+    "переклад",
+];
+const LOCALIZED_ANKI_CONTEXT_HEADERS: &[&str] = &[
+    "context",
+    "kontekst",
+    "kontext",
+    "contexto",
+    "contexte",
+    "contesto",
+    "文脈",
+    "上下文",
+    "контекст",
+];
+
+fn is_localized_anki_header(parts: &[&str]) -> bool {
+    if parts.len() < 3 {
+        return false;
+    }
+    let word = parts[0].trim().to_lowercase();
+    let translation = parts[1].trim().to_lowercase();
+    let context = parts[2].trim().to_lowercase();
+    LOCALIZED_ANKI_WORD_HEADERS.contains(&word.as_str())
+        && LOCALIZED_ANKI_TRANSLATION_HEADERS.contains(&translation.as_str())
+        && LOCALIZED_ANKI_CONTEXT_HEADERS.contains(&context.as_str())
+}
+
+/// Parse an Anki TSV export into rows, mirroring production
+/// `parse_anki_tsv` exactly: tab split only (no quoting/escaping),
+/// `#…` directive lines skipped before the first row with
+/// `#columns:` unwrapped as a header candidate, positional
+/// localized header detection on the first non-empty line, blank
+/// lines/words skipped. Returns `(header_found, rows)`.
+pub fn parse_anki_tsv(tsv: &str) -> (bool, Vec<AnkiRow>) {
+    let mut rows = Vec::new();
+    let mut header_found = false;
+    let mut is_first_non_empty_line = true;
+    for raw_line in tsv.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let line = if is_first_non_empty_line && line.starts_with('#') {
+            match line.strip_prefix("#columns:") {
+                Some(columns) => columns,
+                None => continue,
+            }
+        } else {
+            line
+        };
+        let parts: Vec<&str> = line.split('\t').collect();
+        let first = parts.first().copied().unwrap_or("").trim();
+        if is_first_non_empty_line && is_localized_anki_header(&parts) {
+            is_first_non_empty_line = false;
+            header_found = true;
+            continue;
+        }
+        is_first_non_empty_line = false;
+        let word = first.to_string();
+        if word.is_empty() {
+            continue;
+        }
+        let translation = parts.get(1).copied().unwrap_or("").trim().to_string();
+        let context = parts.get(2).copied().unwrap_or("").trim().to_string();
+        let article = parts.get(3).copied().unwrap_or("").trim().to_string();
+        rows.push(AnkiRow {
+            word,
+            translation,
+            context,
+            article,
+        });
+    }
+    (header_found, rows)
+}
+
 /// One record of a WordHunterWoW export (production's `WordHunterWowRow`);
 /// timestamps/counts are unix seconds.
 #[derive(Debug, Clone, PartialEq, Eq)]

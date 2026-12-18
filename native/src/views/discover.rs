@@ -265,6 +265,8 @@ struct DiscoverState {
     query: String,
     source: DiscoverSource,
     sort: DiscoverSort,
+    /// CEFR level filter ("" = any); Gutenberg topic heuristic only.
+    level: String,
     results: Vec<GutendexBook>,
     mw_results: Vec<MediaWikiBook>,
     mw_results_source: Option<MediaWikiSource>,
@@ -339,7 +341,36 @@ fn gutendex_language(app: &WordHunterApp) -> String {
         .to_lowercase()
 }
 
-fn search_url(query: &str, language: &str, sort: DiscoverSort, page: u32) -> String {
+/// Production CEFR level → Gutendex topic heuristic
+/// (`LEVEL_TOPICS` in `discover/gutendex.ts`); empty/unknown level
+/// omits the `topic` param entirely.
+/// Localized label for a CEFR level filter value ("" = any).
+fn level_label(app: &WordHunterApp, level: &str) -> String {
+    match level {
+        "" => tr(app, "discover.levelAny", "Any"),
+        "A1" => tr(app, "discover.levelA1", "A1 — children's tales"),
+        "A2" => tr(app, "discover.levelA2", "A2 — children's stories"),
+        "B1" => tr(app, "discover.levelB1", "B1 — fiction"),
+        "B2" => tr(app, "discover.levelB2", "B2 — drama / novellas"),
+        "C1" => tr(app, "discover.levelC1", "C1 — philosophy"),
+        "C2" => tr(app, "discover.levelC2", "C2 — essays / criticism"),
+        other => other.to_string(),
+    }
+}
+
+fn level_topic(level: &str) -> Option<&'static str> {
+    match level {
+        "A1" => Some("children"),
+        "A2" => Some("fairy"),
+        "B1" => Some("fiction"),
+        "B2" => Some("drama"),
+        "C1" => Some("philosophy"),
+        "C2" => Some("essays"),
+        _ => None,
+    }
+}
+
+fn search_url(query: &str, language: &str, sort: DiscoverSort, level: &str, page: u32) -> String {
     let mut params: Vec<String> = Vec::new();
     let query = query.trim();
     if !query.is_empty() {
@@ -351,6 +382,9 @@ fn search_url(query: &str, language: &str, sort: DiscoverSort, page: u32) -> Str
     // Production `apiSort` (author-year sorts request `popular`); with no
     // query the default yields the top books.
     params.push(format!("sort={}", sort.gutendex_api_sort()));
+    if let Some(topic) = level_topic(level) {
+        params.push(format!("topic={topic}"));
+    }
     params.push(format!("page={page}"));
     format!("{GUTENDEX_URL}?{}", params.join("&"))
 }
@@ -768,8 +802,15 @@ fn fetch_mediawiki_text(
     })
 }
 
-fn start_search(query: String, language: String, sort: DiscoverSort, page: u32, append: bool) {
-    let url = search_url(&query, &language, sort, page);
+fn start_search(
+    query: String,
+    language: String,
+    sort: DiscoverSort,
+    level: String,
+    page: u32,
+    append: bool,
+) {
+    let url = search_url(&query, &language, sort, &level, page);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(fetch_search(url, sort, page));
@@ -1053,7 +1094,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         title: title.clone(),
                         author: first_author(&book),
                         language: lang,
-                        level: String::new(),
+                        // Production stores discovered books as
+                        // level "custom" regardless of the CEFR filter.
+                        level: "custom".to_string(),
                         cover_url,
                         content,
                         kind: "gutenberg".to_string(),
@@ -1164,6 +1207,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 // Wikipedia only; its value passes through for Wikinews.
                 let current_sort = state_lock().sort;
                 let picked_sort = std::cell::Cell::new(None::<DiscoverSort>);
+                // Level select (production `#discover-level`): Gutenberg
+                // topic heuristic only, disabled for MediaWiki sources.
+                let current_level = state_lock().level.clone();
+                let picked_level = std::cell::Cell::new(None::<String>);
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .selectable_label(
@@ -1225,7 +1272,40 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         let (key, fallback) = current_sort.label();
                         ui.add_enabled(false, egui::Button::new(tr(app, key, fallback)));
                     }
+                    ui.add_space(8.0);
+                    ui.label(tr(app, "discover.level", "Level"));
+                    if active_source == DiscoverSource::Gutenberg {
+                        egui::ComboBox::from_id_salt("discover-level")
+                            .selected_text(level_label(app, &current_level))
+                            .show_ui(ui, |ui| {
+                                for option in ["", "A1", "A2", "B1", "B2", "C1", "C2"] {
+                                    if ui
+                                        .selectable_label(
+                                            current_level == option,
+                                            level_label(app, option),
+                                        )
+                                        .clicked()
+                                    {
+                                        picked_level.set(Some(option.to_string()));
+                                    }
+                                }
+                            });
+                    } else {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new(level_label(app, &current_level)),
+                        );
+                    }
                 });
+                ui.label(
+                    egui::RichText::new(tr(
+                        app,
+                        "discover.levelHint",
+                        "Heuristic: filters Project Gutenberg by topic",
+                    ))
+                    .small()
+                    .color(tokens.muted),
+                );
                 // Production source/sort changes reset to page 1 and search.
                 if let Some(source) = clicked_source {
                     if source != active_source {
@@ -1247,21 +1327,39 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         search_clicked = true;
                     }
                 }
+                if let Some(level) = picked_level.take() {
+                    if level != current_level {
+                        {
+                            let mut st = state_lock();
+                            st.level = level;
+                            reset_paging(&mut st);
+                        }
+                        search_clicked = true;
+                    }
+                }
             }
             match active_source {
                 DiscoverSource::Gutenberg => {
+                    let level_suffix = {
+                        let level = state_lock().level.clone();
+                        if level.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · level {level}")
+                        }
+                    };
                     if language.is_empty() {
                         ui.label(
-                            egui::RichText::new(
-                                "Searching Project Gutenberg (gutendex.com) — no language filter.",
-                            )
+                            egui::RichText::new(format!(
+                                "Searching Project Gutenberg (gutendex.com) — no language filter{level_suffix}."
+                            ))
                             .small()
                             .color(tokens.muted),
                         );
                     } else {
                         ui.label(
                             egui::RichText::new(format!(
-                                "Searching Project Gutenberg (gutendex.com) · language filter: {language}"
+                                "Searching Project Gutenberg (gutendex.com) · language filter: {language}{level_suffix}"
                             ))
                             .small()
                             .color(tokens.muted),
@@ -1367,12 +1465,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         });
     if search_clicked {
-        let (query, source, sort) = {
+        let (query, source, sort, level) = {
             let st = state_lock();
-            (st.query.clone(), st.source, st.sort)
+            (st.query.clone(), st.source, st.sort, st.level.clone())
         };
         match source {
-            DiscoverSource::Gutenberg => start_search(query, language.clone(), sort, 1, false),
+            DiscoverSource::Gutenberg => {
+                start_search(query, language.clone(), sort, level, 1, false)
+            }
             DiscoverSource::Wikipedia => start_mediawiki_search(
                 query,
                 wiki_api_lang.clone(),
@@ -1682,7 +1782,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         });
 
     if load_more_clicked {
-        let (query, source, sort, gut_page, mw_page, mw_token) = {
+        let (query, source, sort, gut_page, mw_page, mw_token, level) = {
             let st = state_lock();
             (
                 st.query.clone(),
@@ -1691,6 +1791,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 st.gut_page,
                 st.mw_page,
                 st.mw_continue_token.clone(),
+                st.level.clone(),
             )
         };
         match source {
@@ -1698,6 +1799,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 query,
                 language.clone(),
                 sort,
+                level,
                 gut_page.saturating_add(1),
                 true,
             ),

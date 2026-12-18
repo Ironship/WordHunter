@@ -25,7 +25,7 @@ use eframe::egui;
 #[cfg(not(target_os = "android"))]
 use std::io::{Cursor, Read, Write};
 #[cfg(not(target_os = "android"))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 #[cfg(not(target_os = "android"))]
@@ -250,6 +250,99 @@ fn build_anki_tsv(app: &WordHunterApp) -> (String, usize) {
     (out, count)
 }
 
+/// Imports an Anki TSV export into the current profile, mirroring
+/// production `importAnkiTsv` (`sync-actions.ts`): per row, resolve
+/// the canonical vocabulary key (existing alias keys win), create
+/// the entry when missing (status New, native SRS defaults), set
+/// the translation only when non-empty and different, overwrite
+/// the article when non-empty, and store the context's sentence
+/// for the word as the entry example (production prepends it to
+/// `examples`; the native single `example` field follows the WoW
+/// import precedent). Status/SRS/note are never touched; every
+/// processed row bumps `updated_at` and counts toward the toast.
+#[cfg(not(target_os = "android"))]
+fn import_anki_tsv(app: &mut WordHunterApp, path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > crate::import_formats::MAX_ANKI_IMPORT_BYTES as u64 {
+            app.set_status(
+                tr(
+                    app,
+                    "toast.backupTooLarge",
+                    "The backup is too large to import (maximum {mb} MB).",
+                )
+                .replace("{mb}", "32"),
+            );
+            return;
+        }
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            app.set_status(format!("Could not import file: {e}"));
+            return;
+        }
+    };
+    let source = String::from_utf8_lossy(&bytes);
+    let (_header_found, rows) = crate::import_formats::parse_anki_tsv(&source);
+    let lang = app.current_lang();
+
+    // Production's resolveVocabularyKey: an existing key normalizing
+    // to the same canonical key wins over the canonical key itself.
+    let mut alias: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if let Some(profile) = app.data.profile() {
+        for key in profile.vocab.keys() {
+            let canon = crate::tokenizer::vocabulary_word_key(key, &lang);
+            if !canon.is_empty() {
+                alias.entry(canon).or_insert_with(|| key.clone());
+            }
+        }
+    }
+
+    let mut count = 0usize;
+    for row in &rows {
+        let canonical = crate::tokenizer::vocabulary_word_key(&row.word, &lang);
+        if canonical.is_empty() {
+            continue;
+        }
+        let profile = app.data.profile_mut();
+        let key = if profile.vocab.contains_key(&canonical) {
+            canonical.clone()
+        } else {
+            alias
+                .get(&canonical)
+                .cloned()
+                .unwrap_or_else(|| canonical.clone())
+        };
+        let entry = profile
+            .vocab
+            .entry(key.clone())
+            .or_insert_with(|| WordEntry {
+                word: row.word.clone(),
+                ..WordEntry::default()
+            });
+        if !row.translation.is_empty() && entry.translation != row.translation {
+            entry.translation = row.translation.clone();
+        }
+        if !row.article.is_empty() {
+            entry.article = row.article.clone();
+        }
+        if let Some(sentence) =
+            crate::views::library::wow_sentence_for_word(&row.context, &row.word, &canonical, &lang)
+        {
+            if entry.example != sentence {
+                entry.example = sentence;
+            }
+        }
+        entry.updated_at = now_iso();
+        count += 1;
+    }
+    app.save();
+    app.set_status(
+        tr(app, "toast.importDoneCount", "Import finished ({count}).")
+            .replace("{count}", &count.to_string()),
+    );
+}
+
 // --- File dialogs (desktop only; rfd has no Android backend here) ----------
 
 #[cfg(not(target_os = "android"))]
@@ -264,6 +357,13 @@ fn save_path(default_name: &str, filters: &[&str]) -> Option<PathBuf> {
 fn open_zip_path() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter("ZIP package", &["zip"])
+        .pick_file()
+}
+
+#[cfg(not(target_os = "android"))]
+fn open_tsv_path() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("Anki TSV", &["tsv", "txt"])
         .pick_file()
 }
 
@@ -714,6 +814,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                         Err(e) => app.set_status(format!("Could not export to Anki: {e}")),
                     }
+                }
+            }
+        }
+        ui.add_space(8.0);
+        if ui
+            .add(egui::Button::new(tr(
+                app,
+                "settings.importAnkiTsv",
+                "Import from Anki (TSV)",
+            )))
+            .clicked()
+        {
+            #[cfg(target_os = "android")]
+            desktop_only_status(app);
+            #[cfg(not(target_os = "android"))]
+            {
+                if let Some(path) = open_tsv_path() {
+                    import_anki_tsv(app, &path);
                 }
             }
         }
