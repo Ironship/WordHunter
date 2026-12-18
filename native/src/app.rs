@@ -74,6 +74,24 @@ impl View {
         }
     }
 
+    /// Parse a view name for `WORDHUNTER_NATIVE_INITIAL_VIEW` (CI
+    /// screenshot smoke / scripting); unknown names yield `None`.
+    pub fn from_name(name: &str) -> Option<View> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "library" => Some(View::Library),
+            "reader" => Some(View::Reader),
+            "translator" => Some(View::Translator),
+            "discover" => Some(View::Discover),
+            "vocabulary" | "vocab" => Some(View::Vocabulary),
+            "flashcards" => Some(View::Flashcards),
+            "graphs" => Some(View::Graphs),
+            "export" => Some(View::Export),
+            "settings" => Some(View::Settings),
+            "help" => Some(View::Help),
+            _ => None,
+        }
+    }
+
     pub fn shortcut(self) -> &'static str {
         match self {
             View::Library => "Alt+B",
@@ -744,6 +762,13 @@ impl WordHunterApp {
             update_check_manual: false,
             update_available: None,
         };
+        // Optional initial view (CI screenshot smoke / scripting):
+        // WORDHUNTER_NATIVE_INITIAL_VIEW=library|reader|settings|...
+        if let Ok(name) = std::env::var("WORDHUNTER_NATIVE_INITIAL_VIEW") {
+            if let Some(view) = View::from_name(&name) {
+                app.view = view;
+            }
+        }
         app.status = Some("Word Hunter native experiment (egui/glow)".to_string());
         // Startup update check (production gate: checks wait for the
         // explicit privacy choice and stay off when disabled).

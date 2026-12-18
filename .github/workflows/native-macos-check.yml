@@ -29,52 +29,21 @@ jobs:
           screencapture -x -t png "$RUNNER_TEMP/shot-library.png" || true
           ls -lh "$RUNNER_TEMP/shot-library.png" || true
           sips -g pixelWidth -g pixelHeight "$RUNNER_TEMP/shot-library.png" || true
-      - name: Navigate to Reader and Settings (best effort)
+      - name: Relaunch into Reader and Settings (initial-view env)
         run: |
-          osascript -e 'tell application "System Events" to set frontmost of process "wordhunter-native" to true' || true
+          kill $APP_PID || true
           sleep 1
-          python3 - <<'PY' || true
-          import os, subprocess, time
-          try:
-              import Quartz
-          except Exception as e:
-              print("Quartz unavailable:", e)
-              raise SystemExit(0)
-          try:
-              bounds = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
-              cx = bounds.origin.x + bounds.size.width / 2
-              cy = bounds.origin.y + bounds.size.height / 2
-              Quartz.CGWarpMouseCursorPosition((cx, cy))
-          except Exception as e:
-              print("warp failed:", e)
-          def post_key(code):
-              try:
-                  for down in (True, False):
-                      ev = Quartz.CGEventCreateKeyboardEvent(None, code, down)
-                      if ev is None:
-                          print("event creation returned None")
-                          return
-                      Quartz.CGEventSetFlags(ev, Quartz.kCGEventFlagMaskAlternate)
-                      Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
-                  time.sleep(0.3)
-              except Exception as e:
-                  print("post_key failed:", e)
-          def shot(name):
-              try:
-                  path = os.path.join(os.environ["RUNNER_TEMP"], name)
-                  subprocess.run(["screencapture", "-x", "-t", "png", path])
-              except Exception as e:
-                  print("shot failed:", e)
-          post_key(15)  # Option+R -> Reader
-          time.sleep(2)
-          shot("shot-reader.png")
-          post_key(1)   # Option+S -> Settings
-          time.sleep(2)
-          shot("shot-settings.png")
-          PY
+          WORDHUNTER_NATIVE_INITIAL_VIEW=reader ./target/release/wordhunter-native >launch-reader.log 2>&1 &
+          READER_PID=$!
+          sleep 6
           screencapture -x -t png "$RUNNER_TEMP/shot-reader.png" || true
+          kill $READER_PID || true
           sleep 1
+          WORDHUNTER_NATIVE_INITIAL_VIEW=settings ./target/release/wordhunter-native >launch-settings.log 2>&1 &
+          SETTINGS_PID=$!
+          sleep 6
           screencapture -x -t png "$RUNNER_TEMP/shot-settings.png" || true
+          kill $SETTINGS_PID || true
       - name: Verify screenshots are real frames
         run: |
           python3 - <<'PY'
