@@ -1,6 +1,7 @@
 //! Import formats for the native build: EPUB, PDF (text layer, with an OCR
 //! fallback for scanned PDFs on desktop), SRT/VTT subtitles, YouTube
-//! captions (via yt-dlp on desktop), MOBI/AZW via Calibre (desktop) and
+//! captions (watch-page scrape with yt-dlp fallback on desktop),
+//! MOBI/AZW via Calibre (desktop) and
 //! WordHunterWoW SavedVariables (.lua) vocabulary exports.
 //!
 //! Mirrors the production implementations in `src-tauri` (`ebook/`,
@@ -2730,7 +2731,7 @@ fn normalize_subtitle_line(line: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// YouTube captions (desktop only, via yt-dlp)
+// YouTube captions (desktop only: watch-page scrape first, yt-dlp fallback)
 // ---------------------------------------------------------------------------
 
 /// One caption track from `yt-dlp -J` output (production
@@ -2744,6 +2745,9 @@ pub struct YtTrack {
     pub name: String,
     /// True for automatic (ASR) captions.
     pub auto: bool,
+    /// Direct timedtext URL from the watch page (scraped tracks
+    /// only); `None` for yt-dlp-listed tracks.
+    pub base_url: Option<String>,
 }
 
 /// Video details + caption tracks for the track-picker dialog.
@@ -2909,6 +2913,7 @@ fn yt_group(json: &serde_json::Value, key: &str, auto: bool) -> Vec<YtTrack> {
                     .to_string(),
                 name: name.to_string(),
                 auto,
+                base_url: None,
             })
         })
         .collect();
@@ -2917,16 +2922,344 @@ fn yt_group(json: &serde_json::Value, key: &str, auto: bool) -> Vec<YtTrack> {
     tracks
 }
 
-/// List the caption tracks for a YouTube URL via `yt-dlp -J` (60s budget,
-/// production `LIST_BUDGET`): manual tracks first, then automatic ones.
-/// Production additionally scrapes the watch page first; the native build
-/// relies on yt-dlp alone.
+// Watch-page scraping (production `fetch_video_info` +
+// `player_response_from_html`): the page's ytInitialPlayerResponse
+// carries caption tracks with direct timedtext baseUrls. Used first,
+// with yt-dlp as the fallback when the page lists no captions
+// (consent/bot-check pages), mirroring production `video_tracks`.
+#[cfg(not(target_os = "android"))]
+const YT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36";
+#[cfg(not(target_os = "android"))]
+const YT_MAX_WATCH_BODY: u64 = 8 * 1024 * 1024;
+#[cfg(not(target_os = "android"))]
+const YT_MAX_CAPTION_BODY: u64 = 5 * 1024 * 1024;
+
+#[cfg(not(target_os = "android"))]
+fn yt_is_video_id(value: &str) -> bool {
+    value.len() == 11
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+#[cfg(not(target_os = "android"))]
+fn yt_video_id_strict(url: &str) -> Result<String, String> {
+    let raw = url.trim();
+    if yt_is_video_id(raw) {
+        return Ok(raw.to_string());
+    }
+    let (hostpath, query) = match raw.split_once('?') {
+        Some((h, q)) => (h, q),
+        None => (raw, ""),
+    };
+    let without_scheme = hostpath.split("://").nth(1).unwrap_or(hostpath);
+    let (host, path) = match without_scheme.split_once('/') {
+        Some((h, p)) => (h.to_ascii_lowercase(), p),
+        None => (without_scheme.to_ascii_lowercase(), ""),
+    };
+    let id_from = |s: &str| -> Option<String> {
+        let id: String = s
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        yt_is_video_id(&id).then_some(id)
+    };
+    if host == "youtu.be" {
+        return id_from(path).ok_or_else(|| "invalid YouTube video id".to_string());
+    }
+    // The env override (local mirror/fixtures) may use a non-YouTube host.
+    let host_ok = matches!(
+        host.as_str(),
+        "youtube.com"
+            | "www.youtube.com"
+            | "m.youtube.com"
+            | "music.youtube.com"
+            | "www.youtube-nocookie.com"
+    ) || std::env::var_os("WORDHUNTER_YOUTUBE_WATCH_BASE")
+        .is_some_and(|v| !v.is_empty());
+    if !host_ok {
+        return Err("URL is not a supported YouTube link".to_string());
+    }
+    for pair in query.split('&') {
+        if let Some(value) = pair.strip_prefix("v=") {
+            if let Some(id) = id_from(value) {
+                return Ok(id);
+            }
+        }
+    }
+    let mut segments = path.split('/');
+    let first = segments.next().unwrap_or("");
+    if matches!(first, "shorts" | "embed" | "live") {
+        return id_from(segments.next().unwrap_or(""))
+            .ok_or_else(|| "invalid YouTube video id".to_string());
+    }
+    Err("could not find YouTube video id".to_string())
+}
+
+/// Watch-page URL with the production consent-cookie parameters.
+/// `WORDHUNTER_YOUTUBE_WATCH_BASE` (a prefix ending where the video
+/// id goes, e.g. a local mirror) overrides it for tests/fixtures.
+#[cfg(not(target_os = "android"))]
+fn yt_watch_url(id: &str) -> String {
+    match std::env::var("WORDHUNTER_YOUTUBE_WATCH_BASE") {
+        Ok(base) if !base.trim().is_empty() => format!("{}{id}", base.trim()),
+        _ => format!("https://www.youtube.com/watch?v={id}&hl=en"),
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn yt_fetch_text(url: &str, max_bytes: u64) -> Result<String, String> {
+    use std::io::Read as _;
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(30))
+        .build();
+    let response = agent
+        .get(url)
+        .set("User-Agent", YT_USER_AGENT)
+        .set("Accept-Language", "en-US,en;q=0.8")
+        // SOCS is the consent cookie YouTube checks today (yt-dlp sends
+        // the same); CONSENT is its older form.
+        .set("Cookie", "CONSENT=YES+1; SOCS=CAI")
+        .call()
+        .map_err(|e| e.to_string())?;
+    let mut text = String::new();
+    response
+        .into_reader()
+        .take(max_bytes + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > max_bytes {
+        return Err("YouTube response is too large".to_string());
+    }
+    Ok(text)
+}
+
+#[cfg(not(target_os = "android"))]
+fn yt_clean_text(value: &str) -> String {
+    decode_entities(value).trim().to_string()
+}
+
+#[cfg(not(target_os = "android"))]
+fn yt_extract_json_object(input: &str) -> Result<&str, String> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, ch) in input.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Ok(&input[..index + ch.len_utf8()]);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("YouTube player response JSON is incomplete".to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+fn yt_player_response_from_html(html: &str) -> Result<serde_json::Value, String> {
+    let marker = "ytInitialPlayerResponse";
+    let start = html
+        .find(marker)
+        .ok_or_else(|| "YouTube player response not found".to_string())?;
+    let rest = &html[start + marker.len()..];
+    let brace = rest
+        .find('{')
+        .ok_or_else(|| "YouTube player response is malformed".to_string())?;
+    let json_text = yt_extract_json_object(&rest[brace..])?;
+    serde_json::from_str(json_text).map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+fn yt_track_name(track: &serde_json::Value) -> Option<String> {
+    let value = track.get("name")?;
+    if let Some(text) = value.get("simpleText").and_then(|v| v.as_str()) {
+        return Some(yt_clean_text(text));
+    }
+    let text = value
+        .get("runs")
+        .and_then(|v| v.as_array())?
+        .iter()
+        .filter_map(|run| run.get("text").and_then(|v| v.as_str()))
+        .collect::<String>();
+    let text = yt_clean_text(&text);
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(not(target_os = "android"))]
+fn yt_thumbnail_url(player: &serde_json::Value) -> Option<String> {
+    player
+        .pointer("/videoDetails/thumbnail/thumbnails")
+        .and_then(|v| v.as_array())?
+        .iter()
+        .filter_map(|thumb| {
+            let url = thumb.get("url").and_then(|v| v.as_str())?;
+            let width = thumb.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+            let height = thumb.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+            Some((width * height, url.to_string()))
+        })
+        .max_by_key(|(area, _)| *area)
+        .map(|(_, url)| url)
+}
+
+/// Video details + caption tracks from the watch page (production
+/// `fetch_video_info` + `page_tracks`): tracks with a direct
+/// `baseUrl`, in page order.
+#[cfg(not(target_os = "android"))]
+fn yt_scrape_video_info(id: &str) -> Result<YtVideoInfo, String> {
+    let html = yt_fetch_text(&yt_watch_url(id), YT_MAX_WATCH_BODY)?;
+    let player = yt_player_response_from_html(&html)?;
+    let title = player
+        .pointer("/videoDetails/title")
+        .and_then(|v| v.as_str())
+        .map(yt_clean_text)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "YouTube video".to_string());
+    let author = player
+        .pointer("/videoDetails/author")
+        .and_then(|v| v.as_str())
+        .map(yt_clean_text)
+        .unwrap_or_default();
+    let thumbnail_url = yt_thumbnail_url(&player)
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+    let tracks = player
+        .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
+        .and_then(|v| v.as_array())
+        .map(|tracks| {
+            tracks
+                .iter()
+                .filter_map(|track| {
+                    let base_url = track.get("baseUrl").and_then(|v| v.as_str())?;
+                    let language = track
+                        .get("languageCode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    Some(YtTrack {
+                        name: yt_track_name(track).unwrap_or_else(|| language.clone()),
+                        language,
+                        auto: track.get("kind").and_then(|v| v.as_str()) == Some("asr"),
+                        base_url: Some(base_url.to_string()),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok(YtVideoInfo {
+        title,
+        author,
+        thumbnail_url,
+        tracks,
+    })
+}
+
+/// Caption URL with `fmt=vtt` (production `format_caption_url`):
+/// an existing `fmt` parameter is replaced, otherwise appended.
+#[cfg(not(target_os = "android"))]
+fn yt_format_caption_url(base_url: &str) -> String {
+    for marker in ["?fmt=", "&fmt="] {
+        if let Some(pos) = base_url.find(marker) {
+            let value_start = pos + marker.len();
+            let value_end = base_url[value_start..]
+                .find('&')
+                .map(|i| value_start + i)
+                .unwrap_or(base_url.len());
+            return format!("{}vtt{}", &base_url[..value_start], &base_url[value_end..]);
+        }
+    }
+    let separator = if base_url.contains('?') { '&' } else { '?' };
+    format!("{base_url}{separator}fmt=vtt")
+}
+
+/// Timedtext XML (`<transcript><text>…</text></transcript>` or srv3)
+/// → cue lines through the shared subtitle parser (production
+/// `xml_caption_to_text` with a lightweight tag scan instead of a
+/// full XML parser).
+#[cfg(not(target_os = "android"))]
+fn yt_xml_caption_to_text(raw: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find("<text") {
+        let after = &rest[start + 5..];
+        let Some(gt) = after.find('>') else { break };
+        let content = &after[gt + 1..];
+        let Some(end) = content.find("</text>") else {
+            break;
+        };
+        lines.push(decode_entities(&content[..end]));
+        rest = &content[end + 7..];
+    }
+    parse_subtitle_text(&lines.join("\n"))
+}
+
+#[cfg(not(target_os = "android"))]
+fn yt_caption_body_to_text(raw: &str) -> String {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with("<?xml") || trimmed.starts_with("<transcript") {
+        return yt_xml_caption_to_text(raw);
+    }
+    parse_subtitle_text(raw)
+}
+
+/// Direct caption download for a scraped track (production
+/// `download_caption_text_direct`).
+#[cfg(not(target_os = "android"))]
+fn yt_download_caption_direct(base_url: &str) -> Result<String, String> {
+    let raw = yt_fetch_text(&yt_format_caption_url(base_url), YT_MAX_CAPTION_BODY)?;
+    Ok(yt_caption_body_to_text(&raw))
+}
+
+/// List the caption tracks for a YouTube URL (production
+/// `video_tracks`): the watch page first (60s listing budget shared
+/// with the fallback), and `yt-dlp -J` when the page lists no
+/// captions (consent or bot-check pages).
 #[cfg(not(target_os = "android"))]
 pub fn youtube_video_tracks(url: &str) -> Result<YtVideoInfo, String> {
     let url = url.trim();
     if url.is_empty() {
         return Err("Paste a YouTube URL first.".to_string());
     }
+    let strict_id = yt_video_id_strict(url);
+    let (page, page_error): (Option<YtVideoInfo>, String) = match &strict_id {
+        Ok(id) => match yt_scrape_video_info(id) {
+            Ok(info) if !info.tracks.is_empty() => return Ok(info),
+            Ok(info) => (Some(info), "the watch page lists no captions".to_string()),
+            Err(error) => (None, error),
+        },
+        Err(_) => (None, "could not parse a YouTube video id".to_string()),
+    };
+    match (
+        ytdlp_video_tracks(url, strict_id.as_ref().ok().map(|s| s.as_str())),
+        page,
+    ) {
+        (Ok(Some(found)), _) => Ok(found),
+        // The page was read and lists no captions, and there is no
+        // yt-dlp to ask: the video has none.
+        (Ok(None), Some(page)) => Ok(page),
+        (Ok(None), None) => Err(page_error),
+        (Err(error), _) => Err(format!("{page_error}; yt-dlp: {error}")),
+    }
+}
+
+/// Tracks via `yt-dlp -J` (60s budget, production `LIST_BUDGET`):
+/// manual tracks first, then automatic ones. `Ok(None)` when no
+/// yt-dlp binary is available at all.
+#[cfg(not(target_os = "android"))]
+fn ytdlp_video_tracks(url: &str, strict_id: Option<&str>) -> Result<Option<YtVideoInfo>, String> {
     let bin = yt_dlp_bin();
     let args: Vec<String> = [
         "-J",
@@ -2938,7 +3271,11 @@ pub fn youtube_video_tracks(url: &str) -> Result<YtVideoInfo, String> {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let (stdout, stderr, code) = run_ytdlp(&bin, &args, 60)?;
+    let (stdout, stderr, code) = match run_ytdlp(&bin, &args, 60) {
+        Ok(out) => out,
+        Err(e) if e.starts_with("yt-dlp not found") => return Ok(None),
+        Err(e) => return Err(e),
+    };
     if code != 0 {
         return Err(ytdlp_error_message(&stderr, code));
     }
@@ -2953,7 +3290,7 @@ pub fn youtube_video_tracks(url: &str) -> Result<YtVideoInfo, String> {
     let title = clean("title");
     let thumbnail = clean("thumbnail");
     let thumbnail_url = if thumbnail.is_empty() {
-        match yt_video_id(url) {
+        match strict_id.map(str::to_string).or_else(|| yt_video_id(url)) {
             Some(id) => format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"),
             None => String::new(),
         }
@@ -2962,7 +3299,7 @@ pub fn youtube_video_tracks(url: &str) -> Result<YtVideoInfo, String> {
     };
     let mut tracks = yt_group(&json, "subtitles", false);
     tracks.extend(yt_group(&json, "automatic_captions", true));
-    Ok(YtVideoInfo {
+    Ok(Some(YtVideoInfo {
         title: if title.is_empty() {
             "YouTube video".to_string()
         } else {
@@ -2971,6 +3308,28 @@ pub fn youtube_video_tracks(url: &str) -> Result<YtVideoInfo, String> {
         author: clean("uploader"),
         thumbnail_url,
         tracks,
+    }))
+}
+
+/// Download one chosen caption track's text (production
+/// `download_caption_text`): scraped tracks with a direct timedtext
+/// URL go straight to the caption endpoint (`fmt=vtt`); yt-dlp-listed
+/// tracks, and any direct failure, fall back to yt-dlp.
+#[cfg(not(target_os = "android"))]
+pub fn youtube_captions_for_track(url: &str, track: &YtTrack) -> Result<String, String> {
+    let direct_error = if let Some(base_url) = &track.base_url {
+        match yt_download_caption_direct(base_url) {
+            Ok(text) if !text.trim().is_empty() => return Ok(text),
+            Ok(_) => "caption track is empty".to_string(),
+            Err(err) => err,
+        }
+    } else {
+        "the track is only available through yt-dlp".to_string()
+    };
+    youtube_captions_for_track_via_ytdlp(url, track).map_err(|fallback_error| {
+        format!(
+            "Could not download YouTube captions. Direct captions failed: {direct_error}. yt-dlp fallback failed: {fallback_error}"
+        )
     })
 }
 
@@ -2978,7 +3337,7 @@ pub fn youtube_video_tracks(url: &str) -> Result<YtVideoInfo, String> {
 /// production `download_caption_text_with_ytdlp` flags): exact language
 /// code from `--sub-langs`, `--write-auto-subs` for ASR tracks.
 #[cfg(not(target_os = "android"))]
-pub fn youtube_captions_for_track(url: &str, track: &YtTrack) -> Result<String, String> {
+fn youtube_captions_for_track_via_ytdlp(url: &str, track: &YtTrack) -> Result<String, String> {
     let url = url.trim();
     if url.is_empty() {
         return Err("Paste a YouTube URL first.".to_string());

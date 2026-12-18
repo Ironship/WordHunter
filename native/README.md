@@ -243,7 +243,7 @@ and production-format ZIPs can be exchanged (see Export / Settings rows).
 | Library — scanned PDF / image OCR | Desktop-only | JPG/PNG/WebP images and scanned PDFs: prefers system `tesseract` + `pdftoppm`, otherwise falls back to a found production PaddleOCR runner binary (`wordhunter-paddleocr`, env `WORDHUNTER_PADDLEOCR_RUNNER` or next to the exe / in `src-tauri/ocr-runtime/bin/`). Android stubs return a desktop-only error. Word boxes are captured per page (Paddle JSON `words`/`lines` or tesseract TSV), stored on the book (`pdfOcrPages` + `pdfOcrEngine`, mapped both ways in production ZIPs/records), and painted as clickable overlays on the reader's page image; OCR corrections reconcile the boxes to the corrected text (LCS-anchored merge/split, production `reconcilePdfPageWords`). Overlay pages are also generated on direct import from the PDF's own text layer (pdf-extract glyph boxes via a ported `OutputDev`, production `extract_overlay_pages` semantics, `boundsVersion` `text-glyph-v2`, engine `pdf-text-layer+pdftoppm`). |
 | Library — MOBI/AZW/AZW3 | Desktop-only | Via Calibre `ebook-convert` (`WORDHUNTER_EBOOK_CONVERT` or on PATH) converted to EPUB, then the EPUB extractor. Android stub returns a desktop-only error. |
 | Library — subtitles SRT/VTT | Implemented | `import_formats::subtitle_text`. Reachable through the file dialog, which is desktop-only on Android (see Android Pocket row). |
-| Library — YouTube captions | Desktop-only | Two-stage via external `yt-dlp` (`WORDHUNTER_YTDLP`) on worker threads (UI stays responsive): list tracks with `yt-dlp -J` (60 s budget; manual tracks first, then automatic, deduped like production), pick one in a dialog (a lone track downloads directly), then download it with `--sub-langs <code>` + `--write-subs`/`--write-auto-subs` under the production 110 s budget. The created book takes title/author/thumbnail from yt-dlp. Android stub returns a desktop-only error. No watch-page scraping. |
+| Library — YouTube captions | Desktop-only | Two-stage on worker threads (UI stays responsive), production order: scrape the watch page first (`ytInitialPlayerResponse` caption tracks with direct timedtext URLs; 8 MB cap, consent cookies), falling back to `yt-dlp -J` (60 s budget; manual tracks first, then automatic, deduped like production) when the page lists no captions. Pick one track in a dialog (a lone track downloads directly); scraped tracks download directly (`fmt=vtt`, 5 MB cap, XML timedtext handled), yt-dlp tracks via `--sub-langs <code>` + `--write-subs`/`--write-auto-subs` under the production 110 s budget, with yt-dlp as the direct-download fallback. The created book takes title/author/thumbnail from the listing source. `WORDHUNTER_YOUTUBE_WATCH_BASE` overrides the watch URL prefix (local mirrors/fixtures). Android stub returns a desktop-only error. |
 | Library — WoW addon import | Implemented (desktop file dialog) | `.lua` SavedVariables export (`WordHunterWoWExport = "WHWn|…"`, V1–V3) parsed in `import_formats::wow_addon_entries` and merged into the `de` profile with production's resolve/merge rules (status/timestamp clocks, quest sentence as example); 8 MiB cap, strict validation aborts the whole import. After import, missing translations of changed/new entries are auto-translated in the background via the configured provider (capped at 50 entries; production translates uncapped). |
 | Library — Gutenberg Discover | Implemented | `View::Discover`: Gutendex search by query + current learning language, production sort values (`popular`/`ascending`/`descending` pass through, `year-asc`/`year-desc` reorder client-side by author birth year), append-style Load more pagination, download plain text and add to the library (8 MB cap). |
 | Library — Wikipedia/Wikinews Discover | Implemented | MediaWiki sources in the same Discover view (toggle next to Gutenberg): production `mediawiki.ts` search/article-text requests ported verbatim, production `mw-{profile}-{source}-{apiLang}-{pageId}` book ids, dedup against the library, article plain text added as a book. Sort select follows production (disabled for Wikipedia, enabled for Wikinews via the ported gsrsort branches); Load more appends deduped pages. |
@@ -366,13 +366,14 @@ Consolidated from the sections above (the "Live probes" subsection under
 - External-tool features are desktop-only and not bundled with the native
   binary: OCR needs system `tesseract` + `pdftoppm` or a found
   `wordhunter-paddleocr` runner, MOBI/AZW needs Calibre `ebook-convert`,
-  YouTube captions need `yt-dlp` (downloaded on a worker thread under a
-  110 s budget, so the UI stays responsive).
+  YouTube captions scrape the watch page first (direct timedtext
+  download) and fall back to external `yt-dlp` on worker threads under
+  the production budgets, so the UI stays responsive.
   On Android these, the `rfd` file dialogs (hence Library file import and
   Export save/open dialogs) and TTS return desktop-only errors/stubs.
-  Import simplifications vs production: no watch-page scraping for
-  YouTube (track listing and download go through yt-dlp `-J` instead),
-  Discover downloads capped at 8 MB.
+  Import simplifications vs production: YouTube timedtext XML
+  responses are parsed with a lightweight tag scan (no full XML
+  parser), Discover downloads capped at 8 MB.
 - TTS needs network access to the Edge TTS service and is desktop-only.
   "Live probes" below recorded rodio failing on the WebM/Opus audio that
   `edge-tts-rust` 0.1.7 then defaulted to; current `tts.rs` forces MP3
