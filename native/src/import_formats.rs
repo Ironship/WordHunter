@@ -1721,14 +1721,11 @@ pub fn render_pdf_page_png(pdf_path: &str, page_1based: u32, dpi: u32) -> Result
     result
 }
 
-/// Page rendering needs the system pdftoppm the Android build cannot provide.
+/// Android page rendering via the platform `PdfRenderer` (JNI
+/// bridge in `android_jni`), mirroring production's Android path.
 #[cfg(target_os = "android")]
-pub fn render_pdf_page_png(
-    _pdf_path: &str,
-    _page_1based: u32,
-    _dpi: u32,
-) -> Result<Vec<u8>, String> {
-    Err("PDF page rendering is desktop-only in this build.".to_string())
+pub fn render_pdf_page_png(pdf_path: &str, page_1based: u32, dpi: u32) -> Result<Vec<u8>, String> {
+    crate::android_jni::render_pdf_page_png_android(pdf_path, page_1based, dpi)
 }
 
 #[cfg(not(target_os = "android"))]

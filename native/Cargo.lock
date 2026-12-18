@@ -5452,6 +5452,7 @@ dependencies = [
  "edge-tts-rust",
  "eframe",
  "image",
+ "jni 0.22.5",
  "pdf-extract",
  "regex",
  "rfd",

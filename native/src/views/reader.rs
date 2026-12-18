@@ -574,7 +574,18 @@ pub fn open_url(url: &str) {
     {
         let _ = Command::new("xdg-open").arg(url).spawn();
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        // ACTION_VIEW intent via the JNI bridge (production
+        // MainActivity.openUrl semantics incl. scheme allowlist).
+        let _ = crate::android_jni::open_url_android(url);
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android"
+    )))]
     {
         let _ = url;
     }
@@ -1072,7 +1083,6 @@ use std::collections::{HashMap, HashSet};
 
 /// 1-based PDF page containing char offset `pos_chars`: 1 + the number of
 /// form-feed page separators before it (pages joined with `"\n\u{C}\n"`).
-#[cfg(not(target_os = "android"))]
 fn page_of_position(content: &str, pos_chars: usize) -> u32 {
     1 + content
         .chars()

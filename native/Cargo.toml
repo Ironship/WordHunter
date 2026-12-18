@@ -32,6 +32,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 sha2 = "0.10"
 pdf-extract = "0.12"
 roxmltree = "0.20"
+jni = "0.22"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = { version = "0.15", default-features = false, features = ["gtk3"] }

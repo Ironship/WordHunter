@@ -61,7 +61,11 @@ fn open_url(url: &str) -> bool {
     {
         std::process::Command::new("open").arg(url).spawn().is_ok()
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        crate::android_jni::open_url_android(url)
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
     {
         std::process::Command::new("xdg-open")
             .arg(url)

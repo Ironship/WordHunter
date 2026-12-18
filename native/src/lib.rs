@@ -1,3 +1,4 @@
+mod android_jni;
 mod app;
 pub mod import_formats;
 mod model;
@@ -593,6 +594,8 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     if let Some(p) = app.internal_data_path() {
         std::env::set_var("WORDHUNTER_NATIVE_DATA", p.join("state.yaml"));
     }
+    // Seed the JNI bridge (ACTION_VIEW intents + PdfRenderer).
+    android_jni::init(app.vm_as_ptr() as usize, app.activity_as_ptr() as usize);
 
     let mut builder = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event();
     builder.with_android_app(app);
