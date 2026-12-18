@@ -309,11 +309,15 @@ Recorded WSL test (Debian 13): the release binary is ~16 MB. OCR/YouTube/
 Calibre imports additionally need their external tools (see the table
 above); they are not part of the binary.
 
-macOS: CI-verified build + launch smoke. The `native-macos-check.yml`
-workflow (manual dispatch) runs `cargo check` + release build for
-`aarch64-apple-darwin` on a `macos-15` runner and asserts the binary
-stays alive 8 s after launch; it passed on the current code
-(2026-12-18). Interactive GUI use on a real Mac is still unrecorded.
+macOS: CI-verified build + display screenshot smoke. The
+`native-macos-check.yml` workflow (manual dispatch) runs `cargo check`
++ release build for `aarch64-apple-darwin` on a `macos-15` runner,
+asserts the binary stays alive after launch, and captures real
+framebuffer screenshots (`screencapture`) of the Library, Reader and
+Settings views (the latter two via `WORDHUNTER_NATIVE_INITIAL_VIEW`
+relaunches), verifies they are non-trivial PNGs, and uploads them as
+the `macos-gui-screenshots` artifact; it passed on the current code
+(2026-12-18). Manual clicking on a physical Mac is still unrecorded.
 
 ## Known limitations
 
@@ -390,9 +394,13 @@ Consolidated from the sections above (the "Live probes" subsection under
   English fallback (production falls back per-locale instead). CJK glyphs rely on a
   system font fallback (on Android, `/system/fonts/NotoSansCJK-Regular.ttc`
   is registered; Japanese titles/body render in current emulator tests).
-- macOS interactive GUI use is unverified (CI covers build + launch
-  smoke only; see Build). There is no account or cloud sync in the
-  native app; it is local-first like production.
+- macOS has CI build + display screenshot verification (Library /
+  Reader / Settings frames captured on the `macos-15` runner; see
+  Build) but no recorded interactive session on a physical Mac. At
+  ~1024 px window widths the Library card grid can overlap the import
+  column (visible in the CI screenshots; wider windows unaffected).
+  There is no account or cloud sync in the native app; it is
+  local-first like production.
 
 ## Verification
 
