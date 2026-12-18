@@ -6,7 +6,7 @@
 //! Mirrors the production implementations in `src-tauri` (`ebook/`,
 //! `subtitles.rs`, `youtube_captions.rs`, `pdf_text_layer.rs`, `pdf_ocr/`)
 //! with simplifications noted where they occur: no page-image/word-box
-//! overlays from OCR, no yt-dlp timeout machinery and
+//! overlays from OCR and
 //! no watch-page scraping for YouTube. Desktop OCR prefers the system
 //! tesseract + pdftoppm pair and otherwise falls back to the production
 //! PaddleOCR runner binary (`wordhunter-paddleocr`) when one is found.
@@ -1710,7 +1710,8 @@ fn normalize_subtitle_line(line: &str) -> String {
 /// selection and downloads one chosen track with deadlines. This simplified
 /// version asks yt-dlp for both manual and automatic subtitles in English
 /// or German (`--sub-langs "en.*|de.*"`, `--sub-format vtt`, mirroring
-/// production's flags otherwise) and waits without a timeout.
+/// production's flags otherwise) under the same 110s download budget
+/// (`DOWNLOAD_BUDGET`); callers run it on a worker thread.
 #[cfg(not(target_os = "android"))]
 pub fn youtube_captions_text(url: &str) -> Result<String, String> {
     let url = url.trim();
@@ -1756,12 +1757,39 @@ fn youtube_captions_inner(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let output = match command.output() {
-        Ok(output) => output,
+    // Spawn + poll with the production 110s budget instead of blocking
+    // forever in `output()`. Stdout goes to null (captions land in files);
+    // stderr stays piped for the error message (yt-dlp errors are short).
+    command.stdout(std::process::Stdio::null());
+    command.stderr(std::process::Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err("yt-dlp not found — install yt-dlp or set WORDHUNTER_YTDLP".to_string());
         }
         Err(e) => return Err(format!("Could not start yt-dlp: {e}")),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(110);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(
+                        "yt-dlp timed out after 110 seconds — check the URL and your connection."
+                            .to_string(),
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("yt-dlp failed to run: {e}")),
+        }
+    }
+    let output = match child.wait_with_output() {
+        Ok(output) => output,
+        Err(e) => return Err(format!("yt-dlp failed to run: {e}")),
     };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

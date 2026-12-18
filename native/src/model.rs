@@ -529,6 +529,47 @@ impl Default for Prefs {
     }
 }
 
+/// One persisted AI-explanation block: `"<marker>:\n<trimmed text>"`
+/// (production `ai-note-append.ts` `writeAiNote`).
+pub fn ai_note_block(marker: &str, text: &str) -> String {
+    format!("{marker}:\n{}", text.trim())
+}
+
+/// Whether `note` already contains an AI-explanation block with exactly
+/// this (trimmed) text: any label line ending in ':' immediately followed
+/// by the text (production's dedupe regex, which also survives UI-language
+/// switches and user text appended after the block).
+pub fn note_has_ai_block(note: &str, trimmed_text: &str) -> bool {
+    if trimmed_text.is_empty() {
+        return false;
+    }
+    let lines: Vec<&str> = note.lines().collect();
+    let text_lines = trimmed_text.lines().count();
+    for i in 0..lines.len() {
+        if !lines[i].ends_with(':') {
+            continue;
+        }
+        if i + 1 + text_lines > lines.len() {
+            continue;
+        }
+        if lines[i + 1..=i + text_lines].join("\n") == trimmed_text {
+            return true;
+        }
+    }
+    false
+}
+
+/// The note produced by persisting an AI explanation: replace the whole
+/// note, or append the block after a blank line (production append mode).
+pub fn apply_ai_note(note: &str, marker: &str, text: &str, replace: bool) -> String {
+    let block = ai_note_block(marker, text);
+    if replace || note.trim().is_empty() {
+        block
+    } else {
+        format!("{note}\n\n{block}")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppData {
     #[serde(default = "default_schema")]

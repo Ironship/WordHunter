@@ -43,9 +43,17 @@ pub struct ReaderState {
     /// Shift+←/→ press; the phrase spans anchor..=nav_ordinal.
     pub phrase_anchor: Option<usize>,
     /// AI explain request in flight / its last reply (word panel).
+    /// `ai_for_key`/`ai_for_lang` snapshot the target entry at spawn so a
+    /// late reply persists to the right word (and only displays/persists
+    /// while it is still the selection, like production's generation
+    /// guard). `ai_note_choice` holds a completed explanation whose note
+    /// write awaits the Append/Replace/Cancel dialog.
     pub ai_loading: bool,
     pub ai_text: Option<String>,
     pub ai_receiver: Option<mpsc::Receiver<Result<String, String>>>,
+    pub ai_for_key: Option<String>,
+    pub ai_for_lang: Option<String>,
+    pub ai_note_choice: Option<(String, String, String)>,
     /// Read-aloud TTS: player, pending sentence jobs, the in-flight
     /// synthesis result channel, and the currently playing sentence.
     pub tts_player: crate::tts::TtsPlayer,
@@ -198,6 +206,9 @@ impl Default for ReaderState {
             ai_loading: false,
             ai_text: None,
             ai_receiver: None,
+            ai_for_key: None,
+            ai_for_lang: None,
+            ai_note_choice: None,
             tts_player: crate::tts::TtsPlayer::new(),
             tts_queue: VecDeque::new(),
             tts_receiver: None,
@@ -1966,8 +1977,30 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     if let Some(rx) = app.reader.ai_receiver.take() {
         match rx.try_recv() {
             Ok(Ok(text)) => {
-                app.reader.ai_text = Some(text);
                 app.reader.ai_loading = false;
+                let for_key = app.reader.ai_for_key.take();
+                let for_lang = app.reader.ai_for_lang.take();
+                let still_selected = match (&for_key, &app.selected_word_key) {
+                    (Some(k), Some(sel)) => k == sel,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                if still_selected {
+                    // Persist into the word's note (production
+                    // ai-note-append); a non-empty note without the block
+                    // defers to the Append/Replace/Cancel dialog.
+                    if let (Some(k), Some(l)) = (&for_key, &for_lang) {
+                        if matches!(
+                            app.persist_ai_explanation(l, k, &text),
+                            crate::app::AiNotePersist::NeedsChoice
+                        ) {
+                            app.reader.ai_note_choice = Some((k.clone(), l.clone(), text.clone()));
+                        }
+                    }
+                    app.reader.ai_text = Some(text);
+                } else {
+                    app.reader.ai_text = None;
+                }
             }
             Ok(Err(error)) => {
                 app.reader.ai_loading = false;
@@ -3605,6 +3638,7 @@ fn select_word(
     // In-text review starts unrevealed for every new selection.
     app.reader.review_revealed_for = None;
     app.reader.review_completed_for = None;
+    app.reader.ai_note_choice = None;
     app.reader.show_word_panel = true;
     app.reader.position_chars = click.paragraph_char_offset;
     if let Some(ordinal) = click.ordinal {
@@ -4311,14 +4345,31 @@ fn show_word_panel(
             } else {
                 ai_model.clone()
             };
+            // Production explainer prompt (src-tauri ai_explainer.rs
+            // `build_user_content` + system prompt), shared with the
+            // flashcards review card.
+            let system = format!(
+                "You are an expert language-learning assistant. Explain the requested \
+                 word or phrase exactly as it is used in the given context, in simple \
+                 language a learner can understand. Always reply in {ai_locale}. Keep the \
+                 explanation under 120 words and never repeat the prompt instructions."
+            );
             let prompt = format!(
-                "Explain the {lang} word '{word}' in this sentence: {context}. \
-                 Answer in {ai_locale} in 2-3 sentences."
+                "Explain the word or phrase “{word}” as it is used in the context below.\n\
+                 Word or phrase: {word}\n\
+                 Context sentence: {context}\n\
+                 Word language: {lang}\n\
+                 Explanation language: {ai_locale}\n\n\
+                 Explain what “{word}” means in this exact context, which part of speech \
+                 it is, any nuance or idiom it carries here, and give one short example \
+                 sentence of your own. Stay focused and learner-friendly."
             );
             let (tx, rx) = mpsc::channel();
             app.reader.ai_receiver = Some(rx);
             app.reader.ai_loading = true;
             app.reader.ai_text = None;
+            app.reader.ai_for_key = Some(key.clone());
+            app.reader.ai_for_lang = Some(lang.to_string());
             std::thread::spawn(move || {
                 // ureq's `json` feature is not enabled on this dependency;
                 // send_string + serde_json produce the same request.
@@ -4328,7 +4379,12 @@ fn show_word_panel(
                         .build();
                     let body = serde_json::json!({
                         "model": model,
-                        "messages": [{"role": "user", "content": prompt}],
+                        "messages": [
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": prompt},
+                        ],
+                        "temperature": 0.2,
+                        "max_tokens": 1500,
                     })
                     .to_string();
                     let mut request = agent
@@ -4391,6 +4447,10 @@ fn show_word_panel(
     if let Some(word) = image_picker_request_word {
         open_reader_image_picker(app, ui.ctx(), lang, &word);
     }
+    // AI-note Append/Replace/Cancel choice (production ai-note-append).
+    let mut ai_note_pending = app.reader.ai_note_choice.clone();
+    app.show_ai_note_choice_dialog(ui.ctx(), &mut ai_note_pending);
+    app.reader.ai_note_choice = ai_note_pending;
 }
 
 /// Compute find matches as global word-token ordinals.
@@ -5160,6 +5220,7 @@ fn apply_separable_suggestion(
     app.reader.pending_delete_key = None;
     app.reader.review_revealed_for = None;
     app.reader.review_completed_for = None;
+    app.reader.ai_note_choice = None;
     app.reader.show_word_panel = true;
     app.save();
     app.set_status(format!("Selected suggested word: {suggested}"));

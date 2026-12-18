@@ -22,6 +22,11 @@ struct LibraryState {
     confirming_delete: Option<String>,
     /// In-flight WoW post-import auto-translation batch (key -> translation).
     wow_translate_rx: Option<mpsc::Receiver<Vec<(String, String)>>>,
+    /// In-flight YouTube caption download (worker thread running
+    /// `youtube_captions_text`); polled in `show()` so the UI stays
+    /// responsive while yt-dlp runs.
+    youtube_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    youtube_loading: bool,
 }
 
 static STATE: OnceLock<Mutex<LibraryState>> = OnceLock::new();
@@ -113,7 +118,9 @@ fn add_text(
     app.save();
     app.set_status(format!(
         "{}: {}",
-        tr(app, "toast.textAdded", "Text added to library"),
+        // The locale string ends with a period ("Text added to library.");
+        // trim it so the ": title" suffix does not read "library.: title".
+        tr(app, "toast.textAdded", "Text added to library").trim_end_matches('.'),
         title
     ));
     app.goto(View::Reader);
@@ -406,6 +413,52 @@ fn poll_wow_auto_translate(app: &mut WordHunterApp) -> bool {
             true
         }
         Err(mpsc::TryRecvError::Disconnected) => false,
+    }
+}
+
+/// Poll the YouTube caption worker; returns true while still pending (the
+/// caller repaints on a timer). On success the captions become a new text
+/// titled by their first line (no `yt-dlp -J` round trip), like the old
+/// synchronous path.
+fn poll_youtube_captions(app: &mut WordHunterApp) -> bool {
+    let Some(rx) = state_lock().youtube_rx.take() else {
+        return false;
+    };
+    match rx.try_recv() {
+        Ok(Ok(text)) => {
+            state_lock().youtube_loading = false;
+            if text.trim().is_empty() {
+                app.set_status("Imported captions are empty.");
+            } else {
+                let title: String = text
+                    .lines()
+                    .next()
+                    .map(|line| line.chars().take(60).collect::<String>())
+                    .unwrap_or_default();
+                let title = if title.trim().is_empty() {
+                    "YouTube captions".to_string()
+                } else {
+                    title.trim().to_string()
+                };
+                let lang = app.current_lang();
+                add_text(app, &title, "", &lang, &text, "youtube", "", "", "");
+                state_lock().youtube_url.clear();
+            }
+            false
+        }
+        Ok(Err(e)) => {
+            state_lock().youtube_loading = false;
+            app.set_status(e);
+            false
+        }
+        Err(mpsc::TryRecvError::Empty) => {
+            state_lock().youtube_rx = Some(rx);
+            true
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            state_lock().youtube_loading = false;
+            false
+        }
     }
 }
 
@@ -760,9 +813,16 @@ fn show_import_card(
                 .hint_text("https://www.youtube.com/watch?v=…")
                 .desired_width(ui.available_width()),
         );
+        let youtube_loading = st.youtube_loading;
+        let youtube_label = if youtube_loading {
+            "Fetching captions…"
+        } else {
+            "Import YouTube captions"
+        };
         if ui
-            .add(
-                egui::Button::new(egui::RichText::new("Import YouTube captions").color(tokens.ink))
+            .add_enabled(
+                !youtube_loading,
+                egui::Button::new(egui::RichText::new(youtube_label).color(tokens.ink))
                     .fill(egui::Color32::TRANSPARENT)
                     .stroke(egui::Stroke::new(1.0, tokens.line))
                     .min_size(egui::vec2(ui.available_width(), 38.0)),
@@ -825,6 +885,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // --- Poll WoW post-import auto-translation batch -------------------------
     if poll_wow_auto_translate(app) {
         ui.ctx().request_repaint();
+    }
+    if poll_youtube_captions(app) {
+        ui.ctx().request_repaint_after_secs(0.25);
     }
 
     // --- Summary totals (header card) ----------------------------------------
@@ -1015,48 +1078,27 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
 
     if let Some(url) = youtube_request {
-        #[cfg(not(target_os = "android"))]
-        {
-            let url = url.trim();
-            if url.is_empty() {
-                app.set_status("Paste a YouTube URL first.");
-            } else {
-                // Runs synchronously: the UI freezes while yt-dlp downloads
-                // (acceptable for this experiment); egui only repaints with
-                // the outcome afterwards.
-                app.set_status("Fetching captions…");
-                match crate::import_formats::youtube_captions_text(url) {
-                    Ok(text) if text.trim().is_empty() => {
-                        app.set_status("Imported captions are empty.");
-                    }
-                    Ok(text) => {
-                        // No video title without a `yt-dlp -J` round trip:
-                        // use the first caption line (truncated) instead.
-                        let title: String = text
-                            .lines()
-                            .next()
-                            .map(|line| line.chars().take(60).collect::<String>())
-                            .unwrap_or_default();
-                        let title = if title.trim().is_empty() {
-                            "YouTube captions".to_string()
-                        } else {
-                            title.trim().to_string()
-                        };
-                        let lang = app.current_lang();
-                        add_text(app, &title, "", &lang, &text, "youtube", "", "", "");
-                        let mut st = state_lock();
-                        st.youtube_url.clear();
-                    }
-                    Err(e) => {
-                        app.set_status(e);
-                    }
-                }
+        let url = url.trim();
+        if url.is_empty() {
+            app.set_status("Paste a YouTube URL first.");
+        } else if state_lock().youtube_loading {
+            app.set_status("Fetching captions…");
+        } else {
+            // Async: yt-dlp runs on a worker thread (the Android stub
+            // returns its desktop-only error immediately); `show()` polls
+            // the result via `poll_youtube_captions`.
+            let (tx, rx) = mpsc::channel();
+            {
+                let mut st = state_lock();
+                st.youtube_rx = Some(rx);
+                st.youtube_loading = true;
             }
-        }
-        #[cfg(target_os = "android")]
-        {
-            let _ = url;
-            app.set_status("YouTube captions are desktop-only in this build.");
+            let owned_url = url.to_string();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::import_formats::youtube_captions_text(&owned_url));
+            });
+            app.set_status("Fetching captions…");
+            ui.ctx().request_repaint_after_secs(0.25);
         }
     }
 

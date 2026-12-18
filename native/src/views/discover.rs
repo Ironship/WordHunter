@@ -1070,7 +1070,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     app.save();
                     app.set_status(format!(
                         "{}: {}",
-                        tr(app, "toast.textAdded", "Text added to library"),
+                        tr(app, "toast.textAdded", "Text added to library").trim_end_matches('.'),
                         title
                     ));
                     app.goto(View::Reader);
@@ -1116,7 +1116,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     app.save();
                     app.set_status(format!(
                         "{}: {}",
-                        tr(app, "toast.textAdded", "Text added to library"),
+                        tr(app, "toast.textAdded", "Text added to library").trim_end_matches('.'),
                         title
                     ));
                     app.goto(View::Reader);

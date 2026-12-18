@@ -612,6 +612,21 @@ fn fetch_latest_release_tag() -> Result<String, String> {
     Ok(tag.to_string())
 }
 
+/// Outcome of `WordHunterApp::persist_ai_explanation` (production
+/// `persistAiExplanationToNote`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiNotePersist {
+    /// Appended into the (previously empty) note and saved.
+    Written,
+    /// The identical explanation block was already in the note (or the
+    /// explanation was empty): nothing written.
+    Duplicate,
+    /// The note has other content: the caller must ask Append/Replace/Cancel.
+    NeedsChoice,
+    /// No such profile/entry.
+    NotFound,
+}
+
 impl WordHunterApp {
     pub fn new() -> Self {
         let store = Store::new();
@@ -658,6 +673,126 @@ impl WordHunterApp {
 
     pub fn reload_locale(&mut self) {
         self.strings = load_strings(&self.data.prefs.locale);
+    }
+
+    /// Try to persist a finished AI explanation into the entry's note
+    /// (production `persistAiExplanationToNote`): silent append into an
+    /// empty note, dedupe when the identical block is already present,
+    /// `NeedsChoice` when the note has other content (the caller shows
+    /// the Append/Replace/Cancel dialog via `show_ai_note_choice_dialog`).
+    pub fn persist_ai_explanation(&mut self, lang: &str, key: &str, text: &str) -> AiNotePersist {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return AiNotePersist::Duplicate;
+        }
+        let marker = self.t("reader.aiNoteMarker");
+        let mut new_note: Option<String> = None;
+        let mut outcome = AiNotePersist::NotFound;
+        if let Some(profile) = self.data.profiles.get_mut(lang) {
+            if let Some(entry) = profile.vocab.get_mut(key) {
+                if crate::model::note_has_ai_block(&entry.note, trimmed) {
+                    outcome = AiNotePersist::Duplicate;
+                } else if entry.note.trim().is_empty() {
+                    new_note = Some(crate::model::apply_ai_note(
+                        &entry.note,
+                        &marker,
+                        trimmed,
+                        false,
+                    ));
+                    outcome = AiNotePersist::Written;
+                } else {
+                    outcome = AiNotePersist::NeedsChoice;
+                }
+            }
+        }
+        if let Some(note) = new_note {
+            if let Some(entry) = self
+                .data
+                .profiles
+                .get_mut(lang)
+                .and_then(|profile| profile.vocab.get_mut(key))
+            {
+                entry.note = note;
+                entry.updated_at = crate::model::now_iso();
+            }
+            self.save();
+        }
+        outcome
+    }
+
+    /// Apply the user's Append/Replace choice from
+    /// `show_ai_note_choice_dialog`.
+    pub fn apply_ai_note_choice(&mut self, lang: &str, key: &str, text: &str, replace: bool) {
+        let marker = self.t("reader.aiNoteMarker");
+        let mut new_note: Option<String> = None;
+        if let Some(entry) = self
+            .data
+            .profiles
+            .get_mut(lang)
+            .and_then(|profile| profile.vocab.get_mut(key))
+        {
+            new_note = Some(crate::model::apply_ai_note(
+                &entry.note.clone(),
+                &marker,
+                text,
+                replace,
+            ));
+        }
+        if let Some(note) = new_note {
+            if let Some(entry) = self
+                .data
+                .profiles
+                .get_mut(lang)
+                .and_then(|profile| profile.vocab.get_mut(key))
+            {
+                entry.note = note;
+                entry.updated_at = crate::model::now_iso();
+            }
+            self.save();
+        }
+    }
+
+    /// Modal Append/Replace/Cancel choice for a pending AI-note write
+    /// (production `showChoiceDialog` in `ai-note-append.ts`). `pending`
+    /// holds `(key, lang, text)`; it is cleared on any choice (Cancel
+    /// writes nothing), and kept while the dialog is merely open.
+    pub fn show_ai_note_choice_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        pending: &mut Option<(String, String, String)>,
+    ) {
+        let Some((key, lang, text)) = pending.clone() else {
+            return;
+        };
+        let mut choice: Option<bool> = None;
+        let mut cancelled = false;
+        egui::Window::new(self.t("reader.aiNoteChoiceTitle"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(self.t("reader.aiNoteChoiceMessage"));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(self.t("dialog.cancel")).clicked() {
+                        cancelled = true;
+                    }
+                    if ui.button(self.t("reader.aiNoteReplace")).clicked() {
+                        choice = Some(true);
+                    }
+                    if ui.button(self.t("reader.aiNoteAppend")).clicked() {
+                        choice = Some(false);
+                    }
+                });
+            });
+        match choice {
+            Some(replace) => {
+                self.apply_ai_note_choice(&lang, &key, &text, replace);
+                *pending = None;
+            }
+            None if cancelled => *pending = None,
+            None => {}
+        }
     }
 
     /// Start a background latest-release check (manual checks ignore

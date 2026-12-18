@@ -38,6 +38,9 @@ pub struct FlashcardState {
     pub image_picker_loading: bool,
     pub image_picker_error: bool,
     pub image_picker_receiver: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
+    /// Completed AI explanation whose note write awaits the
+    /// Append/Replace/Cancel dialog: `(key, lang, text)`.
+    pub ai_note_choice: Option<(String, String, String)>,
 }
 
 /// One xorshift64* step; used as a tiny shuffle RNG (no `rand` dependency).
@@ -638,6 +641,7 @@ struct FlashcardAiState {
     text: Option<String>,
     error: Option<String>,
     for_key: Option<String>,
+    for_lang: Option<String>,
     receiver: Option<mpsc::Receiver<Result<String, String>>>,
 }
 
@@ -649,6 +653,7 @@ fn flashcard_ai_state() -> &'static Mutex<FlashcardAiState> {
             text: None,
             error: None,
             for_key: None,
+            for_lang: None,
             receiver: None,
         })
     })
@@ -775,6 +780,7 @@ fn show_column(
     // Poll the flashcard AI-explain worker (reader `ai_receiver` pattern).
     {
         let mut ai_status_error: Option<String> = None;
+        let mut ai_done: Option<(String, String, String)> = None;
         {
             let mut state = flashcard_ai_state()
                 .lock()
@@ -782,6 +788,10 @@ fn show_column(
             if let Some(rx) = state.receiver.take() {
                 match rx.try_recv() {
                     Ok(Ok(text)) => {
+                        if let (Some(k), Some(l)) = (state.for_key.clone(), state.for_lang.clone())
+                        {
+                            ai_done = Some((k, l, text.clone()));
+                        }
                         state.text = Some(text);
                         state.error = None;
                         state.loading = false;
@@ -804,6 +814,19 @@ fn show_column(
         }
         if let Some(message) = ai_status_error {
             app.set_status(message);
+        }
+        // Persist the finished explanation into the card word's note
+        // (production ai-note-append) while it is still the current card;
+        // a non-empty note defers to the Append/Replace/Cancel dialog.
+        if let Some((k, l, text)) = ai_done {
+            if app.flashcards.current_key.as_deref() == Some(k.as_str())
+                && matches!(
+                    app.persist_ai_explanation(&l, &k, &text),
+                    crate::app::AiNotePersist::NeedsChoice
+                )
+            {
+                app.flashcards.ai_note_choice = Some((k, l, text));
+            }
         }
     }
 
@@ -900,8 +923,9 @@ fn show_column(
     };
 
     // Keyboard: Space reveals, Enter toggles, arrows navigate, 1–5 grade
-    // with the direct production qualities (`data-sm2-grade`="1".."5").
-    let (space_pressed, enter_pressed, left_pressed, right_pressed, digit_grade) =
+    // with the direct production qualities (`data-sm2-grade`="1".."5"),
+    // Ctrl+E explains with AI (production flashcards-keys.ts).
+    let (space_pressed, enter_pressed, left_pressed, right_pressed, digit_grade, ctrl_e_pressed) =
         ui.ctx().input(|input| {
             let grade = if input.key_pressed(egui::Key::Num1) {
                 Some(1)
@@ -916,14 +940,20 @@ fn show_column(
             } else {
                 None
             };
+            let m = &input.modifiers;
+            let exact_ctrl = m.ctrl && !m.alt && !m.shift && !m.mac_cmd;
             (
                 input.key_pressed(egui::Key::Space),
                 input.key_pressed(egui::Key::Enter),
                 input.key_pressed(egui::Key::ArrowLeft),
                 input.key_pressed(egui::Key::ArrowRight),
                 grade,
+                exact_ctrl && input.key_pressed(egui::Key::E),
             )
         });
+    if ctrl_e_pressed {
+        ai_explain_clicked = true;
+    }
     if !app.flashcards.revealed && space_pressed {
         app.flashcards.revealed = true;
     } else if app.flashcards.revealed {
@@ -1354,6 +1384,7 @@ fn show_column(
                             state.text = None;
                             state.error = None;
                             state.for_key = Some(current_key.clone());
+                            state.for_lang = Some(lang.clone());
                         }
                         std::thread::spawn(move || {
                             let run = || -> Result<String, String> {
@@ -1401,11 +1432,13 @@ fn show_column(
                         let prev_idx = (queue_idx + queue.len() - 1) % queue.len();
                         app.flashcards.current_key = Some(queue[prev_idx].clone());
                         app.flashcards.revealed = false;
+                        app.flashcards.ai_note_choice = None;
                     }
                     if next_clicked && !queue.is_empty() {
                         let next_idx = (queue_idx + 1) % queue.len();
                         app.flashcards.current_key = Some(queue[next_idx].clone());
                         app.flashcards.revealed = false;
+                        app.flashcards.ai_note_choice = None;
                     }
                     if toggle_clicked {
                         app.flashcards.revealed = !app.flashcards.revealed;
@@ -1619,4 +1652,9 @@ fn show_column(
             }
         }
     }
+
+    // AI-note Append/Replace/Cancel choice (production ai-note-append).
+    let mut ai_note_pending = app.flashcards.ai_note_choice.clone();
+    app.show_ai_note_choice_dialog(ui.ctx(), &mut ai_note_pending);
+    app.flashcards.ai_note_choice = ai_note_pending;
 }
