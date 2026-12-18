@@ -472,6 +472,38 @@ fn parse_records_dir(dir: &Path) -> Result<(AppData, ImportReport), String> {
                 }
                 None => false,
             },
+            "selectedWordPanelItems" => match value {
+                Value::Sequence(items) => {
+                    let parsed: Vec<crate::model::WordPanelItemSetting> = items
+                        .iter()
+                        .filter_map(|item| {
+                            let id = ystr(item, "id");
+                            if id.is_empty() {
+                                return None;
+                            }
+                            Some(crate::model::WordPanelItemSetting {
+                                id,
+                                visible: yget(item, "visible").and_then(ybool).unwrap_or(true),
+                            })
+                        })
+                        .collect();
+                    if parsed.is_empty() {
+                        false
+                    } else {
+                        data.prefs.selected_word_panel_items =
+                            crate::model::normalize_word_panel_items(&parsed);
+                        true
+                    }
+                }
+                _ => false,
+            },
+            "aiExplanationAutoTrigger" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.ai_explanation_auto_trigger = b;
+                    true
+                }
+                None => false,
+            },
             "disableUpdateCheck" => match ybool(value) {
                 Some(b) => {
                     data.prefs.disable_update_check = b;
@@ -883,6 +915,16 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
         "alt" => "alternative-familiar",
         other => other,
     };
+    let word_panel_items: Vec<Value> =
+        crate::model::normalize_word_panel_items(&prefs.selected_word_panel_items)
+            .iter()
+            .map(|item| {
+                let mut payload = Mapping::new();
+                payload.insert("id".into(), item.id.clone().into());
+                payload.insert("visible".into(), item.visible.into());
+                Value::Mapping(payload)
+            })
+            .collect();
     vec![
         ("theme", theme.into()),
         ("locale", prefs.locale.clone().into()),
@@ -910,6 +952,11 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
         ("cardStatsMode", prefs.card_stats_mode.clone().into()),
         ("showCardStats", prefs.show_card_stats.into()),
         ("showCovers", prefs.show_covers.into()),
+        ("selectedWordPanelItems", Value::Sequence(word_panel_items)),
+        (
+            "aiExplanationAutoTrigger",
+            prefs.ai_explanation_auto_trigger.into(),
+        ),
         ("disableUpdateCheck", prefs.disable_update_check.into()),
         ("skippedVersion", prefs.skipped_version.clone().into()),
         ("privacyChoiceMade", prefs.privacy_choice_made.into()),

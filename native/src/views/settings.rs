@@ -447,6 +447,70 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
                 muted_note(ui, tokens, app.t("settings.inTextReviewHint"));
+
+                // Selected-word panel items (production
+                // `selectedWordPanelItems`): per-item visibility
+                // checkboxes + Up/Down reorder buttons, saved
+                // immediately like production's settings list.
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(app.t("settings.wordPanelItemsHeading"))
+                        .strong()
+                        .color(tokens.ink),
+                );
+                muted_note(ui, tokens, app.t("settings.wordPanelItemsHint"));
+                {
+                    let mut items = crate::model::normalize_word_panel_items(
+                        &app.data.prefs.selected_word_panel_items,
+                    );
+                    let mut changed = false;
+                    for index in 0..items.len() {
+                        let id = items[index].id.clone();
+                        let label = app.t(&format!("settings.wordPanelItems.{id}"));
+                        ui.horizontal(|ui| {
+                            let mut visible = items[index].visible;
+                            let show_label = app
+                                .t("settings.wordPanelItemVisible")
+                                .replace("{item}", &label);
+                            if ui.checkbox(&mut visible, show_label).changed() {
+                                items[index].visible = visible;
+                                changed = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    index > 0,
+                                    egui::Button::new(app.t("settings.wordPanelMoveUp")),
+                                )
+                                .on_hover_text(
+                                    app.t("settings.wordPanelMoveUpAria")
+                                        .replace("{item}", &label),
+                                )
+                                .clicked()
+                            {
+                                items.swap(index, index - 1);
+                                changed = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    index + 1 < items.len(),
+                                    egui::Button::new(app.t("settings.wordPanelMoveDown")),
+                                )
+                                .on_hover_text(
+                                    app.t("settings.wordPanelMoveDownAria")
+                                        .replace("{item}", &label),
+                                )
+                                .clicked()
+                            {
+                                items.swap(index, index + 1);
+                                changed = true;
+                            }
+                        });
+                    }
+                    if changed {
+                        app.data.prefs.selected_word_panel_items = items;
+                        app.save();
+                    }
+                }
             });
 
             // --- Learning -----------------------------------------------------------
@@ -662,6 +726,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     app.save();
                     app.set_status("AI settings saved.");
                 }
+                // Auto-trigger AI explanations for words without one
+                // (production `aiExplanationAutoTrigger`, default off).
+                label_row(ui, tokens, &app.t("settings.aiAutoTrigger"), |ui| {
+                    let mut enabled = app.data.prefs.ai_explanation_auto_trigger;
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        app.data.prefs.ai_explanation_auto_trigger = enabled;
+                        app.save();
+                    }
+                });
+                muted_note(ui, tokens, app.t("settings.aiAutoTriggerHint"));
                 ui.add_space(4.0);
                 muted_note(
                     ui,

@@ -481,6 +481,104 @@ pub struct Prefs {
     /// `showCovers`, default on).
     #[serde(default = "default_true")]
     pub show_covers: bool,
+    /// Selected-word panel items (production `selectedWordPanelItems`):
+    /// which sections/actions the reader word panel shows, in order.
+    #[serde(default = "default_word_panel_items")]
+    pub selected_word_panel_items: Vec<WordPanelItemSetting>,
+    /// Fetch an AI explanation automatically when a word without one
+    /// is opened (production `aiExplanationAutoTrigger`, default off).
+    #[serde(default)]
+    pub ai_explanation_auto_trigger: bool,
+}
+
+/// One row of the selected-word panel customization (production
+/// `WhSelectedWordPanelItem`): an item id (`"status"`, `"article"`,
+/// `"dictionary"`, `"speech"`, `"youglish"`, `"remove"`, `"suggestion"`,
+/// `"translation"`, `"note"`, `"image"`, `"context"`, `"ai"`, `"copy"`,
+/// `"edit"`) plus whether it is shown in the reader word panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WordPanelItemSetting {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+}
+
+/// All selected-word panel item ids in production's canonical order
+/// (`SELECTED_WORD_PANEL_ITEM_IDS` in `constants.ts`).
+pub const WORD_PANEL_ITEM_IDS: [&str; 14] = [
+    "status",
+    "article",
+    "dictionary",
+    "speech",
+    "youglish",
+    "remove",
+    "suggestion",
+    "translation",
+    "note",
+    "image",
+    "context",
+    "ai",
+    "copy",
+    "edit",
+];
+
+/// Production `DEFAULT_SELECTED_WORD_PANEL_ITEMS` (article, note,
+/// image, ai and copy start hidden).
+pub fn default_word_panel_items() -> Vec<WordPanelItemSetting> {
+    [
+        ("status", true),
+        ("article", false),
+        ("dictionary", true),
+        ("speech", true),
+        ("youglish", true),
+        ("remove", true),
+        ("suggestion", true),
+        ("translation", true),
+        ("note", false),
+        ("image", false),
+        ("context", true),
+        ("ai", false),
+        ("copy", false),
+        ("edit", true),
+    ]
+    .iter()
+    .map(|(id, visible)| WordPanelItemSetting {
+        id: (*id).to_string(),
+        visible: *visible,
+    })
+    .collect()
+}
+
+/// Port of production `normalizeSelectedWordPanelItems`: keep known
+/// ids in the given order (first occurrence wins), then append any
+/// missing defaults. A non-array/empty input yields the defaults.
+pub fn normalize_word_panel_items(items: &[WordPanelItemSetting]) -> Vec<WordPanelItemSetting> {
+    let mut normalized: Vec<WordPanelItemSetting> = Vec::new();
+    for item in items {
+        if !WORD_PANEL_ITEM_IDS.contains(&item.id.as_str()) {
+            continue;
+        }
+        if normalized.iter().any(|existing| existing.id == item.id) {
+            continue;
+        }
+        normalized.push(item.clone());
+    }
+    for item in default_word_panel_items() {
+        if !normalized.iter().any(|existing| existing.id == item.id) {
+            normalized.push(item);
+        }
+    }
+    normalized
+}
+
+/// Whether the given panel item is visible in `items` (after
+/// normalization, so a missing id falls back to its default).
+pub fn word_panel_item_visible(items: &[WordPanelItemSetting], id: &str) -> bool {
+    normalize_word_panel_items(items)
+        .iter()
+        .find(|item| item.id == id)
+        .map(|item| item.visible)
+        .unwrap_or(false)
 }
 
 fn default_anki_statuses() -> Vec<String> {
@@ -555,6 +653,8 @@ impl Default for Prefs {
             card_stats_mode: default_card_stats_mode(),
             show_card_stats: true,
             show_covers: true,
+            selected_word_panel_items: default_word_panel_items(),
+            ai_explanation_auto_trigger: false,
         }
     }
 }

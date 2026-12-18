@@ -69,6 +69,11 @@ pub struct ReaderState {
     /// Ctrl+E pressed: ask the word panel to run its AI-explain request on
     /// the next panel render (consumed by `show_word_panel`).
     pub ai_explain_pending: bool,
+    /// Vocabulary key the AI auto-trigger last fired for (production
+    /// `aiExplanationAutoTrigger` + its explained-words guard): the
+    /// panel auto-requests an explanation at most once per key in a
+    /// row, so a failed/cancelled fetch does not loop every frame.
+    pub ai_auto_triggered_for: Option<String>,
     /// Two-press `x` confirmation (production `confirmAndDeleteWord` shows
     /// a dialog when the entry has progress; native has no dialog here, so
     /// the first `x` arms this key and a second `x` deletes). Cleared on
@@ -219,6 +224,7 @@ impl Default for ReaderState {
             playback_ordinal: None,
             focus_field: None,
             ai_explain_pending: false,
+            ai_auto_triggered_for: None,
             pending_delete_key: None,
             visual_positions: Vec::new(),
             visual_text_id: None,
@@ -2120,8 +2126,21 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             // i: open the 3-thumbnail picker for the selected word
             // (production clicks the panel's [data-action="search-image"]
             // button, which fetches Wikipedia thumbnails in-panel).
-            // No selected word / entry -> no-op, as before.
-            if let Some(word) = selected_word_display(app, &lang, &word_positions, &tokenized) {
+            // When the image panel item is hidden — or an image already
+            // exists, so production renders no search button — it
+            // toasts `toast.wordPanelItemHidden` instead.
+            let image_visible = crate::model::word_panel_item_visible(
+                &app.data.prefs.selected_word_panel_items,
+                "image",
+            );
+            let has_image = selected_entry_snapshot(app, &lang)
+                .map(|entry| !entry.image_url.is_empty())
+                .unwrap_or(false);
+            if !image_visible || has_image {
+                app.set_status(app.t("toast.wordPanelItemHidden"));
+            } else if let Some(word) =
+                selected_word_display(app, &lang, &word_positions, &tokenized)
+            {
                 open_reader_image_picker(app, ui.ctx(), &lang, &word);
             }
         }
@@ -2131,19 +2150,27 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             // select the combined word, article suggestions set the
             // target entry's article when still empty).
             if let Some(suggestion) = selected_smart_suggestion(app, &lang) {
+                // Production clicks the rendered suggestion button, so
+                // a hidden suggestion/article panel item disables 5.
+                let items = &app.data.prefs.selected_word_panel_items;
                 match suggestion {
-                    SmartSuggestion::Separable { word } => {
+                    SmartSuggestion::Separable { word }
+                        if crate::model::word_panel_item_visible(items, "suggestion") =>
+                    {
                         let (context, source_title) = selected_entry_snapshot(app, &lang)
                             .map(|entry| (entry.context, entry.source_title))
                             .unwrap_or_default();
                         apply_separable_suggestion(app, &lang, &word, &context, &source_title);
                     }
-                    SmartSuggestion::Article { article, word } => {
+                    SmartSuggestion::Article { article, word }
+                        if crate::model::word_panel_item_visible(items, "article") =>
+                    {
                         let context = selected_entry_snapshot(app, &lang)
                             .map(|entry| entry.context)
                             .unwrap_or_default();
                         apply_article_suggestion(app, &lang, &article, &word, &context);
                     }
+                    _ => {}
                 }
             }
         }
@@ -2928,48 +2955,37 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     }
 
-    // Word panel: right column on desktop; bottom sheet on Pocket widths
-    // (mirrors the production Android reader).
-    if app.reader.show_word_panel {
-        // Floating card (production word panel): the panel frame itself is
-        // the card — panel fill, hairline border, rounded corners, with an
-        // outer margin so the app background shows around it.
-        let word_panel_frame = || {
-            egui::Frame::new()
-                .fill(theme_tokens.panel)
-                .stroke(egui::Stroke::new(1.0, theme_tokens.line))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(16))
-                .outer_margin(egui::Margin::same(10))
-        };
-        if ui.available_width() < 700.0 {
-            egui::Panel::bottom("reader-word-panel")
-                .default_size(420.0)
-                .min_size(240.0)
-                .resizable(true)
-                .frame(word_panel_frame())
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("reader-word-panel-scroll")
-                        .show(ui, |ui| {
-                            show_word_panel(app, ui, &lang, &word_positions, &tokenized);
-                        });
-                });
-        } else {
-            egui::Panel::right("reader-word-panel")
-                .default_size(280.0)
-                .min_size(180.0)
-                .frame(word_panel_frame())
-                .show(ui, |ui| {
-                    // Scrollable so long AI explanations / notes don't clip
-                    // at the panel bottom (seen with a live LLM response).
-                    egui::ScrollArea::vertical()
-                        .id_salt("reader-word-panel-scroll-right")
-                        .show(ui, |ui| {
-                            show_word_panel(app, ui, &lang, &word_positions, &tokenized);
-                        });
-                });
-        }
+    // Word panel: bottom sheet on Pocket widths (mirrors the
+    // production Android reader); on desktop it is laid out beside
+    // the document in the horizontal row below. An
+    // `egui::Panel::right` added inside the CentralPanel's child Ui
+    // does not reserve space (the panel never showed on desktop),
+    // so the desktop column is allocated manually instead.
+    // Floating card (production word panel): the panel frame itself
+    // is the card — panel fill, hairline border, rounded corners,
+    // with an outer margin so the app background shows around it.
+    let word_panel_frame = || {
+        egui::Frame::new()
+            .fill(theme_tokens.panel)
+            .stroke(egui::Stroke::new(1.0, theme_tokens.line))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(16))
+            .outer_margin(egui::Margin::same(10))
+    };
+    let desktop_panel = app.reader.show_word_panel && ui.available_width() >= 700.0;
+    if app.reader.show_word_panel && ui.available_width() < 700.0 {
+        egui::Panel::bottom("reader-word-panel")
+            .default_size(420.0)
+            .min_size(240.0)
+            .resizable(true)
+            .frame(word_panel_frame())
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("reader-word-panel-scroll")
+                    .show(ui, |ui| {
+                        show_word_panel(app, ui, &lang, &word_positions, &tokenized);
+                    });
+            });
     }
 
     // Advance TTS synthesis playback / read-along highlighting before
@@ -3001,228 +3017,314 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     } else {
         None
     };
-    let (clicked, dblclicked) = egui::Frame::new()
-        .fill(theme_tokens.panel)
-        .stroke(egui::Stroke::new(1.0, theme_tokens.line))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(18))
-        .show(ui, |ui| {
-            let mut clicked: Option<ClickedWord> = None;
-            let mut dblclicked: Option<ClickedWord> = None;
-            // Taken out so the paragraph loop can consume it; written back
-            // after the ScrollArea (None when the paragraph was scrolled to).
-            let mut nav_scroll_para = std::mem::take(&mut app.reader.nav_scroll_para);
-            // Visual (paragraph, row, x) per word ordinal, rebuilt from this
-            // frame's galley layout below and consumed by NEXT frame's ↑/↓.
-            let mut visual_positions: Vec<Option<VisualPos>> = vec![None; word_positions.len()];
-            // PDF page image above the text body (desktop, PDF imports only).
-            #[cfg(not(target_os = "android"))]
-            {
-                let correct_label = {
-                    let label = app.t("reader.pdfCorrectText");
-                    if label == "reader.pdfCorrectText" {
-                        "Correct page text".to_string()
-                    } else {
-                        label
-                    }
-                };
-                show_pdf_page_header(
-                    ui,
-                    &text_id,
-                    &source_path,
-                    &content,
-                    app.reader.position_chars,
-                    &mut app.reader.pdf_page_override,
-                    &mut app.reader.ocr_correction_open,
-                    &mut app.reader.ocr_correction_text_id,
-                    &mut app.reader.ocr_correction_page,
-                    &mut app.reader.ocr_correction_draft,
-                    &mut app.reader.ocr_correction_original,
-                    &mut app.reader.ocr_correction_focus_pending,
-                    &mut app.reader.ocr_correction_sentence,
-                    &mut app.reader.ocr_correction_segment,
-                    &correct_label,
-                    theme_tokens.muted,
-                );
-                // Sentence correction (production
-                // `data-pdf-correct-sentence`, enabled with an OCR word
-                // selected): opens the dialog seeded with the selected
-                // word's sentence on its PDF page.
-                if source_path.to_lowercase().ends_with(".pdf") {
-                    let sentence_seed = app.reader.nav_ordinal.and_then(|ordinal| {
-                        let (p_idx, t_idx) = *word_positions.get(ordinal)?;
-                        let token = tokenized.get(p_idx)?.get(t_idx)?;
-                        let global_char = paragraph_char_offsets.get(p_idx).copied().unwrap_or(0)
-                            + token.char_start;
-                        let global_byte = content
-                            .char_indices()
-                            .nth(global_char)
-                            .map(|(i, _)| i)
-                            .unwrap_or(content.len());
-                        pdf_sentence_seed(&content, global_byte, &lang)
-                    });
-                    let sentence_label = {
-                        let label = app.t("reader.pdfCorrectSentence");
-                        if label == "reader.pdfCorrectSentence" {
-                            "Correct sentence".to_string()
-                        } else {
-                            label
-                        }
-                    };
-                    if ui
-                        .add_enabled(sentence_seed.is_some(), egui::Button::new(sentence_label))
-                        .clicked()
-                    {
-                        if let Some((page, segment, range)) = sentence_seed {
-                            let sentence_text = segment[range.0..range.1].to_string();
-                            app.reader.ocr_correction_text_id = Some(text_id.clone());
-                            app.reader.ocr_correction_page = page;
-                            app.reader.ocr_correction_segment = segment;
-                            app.reader.ocr_correction_sentence = Some(range);
-                            app.reader.ocr_correction_draft = sentence_text.clone();
-                            app.reader.ocr_correction_original = sentence_text;
-                            app.reader.ocr_correction_focus_pending = true;
-                            app.reader.ocr_correction_open = true;
-                        }
-                    }
-                }
-            }
-            egui::ScrollArea::vertical()
-                .id_salt("reader-text-scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for (p_idx, paragraph) in paragraphs.iter().enumerate() {
-                        let tokens = &tokenized[p_idx];
-                        let mut job = LayoutJob::default();
-                        if tokens.is_empty() {
-                            // Blank paragraph: keep a row of the right height.
-                            job.append(
-                                " ",
-                                0.0,
-                                TextFormat {
-                                    font_id: egui::FontId::new(
-                                        font_size,
-                                        reader_font_family.clone(),
-                                    ),
-                                    color: default_color,
-                                    background: egui::Color32::TRANSPARENT,
-                                    line_height: Some(font_size * 1.55),
-                                    ..Default::default()
-                                },
-                            );
-                        } else {
-                            for token in tokens {
-                                // Phrase range (anchor..=nav) and the read-along
-                                // playback token share the selection background.
-                                let in_phrase = phrase_range.map_or(false, |(lo, hi)| {
-                                    token.ordinal.map_or(false, |o| o >= lo && o <= hi)
-                                });
-                                let is_playback_token = token.ordinal.is_some()
-                                    && app.reader.playback_ordinal == token.ordinal;
-                                let find_state = match token.ordinal {
-                                    Some(ordinal) if Some(ordinal) == find_current_ordinal => {
-                                        FindState::Current
-                                    }
-                                    Some(ordinal) if find_match_set.contains(&ordinal) => {
-                                        FindState::Match
-                                    }
-                                    _ => FindState::None,
-                                };
-                                let format = token_format(
-                                    token,
-                                    font_size,
-                                    reader_font_family.clone(),
-                                    default_color,
-                                    hide_known_ignored,
-                                    highlight_new,
-                                    selected_key.as_deref(),
-                                    ui.visuals().selection.bg_fill,
-                                    in_phrase || is_playback_token,
-                                    find_state,
-                                    &theme_tokens,
-                                );
-                                job.append(&token.display, 0.0, format);
-                            }
-                        }
-
-                        let label = egui::Label::new(job)
-                            .selectable(false)
-                            .sense(egui::Sense::click())
-                            .wrap();
-                        let (galley_pos, galley, response) = label.layout_in_ui(ui);
-                        record_visual_positions(&galley, tokens, p_idx, &mut visual_positions);
-                        if ui.is_rect_visible(response.rect) {
-                            ui.painter().add(egui::epaint::TextShape::new(
-                                galley_pos,
-                                galley.clone(),
-                                fallback_color,
-                            ));
-                        }
-
-                        if restore_paragraph == Some(p_idx)
-                            && app.reader.scroll_restored_for.as_deref() != Some(text_id.as_str())
-                        {
-                            ui.scroll_to_rect(response.rect, Some(egui::Align::Min));
-                            app.reader.scroll_restored_for = Some(text_id.clone());
-                        }
-
-                        if nav_scroll_para == Some(p_idx) {
-                            ui.scroll_to_rect(response.rect, Some(egui::Align::Center));
-                            nav_scroll_para = None;
-                        }
-
-                        if response.clicked() {
-                            if let Some(pos) = response.interact_pointer_pos() {
-                                // Galley::cursor_from_pos takes galley-local coords
-                                // and returns a CCursor whose index counts chars.
-                                let cursor = galley.cursor_from_pos(pos - galley_pos);
-                                let char_idx: usize = cursor.index.into();
-                                if let Some(token) = token_at_char(tokens, char_idx) {
-                                    // Global WORD ordinal: words in previous
-                                    // paragraphs + this token's index among the
-                                    // WORD tokens of its own paragraph.
-                                    let token_pos = tokens
-                                        .iter()
-                                        .position(|t| std::ptr::eq(t, token))
-                                        .unwrap_or(0);
-                                    let word_in_para = tokens[..=token_pos]
-                                        .iter()
-                                        .filter(|t| t.kind == TokenKind::Word)
-                                        .count()
-                                        .saturating_sub(1);
-                                    let ordinal = paragraph_word_offsets[p_idx] + word_in_para;
-                                    let clicked_word = ClickedWord {
-                                        token: token.text.clone(),
-                                        paragraph: (*paragraph).to_string(),
-                                        byte_start: token.byte_start,
-                                        byte_end: token.byte_end,
-                                        paragraph_char_offset: paragraph_char_offsets[p_idx],
-                                        ordinal: Some(ordinal),
+    // Document card + desktop word-panel column in one horizontal
+    // row (see the placement note above). The row height is taken
+    // from the parent (vertical) Ui before entering the horizontal
+    // row: inside it, `available_height()` reports only the row's
+    // initial height and both cards would collapse to ~100px.
+    let row_height = ui.available_height();
+    let (clicked, dblclicked) = ui
+        .horizontal(|ui| {
+            let doc_width = if desktop_panel {
+                (ui.available_width() - 312.0).max(240.0)
+            } else {
+                ui.available_width()
+            };
+            let clicked = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(doc_width, row_height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::Frame::new()
+                            .fill(theme_tokens.panel)
+                            .stroke(egui::Stroke::new(1.0, theme_tokens.line))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(18))
+                            .show(ui, |ui| {
+                                let mut clicked: Option<ClickedWord> = None;
+                                let mut dblclicked: Option<ClickedWord> = None;
+                                // Taken out so the paragraph loop can consume it; written back
+                                // after the ScrollArea (None when the paragraph was scrolled to).
+                                let mut nav_scroll_para =
+                                    std::mem::take(&mut app.reader.nav_scroll_para);
+                                // Visual (paragraph, row, x) per word ordinal, rebuilt from this
+                                // frame's galley layout below and consumed by NEXT frame's ↑/↓.
+                                let mut visual_positions: Vec<Option<VisualPos>> =
+                                    vec![None; word_positions.len()];
+                                // PDF page image above the text body (desktop, PDF imports only).
+                                #[cfg(not(target_os = "android"))]
+                                {
+                                    let correct_label = {
+                                        let label = app.t("reader.pdfCorrectText");
+                                        if label == "reader.pdfCorrectText" {
+                                            "Correct page text".to_string()
+                                        } else {
+                                            label
+                                        }
                                     };
-                                    // Double-click on a PDF word opens
-                                    // sentence correction instead of
-                                    // selecting (production `dblclick`).
-                                    #[cfg(not(target_os = "android"))]
-                                    if response.double_clicked() && is_pdf_source {
-                                        dblclicked = Some(clicked_word);
-                                    } else {
-                                        clicked = Some(clicked_word);
-                                    }
-                                    #[cfg(target_os = "android")]
-                                    {
-                                        clicked = Some(clicked_word);
+                                    show_pdf_page_header(
+                                        ui,
+                                        &text_id,
+                                        &source_path,
+                                        &content,
+                                        app.reader.position_chars,
+                                        &mut app.reader.pdf_page_override,
+                                        &mut app.reader.ocr_correction_open,
+                                        &mut app.reader.ocr_correction_text_id,
+                                        &mut app.reader.ocr_correction_page,
+                                        &mut app.reader.ocr_correction_draft,
+                                        &mut app.reader.ocr_correction_original,
+                                        &mut app.reader.ocr_correction_focus_pending,
+                                        &mut app.reader.ocr_correction_sentence,
+                                        &mut app.reader.ocr_correction_segment,
+                                        &correct_label,
+                                        theme_tokens.muted,
+                                    );
+                                    // Sentence correction (production
+                                    // `data-pdf-correct-sentence`, enabled with an OCR word
+                                    // selected): opens the dialog seeded with the selected
+                                    // word's sentence on its PDF page.
+                                    if source_path.to_lowercase().ends_with(".pdf") {
+                                        let sentence_seed =
+                                            app.reader.nav_ordinal.and_then(|ordinal| {
+                                                let (p_idx, t_idx) =
+                                                    *word_positions.get(ordinal)?;
+                                                let token = tokenized.get(p_idx)?.get(t_idx)?;
+                                                let global_char = paragraph_char_offsets
+                                                    .get(p_idx)
+                                                    .copied()
+                                                    .unwrap_or(0)
+                                                    + token.char_start;
+                                                let global_byte = content
+                                                    .char_indices()
+                                                    .nth(global_char)
+                                                    .map(|(i, _)| i)
+                                                    .unwrap_or(content.len());
+                                                pdf_sentence_seed(&content, global_byte, &lang)
+                                            });
+                                        let sentence_label = {
+                                            let label = app.t("reader.pdfCorrectSentence");
+                                            if label == "reader.pdfCorrectSentence" {
+                                                "Correct sentence".to_string()
+                                            } else {
+                                                label
+                                            }
+                                        };
+                                        if ui
+                                            .add_enabled(
+                                                sentence_seed.is_some(),
+                                                egui::Button::new(sentence_label),
+                                            )
+                                            .clicked()
+                                        {
+                                            if let Some((page, segment, range)) = sentence_seed {
+                                                let sentence_text =
+                                                    segment[range.0..range.1].to_string();
+                                                app.reader.ocr_correction_text_id =
+                                                    Some(text_id.clone());
+                                                app.reader.ocr_correction_page = page;
+                                                app.reader.ocr_correction_segment = segment;
+                                                app.reader.ocr_correction_sentence = Some(range);
+                                                app.reader.ocr_correction_draft =
+                                                    sentence_text.clone();
+                                                app.reader.ocr_correction_original = sentence_text;
+                                                app.reader.ocr_correction_focus_pending = true;
+                                                app.reader.ocr_correction_open = true;
+                                            }
+                                        }
                                     }
                                 }
-                            }
-                        }
+                                egui::ScrollArea::vertical()
+                                    .id_salt("reader-text-scroll")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        for (p_idx, paragraph) in paragraphs.iter().enumerate() {
+                                            let tokens = &tokenized[p_idx];
+                                            let mut job = LayoutJob::default();
+                                            if tokens.is_empty() {
+                                                // Blank paragraph: keep a row of the right height.
+                                                job.append(
+                                                    " ",
+                                                    0.0,
+                                                    TextFormat {
+                                                        font_id: egui::FontId::new(
+                                                            font_size,
+                                                            reader_font_family.clone(),
+                                                        ),
+                                                        color: default_color,
+                                                        background: egui::Color32::TRANSPARENT,
+                                                        line_height: Some(font_size * 1.55),
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                            } else {
+                                                for token in tokens {
+                                                    // Phrase range (anchor..=nav) and the read-along
+                                                    // playback token share the selection background.
+                                                    let in_phrase =
+                                                        phrase_range.map_or(false, |(lo, hi)| {
+                                                            token.ordinal.map_or(false, |o| {
+                                                                o >= lo && o <= hi
+                                                            })
+                                                        });
+                                                    let is_playback_token = token.ordinal.is_some()
+                                                        && app.reader.playback_ordinal
+                                                            == token.ordinal;
+                                                    let find_state = match token.ordinal {
+                                                        Some(ordinal)
+                                                            if Some(ordinal)
+                                                                == find_current_ordinal =>
+                                                        {
+                                                            FindState::Current
+                                                        }
+                                                        Some(ordinal)
+                                                            if find_match_set
+                                                                .contains(&ordinal) =>
+                                                        {
+                                                            FindState::Match
+                                                        }
+                                                        _ => FindState::None,
+                                                    };
+                                                    let format = token_format(
+                                                        token,
+                                                        font_size,
+                                                        reader_font_family.clone(),
+                                                        default_color,
+                                                        hide_known_ignored,
+                                                        highlight_new,
+                                                        selected_key.as_deref(),
+                                                        ui.visuals().selection.bg_fill,
+                                                        in_phrase || is_playback_token,
+                                                        find_state,
+                                                        &theme_tokens,
+                                                    );
+                                                    job.append(&token.display, 0.0, format);
+                                                }
+                                            }
 
-                        ui.add_space(font_size * 0.35);
-                    }
-                });
-            app.reader.nav_scroll_para = nav_scroll_para;
-            app.reader.visual_positions = visual_positions;
-            app.reader.visual_text_id = Some(text_id.clone());
-            (clicked, dblclicked)
+                                            let label = egui::Label::new(job)
+                                                .selectable(false)
+                                                .sense(egui::Sense::click())
+                                                .wrap();
+                                            let (galley_pos, galley, response) =
+                                                label.layout_in_ui(ui);
+                                            record_visual_positions(
+                                                &galley,
+                                                tokens,
+                                                p_idx,
+                                                &mut visual_positions,
+                                            );
+                                            if ui.is_rect_visible(response.rect) {
+                                                ui.painter().add(egui::epaint::TextShape::new(
+                                                    galley_pos,
+                                                    galley.clone(),
+                                                    fallback_color,
+                                                ));
+                                            }
+
+                                            if restore_paragraph == Some(p_idx)
+                                                && app.reader.scroll_restored_for.as_deref()
+                                                    != Some(text_id.as_str())
+                                            {
+                                                ui.scroll_to_rect(
+                                                    response.rect,
+                                                    Some(egui::Align::Min),
+                                                );
+                                                app.reader.scroll_restored_for =
+                                                    Some(text_id.clone());
+                                            }
+
+                                            if nav_scroll_para == Some(p_idx) {
+                                                ui.scroll_to_rect(
+                                                    response.rect,
+                                                    Some(egui::Align::Center),
+                                                );
+                                                nav_scroll_para = None;
+                                            }
+
+                                            if response.clicked() {
+                                                if let Some(pos) = response.interact_pointer_pos() {
+                                                    // Galley::cursor_from_pos takes galley-local coords
+                                                    // and returns a CCursor whose index counts chars.
+                                                    let cursor =
+                                                        galley.cursor_from_pos(pos - galley_pos);
+                                                    let char_idx: usize = cursor.index.into();
+                                                    if let Some(token) =
+                                                        token_at_char(tokens, char_idx)
+                                                    {
+                                                        // Global WORD ordinal: words in previous
+                                                        // paragraphs + this token's index among the
+                                                        // WORD tokens of its own paragraph.
+                                                        let token_pos = tokens
+                                                            .iter()
+                                                            .position(|t| std::ptr::eq(t, token))
+                                                            .unwrap_or(0);
+                                                        let word_in_para = tokens[..=token_pos]
+                                                            .iter()
+                                                            .filter(|t| t.kind == TokenKind::Word)
+                                                            .count()
+                                                            .saturating_sub(1);
+                                                        let ordinal = paragraph_word_offsets[p_idx]
+                                                            + word_in_para;
+                                                        let clicked_word = ClickedWord {
+                                                            token: token.text.clone(),
+                                                            paragraph: (*paragraph).to_string(),
+                                                            byte_start: token.byte_start,
+                                                            byte_end: token.byte_end,
+                                                            paragraph_char_offset:
+                                                                paragraph_char_offsets[p_idx],
+                                                            ordinal: Some(ordinal),
+                                                        };
+                                                        // Double-click on a PDF word opens
+                                                        // sentence correction instead of
+                                                        // selecting (production `dblclick`).
+                                                        #[cfg(not(target_os = "android"))]
+                                                        if response.double_clicked()
+                                                            && is_pdf_source
+                                                        {
+                                                            dblclicked = Some(clicked_word);
+                                                        } else {
+                                                            clicked = Some(clicked_word);
+                                                        }
+                                                        #[cfg(target_os = "android")]
+                                                        {
+                                                            clicked = Some(clicked_word);
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            ui.add_space(font_size * 0.35);
+                                        }
+                                    });
+                                app.reader.nav_scroll_para = nav_scroll_para;
+                                app.reader.visual_positions = visual_positions;
+                                app.reader.visual_text_id = Some(text_id.clone());
+                                (clicked, dblclicked)
+                            })
+                            .inner
+                    },
+                )
+                .inner;
+            if desktop_panel {
+                // Scrollable so long AI explanations / notes don't clip
+                // at the panel bottom (seen with a live LLM response).
+                ui.allocate_ui_with_layout(
+                    egui::vec2(300.0, row_height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        word_panel_frame().show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("reader-word-panel-scroll-right")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    show_word_panel(app, ui, &lang, &word_positions, &tokenized);
+                                });
+                        });
+                    },
+                );
+            }
+            clicked
         })
         .inner;
 
@@ -3955,7 +4057,9 @@ fn select_word(
 enum PanelActionIcon {
     Dictionary,
     Speaker,
-    Image,
+    YouGlish,
+    Copy,
+    Edit,
     Delete,
 }
 
@@ -4002,15 +4106,6 @@ fn paint_panel_action_icon(
             line(egui::vec2(6.0, 0.0), egui::vec2(10.0, 0.0));
             line(egui::vec2(6.0, 4.0), egui::vec2(9.0, 6.0));
         }
-        PanelActionIcon::Image => {
-            // Frame with sun dot and mountain polyline.
-            stroke_rect(-9.0, -7.0, 9.0, 7.0);
-            painter.circle_stroke(center + egui::vec2(-4.0, -3.0), 1.8, stroke);
-            line(egui::vec2(-9.0, 7.0), egui::vec2(-3.0, 0.0));
-            line(egui::vec2(-3.0, 0.0), egui::vec2(2.0, 4.0));
-            line(egui::vec2(2.0, 4.0), egui::vec2(5.0, 1.0));
-            line(egui::vec2(5.0, 1.0), egui::vec2(9.0, 5.0));
-        }
         PanelActionIcon::Delete => {
             // Trash: lid, handle, body, inner slats.
             line(egui::vec2(-7.0, -5.0), egui::vec2(7.0, -5.0));
@@ -4023,7 +4118,48 @@ fn paint_panel_action_icon(
             line(egui::vec2(-1.8, -1.0), egui::vec2(-1.8, 5.0));
             line(egui::vec2(1.8, -1.0), egui::vec2(1.8, 5.0));
         }
+        PanelActionIcon::YouGlish => {
+            // Video frame with a play triangle.
+            stroke_rect(-9.0, -6.0, 9.0, 6.0);
+            line(egui::vec2(-2.0, -3.0), egui::vec2(4.0, 0.0));
+            line(egui::vec2(4.0, 0.0), egui::vec2(-2.0, 3.0));
+            line(egui::vec2(-2.0, 3.0), egui::vec2(-2.0, -3.0));
+        }
+        PanelActionIcon::Copy => {
+            // Two overlapping pages.
+            stroke_rect(-9.0, -9.0, 2.0, 3.0);
+            stroke_rect(-2.0, -3.0, 9.0, 9.0);
+        }
+        PanelActionIcon::Edit => {
+            // Pencil diagonal with tip and base strokes.
+            line(egui::vec2(-7.0, 5.0), egui::vec2(3.0, -5.0));
+            line(egui::vec2(-4.0, 8.0), egui::vec2(6.0, -2.0));
+            line(egui::vec2(6.0, -2.0), egui::vec2(3.0, -5.0));
+            line(egui::vec2(3.0, -5.0), egui::vec2(7.0, -7.0));
+            line(egui::vec2(7.0, -7.0), egui::vec2(6.0, -2.0));
+            line(egui::vec2(-7.0, 5.0), egui::vec2(-4.0, 8.0));
+        }
     }
+}
+
+/// One 38px word-panel action button with its painted icon (the
+/// production `.word-actions` secondary buttons).
+fn panel_action_button(
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+    icon: PanelActionIcon,
+    hover: &str,
+) -> egui::Response {
+    let response = ui
+        .add(
+            egui::Button::new("")
+                .fill(tokens.panel_strong)
+                .stroke(egui::Stroke::new(1.0, tokens.line))
+                .min_size(egui::vec2(38.0, 38.0)),
+        )
+        .on_hover_text(hover);
+    paint_panel_action_icon(ui.painter(), response.rect, icon, tokens.ink);
+    response
 }
 
 fn show_word_panel(
@@ -4091,6 +4227,24 @@ fn show_word_panel(
     let in_text_recorded_label = app.t("sm2.inTextRecorded");
     let grade_labels: [String; 5] = std::array::from_fn(|i| app.t(&format!("sm2.grade{}", i + 1)));
     let review_guesses_snapshot = app.data.prefs.in_text_review_completed_guesses;
+    // Selected-word panel item configuration (production
+    // `selectedWordPanelItems`) + related labels/prefs, snapshotted
+    // before the mutable entry borrow below.
+    let panel_items =
+        crate::model::normalize_word_panel_items(&app.data.prefs.selected_word_panel_items);
+    let ai_auto_trigger_snapshot = app.data.prefs.ai_explanation_auto_trigger;
+    let ai_note_marker = app.t("reader.aiNoteMarker");
+    let ai_explain_label = app.t("reader.aiExplain");
+    let article_label = app.t("reader.articleLabel");
+    let article_placeholder = app.t("reader.articlePlaceholder");
+    let add_image_label = app.t("vocab.addImage");
+    let remove_image_label = app.t("reader.removeImage");
+    let dictionary_label = app.t("settings.wordPanelItems.dictionary");
+    let speech_title = app.t("reader.ttsWordTitle");
+    let youglish_title = app.t("reader.youglishWordTitle");
+    let copy_label = app.t("settings.wordPanelItems.copy");
+    let edit_label = app.t("settings.wordPanelItems.edit");
+    let remove_word_label = app.t("reader.removeWord");
     // Smart suggestion (production word-panel suggestion item) computed
     // from an owned snapshot BEFORE the mutable entry borrow below (the
     // separable-verb check scans the vocab, which cannot run while the
@@ -4115,6 +4269,11 @@ fn show_word_panel(
     let mut apply_suggestion_word: Option<String> = None;
     let mut article_suggestion_to_apply: Option<(String, String)> = None;
     let mut ai_explain_request: Option<(String, String)> = None;
+    // Configured action-item outcomes (copy/edit/youglish), applied
+    // after the entry borrow ends like the other panel requests.
+    let mut copied_word_request: Option<String> = None;
+    let mut youglish_url_to_open: Option<String> = None;
+    let mut edit_requested = false;
 
     {
         let profile = app
@@ -4156,411 +4315,504 @@ fn show_word_panel(
         );
         ui.add_space(6.0);
 
-        // Word image (production word-panel image item), fetched and
-        // decoded on a worker thread via the shared flashcards helper.
-        if !entry.image_url.is_empty() {
-            let image_url = entry.image_url.clone();
-            crate::views::flashcards::show_word_image(ui, &image_url, 320.0);
-            ui.add_space(6.0);
+        // AI auto-trigger (production `aiExplanationAutoTrigger`):
+        // when enabled, opening a word whose note has no AI block yet
+        // fetches its explanation once (the triggered-for key guard
+        // keeps a failed/cancelled fetch from looping every frame).
+        let ai_explained = entry
+            .note
+            .lines()
+            .any(|line| line == format!("{ai_note_marker}:"));
+        let auto_ai = ai_auto_trigger_snapshot
+            && !ai_endpoint.trim().is_empty()
+            && !ai_loading
+            && !ai_explained
+            && app.reader.ai_auto_triggered_for.as_deref() != Some(key.as_str());
+        if auto_ai {
+            app.reader.ai_auto_triggered_for = Some(key.clone());
         }
 
-        // Status buttons: 2-column grid, active one accent-tinted/outlined
-        // (production .status-button active state), numbered 1-4.
-        let status_col_width = (ui.available_width() - 8.0) / 2.0;
-        egui::Grid::new("word-panel-status-grid")
-            .num_columns(2)
-            .spacing([8.0, 8.0])
-            .min_col_width(status_col_width)
-            .max_col_width(status_col_width)
-            .show(ui, |ui| {
-                for (index, (status, label)) in VocabStatus::all()
-                    .iter()
-                    .zip(status_labels.iter())
-                    .enumerate()
-                {
-                    let active = entry.status == *status;
-                    let (fill, stroke_color, text_color) = if active {
-                        (
-                            egui::Color32::from_rgba_unmultiplied(
-                                tokens.accent.r(),
-                                tokens.accent.g(),
-                                tokens.accent.b(),
-                                46,
-                            ),
-                            tokens.accent,
-                            tokens.accent,
-                        )
-                    } else {
-                        (egui::Color32::TRANSPARENT, tokens.line, tokens.ink)
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(format!("{label}  {}", index + 1))
-                                    .color(text_color),
+        // Configured panel items in order (production
+        // `renderConfiguredItems`): consecutive action items share one
+        // icon row, flushed before the next content item.
+        let mut pending_actions: Vec<&str> = Vec::new();
+        macro_rules! flush_panel_actions {
+            () => {
+                if !pending_actions.is_empty() {
+                    let actions: Vec<&str> = pending_actions.drain(..).collect();
+                    ui.horizontal(|ui| {
+                        for action in &actions {
+                            match *action {
+                                "dictionary" => {
+                                    if panel_action_button(
+                                        ui,
+                                        &tokens,
+                                        PanelActionIcon::Dictionary,
+                                        &dictionary_label,
+                                    )
+                                    .clicked()
+                                    {
+                                        dictionary_url_to_open = Some(
+                                            dictionary_template
+                                                .replace("{{word}}", &percent_encode(&entry.word)),
+                                        );
+                                    }
+                                }
+                                "speech" => {
+                                    if panel_action_button(
+                                        ui,
+                                        &tokens,
+                                        PanelActionIcon::Speaker,
+                                        &speech_title,
+                                    )
+                                    .clicked()
+                                    {
+                                        speak_requested = true;
+                                    }
+                                }
+                                "youglish" => {
+                                    if panel_action_button(
+                                        ui,
+                                        &tokens,
+                                        PanelActionIcon::YouGlish,
+                                        &youglish_title,
+                                    )
+                                    .clicked()
+                                    {
+                                        youglish_url_to_open = Some(format!(
+                                            "https://youglish.com/pronounce/{}/{}",
+                                            percent_encode(&entry.word),
+                                            youglish_lang_name(lang)
+                                        ));
+                                    }
+                                }
+                                "copy" => {
+                                    if panel_action_button(
+                                        ui,
+                                        &tokens,
+                                        PanelActionIcon::Copy,
+                                        &copy_label,
+                                    )
+                                    .clicked()
+                                    {
+                                        copied_word_request = Some(entry.word.clone());
+                                    }
+                                }
+                                "edit" => {
+                                    if panel_action_button(
+                                        ui,
+                                        &tokens,
+                                        PanelActionIcon::Edit,
+                                        &edit_label,
+                                    )
+                                    .clicked()
+                                    {
+                                        edit_requested = true;
+                                    }
+                                }
+                                "remove" => {
+                                    if panel_action_button(
+                                        ui,
+                                        &tokens,
+                                        PanelActionIcon::Delete,
+                                        &remove_word_label,
+                                    )
+                                    .clicked()
+                                    {
+                                        delete_requested = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+            };
+        }
+        for item in &panel_items {
+            if !item.visible {
+                continue;
+            }
+            match item.id.as_str() {
+                "dictionary" | "speech" | "youglish" | "copy" | "edit" | "remove" => {
+                    pending_actions.push(item.id.as_str());
+                }
+                "status" => {
+                    flush_panel_actions!();
+                    // Status buttons: 2-column grid, active one
+                    // accent-tinted/outlined (production
+                    // .status-button active state), numbered 1-4.
+                    let status_col_width = (ui.available_width() - 8.0) / 2.0;
+                    egui::Grid::new("word-panel-status-grid")
+                        .num_columns(2)
+                        .spacing([8.0, 8.0])
+                        .min_col_width(status_col_width)
+                        .max_col_width(status_col_width)
+                        .show(ui, |ui| {
+                            for (index, (status, label)) in VocabStatus::all()
+                                .iter()
+                                .zip(status_labels.iter())
+                                .enumerate()
+                            {
+                                let active = entry.status == *status;
+                                let (fill, stroke_color, text_color) = if active {
+                                    (
+                                        egui::Color32::from_rgba_unmultiplied(
+                                            tokens.accent.r(),
+                                            tokens.accent.g(),
+                                            tokens.accent.b(),
+                                            46,
+                                        ),
+                                        tokens.accent,
+                                        tokens.accent,
+                                    )
+                                } else {
+                                    (egui::Color32::TRANSPARENT, tokens.line, tokens.ink)
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(format!("{label}  {}", index + 1))
+                                                .color(text_color),
+                                        )
+                                        .fill(fill)
+                                        .stroke(egui::Stroke::new(1.0, stroke_color))
+                                        .min_size(egui::vec2(status_col_width, 36.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    if entry.status != *status {
+                                        status_sound = Some(*status);
+                                    }
+                                    entry.status = *status;
+                                    if *status == VocabStatus::Learning
+                                        && entry.learning_started_at.is_empty()
+                                    {
+                                        entry.learning_started_at = crate::model::now_iso();
+                                    }
+                                    entry.updated_at = crate::model::now_iso();
+                                    do_save = true;
+                                }
+                                if index % 2 == 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                    ui.add_space(8.0);
+                }
+                "article" => {
+                    flush_panel_actions!();
+                    // Article editor (production word-article-editor)
+                    // with the article smart suggestion below it.
+                    ui.label(
+                        egui::RichText::new(&article_label)
+                            .small()
+                            .color(tokens.muted),
+                    );
+                    let _article_response = ui.add(
+                        egui::TextEdit::singleline(&mut entry.article)
+                            .hint_text(article_placeholder.as_str())
+                            .desired_width(ui.available_width()),
+                    );
+                    if let Some(SmartSuggestion::Article { article, word }) = &smart_suggestion {
+                        let label = smart_article_button.replace("{article}", article);
+                        if ui.button(format!("{label} (5)")).clicked() {
+                            article_suggestion_to_apply = Some((article.clone(), word.clone()));
+                        }
+                    }
+                    ui.add_space(6.0);
+                }
+                "suggestion" => {
+                    flush_panel_actions!();
+                    // Separable-verb smart suggestion (the article
+                    // kind lives in the article item, like production).
+                    if let Some(SmartSuggestion::Separable { word }) = &smart_suggestion {
+                        if ui
+                            .button(format!("Use suggested word '{word}' (5)"))
+                            .clicked()
+                        {
+                            apply_suggestion_word = Some(word.clone());
+                        }
+                    }
+                    ui.add_space(6.0);
+                }
+                "translation" => {
+                    flush_panel_actions!();
+                    // In-text review masking (production word-panel.ts
+                    // renderInTextReview): review mode on + in-text-due
+                    // + not yet revealed replaces the whole translation
+                    // item with the prompt + Show answer button.
+                    let review_due = is_in_text_review_due(entry);
+                    let review_masked = in_review_mode_snapshot && review_due && !review_revealed;
+                    if !review_masked {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(&translation_label)
+                                    .small()
+                                    .color(tokens.muted),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !translate_loading_snapshot,
+                                    egui::Button::new("Auto-translate"),
+                                )
+                                .clicked()
+                            {
+                                translate_request_word = Some(entry.word.clone());
+                            }
+                            if translate_loading_snapshot {
+                                ui.spinner();
+                            }
+                        });
+                    }
+                    if review_masked {
+                        // Production prompt, shown only until the
+                        // completed-guess limit; afterwards just the
+                        // Show answer button.
+                        if review_guesses_snapshot < IN_TEXT_REVIEW_PROMPT_COMPLETION_LIMIT {
+                            ui.label(
+                                egui::RichText::new(&in_text_prompt_label)
+                                    .small()
+                                    .color(tokens.muted),
+                            );
+                            ui.add_space(4.0);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!("{show_answer_label} (Enter)"))
+                                        .color(tokens.ink),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::new(1.0, tokens.line))
+                                .min_size(egui::vec2(ui.available_width(), 38.0)),
                             )
-                            .fill(fill)
-                            .stroke(egui::Stroke::new(1.0, stroke_color))
-                            .min_size(egui::vec2(status_col_width, 36.0)),
+                            .clicked()
+                        {
+                            reveal_requested = true;
+                        }
+                    } else if in_review_mode_snapshot
+                        && review_due
+                        && review_revealed
+                        && !entry.translation.trim().is_empty()
+                    {
+                        // Revealed answer as read-only text; the
+                        // editor below stays for empty translations
+                        // and outside in-text review.
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{translation_label}: {}",
+                                entry.translation
+                            ))
+                            .strong()
+                            .color(tokens.ink),
+                        );
+                    } else {
+                        let translation_response = ui.add(
+                            egui::TextEdit::singleline(&mut entry.translation)
+                                .id(word_panel_edit_id(WordPanelField::Translation))
+                                .hint_text("e.g. transformation")
+                                .desired_width(ui.available_width()),
+                        );
+                        if focus_field == Some(WordPanelField::Translation) {
+                            translation_response.request_focus();
+                        }
+                    }
+                    // Grades belong to the translation item (in-text
+                    // 1-5 ratings, the recorded state, or the due
+                    // word's Again/Hard/Good/Easy grid).
+                    if review_masked {
+                        // Answer still hidden: no grade row yet.
+                    } else if review_completed {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(&in_text_recorded_label)
+                                .small()
+                                .color(tokens.muted),
+                        );
+                    } else if in_review_mode_snapshot && review_due && review_revealed {
+                        ui.separator();
+                        ui.label(&in_text_rating_label);
+                        ui.horizontal_wrapped(|ui| {
+                            for quality in 1..=5 {
+                                if ui
+                                    .button(quality.to_string())
+                                    .on_hover_text(grade_labels[(quality - 1) as usize].clone())
+                                    .clicked()
+                                {
+                                    grade = Some(quality);
+                                    grade_via_review = true;
+                                }
+                            }
+                        });
+                        for quality in 1..=5 {
+                            let raw = &grade_labels[(quality - 1) as usize];
+                            let meaning = raw
+                                .split_once(" — ")
+                                .map(|(_, m)| m.trim())
+                                .unwrap_or(raw.as_str());
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(quality.to_string()).strong());
+                                ui.label(meaning.to_string());
+                            });
+                        }
+                        ui.label(format!("Next review: {}", entry.next_date));
+                    } else if srs::is_due(entry) {
+                        ui.separator();
+                        ui.label("Review this word:");
+                        let grade_col_width = (ui.available_width() - 8.0) / 2.0;
+                        egui::Grid::new("word-panel-grade-grid")
+                            .num_columns(2)
+                            .spacing([8.0, 8.0])
+                            .min_col_width(grade_col_width)
+                            .max_col_width(grade_col_width)
+                            .show(ui, |ui| {
+                                let grades = [
+                                    ("Again (1)", 1, tokens.red),
+                                    ("Hard (3)", 3, tokens.amber),
+                                    ("Good (4)", 4, tokens.green),
+                                    ("Easy (5)", 5, tokens.green),
+                                ];
+                                for (index, (label, quality, color)) in grades.iter().enumerate() {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(*label).strong().color(*color),
+                                            )
+                                            .fill(color.gamma_multiply(0.35))
+                                            .min_size(egui::vec2(grade_col_width, 36.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        grade = Some(*quality);
+                                    }
+                                    if index % 2 == 1 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                        ui.label(format!("Next review: {}", entry.next_date));
+                    }
+                    ui.add_space(6.0);
+                }
+                "note" => {
+                    flush_panel_actions!();
+                    ui.label(egui::RichText::new(&note_label).small().color(tokens.muted));
+                    let note_response = ui.add(
+                        egui::TextEdit::multiline(&mut entry.note)
+                            .id(word_panel_edit_id(WordPanelField::Note))
+                            .desired_rows(2)
+                            .desired_width(ui.available_width())
+                            .hint_text("Note…"),
+                    );
+                    if focus_field == Some(WordPanelField::Note) {
+                        note_response.request_focus();
+                    }
+                    ui.label(
+                        egui::RichText::new(&example_label)
+                            .small()
+                            .color(tokens.muted),
+                    );
+                    let _example_response = ui.add(
+                        egui::TextEdit::multiline(&mut entry.example)
+                            .id(word_panel_edit_id(WordPanelField::Example))
+                            .desired_rows(2)
+                            .desired_width(ui.available_width())
+                            .hint_text("Example…"),
+                    );
+                    ui.add_space(6.0);
+                }
+                "image" => {
+                    flush_panel_actions!();
+                    // Image item: preview (+ remove) when present,
+                    // otherwise the Add-image picker entry point.
+                    if !entry.image_url.is_empty() {
+                        let image_url = entry.image_url.clone();
+                        crate::views::flashcards::show_word_image(ui, &image_url, 320.0);
+                        if ui.button(&remove_image_label).clicked() {
+                            entry.image_url = String::new();
+                            entry.updated_at = crate::model::now_iso();
+                            do_save = true;
+                        }
+                    } else if ui.button(&add_image_label).clicked() {
+                        image_picker_request_word = Some(entry.word.clone());
+                    }
+                    ui.add_space(6.0);
+                }
+                "context" => {
+                    flush_panel_actions!();
+                    ui.label(egui::RichText::new("Context").small().color(tokens.muted));
+                    if entry.context.trim().is_empty() {
+                        ui.label(&no_context_label);
+                    } else {
+                        let context = entry.context.clone();
+                        let quote_response = egui::Frame::new()
+                            .fill(tokens.panel_strong)
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(context).size(13.5).color(tokens.ink));
+                            });
+                        // Green left bar (production context quote accent).
+                        let quote_rect = quote_response.response.rect;
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_max(
+                                quote_rect.min,
+                                egui::pos2(quote_rect.min.x + 3.0, quote_rect.max.y),
+                            ),
+                            egui::CornerRadius::ZERO,
+                            tokens.green,
+                        );
+                    }
+                    ui.add_space(6.0);
+                }
+                "ai" => {
+                    flush_panel_actions!();
+                    if ui
+                        .add_enabled(
+                            !ai_loading,
+                            egui::Button::new(
+                                egui::RichText::new(ai_explain_label.clone()).color(tokens.ink),
+                            )
+                            .fill(egui::Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::new(1.0, tokens.line))
+                            .min_size(egui::vec2(ui.available_width(), 38.0)),
                         )
                         .clicked()
                     {
-                        if entry.status != *status {
-                            status_sound = Some(*status);
-                        }
-                        entry.status = *status;
-                        if *status == VocabStatus::Learning && entry.learning_started_at.is_empty()
-                        {
-                            entry.learning_started_at = crate::model::now_iso();
-                        }
-                        entry.updated_at = crate::model::now_iso();
-                        do_save = true;
+                        ai_explain_request = Some((entry.word.clone(), entry.context.clone()));
                     }
-                    if index % 2 == 1 {
-                        ui.end_row();
+                    if ai_loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Asking AI…");
+                        });
                     }
+                    if let Some(ai_text) = &ai_text_snapshot {
+                        ui.label(ai_text.clone());
+                    }
+                    ui.add_space(6.0);
                 }
-            });
-        ui.add_space(8.0);
-
-        // Action icon row (production word-actions): dictionary, read-aloud
-        // (Space path), image search (i path), delete (x path).
-        ui.horizontal(|ui| {
-            let dict_response = ui
-                .add(
-                    egui::Button::new("")
-                        .fill(tokens.panel_strong)
-                        .stroke(egui::Stroke::new(1.0, tokens.line))
-                        .min_size(egui::vec2(38.0, 38.0)),
-                )
-                .on_hover_text("Dictionary (M)");
-            paint_panel_action_icon(
-                ui.painter(),
-                dict_response.rect,
-                PanelActionIcon::Dictionary,
-                tokens.ink,
-            );
-            if dict_response.clicked() {
-                dictionary_url_to_open =
-                    Some(dictionary_template.replace("{{word}}", &percent_encode(&entry.word)));
-            }
-            let speak_response = ui
-                .add(
-                    egui::Button::new("")
-                        .fill(tokens.panel_strong)
-                        .stroke(egui::Stroke::new(1.0, tokens.line))
-                        .min_size(egui::vec2(38.0, 38.0)),
-                )
-                .on_hover_text("Read aloud (Space)");
-            paint_panel_action_icon(
-                ui.painter(),
-                speak_response.rect,
-                PanelActionIcon::Speaker,
-                tokens.ink,
-            );
-            if speak_response.clicked() {
-                speak_requested = true;
-            }
-            let image_response = ui
-                .add(
-                    egui::Button::new("")
-                        .fill(tokens.panel_strong)
-                        .stroke(egui::Stroke::new(1.0, tokens.line))
-                        .min_size(egui::vec2(38.0, 38.0)),
-                )
-                .on_hover_text("Add image (I)");
-            paint_panel_action_icon(
-                ui.painter(),
-                image_response.rect,
-                PanelActionIcon::Image,
-                tokens.ink,
-            );
-            if image_response.clicked() {
-                image_picker_request_word = Some(entry.word.clone());
-            }
-            let delete_response = ui
-                .add(
-                    egui::Button::new("")
-                        .fill(tokens.panel_strong)
-                        .stroke(egui::Stroke::new(1.0, tokens.line))
-                        .min_size(egui::vec2(38.0, 38.0)),
-                )
-                .on_hover_text("Delete word (X)");
-            paint_panel_action_icon(
-                ui.painter(),
-                delete_response.rect,
-                PanelActionIcon::Delete,
-                tokens.ink,
-            );
-            if delete_response.clicked() {
-                delete_requested = true;
-            }
-        });
-        ui.add_space(8.0);
-
-        // In-text review masking (production word-panel.ts
-        // renderInTextReview): review mode on + in-text-due + not yet
-        // revealed replaces the whole translation item with the prompt
-        // + Show answer button (Enter works too, see the keyboard flow).
-        let review_due = is_in_text_review_due(entry);
-        let review_masked = in_review_mode_snapshot && review_due && !review_revealed;
-        // In the masked state production renders only the prompt + Show
-        // answer (no translation label/Auto-translate row to peek around).
-        if !review_masked {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(&translation_label)
-                        .small()
-                        .color(tokens.muted),
-                );
-                if ui
-                    .add_enabled(
-                        !translate_loading_snapshot,
-                        egui::Button::new("Auto-translate"),
-                    )
-                    .clicked()
-                {
-                    translate_request_word = Some(entry.word.clone());
-                }
-                if translate_loading_snapshot {
-                    ui.spinner();
-                }
-            });
-        }
-        if review_masked {
-            // Production prompt ("What does this word mean? ..."), shown
-            // only until the completed-guess limit; afterwards just the
-            // Show answer button.
-            if review_guesses_snapshot < IN_TEXT_REVIEW_PROMPT_COMPLETION_LIMIT {
-                ui.label(
-                    egui::RichText::new(&in_text_prompt_label)
-                        .small()
-                        .color(tokens.muted),
-                );
-                ui.add_space(4.0);
-            }
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new(format!("{show_answer_label} (Enter)"))
-                            .color(tokens.ink),
-                    )
-                    .fill(egui::Color32::TRANSPARENT)
-                    .stroke(egui::Stroke::new(1.0, tokens.line))
-                    .min_size(egui::vec2(ui.available_width(), 38.0)),
-                )
-                .clicked()
-            {
-                reveal_requested = true;
-            }
-        } else if in_review_mode_snapshot
-            && review_due
-            && review_revealed
-            && !entry.translation.trim().is_empty()
-        {
-            // Revealed answer as read-only text (production
-            // renderInTextReview); the editor below stays for empty
-            // translations and outside in-text review.
-            ui.label(
-                egui::RichText::new(format!("{translation_label}: {}", entry.translation))
-                    .strong()
-                    .color(tokens.ink),
-            );
-        } else {
-            let translation_response = ui.add(
-                egui::TextEdit::singleline(&mut entry.translation)
-                    .id(word_panel_edit_id(WordPanelField::Translation))
-                    .hint_text("e.g. transformation")
-                    .desired_width(ui.available_width()),
-            );
-            if focus_field == Some(WordPanelField::Translation) {
-                translation_response.request_focus();
+                _ => {}
             }
         }
-        ui.label(egui::RichText::new(&note_label).small().color(tokens.muted));
-        let note_response = ui.add(
-            egui::TextEdit::multiline(&mut entry.note)
-                .id(word_panel_edit_id(WordPanelField::Note))
-                .desired_rows(2)
-                .desired_width(ui.available_width())
-                .hint_text("Note…"),
-        );
-        if focus_field == Some(WordPanelField::Note) {
-            note_response.request_focus();
-        }
-        ui.label(
-            egui::RichText::new(&example_label)
-                .small()
-                .color(tokens.muted),
-        );
-        let _example_response = ui.add(
-            egui::TextEdit::multiline(&mut entry.example)
-                .id(word_panel_edit_id(WordPanelField::Example))
-                .desired_rows(2)
-                .desired_width(ui.available_width())
-                .hint_text("Example…"),
-        );
+        flush_panel_actions!();
 
+        // Explicit save for the panel's text fields (production
+        // saves on blur/change; the native panel saves here).
         if ui.button(&save_label).clicked() {
             entry.updated_at = crate::model::now_iso();
             do_save = true;
         }
+        ui.add_space(6.0);
 
-        // Smart suggestion (production renders it above the translation
-        // editor, badged with the '5' shortcut; '5' clicks it): both
-        // kinds are applyable buttons (article sets the target entry's
-        // article when still empty — see apply_article_suggestion).
-        if let Some(suggestion) = &smart_suggestion {
-            match suggestion {
-                SmartSuggestion::Separable { word } => {
-                    if ui
-                        .button(format!("Use suggested word '{word}' (5)"))
-                        .clicked()
-                    {
-                        apply_suggestion_word = Some(word.clone());
-                    }
-                }
-                SmartSuggestion::Article { article, word } => {
-                    let label = smart_article_button.replace("{article}", article);
-                    if ui.button(format!("{label} (5)")).clicked() {
-                        article_suggestion_to_apply = Some((article.clone(), word.clone()));
-                    }
-                }
-            }
-        }
-
-        ui.separator();
-        ui.label(egui::RichText::new("Context").small().color(tokens.muted));
-        if entry.context.trim().is_empty() {
-            ui.label(&no_context_label);
-        } else {
-            let context = entry.context.clone();
-            let quote_response = egui::Frame::new()
-                .fill(tokens.panel_strong)
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.label(egui::RichText::new(context).size(13.5).color(tokens.ink));
-                });
-            // Green left bar (production context quote accent).
-            let quote_rect = quote_response.response.rect;
-            ui.painter().rect_filled(
-                egui::Rect::from_min_max(
-                    quote_rect.min,
-                    egui::pos2(quote_rect.min.x + 3.0, quote_rect.max.y),
-                ),
-                egui::CornerRadius::ZERO,
-                tokens.green,
-            );
-        }
-
-        if ui
-            .add_enabled(
-                !ai_loading,
-                egui::Button::new(egui::RichText::new("Explain with AI").color(tokens.ink))
-                    .fill(egui::Color32::TRANSPARENT)
-                    .stroke(egui::Stroke::new(1.0, tokens.line))
-                    .min_size(egui::vec2(ui.available_width(), 38.0)),
-            )
-            .clicked()
-        {
+        // Ctrl+E / auto-trigger: fires even when the ai item is
+        // hidden (production runs headless in that case too).
+        if ai_explain_pending || auto_ai {
             ai_explain_request = Some((entry.word.clone(), entry.context.clone()));
         }
-        if ai_explain_pending {
-            // Ctrl+E keyboard request; the handler below applies the
-            // same endpoint/loading guards as the button click.
-            ai_explain_request = Some((entry.word.clone(), entry.context.clone()));
-        }
-        if ai_loading {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Asking AI…");
-            });
-        }
-        if let Some(ai_text) = &ai_text_snapshot {
-            ui.label(ai_text.clone());
-        }
 
-        if review_masked {
-            // Answer still hidden: no grade row yet (production shows
-            // only the Show-answer prompt until reveal).
-        } else if review_completed {
-            // Grade recorded this selection (production
-            // `inTextReviewCompleted`): stays on the word until the user
-            // clicks another one.
-            ui.separator();
-            ui.label(
-                egui::RichText::new(&in_text_recorded_label)
-                    .small()
-                    .color(tokens.muted),
-            );
-        } else if in_review_mode_snapshot && review_due && review_revealed {
-            // In-text review grades 1-5 (production sm2.grade1-5,
-            // entered as direct SM2/FSRS quality 1..=5): numeric grade
-            // buttons with the meaning legend below, like production.
-            ui.separator();
-            ui.label(&in_text_rating_label);
-            ui.horizontal_wrapped(|ui| {
-                for quality in 1..=5 {
-                    if ui
-                        .button(quality.to_string())
-                        .on_hover_text(grade_labels[(quality - 1) as usize].clone())
-                        .clicked()
-                    {
-                        grade = Some(quality);
-                        grade_via_review = true;
-                    }
-                }
-            });
-            for quality in 1..=5 {
-                let raw = &grade_labels[(quality - 1) as usize];
-                let meaning = raw
-                    .split_once(" — ")
-                    .map(|(_, m)| m.trim())
-                    .unwrap_or(raw.as_str());
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(quality.to_string()).strong());
-                    ui.label(meaning.to_string());
-                });
-            }
-            ui.label(format!("Next review: {}", entry.next_date));
-        } else if srs::is_due(entry) {
-            ui.separator();
-            ui.label("Review this word:");
-            // Flashcard-style grade fills (dark tint + colored text).
-            let grade_col_width = (ui.available_width() - 8.0) / 2.0;
-            egui::Grid::new("word-panel-grade-grid")
-                .num_columns(2)
-                .spacing([8.0, 8.0])
-                .min_col_width(grade_col_width)
-                .max_col_width(grade_col_width)
-                .show(ui, |ui| {
-                    let grades = [
-                        ("Again (1)", 1, tokens.red),
-                        ("Hard (3)", 3, tokens.amber),
-                        ("Good (4)", 4, tokens.green),
-                        ("Easy (5)", 5, tokens.green),
-                    ];
-                    for (index, (label, quality, color)) in grades.iter().enumerate() {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(*label).strong().color(*color),
-                                )
-                                .fill(color.gamma_multiply(0.35))
-                                .min_size(egui::vec2(grade_col_width, 36.0)),
-                            )
-                            .clicked()
-                        {
-                            grade = Some(*quality);
-                        }
-                        if index % 2 == 1 {
-                            ui.end_row();
-                        }
-                    }
-                });
-            ui.label(format!("Next review: {}", entry.next_date));
-        }
         ui.label(format!(
             "Repetition {} · Interval {}",
             entry.repetition, entry.interval
@@ -4608,6 +4860,21 @@ fn show_word_panel(
     if delete_requested {
         // Icon-row delete: same two-press flow as the `x` key.
         delete_selected_word(app, lang);
+    }
+    if let Some(word) = copied_word_request {
+        // Copy action item (production `copySelectedWordToClipboard`).
+        ui.ctx().copy_text(word.clone());
+        app.set_status(format!("Copied: {word}"));
+    }
+    if let Some(url) = youglish_url_to_open {
+        // YouGlish action item (same URL shape as the `y` key).
+        open_url(&url);
+    }
+    if edit_requested {
+        // Edit action item: production opens the word editor dialog;
+        // the native editor lives in the Vocabulary view and syncs
+        // from the selected word, so switch there.
+        app.view = View::Vocabulary;
     }
     if let Some((word, context)) = ai_explain_request {
         if ai_endpoint.trim().is_empty() {
