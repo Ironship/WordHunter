@@ -3902,8 +3902,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                 == page_end_token
                                                                 && para_start
                                                                     == page_start_token))))
-                                                && pdf_segment_range.map_or(
-                                                    true,
+                                                && pdf_segment_range.is_none_or(
                                                     |(seg_start, seg_end)| {
                                                         let para_char_start =
                                                             paragraph_char_offsets[p_idx];
