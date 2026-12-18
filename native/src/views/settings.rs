@@ -13,7 +13,74 @@ use crate::app::{
 };
 use crate::model::VocabStatus;
 use eframe::egui;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
+
+#[derive(Default)]
+struct AiModelsDiscoveryState {
+    for_endpoint: String,
+    models: Vec<String>,
+    loading: bool,
+    error: Option<String>,
+    rx: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
+}
+
+fn ai_models_state() -> &'static Mutex<AiModelsDiscoveryState> {
+    static STATE: OnceLock<Mutex<AiModelsDiscoveryState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(AiModelsDiscoveryState::default()))
+}
+
+fn ai_models_url(endpoint: &str) -> String {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if let Some(base) = trimmed.strip_suffix("/chat/completions") {
+        return format!("{base}/models");
+    }
+    if let Some(base) = trimmed.strip_suffix("/completions") {
+        return format!("{base}/models");
+    }
+    if trimmed.ends_with("/models") {
+        return trimmed.to_string();
+    }
+    if trimmed.ends_with("/v1") {
+        return format!("{trimmed}/models");
+    }
+    format!("{trimmed}/v1/models")
+}
+
+fn fetch_ai_models(endpoint: &str, api_key: &str) -> Result<Vec<String>, String> {
+    let url = ai_models_url(endpoint);
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(15))
+        .build();
+    let mut req = agent.get(&url);
+    if !api_key.trim().is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", api_key.trim()));
+    }
+    let resp = req
+        .call()
+        .map_err(|e| format!("Failed to fetch models from {url}: {e}"))?;
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("Invalid response body: {e}"))?;
+    let json: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid JSON response: {e}"))?;
+    let mut ids: Vec<String> = json
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("id").and_then(|id| id.as_str()))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s.len() <= 300)
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() {
+        return Err("AI endpoint returned no models.".to_string());
+    }
+    Ok(ids)
+}
 
 /// Armed flag for the two-step "reset experiment data" confirmation.
 fn reset_armed() -> &'static Mutex<bool> {
@@ -1189,15 +1256,98 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         drop(draft);
                     });
                     label_row(ui, tokens, "Model", |ui| {
+                        // Poll in-flight AI model discovery worker.
+                        let (loading, models_for_cur, err_msg) = {
+                            let mut st =
+                                ai_models_state().lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(rx) = st.rx.take() {
+                                match rx.try_recv() {
+                                    Ok(Ok(list)) => {
+                                        st.loading = false;
+                                        st.error = None;
+                                        st.models = list;
+                                    }
+                                    Ok(Err(e)) => {
+                                        st.loading = false;
+                                        st.error = Some(e);
+                                    }
+                                    Err(mpsc::TryRecvError::Empty) => {
+                                        st.rx = Some(rx);
+                                        ui.ctx().request_repaint_after_secs(0.2);
+                                    }
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        st.loading = false;
+                                    }
+                                }
+                            }
+                            let matching = st.for_endpoint == endpoint_typed.trim();
+                            (
+                                st.loading,
+                                if matching {
+                                    st.models.clone()
+                                } else {
+                                    Vec::new()
+                                },
+                                if matching { st.error.clone() } else { None },
+                            )
+                        };
                         let mut draft = ai_model_draft().lock().unwrap_or_else(|e| e.into_inner());
                         let buf = draft.get_or_insert_with(|| app.data.prefs.ai_model.clone());
                         ui.add(
                             egui::TextEdit::singleline(buf)
-                                .desired_width(260.0)
+                                .desired_width(220.0)
                                 .hint_text("gpt-4o-mini"),
                         );
                         model_typed = buf.clone();
+                        let fetch_label = if loading {
+                            "Fetching…"
+                        } else {
+                            "Fetch models"
+                        };
+                        let can_fetch = !loading && !endpoint_typed.trim().is_empty();
+                        if ui
+                            .add_enabled(can_fetch, egui::Button::new(fetch_label))
+                            .clicked()
+                        {
+                            let ep = endpoint_typed.trim().to_string();
+                            let key = app.data.prefs.ai_api_key.clone();
+                            let (tx, rx) = mpsc::channel();
+                            {
+                                let mut st =
+                                    ai_models_state().lock().unwrap_or_else(|e| e.into_inner());
+                                st.for_endpoint = ep.clone();
+                                st.loading = true;
+                                st.error = None;
+                                st.models.clear();
+                                st.rx = Some(rx);
+                            }
+                            std::thread::spawn(move || {
+                                let _ = tx.send(fetch_ai_models(&ep, &key));
+                            });
+                            ui.ctx().request_repaint_after_secs(0.2);
+                        }
+                        if !models_for_cur.is_empty() {
+                            let mut picked: Option<String> = None;
+                            egui::ComboBox::from_id_salt("settings-ai-model-picked")
+                                .selected_text("Pick model…")
+                                .show_ui(ui, |ui| {
+                                    for m in &models_for_cur {
+                                        if ui.selectable_label(*buf == *m, m).clicked() {
+                                            picked = Some(m.clone());
+                                        }
+                                    }
+                                });
+                            if let Some(m) = picked {
+                                *buf = m.clone();
+                                model_typed = m.clone();
+                                app.data.prefs.ai_model = m;
+                                app.save();
+                            }
+                        }
                         drop(draft);
+                        if let Some(err) = err_msg {
+                            ui.label(egui::RichText::new(err).small().color(tokens.red));
+                        }
                     });
                     label_row(ui, tokens, "API key", |ui| {
                         let mut draft =
@@ -1435,6 +1585,26 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         app.save();
                     }
                 });
+                let hidden_count = app
+                    .data
+                    .profile()
+                    .map(|p| p.hidden_built_in_books.len())
+                    .unwrap_or(0);
+                if hidden_count > 0 {
+                    ui.add_space(6.0);
+                    label_row(ui, tokens, "Built-in starter books", |ui| {
+                        if ui
+                            .button(format!("Restore hidden built-in books ({hidden_count})"))
+                            .clicked()
+                        {
+                            app.data.profile_mut().hidden_built_in_books.clear();
+                            app.save();
+                            app.set_status(format!(
+                                "Restored {hidden_count} hidden built-in book(s)."
+                            ));
+                        }
+                    });
+                }
             });
 
             // --- Production data import ----------------------------------------------
