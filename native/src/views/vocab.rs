@@ -353,53 +353,47 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             });
             ui.add_space(8.0);
 
-            // Column header row (panel_strong band, production thead).
-            egui::Frame::new()
-                .fill(tokens.panel_strong)
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let example_w = (ui.available_width()
-                            - COL_WORD
-                            - COL_STATUS
-                            - COL_TRANSLATION
-                            - COL_ACTIONS
-                            - 40.0)
-                            .max(40.0);
-                        for (label, w) in [
-                            (app.t("vocab.thWord"), COL_WORD),
-                            (app.t("vocab.thStatus"), COL_STATUS),
-                            (app.t("vocab.thTranslation"), COL_TRANSLATION),
-                            (app.t("vocab.thExample"), example_w),
-                        ] {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(w, 18.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(label)
-                                            .small()
-                                            .strong()
-                                            .color(tokens.muted),
-                                    );
-                                },
-                            );
-                        }
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(COL_ACTIONS, 18.0),
-                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                            |ui| {
-                                ui.label(
-                                    egui::RichText::new(app.t("vocab.thActions"))
-                                        .small()
-                                        .strong()
-                                        .color(tokens.muted),
-                                );
-                            },
-                        );
-                    });
-                });
+            // Column header row (panel_strong band, production thead). Painted
+            // full-width: a Frame sizes to content, which collapsed the
+            // flexible example column in practice (band ended mid-card).
+            {
+                let avail_w = ui.available_width();
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(avail_w, 30.0), egui::Sense::hover());
+                let p = ui.painter().clone();
+                p.rect_filled(rect, egui::CornerRadius::same(6), tokens.panel_strong);
+                let font = egui::FontId::proportional(12.0);
+                let y = rect.center().y;
+                let mut x = rect.left();
+                for (label, w) in [
+                    (app.t("vocab.thWord"), COL_WORD),
+                    (app.t("vocab.thStatus"), COL_STATUS),
+                    (app.t("vocab.thTranslation"), COL_TRANSLATION),
+                ] {
+                    p.text(
+                        egui::pos2(x, y),
+                        egui::Align2::LEFT_CENTER,
+                        label,
+                        font.clone(),
+                        tokens.muted,
+                    );
+                    x += w;
+                }
+                p.text(
+                    egui::pos2(x, y),
+                    egui::Align2::LEFT_CENTER,
+                    app.t("vocab.thExample"),
+                    font.clone(),
+                    tokens.muted,
+                );
+                p.text(
+                    egui::pos2(rect.right() - COL_ACTIONS / 2.0, y),
+                    egui::Align2::CENTER_CENTER,
+                    app.t("vocab.thActions"),
+                    font,
+                    tokens.muted,
+                );
+            }
             ui.add_space(4.0);
 
             // Manual rows: fixed cells + flexible example + icon actions.

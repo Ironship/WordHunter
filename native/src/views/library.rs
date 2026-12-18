@@ -565,7 +565,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(16))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                let books_font = crate::app::heading_font(20.0, &app.data.prefs.theme);
+                let title_block = |ui: &mut egui::Ui| {
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new("OFFLINE CATALOG")
@@ -577,41 +578,83 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             egui::RichText::new("Books")
                                 .size(20.0)
                                 .strong()
-                                .font(crate::app::heading_font(20.0, &app.data.prefs.theme))
+                                .font(books_font.clone())
                                 .color(tokens.ink),
                         );
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Right-to-left: search ends up rightmost.
-                        ui.add(
-                            egui::TextEdit::singleline(&mut st.search)
-                                .hint_text(tr(
-                                    app,
-                                    "library.searchPlaceholder",
-                                    "Search title, author, text…",
+                };
+                if compact {
+                    // Pocket: stack controls under the title. The desktop
+                    // right-to-left group is wider than a phone screen and
+                    // paints over the title / off the left edge.
+                    ui.vertical(|ui| {
+                        title_block(ui);
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{total_texts} texts · {total_words} words · {due_count} due"
                                 ))
-                                .desired_width(220.0),
-                        );
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Review due").color(tokens.accent),
+                                .color(tokens.muted),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Review due").color(tokens.accent),
+                                    )
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::new(1.0, tokens.accent)),
                                 )
-                                .fill(egui::Color32::TRANSPARENT)
-                                .stroke(egui::Stroke::new(1.0, tokens.accent)),
-                            )
-                            .clicked()
-                        {
-                            app.goto(View::Flashcards);
-                        }
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{total_texts} texts · {total_words} words · {due_count} due"
-                            ))
-                            .color(tokens.muted),
-                        );
+                                .clicked()
+                            {
+                                app.goto(View::Flashcards);
+                            }
+                            ui.add(
+                                egui::TextEdit::singleline(&mut st.search)
+                                    .hint_text(tr(
+                                        app,
+                                        "library.searchPlaceholder",
+                                        "Search title, author, text…",
+                                    ))
+                                    .desired_width(ui.available_width().min(220.0)),
+                            );
+                        });
                     });
-                });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        title_block(ui);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // Right-to-left: search ends up rightmost.
+                            ui.add(
+                                egui::TextEdit::singleline(&mut st.search)
+                                    .hint_text(tr(
+                                        app,
+                                        "library.searchPlaceholder",
+                                        "Search title, author, text…",
+                                    ))
+                                    .desired_width(220.0),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Review due").color(tokens.accent),
+                                    )
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::new(1.0, tokens.accent)),
+                                )
+                                .clicked()
+                            {
+                                app.goto(View::Flashcards);
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{total_texts} texts · {total_words} words · {due_count} due"
+                                ))
+                                .color(tokens.muted),
+                            );
+                        });
+                    });
+                }
             });
     }
     ui.add_space(12.0);
@@ -624,15 +667,21 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 ui.label(&empty_msg);
                 return;
             }
-            // Two equal columns (production book-card grid at desktop widths).
-            let col_width = ((ui.available_width() - 16.0) / 2.0).max(180.0);
-            egui::Grid::new("library-books-grid")
-                .num_columns(2)
-                .spacing([16.0, 16.0])
-                .min_col_width(col_width)
-                .max_col_width(col_width)
-                .show(ui, |ui| {
-                    for (index, row) in rows.iter().enumerate() {
+            // Equal columns (production book-card grid at desktop widths; a
+            // single column when compact/Pocket). `ui.columns` bounds each
+            // column to its share of the scroll width; egui::Grid let card
+            // content overflow under the import panel, and
+            // allocate_ui_with_layout with infinite height made this scroll
+            // area render nothing at all.
+            let num_columns = if compact { 1 } else { 2 };
+            ui.columns(num_columns, |columns| {
+                for col_offset in 0..num_columns {
+                    let ui = &mut columns[col_offset];
+                    for (index, row) in rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| i % num_columns == col_offset)
+                    {
                         let armed = {
                             let st = state_lock();
                             st.confirming_delete.as_deref() == Some(row.id.as_str())
@@ -645,50 +694,60 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         let confirm_clicked = std::cell::Cell::new(false);
                         let cancel_clicked = std::cell::Cell::new(false);
                         // Card frame mirroring the production book cards (panel fill,
-                        // hairline border, rounded corners).
+                        // hairline border, rounded corners). The columns child
+                        // bounds this to the column width; no allocate wrapper
+                        // (its left-to-right layout pushed the footer beside
+                        // the text and overflowed the column).
                         egui::Frame::new()
                             .fill(tokens.panel)
                             .stroke(egui::Stroke::new(1.0, tokens.line))
                             .corner_radius(egui::CornerRadius::same(8))
                             .inner_margin(egui::Margin::same(16))
                             .show(ui, |ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                                 ui.horizontal(|ui| {
                                     // Generated cover placeholder (production built-in books
                                     // have real covers; user texts get a tinted initial tile).
-                                    let (cover_rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(76.0, 104.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    let hash = row.id.bytes().fold(0u32, |a, b| {
-                                        a.wrapping_mul(31).wrapping_add(b as u32)
-                                    });
-                                    let base = egui::Color32::from_rgb(
-                                        70 + (hash % 120) as u8,
-                                        90 + ((hash >> 8) % 110) as u8,
-                                        120 + ((hash >> 16) % 110) as u8,
-                                    )
-                                    .gamma_multiply(0.85);
-                                    let p = ui.painter().clone();
-                                    p.rect_filled(cover_rect, egui::CornerRadius::same(4), base);
-                                    let bottom = egui::Rect::from_min_max(
-                                        cover_rect.left_bottom() + egui::vec2(0.0, -18.0),
-                                        cover_rect.right_bottom(),
-                                    );
-                                    p.rect_filled(
-                                        bottom,
-                                        egui::CornerRadius::same(4),
-                                        base.gamma_multiply(0.55),
-                                    );
-                                    let initial =
-                                        row.title.chars().next().unwrap_or('?').to_string();
-                                    p.text(
-                                        cover_rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        initial,
-                                        egui::FontId::proportional(28.0),
-                                        egui::Color32::WHITE,
-                                    );
-                                    ui.add_space(12.0);
+                                    if !compact {
+                                        let (cover_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(76.0, 104.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        let hash = row.id.bytes().fold(0u32, |a, b| {
+                                            a.wrapping_mul(31).wrapping_add(b as u32)
+                                        });
+                                        let base = egui::Color32::from_rgb(
+                                            70 + (hash % 120) as u8,
+                                            90 + ((hash >> 8) % 110) as u8,
+                                            120 + ((hash >> 16) % 110) as u8,
+                                        )
+                                        .gamma_multiply(0.85);
+                                        let p = ui.painter().clone();
+                                        p.rect_filled(
+                                            cover_rect,
+                                            egui::CornerRadius::same(4),
+                                            base,
+                                        );
+                                        let bottom = egui::Rect::from_min_max(
+                                            cover_rect.left_bottom() + egui::vec2(0.0, -18.0),
+                                            cover_rect.right_bottom(),
+                                        );
+                                        p.rect_filled(
+                                            bottom,
+                                            egui::CornerRadius::same(4),
+                                            base.gamma_multiply(0.55),
+                                        );
+                                        let initial =
+                                            row.title.chars().next().unwrap_or('?').to_string();
+                                        p.text(
+                                            cover_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            initial,
+                                            egui::FontId::proportional(28.0),
+                                            egui::Color32::WHITE,
+                                        );
+                                        ui.add_space(12.0);
+                                    }
                                     ui.vertical(|ui| {
                                         if !row.level.trim().is_empty() {
                                             ui.label(
@@ -866,10 +925,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 st.confirming_delete = None;
                             }
                         }
-                        if index % 2 == 1 || index + 1 == rows.len() {
-                            ui.end_row();
-                        }
+                        ui.add_space(16.0);
                     }
-                });
+                }
+            });
         });
 }

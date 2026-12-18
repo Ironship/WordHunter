@@ -389,22 +389,9 @@ fn show_column(
                 );
 
                 if !revealed {
+                    // Reveal lives in the controls row below the card
+                    // (production parity: no in-card Show button).
                     ui.add_space(10.0);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(show_answer_label.to_string())
-                                    .color(tokens.ink),
-                            )
-                            .min_size(egui::vec2(220.0, 36.0))
-                            .fill(egui::Color32::TRANSPARENT)
-                            .stroke(egui::Stroke::new(1.0, tokens.line)),
-                        )
-                        .clicked()
-                    {
-                        app.flashcards.revealed = true;
-                    }
-                    ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new("Space — show answer · 1–5 — grade")
                             .weak()
