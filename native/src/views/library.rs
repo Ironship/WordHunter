@@ -39,6 +39,13 @@ struct LibraryState {
     youtube_picker_url: String,
     youtube_picker_info: Option<crate::import_formats::YtVideoInfo>,
     youtube_picker_selected: usize,
+    /// Header filters (production `state.filters.library*`): level
+    /// ("all" | A1..C2), archive status ("active" | "archived" | "all")
+    /// and sort key + reverse toggle.
+    level_filter: String,
+    archive_filter: String,
+    sort_key: String,
+    sort_reverse: bool,
 }
 
 static STATE: OnceLock<Mutex<LibraryState>> = OnceLock::new();
@@ -73,6 +80,14 @@ struct RowData {
     known_pct: usize,
     learning_pct: usize,
     new_pct: usize,
+    /// Occurrence counts behind the percentages (known+ignored combined,
+    /// like production's card stats).
+    known_count: usize,
+    learning_count: usize,
+    new_count: usize,
+    /// Publication/creation year for the "By date" sort (0 = unknown).
+    year: i64,
+    archived: bool,
     progress_pct: usize,
 }
 
@@ -829,21 +844,206 @@ fn wow_extract_around(chars: &[char], index: usize, word_len: usize) -> String {
     chars[start..end].iter().collect()
 }
 
-/// One colored percentage + muted label pair in a book card's stats row
-/// (production `.card-stat` layout, single-line form).
+/// Locale-grouped count (production `Intl.NumberFormat`): de/es/it use
+/// '.', pl/uk/ru space, everything else ','.
+fn format_count(n: usize, locale: &str) -> String {
+    let sep = match locale {
+        "de" | "es" | "it" => '.',
+        "pl" | "uk" | "ru" => ' ',
+        _ => ',',
+    };
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(sep);
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// One labeled ComboBox over `(value, label)` options; returns the picked
+/// value (if a different row was clicked this frame).
+fn filter_combo(
+    ui: &mut egui::Ui,
+    salt: &str,
+    options: &[(String, String)],
+    current: &str,
+) -> Option<String> {
+    let current_label = options
+        .iter()
+        .find(|(value, _)| value == current)
+        .map(|(_, label)| label.clone())
+        .unwrap_or_else(|| current.to_string());
+    let mut picked = None;
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(current_label)
+        .show_ui(ui, |ui| {
+            for (value, label) in options {
+                if ui
+                    .selectable_label(current == value.as_str(), label.clone())
+                    .clicked()
+                {
+                    picked = Some(value.clone());
+                }
+            }
+        });
+    picked
+}
+
+/// Header filter row (production `level-filter` / `library-archive-filter`
+/// / `library-sort` + reverse toggle): wraps onto multiple lines at
+/// narrow widths instead of overflowing the header card.
+fn library_filter_row(
+    ui: &mut egui::Ui,
+    app: &WordHunterApp,
+    tokens: &crate::app::ThemeTokens,
+    st: &mut LibraryState,
+) {
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        let field_label = |ui: &mut egui::Ui, text: String| {
+            ui.label(
+                egui::RichText::new(text)
+                    .small()
+                    .strong()
+                    .color(tokens.muted),
+            );
+        };
+        field_label(ui, tr(app, "library.level", "Level"));
+        let level_options: Vec<(String, String)> = vec![
+            ("all".to_string(), tr(app, "library.levelAll", "All")),
+            ("A1".to_string(), "A1".to_string()),
+            ("A2".to_string(), "A2".to_string()),
+            ("B1".to_string(), "B1".to_string()),
+            ("B2".to_string(), "B2".to_string()),
+            ("C1".to_string(), "C1".to_string()),
+            ("C2".to_string(), "C2".to_string()),
+        ];
+        let level_current = if st.level_filter.is_empty() {
+            "all".to_string()
+        } else {
+            st.level_filter.clone()
+        };
+        if let Some(v) = filter_combo(ui, "library-level", &level_options, &level_current) {
+            st.level_filter = v;
+        }
+        ui.add_space(10.0);
+        field_label(ui, tr(app, "library.archiveFilter", "Status"));
+        let archive_options: Vec<(String, String)> = vec![
+            (
+                "active".to_string(),
+                tr(app, "library.archiveActive", "Active"),
+            ),
+            (
+                "archived".to_string(),
+                tr(app, "library.archiveArchived", "Archive"),
+            ),
+            ("all".to_string(), tr(app, "library.archiveAll", "All")),
+        ];
+        let archive_current = if st.archive_filter.is_empty() {
+            "active".to_string()
+        } else {
+            st.archive_filter.clone()
+        };
+        if let Some(v) = filter_combo(ui, "library-archive", &archive_options, &archive_current) {
+            st.archive_filter = v;
+        }
+        ui.add_space(10.0);
+        field_label(ui, tr(app, "library.sort", "Sort"));
+        let sort_options: Vec<(String, String)> = vec![
+            (
+                "title".to_string(),
+                tr(app, "library.sortByTitle", "By title"),
+            ),
+            (
+                "author".to_string(),
+                tr(app, "library.sortByAuthor", "By author"),
+            ),
+            (
+                "length".to_string(),
+                tr(app, "library.sortByLength", "By length"),
+            ),
+            (
+                "known".to_string(),
+                tr(app, "library.sortByKnown", "Known words"),
+            ),
+            ("new".to_string(), tr(app, "library.sortByNew", "New words")),
+            (
+                "learning".to_string(),
+                tr(app, "library.sortByLearning", "Learning words"),
+            ),
+            (
+                "progress".to_string(),
+                tr(app, "library.sortByProgress", "By progress"),
+            ),
+            ("year".to_string(), tr(app, "library.sortByYear", "By date")),
+        ];
+        let sort_current = if st.sort_key.is_empty() {
+            "title".to_string()
+        } else {
+            st.sort_key.clone()
+        };
+        if let Some(v) = filter_combo(ui, "library-sort", &sort_options, &sort_current) {
+            st.sort_key = v;
+        }
+        let reverse_button = ui
+            .add(
+                egui::Button::new(egui::RichText::new("⇅").color(if st.sort_reverse {
+                    tokens.accent_ink
+                } else {
+                    tokens.ink
+                }))
+                .fill(if st.sort_reverse {
+                    tokens.accent
+                } else {
+                    tokens.panel_strong
+                })
+                .stroke(egui::Stroke::new(1.0, tokens.line)),
+            )
+            .on_hover_text(tr(app, "library.sortReverse", "Reverse sort"));
+        if reverse_button.clicked() {
+            st.sort_reverse = !st.sort_reverse;
+        }
+    });
+}
+
+/// One book-card stat (production `.card-stat`): value line(s) per the
+/// `cardStatsMode` pref (percentages | counts | both) over the label.
 fn stat_label(
     ui: &mut egui::Ui,
     pct: usize,
+    count: usize,
+    mode: &str,
+    locale: &str,
     label: &str,
     color: egui::Color32,
     muted: egui::Color32,
 ) {
-    ui.label(
-        egui::RichText::new(format!("{pct}% "))
-            .strong()
-            .color(color),
-    );
-    ui.label(egui::RichText::new(label).small().color(muted));
+    ui.vertical(|ui| {
+        match mode {
+            "counts" => {
+                ui.label(
+                    egui::RichText::new(format_count(count, locale))
+                        .strong()
+                        .color(color),
+                );
+            }
+            "both" => {
+                ui.label(egui::RichText::new(format!("{pct}%")).strong().color(color));
+                ui.label(
+                    egui::RichText::new(format_count(count, locale))
+                        .small()
+                        .color(muted),
+                );
+            }
+            _ => {
+                ui.label(egui::RichText::new(format!("{pct}%")).strong().color(color));
+            }
+        }
+        ui.label(egui::RichText::new(label).small().color(muted));
+    });
 }
 
 /// The import form card content (right column on desktop widths, bottom
@@ -1139,17 +1339,55 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
 
     // --- Text rows (filtered + per-card stats) --------------------------------
-    let query = state_lock().search.trim().to_lowercase();
+    let (query, level_filter, archive_filter, sort_key, sort_reverse) = {
+        let st = state_lock();
+        (
+            st.search.trim().to_lowercase(),
+            st.level_filter.clone(),
+            st.archive_filter.clone(),
+            st.sort_key.clone(),
+            st.sort_reverse,
+        )
+    };
+    let archived_ids: std::collections::HashSet<String> = app
+        .data
+        .profile()
+        .map(|p| p.archived_book_ids.iter().cloned().collect())
+        .unwrap_or_default();
     let untitled = tr(app, "library.untitled", "Untitled");
     let empty_msg = tr(app, "library.empty", "No texts match.");
-    let rows: Vec<RowData> = app
+    let mut rows: Vec<RowData> = app
         .data
         .texts
         .iter()
         .filter(|t| {
+            // Production filters (library.ts): archive status (default
+            // "active"), level ("all" or empty level matches), then the
+            // normalized search query over title/author/level/blurb.
+            let is_archived = archived_ids.contains(&t.id);
+            let archive = if archive_filter.is_empty() {
+                "active"
+            } else {
+                archive_filter.as_str()
+            };
+            if archive == "active" && is_archived {
+                return false;
+            }
+            if archive == "archived" && !is_archived {
+                return false;
+            }
+            let level = if level_filter.is_empty() {
+                "all"
+            } else {
+                level_filter.as_str()
+            };
+            if level != "all" && !t.level.is_empty() && t.level != level {
+                return false;
+            }
             query.is_empty()
                 || t.title.to_lowercase().contains(&query)
                 || t.author.to_lowercase().contains(&query)
+                || t.level.to_lowercase().contains(&query)
                 || t.content.to_lowercase().contains(&query)
         })
         .map(|t| {
@@ -1221,10 +1459,50 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 known_pct,
                 learning_pct,
                 new_pct,
+                known_count: known,
+                learning_count: learning,
+                new_count: occurrences.saturating_sub(known + learning),
+                year: t
+                    .created_at
+                    .chars()
+                    .take(4)
+                    .collect::<String>()
+                    .parse::<i64>()
+                    .unwrap_or(0),
+                archived: archived_ids.contains(&t.id),
                 progress_pct,
             }
         })
         .collect();
+
+    // Production sort (`getSortValue`): stat keys are descending by
+    // default (negated values), year ascending, title/author lexical;
+    // the reverse toggle flips the comparison.
+    rows.sort_by(|a, b| {
+        let ord = match sort_key.as_str() {
+            "author" => a
+                .author
+                .to_lowercase()
+                .cmp(&b.author.to_lowercase())
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+            "length" => b.words.cmp(&a.words),
+            "known" => b.known_count.cmp(&a.known_count),
+            "new" => b.new_count.cmp(&a.new_count),
+            "learning" => b.learning_count.cmp(&a.learning_count),
+            "progress" => {
+                let lhs = a.known_count as u128 * b.words.max(1) as u128;
+                let rhs = b.known_count as u128 * a.words.max(1) as u128;
+                rhs.cmp(&lhs)
+            }
+            "year" => a.year.cmp(&b.year),
+            _ => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+        };
+        if sort_reverse {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
 
     // --- Import column (right on desktop widths, bottom sheet when compact) --
     // Shown first so the panel carves its space out of the view rect (the
@@ -1412,6 +1690,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         });
                     });
                 }
+                library_filter_row(ui, app, &tokens, &mut st);
             });
     }
     ui.add_space(12.0);
@@ -1449,6 +1728,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         // plain locals (reader toolbar pattern).
                         let open_clicked = std::cell::Cell::new(false);
                         let delete_clicked = std::cell::Cell::new(false);
+                        let archive_clicked = std::cell::Cell::new(false);
                         let confirm_clicked = std::cell::Cell::new(false);
                         let cancel_clicked = std::cell::Cell::new(false);
                         // Card frame mirroring the production book cards (panel fill,
@@ -1504,7 +1784,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             egui::FontId::proportional(28.0),
                                             egui::Color32::WHITE,
                                         );
-                                        if !row.cover_url.trim().is_empty() {
+                                        if app.data.prefs.show_covers
+                                            && !row.cover_url.trim().is_empty()
+                                        {
                                             // Cover image painted into exactly the tile
                                             // rect (cover-crop fit; the letter tile
                                             // stays as the loading/failure fallback).
@@ -1553,6 +1835,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     .color(tokens.muted),
                                             );
                                         }
+                                        if row.archived {
+                                            ui.label(
+                                                egui::RichText::new(tr(
+                                                    app,
+                                                    "library.archivedTag",
+                                                    "Archive",
+                                                ))
+                                                .small()
+                                                .color(tokens.muted)
+                                                .background_color(tokens.panel_strong),
+                                            );
+                                        }
                                         if !row.description.is_empty() {
                                             ui.add_space(4.0);
                                             ui.label(
@@ -1562,43 +1856,61 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             );
                                         }
                                         ui.add_space(6.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            stat_label(
-                                                ui,
-                                                row.known_pct,
-                                                "known/ignored",
-                                                tokens.green,
-                                                tokens.muted,
+                                        if app.data.prefs.show_card_stats {
+                                            let stats_mode =
+                                                app.data.prefs.card_stats_mode.as_str();
+                                            let stat_locale = app.data.prefs.locale.as_str();
+                                            ui.horizontal_wrapped(|ui| {
+                                                stat_label(
+                                                    ui,
+                                                    row.known_pct,
+                                                    row.known_count,
+                                                    stats_mode,
+                                                    stat_locale,
+                                                    "known/ignored",
+                                                    tokens.green,
+                                                    tokens.muted,
+                                                );
+                                                ui.add_space(12.0);
+                                                stat_label(
+                                                    ui,
+                                                    row.learning_pct,
+                                                    row.learning_count,
+                                                    stats_mode,
+                                                    stat_locale,
+                                                    "learning",
+                                                    tokens.blue,
+                                                    tokens.muted,
+                                                );
+                                                ui.add_space(12.0);
+                                                stat_label(
+                                                    ui,
+                                                    row.new_pct,
+                                                    row.new_count,
+                                                    stats_mode,
+                                                    stat_locale,
+                                                    "new",
+                                                    tokens.amber,
+                                                    tokens.muted,
+                                                );
+                                            });
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} word occurrences · {} unique words",
+                                                    row.words, row.unique_words
+                                                ))
+                                                .small()
+                                                .color(tokens.muted),
                                             );
-                                            stat_label(
-                                                ui,
-                                                row.learning_pct,
-                                                "learning",
-                                                tokens.blue,
-                                                tokens.muted,
-                                            );
-                                            stat_label(
-                                                ui,
-                                                row.new_pct,
-                                                "new",
-                                                tokens.amber,
-                                                tokens.muted,
-                                            );
-                                        });
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} word occurrences · {} unique words",
-                                                row.words, row.unique_words
-                                            ))
-                                            .small()
-                                            .color(tokens.muted),
-                                        );
-                                        ui.add_space(4.0);
-                                        ui.add(
-                                            egui::ProgressBar::new(row.progress_pct as f32 / 100.0)
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::ProgressBar::new(
+                                                    row.progress_pct as f32 / 100.0,
+                                                )
                                                 .desired_width(ui.available_width())
                                                 .fill(tokens.accent),
-                                        );
+                                            );
+                                        }
                                     });
                                 });
                                 ui.add_space(8.0);
@@ -1655,6 +1967,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         ui.menu_button(
                                             egui::RichText::new("...").color(tokens.muted),
                                             |ui| {
+                                                let archive_label = if row.archived {
+                                                    tr(app, "library.unarchiveBook", "Unarchive")
+                                                } else {
+                                                    tr(app, "library.archiveBook", "Archive")
+                                                };
+                                                if ui.button(archive_label).clicked() {
+                                                    archive_clicked.set(true);
+                                                }
                                                 if ui
                                                     .button(
                                                         egui::RichText::new("Delete")
@@ -1688,6 +2008,30 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             }
                             app.save();
                             app.set_status(tr(app, "toast.textRemoved", "Text removed."));
+                        } else if archive_clicked.get() {
+                            let now_archived = !row.archived;
+                            let profile = app.data.profile_mut();
+                            if now_archived {
+                                if !profile.archived_book_ids.iter().any(|id| id == &row.id) {
+                                    profile.archived_book_ids.push(row.id.clone());
+                                }
+                            } else {
+                                profile.archived_book_ids.retain(|id| id != &row.id);
+                            }
+                            app.save();
+                            app.set_status(tr(
+                                app,
+                                if now_archived {
+                                    "toast.bookArchived"
+                                } else {
+                                    "toast.bookUnarchived"
+                                },
+                                if now_archived {
+                                    "Text moved to archive."
+                                } else {
+                                    "Text restored from archive."
+                                },
+                            ));
                         } else if delete_clicked.get() {
                             let mut st = state_lock();
                             st.confirming_delete = Some(row.id.clone());

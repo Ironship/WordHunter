@@ -267,6 +267,59 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         tokens,
                         "Translations missing in a locale fall back to English.".to_string(),
                     );
+                    // Book-card statistics (production `pref-card-stats`
+                    // + `pref-card-stats-mode`, dimmed when stats are off).
+                    label_row(ui, tokens, &app.t("settings.cardStats"), |ui| {
+                        let mut enabled = app.data.prefs.show_card_stats;
+                        if ui.checkbox(&mut enabled, "").changed() {
+                            app.data.prefs.show_card_stats = enabled;
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.cardStatsHint"));
+                    label_row(ui, tokens, &app.t("settings.cardStatsMode"), |ui| {
+                        let current = app.data.prefs.card_stats_mode.clone();
+                        let mut chosen: Option<String> = None;
+                        let show_enabled = app.data.prefs.show_card_stats;
+                        ui.add_enabled_ui(show_enabled, |ui| {
+                            egui::ComboBox::from_id_salt("settings-card-stats-mode")
+                                .selected_text(match current.as_str() {
+                                    "counts" => app.t("settings.cardStatsModeCounts"),
+                                    "both" => app.t("settings.cardStatsModeBoth"),
+                                    _ => app.t("settings.cardStatsModePercentages"),
+                                })
+                                .show_ui(ui, |ui| {
+                                    for (code, key) in [
+                                        ("percentages", "settings.cardStatsModePercentages"),
+                                        ("counts", "settings.cardStatsModeCounts"),
+                                        ("both", "settings.cardStatsModeBoth"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(current == code, app.t(key))
+                                            .clicked()
+                                        {
+                                            chosen = Some(code.to_string());
+                                        }
+                                    }
+                                });
+                        });
+                        if let Some(code) = chosen {
+                            if code != app.data.prefs.card_stats_mode {
+                                app.data.prefs.card_stats_mode = code;
+                                app.save();
+                            }
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.cardStatsModeHint"));
+                    // Book covers toggle (production `pref-covers`).
+                    label_row(ui, tokens, &app.t("settings.covers"), |ui| {
+                        let mut enabled = app.data.prefs.show_covers;
+                        if ui.checkbox(&mut enabled, "").changed() {
+                            app.data.prefs.show_covers = enabled;
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.coversHint"));
                 },
             );
 

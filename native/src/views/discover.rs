@@ -531,7 +531,7 @@ fn author_names(book: &GutendexBook) -> String {
 /// over the generated placeholder (tinted gradient block + book
 /// initial, hashed from the id like the library view covers) as the
 /// loading/failure fallback.
-fn draw_cover_tile(ui: &mut egui::Ui, seed: &str, title: &str, cover_url: &str) {
+fn draw_cover_tile(ui: &mut egui::Ui, seed: &str, title: &str, cover_url: &str, show_covers: bool) {
     let (cover_rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 88.0), egui::Sense::hover());
     let hash = seed
         .bytes()
@@ -561,7 +561,7 @@ fn draw_cover_tile(ui: &mut egui::Ui, seed: &str, title: &str, cover_url: &str) 
         egui::FontId::proportional(24.0),
         egui::Color32::WHITE,
     );
-    if !cover_url.trim().is_empty() {
+    if show_covers && !cover_url.trim().is_empty() {
         // Painted into exactly the tile rect (cover-crop fit) so the
         // image can never overflow into neighbouring rows.
         crate::views::flashcards::paint_cover_image(ui, cover_url, cover_rect);
@@ -1463,7 +1463,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                draw_cover_tile(ui, &book.id, &book.title, &book.cover_url);
+                                draw_cover_tile(
+                                ui,
+                                &book.id,
+                                &book.title,
+                                &book.cover_url,
+                                app.data.prefs.show_covers,
+                            );
                                 ui.add_space(12.0);
                                 ui.vertical(|ui| {
                                     ui.label(
@@ -1585,6 +1591,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 &gutendex_id,
                                 &book.title,
                                 &gutendex_cover_url(book),
+                                app.data.prefs.show_covers,
                             );
                             ui.add_space(12.0);
                             ui.vertical(|ui| {

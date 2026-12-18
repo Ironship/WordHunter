@@ -248,6 +248,11 @@ pub struct Profile {
     pub vocab: BTreeMap<String, WordEntry>,
     #[serde(default)]
     pub reviews_by_day: BTreeMap<String, i64>,
+    /// Archived book ids for this profile (production
+    /// `profile.archivedBookIds`): texts listed here are hidden under
+    /// the library's default "Active" status filter.
+    #[serde(default)]
+    pub archived_book_ids: Vec<String>,
 }
 
 impl Profile {
@@ -257,6 +262,7 @@ impl Profile {
             code: code.to_string(),
             vocab: BTreeMap::new(),
             reviews_by_day: BTreeMap::new(),
+            archived_book_ids: Vec::new(),
         }
     }
 }
@@ -463,6 +469,18 @@ pub struct Prefs {
     /// Show-answer reveal in the reader panel.
     #[serde(default = "default_true")]
     pub in_text_review: bool,
+    /// Book-card statistics values (production `cardStatsMode`):
+    /// "percentages" | "counts" | "both".
+    #[serde(default = "default_card_stats_mode")]
+    pub card_stats_mode: String,
+    /// Show per-book statistics on library cards (production
+    /// `showCardStats`, default on).
+    #[serde(default = "default_true")]
+    pub show_card_stats: bool,
+    /// Show book cover thumbnails when available (production
+    /// `showCovers`, default on).
+    #[serde(default = "default_true")]
+    pub show_covers: bool,
 }
 
 fn default_anki_statuses() -> Vec<String> {
@@ -495,6 +513,9 @@ fn default_pref_algorithm() -> String {
 }
 fn default_true() -> bool {
     true
+}
+fn default_card_stats_mode() -> String {
+    "percentages".to_string()
 }
 fn default_sound_volume() -> f32 {
     0.55
@@ -531,6 +552,9 @@ impl Default for Prefs {
             status_sound_volume: default_sound_volume(),
             in_text_review_completed_guesses: 0,
             in_text_review: true,
+            card_stats_mode: default_card_stats_mode(),
+            show_card_stats: true,
+            show_covers: true,
         }
     }
 }

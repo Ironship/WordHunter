@@ -253,6 +253,15 @@ fn parse_records_dir(dir: &Path) -> Result<(AppData, ImportReport), String> {
                 }
             }
         }
+        if let Some(Value::Sequence(ids)) = yget(&record.data, "archivedBookIds") {
+            let fresh: Vec<String> = ids
+                .iter()
+                .filter_map(|id| id.as_str())
+                .filter(|id| !id.is_empty() && !profile.archived_book_ids.iter().any(|x| x == *id))
+                .map(|id| id.to_string())
+                .collect();
+            profile.archived_book_ids.extend(fresh);
+        }
         if let Some(prefs) = yget(&record.data, "preferences") {
             profile_prefs.insert(
                 lang.to_string(),
@@ -438,6 +447,27 @@ fn parse_records_dir(dir: &Path) -> Result<(AppData, ImportReport), String> {
             "inTextReview" => match ybool(value) {
                 Some(b) => {
                     data.prefs.in_text_review = b;
+                    true
+                }
+                None => false,
+            },
+            "cardStatsMode" => match nonempty_str(value) {
+                Some(mode) if ["percentages", "counts", "both"].contains(&mode.as_str()) => {
+                    data.prefs.card_stats_mode = mode;
+                    true
+                }
+                _ => false,
+            },
+            "showCardStats" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.show_card_stats = b;
+                    true
+                }
+                None => false,
+            },
+            "showCovers" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.show_covers = b;
                     true
                 }
                 None => false,
@@ -837,6 +867,12 @@ fn profile_export_payload(profile: &Profile, dictionary_url: &str) -> Value {
         reviews_by_day.insert(day.as_str().into(), (*count).into());
     }
     payload.insert("reviewsByDay".into(), Value::Mapping(reviews_by_day));
+    let archived: Vec<Value> = profile
+        .archived_book_ids
+        .iter()
+        .map(|id| Value::String(id.clone()))
+        .collect();
+    payload.insert("archivedBookIds".into(), Value::Sequence(archived));
     Value::Mapping(payload)
 }
 
@@ -871,6 +907,9 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
             prefs.in_text_review_completed_guesses.into(),
         ),
         ("inTextReview", prefs.in_text_review.into()),
+        ("cardStatsMode", prefs.card_stats_mode.clone().into()),
+        ("showCardStats", prefs.show_card_stats.into()),
+        ("showCovers", prefs.show_covers.into()),
         ("disableUpdateCheck", prefs.disable_update_check.into()),
         ("skippedVersion", prefs.skipped_version.clone().into()),
         ("privacyChoiceMade", prefs.privacy_choice_made.into()),
