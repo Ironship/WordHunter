@@ -31,12 +31,38 @@ jobs:
           sips -g pixelWidth -g pixelHeight "$RUNNER_TEMP/shot-library.png" || true
       - name: Navigate to Reader and Settings (best effort)
         run: |
-          osascript -e 'tell application "System Events" to keystroke "r" using option down' || true
-          sleep 2
-          screencapture -x -t png "$RUNNER_TEMP/shot-reader.png" || true
-          osascript -e 'tell application "System Events" to keystroke "s" using option down' || true
-          sleep 2
-          screencapture -x -t png "$RUNNER_TEMP/shot-settings.png" || true
+          osascript -e 'tell application "System Events" to set frontmost of process "wordhunter-native" to true' || true
+          sleep 1
+          python3 - <<'PY' || true
+          import os, subprocess, time
+          try:
+              import Quartz
+          except Exception as e:
+              print("Quartz unavailable:", e)
+              raise SystemExit(0)
+          try:
+              bounds = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+              cx = bounds.origin.x + bounds.size.width / 2
+              cy = bounds.origin.y + bounds.size.height / 2
+              Quartz.CGWarpMouseCursorPosition((cx, cy))
+          except Exception as e:
+              print("warp failed:", e)
+          def post_key(code):
+              for down in (True, False):
+                  ev = Quartz.CGEventCreateKeyboardEvent(None, code, down)
+                  Quartz.CGEventSetFlags(ev, Quartz.kCGEventFlagMaskAlternate)
+                  Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+              time.sleep(0.3)
+          def shot(name):
+              path = os.path.join(os.environ["RUNNER_TEMP"], name)
+              subprocess.run(["screencapture", "-x", "-t", "png", path])
+          post_key(15)  # Option+R -> Reader
+          time.sleep(2)
+          shot("shot-reader.png")
+          post_key(1)   # Option+S -> Settings
+          time.sleep(2)
+          shot("shot-settings.png")
+          PY
       - name: Verify screenshots are real frames
         run: |
           python3 - <<'PY'
