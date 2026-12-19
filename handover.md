@@ -1,7 +1,7 @@
 # WordHunter — Native (Rust/egui) Migration Handover
 
 > Written 2026-12-18 (updated 2026-12-19) for a successor AI model taking over the migration.
-> Branch: `feat/egui-native-oneshot` (94 commits ahead of `main`, HEAD is the commit updating this file).
+> Branch: `feat/egui-native-oneshot` (99 commits ahead of `main`, HEAD is the commit updating this file).
 > The user speaks Polish — answer in Polish. This document is in English for the model.
 
 ## 0. TL;DR
@@ -98,36 +98,47 @@ starter books, single-row constrained mobile toolbar `[Text ComboBox…] [A-] [A
 `set_max_width` + `add_sized` to prevent `egui 0.38.1` ComboBox expansion), draggable 8 px vertical
 word-panel resizer (`reader_sidebar_width`), keyboard shortcuts reference card beneath desktop word
 panel (`shortcuts_h = 216.0` fitting all 9 rows), Pocket floating accent bottom bar (`egui::Area`, 6
-1:1 Lucide SVG icons) + floating bottom word sheet above it (1:1 Lucide SVGs + circular `×`), word
-selection + customizable word panel (circular `×`, inline `1–4`/`M`/`Space`/`Y`/`X` keycaps, items/order
-via `selectedWordPanelItems`), status buttons, in-text review (production semantics: masked prompt,
-≤3 completed guesses persisted in `inTextReviewCompletedGuesses`, Show answer, 1–5 grades, "Review
+1:1 Lucide SVG icons) + floating bottom word sheet above it (1:1 Lucide SVGs + circular `×`), **status-tinted
+word card and mobile bottom sheet** (`#60`, linear RGB blend for `New`/`Learning`/`Known`/`Ignored`),
+**debounced scroll-position persistence** (`Disc #59 pt 2`, `1.2 s` debounce + flush on text switch,
+activates on `saved_position == 0` too), **auto-translation language tracking** (`#289`,
+`translation_source` / `translation_language` / `translation_auto_rejected` round-tripped in `store.rs`;
+stale in-flight replies discarded; manual/imported edits preserved), desktop URL scheme allowlist (`#93`),
+word selection + customizable word panel (circular `×`, inline `1–4`/`M`/`Space`/`Y`/`X` keycaps,
+items/order via `selectedWordPanelItems`), status buttons, in-text review (production semantics: masked
+prompt, ≤3 completed guesses persisted in `inTextReviewCompletedGuesses`, Show answer, 1–5 grades, "Review
 recorded.", `r` toggle), AI explanations streaming via shared SSE worker (`app.rs::ai_explain_worker`,
-production prompts, Append/Replace/Cancel note dialog, auto-trigger pref, `Ctrl+E`), bookmarks
-(production shape incl. `wordIndex`/`anchorOffset`; inline ribbons painted on tokens, **scrollable
-colored bookmark tabs row** between toolbar and body with page badges/labels/jump incl. PDF page
-flip, and **OCR-overlay bookmark ribbons** painted directly over bookmarked OCR word boxes), Ctrl+F
-find, word pagination (`wordsPerPage`, PageUp/PageDown), format markers (**bold** true-bold fonts,
-*italic* Georgia Italic for serif), `[IMG:name]` inline images with async decode cache, PDF page
-images with zoom (150×zoom DPI, Ctrl+wheel) and overlay/text view modes, OCR word overlays (clickable,
-LCS-reconciled on correction, sentence-correction via button/double-click), TTS with word highlight
-and rate pref, keyboard parity (`m` dictionary, `y` YouGlish, `x` delete, space speak).
+**Ollama base-URL normalization** `Disc #295` appending `/v1/chat/completions`, production prompts,
+Append/Replace/Cancel note dialog, auto-trigger pref, `Ctrl+E`), bookmarks (production shape incl.
+`wordIndex`/`anchorOffset`; inline ribbons painted on tokens, **scrollable colored bookmark tabs row**
+between toolbar and body with page badges/labels/jump incl. PDF page flip, and **OCR-overlay bookmark
+ribbons** painted directly over bookmarked OCR word boxes), Ctrl+F find, word pagination (`wordsPerPage`,
+PageUp/PageDown), format markers (**bold** true-bold fonts, *italic* Georgia Italic for serif),
+`[IMG:name]` inline images with async decode cache, PDF page images with zoom (150×zoom DPI, Ctrl+wheel)
+and overlay/text view modes, OCR word overlays (clickable, **configurable outline thickness**
+`pdfHighlightThickness` thin/medium/thick from `Disc #59 pt 1`, LCS-reconciled on correction,
+sentence-correction via button/double-click), TTS with word highlight and rate pref, keyboard parity
+(`m` dictionary, `y` YouGlish, `x` delete, space speak).
 
 **Vocabulary / Flashcards / Graphs** — Vocabulary: header `FileText`/`Cards` export icon buttons,
 `/` search badge, bordered status filter checkbox chips (`New`/`Learning`/`Known`/`Ignored`),
 full-height responsive table with vertically centered `Translation`/`Example` cells, modal `"Edit word"`
 / `"Add word"` dialog (`vocab.editWordTitle`), distinct `Edit` (square+pencil) vs `Pencil` (solo
 pencil) icons resolving the earlier color-only collision, calm monochromatic row actions (semantic
-tint only on active status / red `Trash` hover/armed). Flashcards: stacked card depth effect, 1:1
-Lucide SVGs (`Book`, `Video`, `Sparkles`, `Eye`/`EyeOff`, `Speaker`, `Swap`, `Reload`, `Image`,
-chevrons) with inline keycap chips, sentence-TTS button, tinted bordered 1–5 rating tiles with legends,
-`I`/`M`/`Y` shortcuts, review chart types (heatmap/dueForecast/intervals/ease/repetitions), upcoming
-list with production remove semantics. Graphs: CEFR chart + 9 ported charts (due forecast, status
-donut with click-through to Vocabulary, interval histogram, ease factors, repetitions, added-over-time,
-day-of-week, mature-vs-young, FSRS scatter) + AI summary streaming.
+tint only on active status / red `Trash` hover/armed). Flashcards: **session-stable auto-shuffled
+same-day queue** (`Disc #59 pt 4` & `#296` midnight stability appending newly due cards to end and
+resetting `revealed = false` whenever the active card changes), **German separable-verb masking**
+(`#278`, 27 prefixes mirroring `tokenizer_v2.ts`), stacked card depth effect, 1:1 Lucide SVGs (`Book`,
+`Video`, `Sparkles`, `Eye`/`EyeOff`, `Speaker`, `Swap`, `Reload`, `Image`, chevrons) with inline keycap
+chips, sentence-TTS button, tinted bordered 1–5 rating tiles with legends, `I`/`M`/`Y` shortcuts, review
+chart types (heatmap/dueForecast/intervals/ease/repetitions), upcoming list with production remove
+semantics. Graphs: CEFR chart + 9 ported charts (due forecast, status donut with click-through to
+Vocabulary, interval histogram, ease factors, repetitions, added-over-time, day-of-week, mature-vs-young,
+FSRS scatter) + AI summary streaming.
 
-**Discover** — Gutenberg (Gutendex, CEFR topic filter) + MediaWiki/Wikipedia search with uniform
-labeled `ComboBox` dropdowns (`Source`, `Sort` hidden on Wikipedia, `Level` Gutenberg-only), contextual
+**Discover** — Gutenberg (Gutendex, CEFR topic filter) + MediaWiki/Wikipedia search with **bounded HTTP
+timeouts (15 s connect / 30 s read) and hop-by-hop redirect host allowlists (`#103`)**, uniform labeled
+`ComboBox` dropdowns (`Source`, `Sort` hidden on Wikipedia, `Level` Gutenberg-only), contextual
 source-specific help copy (HTML `<code>` stripped), `/` search badge, `Search` & `Plus` SVG icons,
 equal full-width result cards (no fake colored initial placeholders), centered bulk checkboxes,
 single download, **bulk-add** (Select all/Clear/Add selected, sequential queue, skipped accounting,
@@ -141,7 +152,8 @@ blocked externally (§10).
 **Import/Export** — PDF (text-layer extraction via ported pdf-extract device + OCR via
 Tesseract/Paddle geometry), EPUB, TXT/SRT/VTT, YouTube captions (watch-page scrape first:
 `ytInitialPlayerResponse` caption tracks, direct timedtext downloads, yt-dlp `-J` fallback,
-track picker), WordHunterWoW `.lua`, Anki TSV import (exact port of production parser incl. quirks)
+track picker), WordHunterWoW `.lua`, Anki TSV import (exact port of production parser incl. quirks,
+plus **target status selector `New`/`Learning`/`Known` for core-vocabulary bulk imports**, `Disc #279`)
 and export, production ZIP import/export (incl. `books/*/images/*`).
 
 **Settings** — essentially every production pref mapped both ways (§4) and wired: reader layout
@@ -294,7 +306,7 @@ only *called* on Android). Seeded in `android_main` from `AndroidApp::vm_as_ptr(
 
 | | Native egui | Tauri original |
 |---|---|---|
-| Binary | 22,301,184 B (~21.27 MB, incl. 60 starter books + SVG covers + 49 Lucide/UI SVGs + `resvg`); Android release APK 10,662,302 B (~10.17 MB) | portable 41,277,440 B; installed = 7 processes |
+| Binary | 22,320,640 B (~21.29 MB, incl. 60 starter books + SVG covers + 49 Lucide/UI SVGs + `resvg`); Android release APK 10,670,494 B (~10.18 MB) | portable 41,277,440 B; installed = 7 processes |
 | Launch → window | 575/903/1217 ms (median 903) | launch→port 3301/4103 ms |
 | Idle memory | ~114 MB RSS, one process | ΣWorkingSet 676 MB / ΣPrivate 660 MB (main 169 + WebView2 tree) |
 | Idle CPU | 0.00 s per 10 s | — |
@@ -336,8 +348,13 @@ and **53.73 ms 1-word delete** (1 tombstone).
 - Branch workflow: `feat/egui-native-oneshot`, descriptive commit messages, push after committing.
 - Never add unit tests (project rule, `AGENTS.md`). Scratch probes belong in `%TEMP%`, not the repo.
 
-## 13. Commit highlights (newest first, see `git log` for all 94)
+## 13. Commit highlights (newest first, see `git log` for all 99)
 
+- `4a5c116` Normalize Ollama AI endpoints (`Disc #295`) + quick-fill button, Anki TSV import target status (`Disc #279`), desktop `http(s)` URL allowlist (`#93`), Discover HTTP timeouts & redirect host allowlist (`#103`).
+- `08796d9` Reader debounced scroll-position persistence (`Disc #59 pt 2`), status-tinted word card & mobile bottom sheet (`#60`, verified on `emulator-5554`), configurable PDF OCR outline thickness (`Disc #59 pt 1`).
+- `3d4b4a1` Track `translation_source` / `translation_language` / `translation_auto_rejected` (`#289`) so switching UI language re-translates automatic entries without touching manual/imported ones.
+- `c87546d` Flashcard midnight session stability + `revealed` reset (`#296`), session-stable auto-shuffle (`Disc #59 pt 4`), German separable-verb masking (`#278`, 27 prefixes).
+- `5db4f0e` Handover update for 1:1 SVG icon engine and M3/HIG UX polish.
 - `2d446a5` Constrain mobile Reader `ComboBox` inside `allocate_ui` + `set_max_width` + `add_sized` `A-`/`A+` (verified single-row on `emulator-5554`, `1080×2400`, `WHJNI` TTS `ready=true`).
 - `8764a85` Keep mobile Reader text switcher and font buttons on one row (`horizontal` + `TextWrapMode::Truncate`).
 - `917cc2d` Fix wide privacy banner button order (`Stay offline | Keep online features | Settings`) and body gap (verified `1456×939` & `960×980` on `DELL P2419H`).
