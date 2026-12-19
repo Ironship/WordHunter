@@ -579,46 +579,15 @@ fn author_names(book: &GutendexBook) -> String {
         .join(", ")
 }
 
-/// Cover tile (64×88): a real cover image clipped to the tile when
-/// `cover_url` is non-empty (via the shared flashcards image helper),
-/// over the generated placeholder (tinted gradient block + book
-/// initial, hashed from the id like the library view covers) as the
-/// loading/failure fallback.
-fn draw_cover_tile(ui: &mut egui::Ui, seed: &str, title: &str, cover_url: &str, show_covers: bool) {
-    let (cover_rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 88.0), egui::Sense::hover());
-    let hash = seed
-        .bytes()
-        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-    let base = egui::Color32::from_rgb(
-        70 + (hash % 120) as u8,
-        90 + ((hash >> 8) % 110) as u8,
-        120 + ((hash >> 16) % 110) as u8,
-    )
-    .gamma_multiply(0.85);
-    let p = ui.painter();
-    p.rect_filled(cover_rect, egui::CornerRadius::same(4), base);
-    let bottom = egui::Rect::from_min_max(
-        cover_rect.left_bottom() + egui::vec2(0.0, -18.0),
-        cover_rect.right_bottom(),
-    );
-    p.rect_filled(
-        bottom,
-        egui::CornerRadius::same(4),
-        base.gamma_multiply(0.55),
-    );
-    let initial = title.trim().chars().next().unwrap_or('?').to_string();
-    p.text(
-        cover_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        initial,
-        egui::FontId::proportional(24.0),
-        egui::Color32::WHITE,
-    );
-    if show_covers && !cover_url.trim().is_empty() {
-        // Painted into exactly the tile rect (cover-crop fit) so the
-        // image can never overflow into neighbouring rows.
-        crate::views::flashcards::paint_cover_image(ui, cover_url, cover_rect);
+/// Cover tile (64×88): renders a real cover image only when covers are enabled
+/// and a URL is present (no fake colored initial placeholders).
+fn draw_cover_tile(ui: &mut egui::Ui, _seed: &str, _title: &str, cover_url: &str, show_covers: bool) {
+    if !show_covers || cover_url.trim().is_empty() {
+        return;
     }
+    let (cover_rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 88.0), egui::Sense::hover());
+    crate::views::flashcards::paint_cover_image(ui, cover_url, cover_rect);
+    ui.add_space(12.0);
 }
 
 fn first_author(book: &GutendexBook) -> String {
@@ -1361,127 +1330,175 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
+            let heading = match active_source {
+                DiscoverSource::Gutenberg => tr(app, "discover.heading", "Book search"),
+                DiscoverSource::Wikipedia => {
+                    format!(
+                        "{} search",
+                        mediawiki_source_name(app, MediaWikiSource::Wikipedia)
+                    )
+                }
+                DiscoverSource::Wikinews => {
+                    format!(
+                        "{} search",
+                        mediawiki_source_name(app, MediaWikiSource::Wikinews)
+                    )
+                }
+            };
             ui.label(
-                egui::RichText::new(tr(app, "discover.heading", "Book search"))
-                    .strong().font(crate::app::heading_font(17.0, &app.data.prefs.theme))
+                egui::RichText::new(heading)
+                    .strong()
+                    .font(crate::app::heading_font(17.0, &app.data.prefs.theme))
                     .size(17.0)
                     .color(tokens.ink),
             );
-            ui.label(
-                egui::RichText::new(tr(
+            let info_text = match active_source {
+                DiscoverSource::Gutenberg => tr(
                     app,
                     "discover.infoBody",
                     "Search uses the open gutendex.com API. Once added, metadata is stored locally and the text is fetched from Project Gutenberg on demand.",
-                ))
-                .small()
-                .color(tokens.muted),
-            );
+                )
+                .replace("<code>", "")
+                .replace("</code>", ""),
+                DiscoverSource::Wikipedia => {
+                    "Search Wikipedia articles in your learning language. Once added, articles are saved locally for offline reading.".to_string()
+                }
+                DiscoverSource::Wikinews => {
+                    "Search Wikinews articles in your learning language. Once added, articles are saved locally for offline reading.".to_string()
+                }
+            };
+            ui.label(egui::RichText::new(info_text).small().color(tokens.muted));
             ui.add_space(8.0);
             {
                 let mut clicked_source: Option<DiscoverSource> = None;
-                // Sort select (production `#discover-sort`): disabled for
-                // Wikipedia only; its value passes through for Wikinews.
                 let current_sort = state_lock().sort;
                 let picked_sort = std::cell::Cell::new(None::<DiscoverSort>);
-                // Level select (production `#discover-level`): Gutenberg
-                // topic heuristic only, disabled for MediaWiki sources.
                 let current_level = state_lock().level.clone();
                 let picked_level = std::cell::Cell::new(None::<String>);
+                let active_source_label = match active_source {
+                    DiscoverSource::Gutenberg => tr(app, "discover.sourceGutenberg", "Gutenberg"),
+                    DiscoverSource::Wikipedia => {
+                        mediawiki_source_name(app, MediaWikiSource::Wikipedia)
+                    }
+                    DiscoverSource::Wikinews => {
+                        mediawiki_source_name(app, MediaWikiSource::Wikinews)
+                    }
+                };
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .selectable_label(
-                            active_source == DiscoverSource::Gutenberg,
-                            tr(app, "discover.sourceGutenberg", "Gutenberg"),
-                        )
-                        .clicked()
-                    {
-                        clicked_source = Some(DiscoverSource::Gutenberg);
-                    }
-                    for (source, key, fallback) in [
-                        (
-                            MediaWikiSource::Wikipedia,
-                            "discover.sourceWikipedia",
-                            "Wikipedia",
-                        ),
-                        (
-                            MediaWikiSource::Wikinews,
-                            "discover.sourceWikinews",
-                            "Wikinews",
-                        ),
-                    ] {
-                        let exists = mediawiki_edition_exists(source, &language);
-                        let resp = ui.add_enabled_ui(exists, |ui| {
-                            ui.selectable_label(
-                                active_source == source.discover(),
-                                tr(app, key, fallback),
-                            )
-                        });
-                        if exists && resp.inner.clicked() {
-                            clicked_source = Some(source.discover());
-                        }
-                    }
-                    ui.add_space(8.0);
-                    ui.label(tr(app, "discover.sort", "Sort"));
-                    // No add_enabled_ui scope here: a scoped child cannot
-                    // wrap to the next line, and the ComboBox's 100px
-                    // minimum then paints past the card edge at narrow
-                    // widths. The disabled state is a plain button.
-                    if active_source != DiscoverSource::Wikipedia {
-                        let (key, fallback) = current_sort.label();
-                        egui::ComboBox::from_id_salt("discover-sort")
-                            .selected_text(tr(app, key, fallback))
-                            .show_ui(ui, |ui| {
-                                for option in DiscoverSort::ALL {
-                                    let (opt_key, opt_fallback) = option.label();
-                                    if ui
-                                        .selectable_label(
-                                            current_sort == option,
-                                            tr(app, opt_key, opt_fallback),
-                                        )
-                                        .clicked()
-                                    {
-                                        picked_sort.set(Some(option));
-                                    }
-                                }
-                            });
-                    } else {
-                        let (key, fallback) = current_sort.label();
-                        ui.add_enabled(false, egui::Button::new(tr(app, key, fallback)));
-                    }
-                    ui.add_space(8.0);
-                    ui.label(tr(app, "discover.level", "Level"));
-                    if active_source == DiscoverSource::Gutenberg {
-                        egui::ComboBox::from_id_salt("discover-level")
-                            .selected_text(level_label(app, &current_level))
-                            .show_ui(ui, |ui| {
-                                for option in ["", "A1", "A2", "B1", "B2", "C1", "C2"] {
-                                    if ui
-                                        .selectable_label(
-                                            current_level == option,
-                                            level_label(app, option),
-                                        )
-                                        .clicked()
-                                    {
-                                        picked_level.set(Some(option.to_string()));
-                                    }
-                                }
-                            });
-                    } else {
-                        ui.add_enabled(
-                            false,
-                            egui::Button::new(level_label(app, &current_level)),
+                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr(app, "discover.source", "Source"))
+                                .small()
+                                .strong()
+                                .color(tokens.muted),
                         );
+                        egui::ComboBox::from_id_salt("discover-source")
+                            .selected_text(active_source_label)
+                            .width(126.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        active_source == DiscoverSource::Gutenberg,
+                                        tr(app, "discover.sourceGutenberg", "Gutenberg"),
+                                    )
+                                    .clicked()
+                                {
+                                    clicked_source = Some(DiscoverSource::Gutenberg);
+                                }
+                                for (source, key, fallback) in [
+                                    (
+                                        MediaWikiSource::Wikipedia,
+                                        "discover.sourceWikipedia",
+                                        "Wikipedia",
+                                    ),
+                                    (
+                                        MediaWikiSource::Wikinews,
+                                        "discover.sourceWikinews",
+                                        "Wikinews",
+                                    ),
+                                ] {
+                                    let exists = mediawiki_edition_exists(source, &language);
+                                    let resp = ui.add_enabled_ui(exists, |ui| {
+                                        ui.selectable_label(
+                                            active_source == source.discover(),
+                                            tr(app, key, fallback),
+                                        )
+                                    });
+                                    if exists && resp.inner.clicked() {
+                                        clicked_source = Some(source.discover());
+                                    }
+                                }
+                            });
+                    });
+                    // Progressive disclosure: hide Sort on Wikipedia (relevance-only)
+                    // and hide Gutenberg-only CEFR topic Level on MediaWiki sources.
+                    if active_source != DiscoverSource::Wikipedia {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(tr(app, "discover.sort", "Sort"))
+                                    .small()
+                                    .strong()
+                                    .color(tokens.muted),
+                            );
+                            let (key, fallback) = current_sort.label();
+                            egui::ComboBox::from_id_salt("discover-sort")
+                                .selected_text(tr(app, key, fallback))
+                                .width(116.0)
+                                .show_ui(ui, |ui| {
+                                    for option in DiscoverSort::ALL {
+                                        let (opt_key, opt_fallback) = option.label();
+                                        if ui
+                                            .selectable_label(
+                                                current_sort == option,
+                                                tr(app, opt_key, opt_fallback),
+                                            )
+                                            .clicked()
+                                        {
+                                            picked_sort.set(Some(option));
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                    if active_source == DiscoverSource::Gutenberg {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(tr(app, "discover.level", "Level"))
+                                    .small()
+                                    .strong()
+                                    .color(tokens.muted),
+                            );
+                            egui::ComboBox::from_id_salt("discover-level")
+                                .selected_text(level_label(app, &current_level))
+                                .width(136.0)
+                                .show_ui(ui, |ui| {
+                                    for option in ["", "A1", "A2", "B1", "B2", "C1", "C2"] {
+                                        if ui
+                                            .selectable_label(
+                                                current_level == option,
+                                                level_label(app, option),
+                                            )
+                                            .clicked()
+                                        {
+                                            picked_level.set(Some(option.to_string()));
+                                        }
+                                    }
+                                });
+                        });
                     }
                 });
-                ui.label(
-                    egui::RichText::new(tr(
-                        app,
-                        "discover.levelHint",
-                        "Heuristic: filters Project Gutenberg by topic",
-                    ))
-                    .small()
-                    .color(tokens.muted),
-                );
+                if active_source == DiscoverSource::Gutenberg {
+                    ui.label(
+                        egui::RichText::new(tr(
+                            app,
+                            "discover.levelHint",
+                            "Heuristic: filters Project Gutenberg by topic",
+                        ))
+                        .small()
+                        .color(tokens.muted),
+                    );
+                }
                 // Production source/sort changes reset to page 1 and search.
                 if let Some(source) = clicked_source {
                     if source != active_source {
@@ -1573,7 +1590,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             {
                 let mut st = state_lock();
                 ui.horizontal_wrapped(|ui| {
-                    let input_width = (ui.available_width() - 110.0).max(160.0);
+                    let input_width = (ui.available_width() - 122.0).max(160.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut st.query)
                             .hint_text(tr(
@@ -1581,23 +1598,48 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 "discover.queryPlaceholder",
                                 "e.g. Goethe, Märchen, Schiller...",
                             ))
+                            .margin(egui::Margin {
+                                left: 8,
+                                right: 24,
+                                top: 5,
+                                bottom: 5,
+                            })
                             .desired_width(input_width),
                     );
+                    crate::app::paint_search_slash_badge(ui, resp.rect, &tokens);
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         search_clicked = true;
                     }
-                    if ui
-                        .add_enabled(
-                            !is_searching,
-                            egui::Button::new(
-                                egui::RichText::new(tr(app, "discover.submit", "Search"))
-                                    .strong()
-                                    .color(tokens.accent_ink),
-                            )
-                            .fill(tokens.accent),
-                        )
-                        .clicked()
-                    {
+                    let search_label = tr(app, "discover.submit", "Search");
+                    let sfont = egui::FontId::proportional(14.5);
+                    let stw = ui
+                        .painter()
+                        .layout_no_wrap(search_label.clone(), sfont.clone(), tokens.accent_ink)
+                        .size()
+                        .x;
+                    let sresp = ui.add_enabled(
+                        !is_searching,
+                        egui::Button::new("")
+                            .fill(tokens.accent)
+                            .min_size(egui::vec2((stw + 46.0).max(96.0), 34.0)),
+                    );
+                    let sstart = sresp.rect.center().x - (15.0 + 6.0 + stw) * 0.5;
+                    crate::svg_assets::paint_icon_at(
+                        ui.ctx(),
+                        ui.painter(),
+                        egui::pos2(sstart + 7.5, sresp.rect.center().y),
+                        15.0,
+                        crate::svg_assets::UiIcon::Search,
+                        tokens.accent_ink,
+                    );
+                    ui.painter().text(
+                        egui::pos2(sstart + 21.0, sresp.rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        search_label,
+                        sfont,
+                        tokens.accent_ink,
+                    );
+                    if sresp.clicked() {
                         search_clicked = true;
                     }
                 });
@@ -1824,29 +1866,44 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let sel_key = bulk_selection_key_mw(&book.id);
                     let mut checked = selected_snapshot.contains(&sel_key);
 
+                    let card_inner_w = (ui.available_width() - 32.0).max(220.0);
+                    let cb_size = if cfg!(target_os = "android") {
+                        42.0
+                    } else {
+                        30.0
+                    };
                     egui::Frame::new()
                         .fill(tokens.panel)
                         .stroke(egui::Stroke::new(1.0, tokens.line))
                         .corner_radius(egui::CornerRadius::same(8))
                         .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
+                            ui.set_width(card_inner_w);
                             ui.horizontal(|ui| {
-                                if ui.checkbox(&mut checked, "").changed() {
-                                    let mut st = state_lock();
-                                    if checked {
-                                        st.selected.insert(sel_key.clone());
-                                    } else {
-                                        st.selected.remove(&sel_key);
-                                    }
-                                }
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(cb_size, cb_size),
+                                    egui::Layout::centered_and_justified(
+                                        egui::Direction::LeftToRight,
+                                    ),
+                                    |ui| {
+                                        if ui.checkbox(&mut checked, "").changed() {
+                                            let mut st = state_lock();
+                                            if checked {
+                                                st.selected.insert(sel_key.clone());
+                                            } else {
+                                                st.selected.remove(&sel_key);
+                                            }
+                                        }
+                                    },
+                                );
                                 draw_cover_tile(
-                                ui,
-                                &book.id,
-                                &book.title,
-                                &book.cover_url,
-                                app.data.prefs.show_covers,
-                            );
-                                ui.add_space(12.0);
+                                    ui,
+                                    &book.id,
+                                    &book.title,
+                                    &book.cover_url,
+                                    app.data.prefs.show_covers,
+                                );
+                                ui.add_space(6.0);
                                 ui.vertical(|ui| {
                                     ui.label(
                                         egui::RichText::new(if book.title.trim().is_empty() {
@@ -1859,13 +1916,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         .size(16.0)
                                         .color(tokens.ink),
                                     );
-                                    ui.label(
-                                        egui::RichText::new(source_name.clone())
-                                            .size(13.0)
-                                            .color(tokens.muted),
-                                    );
-                                    let meta =
-                                        format!("{source_name} · {}", book.api_lang);
+                                    let meta = format!("{source_name} · {}", book.api_lang);
                                     ui.label(
                                         egui::RichText::new(meta).small().color(tokens.muted),
                                     );
@@ -1891,26 +1942,47 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             false,
                                             egui::Button::new("Downloading…"),
                                         );
-                                    } else if ui
-                                        .add_enabled(
-                                            !is_downloading,
-                                            egui::Button::new(
-                                                egui::RichText::new(tr(
-                                                    app,
-                                                    "discover.add",
-                                                    "Add",
-                                                ))
-                                                .strong()
-                                                .color(tokens.accent_ink),
+                                    } else {
+                                        let add_label = tr(app, "discover.add", "Add");
+                                        let afont = egui::FontId::proportional(14.0);
+                                        let atw = ui
+                                            .painter()
+                                            .layout_no_wrap(
+                                                add_label.clone(),
+                                                afont.clone(),
+                                                tokens.accent_ink,
                                             )
-                                            .fill(tokens.accent),
-                                        )
-                                        .clicked()
-                                    {
-                                        mw_download_request = Some((
-                                            book.clone(),
-                                            learning_language_now.clone(),
-                                        ));
+                                            .size()
+                                            .x;
+                                        let aresp = ui.add_enabled(
+                                            !is_downloading,
+                                            egui::Button::new("")
+                                                .fill(tokens.accent)
+                                                .min_size(egui::vec2(96.0, 34.0)),
+                                        );
+                                        let astart =
+                                            aresp.rect.center().x - (14.0 + 6.0 + atw) * 0.5;
+                                        crate::svg_assets::paint_icon_at(
+                                            ui.ctx(),
+                                            ui.painter(),
+                                            egui::pos2(astart + 7.0, aresp.rect.center().y),
+                                            14.0,
+                                            crate::svg_assets::UiIcon::Plus,
+                                            tokens.accent_ink,
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(astart + 20.0, aresp.rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            add_label,
+                                            afont,
+                                            tokens.accent_ink,
+                                        );
+                                        if aresp.clicked() {
+                                            mw_download_request = Some((
+                                                book.clone(),
+                                                learning_language_now.clone(),
+                                            ));
+                                        }
                                     }
                                 });
                             });
@@ -1957,21 +2029,36 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .replace("{n}", &book.download_count.to_string());
                 let languages = book.languages.join(", ");
 
+                let card_inner_w = (ui.available_width() - 32.0).max(220.0);
+                let cb_size = if cfg!(target_os = "android") {
+                    42.0
+                } else {
+                    30.0
+                };
                 egui::Frame::new()
                     .fill(tokens.panel)
                     .stroke(egui::Stroke::new(1.0, tokens.line))
                     .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
+                        ui.set_width(card_inner_w);
                         ui.horizontal(|ui| {
-                            if ui.checkbox(&mut checked, "").changed() {
-                                let mut st = state_lock();
-                                if checked {
-                                    st.selected.insert(sel_key.clone());
-                                } else {
-                                    st.selected.remove(&sel_key);
-                                }
-                            }
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(cb_size, cb_size),
+                                egui::Layout::centered_and_justified(
+                                    egui::Direction::LeftToRight,
+                                ),
+                                |ui| {
+                                    if ui.checkbox(&mut checked, "").changed() {
+                                        let mut st = state_lock();
+                                        if checked {
+                                            st.selected.insert(sel_key.clone());
+                                        } else {
+                                            st.selected.remove(&sel_key);
+                                        }
+                                    }
+                                },
+                            );
                             draw_cover_tile(
                                 ui,
                                 &gutendex_id,
@@ -1979,7 +2066,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 &gutendex_cover_url(book),
                                 app.data.prefs.show_covers,
                             );
-                            ui.add_space(12.0);
+                            ui.add_space(6.0);
                             ui.vertical(|ui| {
                                 ui.label(
                                     egui::RichText::new(if book.title.trim().is_empty() {
@@ -1987,7 +2074,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     } else {
                                         book.title.clone()
                                     })
-                                    .strong().font(crate::app::heading_font(16.0, &app.data.prefs.theme))
+                                    .strong()
+                                    .font(crate::app::heading_font(16.0, &app.data.prefs.theme))
                                     .size(16.0)
                                     .color(tokens.ink),
                                 );
@@ -2025,19 +2113,43 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         false,
                                         egui::Button::new("Downloading…"),
                                     );
-                                } else if ui
-                                    .add_enabled(
-                                        !is_downloading,
-                                        egui::Button::new(
-                                            egui::RichText::new("Download")
-                                                .strong()
-                                                .color(tokens.accent_ink),
+                                } else {
+                                    let dl_label = "Download".to_string();
+                                    let dfont = egui::FontId::proportional(14.0);
+                                    let dtw = ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            dl_label.clone(),
+                                            dfont.clone(),
+                                            tokens.accent_ink,
                                         )
-                                        .fill(tokens.accent),
-                                    )
-                                    .clicked()
-                                {
-                                    download_request = Some(book.clone());
+                                        .size()
+                                        .x;
+                                    let dresp = ui.add_enabled(
+                                        !is_downloading,
+                                        egui::Button::new("")
+                                            .fill(tokens.accent)
+                                            .min_size(egui::vec2((dtw + 40.0).max(96.0), 34.0)),
+                                    );
+                                    let dstart = dresp.rect.center().x - (14.0 + 6.0 + dtw) * 0.5;
+                                    crate::svg_assets::paint_icon_at(
+                                        ui.ctx(),
+                                        ui.painter(),
+                                        egui::pos2(dstart + 7.0, dresp.rect.center().y),
+                                        14.0,
+                                        crate::svg_assets::UiIcon::Plus,
+                                        tokens.accent_ink,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(dstart + 20.0, dresp.rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        dl_label,
+                                        dfont,
+                                        tokens.accent_ink,
+                                    );
+                                    if dresp.clicked() {
+                                        download_request = Some(book.clone());
+                                    }
                                 }
                             });
                         });
