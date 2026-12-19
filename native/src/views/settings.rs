@@ -1277,11 +1277,29 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         let buf = draft.get_or_insert_with(|| app.data.prefs.ai_endpoint.clone());
-                        ui.add(
-                            egui::TextEdit::singleline(buf)
-                                .desired_width(320.0)
-                                .hint_text("https://api.openai.com/v1/chat/completions"),
-                        );
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(buf)
+                                        .desired_width(320.0)
+                                        .hint_text("https://api.openai.com/v1/chat/completions"),
+                                );
+                                if ui
+                                    .button("Ollama")
+                                    .on_hover_text("Fill local Ollama endpoint")
+                                    .clicked()
+                                {
+                                    *buf = "http://localhost:11434/v1/chat/completions".to_string();
+                                }
+                            });
+                            ui.label(
+                                egui::RichText::new(
+                                    "Ollama: http://localhost:11434/v1/chat/completions (base URLs auto-append /v1/chat/completions)",
+                                )
+                                .small()
+                                .color(tokens.muted),
+                            );
+                        });
                         endpoint_typed = buf.clone();
                         drop(draft);
                     });

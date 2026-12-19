@@ -42,6 +42,9 @@ struct ExportState {
     pending_profiles: usize,
     /// True when the pending package is a production transfer ZIP.
     pending_production: bool,
+    /// Target status assigned to newly created entries during Anki TSV import
+    /// (discussion #279: allows importing core vocabulary lists directly as Known).
+    anki_import_status: VocabStatus,
     /// Pending bytes + status message for Android `CREATE_DOCUMENT` save.
     #[cfg(target_os = "android")]
     pending_android_export: Option<(Vec<u8>, String)>,
@@ -252,7 +255,7 @@ fn build_anki_tsv(app: &WordHunterApp) -> (String, usize) {
 /// `examples`; the native single `example` field follows the WoW
 /// import precedent). Status/SRS/note are never touched; every
 /// processed row bumps `updated_at` and counts toward the toast.
-fn import_anki_tsv(app: &mut WordHunterApp, path: &Path) {
+fn import_anki_tsv(app: &mut WordHunterApp, path: &Path, target_status: VocabStatus) {
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() > crate::import_formats::MAX_ANKI_IMPORT_BYTES as u64 {
             app.set_status(
@@ -304,11 +307,23 @@ fn import_anki_tsv(app: &mut WordHunterApp, path: &Path) {
                 .cloned()
                 .unwrap_or_else(|| canonical.clone())
         };
+        let today = crate::model::today_iso();
         let entry = profile
             .vocab
             .entry(key.clone())
             .or_insert_with(|| WordEntry {
                 word: row.word.clone(),
+                status: target_status,
+                next_date: if target_status == VocabStatus::Known {
+                    String::new()
+                } else {
+                    today.clone()
+                },
+                learning_started_at: if target_status == VocabStatus::Learning {
+                    today.clone()
+                } else {
+                    String::new()
+                },
                 ..WordEntry::default()
             });
         if !row.translation.is_empty() && entry.translation != row.translation {
@@ -453,7 +468,8 @@ fn poll_android_pickers(app: &mut WordHunterApp) {
         match outcome {
             Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
                 Ok(path) => {
-                    import_anki_tsv(app, &path);
+                    let target_status = state_lock().anki_import_status;
+                    import_anki_tsv(app, &path, target_status);
                     let _ = std::fs::remove_file(&path);
                 }
                 Err(e) => app.set_status(format!("Could not import file: {e}")),
@@ -1036,6 +1052,35 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         }
         ui.add_space(8.0);
+        let target_status = {
+            let mut st = state_lock();
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Import new words as:")
+                        .small()
+                        .color(tokens.muted),
+                );
+                let current_label = match st.anki_import_status {
+                    VocabStatus::Learning => "Learning",
+                    VocabStatus::Known => "Known",
+                    _ => "New",
+                };
+                egui::ComboBox::from_id_salt("export-anki-import-status")
+                    .selected_text(current_label)
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for (val, label) in [
+                            (VocabStatus::New, "New"),
+                            (VocabStatus::Learning, "Learning"),
+                            (VocabStatus::Known, "Known"),
+                        ] {
+                            ui.selectable_value(&mut st.anki_import_status, val, label);
+                        }
+                    });
+            });
+            st.anki_import_status
+        };
+        ui.add_space(4.0);
         if ui
             .add(egui::Button::new(tr(
                 app,
@@ -1051,7 +1096,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             #[cfg(not(target_os = "android"))]
             {
                 if let Some(path) = open_tsv_path() {
-                    import_anki_tsv(app, &path);
+                    import_anki_tsv(app, &path, target_status);
                 }
             }
         }

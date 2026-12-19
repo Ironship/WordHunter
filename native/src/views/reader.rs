@@ -582,8 +582,12 @@ struct ClickedWord {
     ordinal: Option<usize>,
 }
 
-/// Open a URL with the platform handler. Errors are ignored.
+/// Open a URL with the platform handler after scheme validation (issue #93).
 pub fn open_url(url: &str) {
+    let url = url.trim();
+    if !crate::app::is_allowed_external_url(url) {
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
         let _ = Command::new("rundll32")
@@ -858,10 +862,11 @@ fn translate_lmstudio(
     lm_model: &str,
 ) -> Result<String, String> {
     let endpoint = if lm_endpoint.trim().is_empty() {
-        "http://127.0.0.1:1234/v1/chat/completions"
+        "http://127.0.0.1:1234/v1/chat/completions".to_string()
     } else {
-        lm_endpoint.trim()
+        crate::app::normalize_ai_chat_endpoint(lm_endpoint)
     };
+    let endpoint = endpoint.as_str();
     if !is_local_lmstudio_endpoint(endpoint) {
         return Err("LM Studio endpoint must be local".to_string());
     }

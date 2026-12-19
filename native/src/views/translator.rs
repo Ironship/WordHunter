@@ -49,6 +49,10 @@ fn percent_encode(text: &str) -> String {
 /// Open a URL with the OS default handler. Local helper (deliberately not
 /// depending on other view modules).
 fn open_url(url: &str) -> bool {
+    let url = url.trim();
+    if !crate::app::is_allowed_external_url(url) {
+        return false;
+    }
     #[cfg(windows)]
     {
         std::process::Command::new("rundll32")

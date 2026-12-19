@@ -629,11 +629,94 @@ fn sort_by_author_year(books: &mut [GutendexBook], desc: bool) {
     });
 }
 
+const GUTENBERG_ALLOWED_HOSTS: &[&str] = &["gutendex.com", "gutenberg.org"];
+const MEDIAWIKI_ALLOWED_HOSTS: &[&str] = &["wikipedia.org", "wikinews.org", "wikimedia.org"];
+
+fn url_host_allowed(url: &str, allowed_suffixes: &[&str]) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return false;
+    }
+    allowed_suffixes
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+fn resolve_redirect_url(current: &str, location: &str) -> Option<String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return None;
+    }
+    let loc_lower = loc.to_ascii_lowercase();
+    if loc_lower.starts_with("http://") || loc_lower.starts_with("https://") {
+        return Some(loc.to_string());
+    }
+    let (scheme, rest) = current.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if loc.starts_with('/') {
+        return Some(format!("{scheme}://{authority}{loc}"));
+    }
+    let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let base_path = &rest[..path_end];
+    let dir = match base_path.rfind('/') {
+        Some(idx) => &base_path[..=idx],
+        None => "/",
+    };
+    let rel = if dir.starts_with(authority) {
+        &dir[authority.len()..]
+    } else {
+        "/"
+    };
+    Some(format!("{scheme}://{authority}{rel}{loc}"))
+}
+
+/// Bounded HTTP GET validating every redirect hop against an explicit host
+/// allowlist (issue #103) with connect/read timeouts.
+fn discover_http_get(url: &str, allowed_suffixes: &[&str]) -> Result<ureq::Response, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(15))
+        .timeout_read(std::time::Duration::from_secs(30))
+        .redirects(0)
+        .build();
+    let mut current = url.to_string();
+    for _ in 0..=5 {
+        if !url_host_allowed(&current, allowed_suffixes) {
+            return Err("Blocked redirect to disallowed host.".to_string());
+        }
+        let resp = agent.get(&current).call().map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let loc = resp
+                .header("location")
+                .ok_or_else(|| "Redirect missing Location header.".to_string())?;
+            current = resolve_redirect_url(&current, loc)
+                .ok_or_else(|| "Invalid redirect Location URL.".to_string())?;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err("Too many redirects.".to_string())
+}
+
 /// Runs on a background thread: GET the Gutendex search page and parse it.
 /// No explicit headers, mirroring the existing native requests (production
 /// browser fetches likewise set no User-Agent).
 fn fetch_search(url: String, sort: DiscoverSort, page: u32) -> Result<SearchOutcome, String> {
-    let resp = ureq::get(&url).call().map_err(|e| e.to_string())?;
+    let resp = discover_http_get(&url, GUTENBERG_ALLOWED_HOSTS)?;
     let body = resp.into_string().map_err(|e| e.to_string())?;
     let parsed: GutendexResponse =
         serde_json::from_str(&body).map_err(|e| format!("Invalid Gutendex response: {e}"))?;
@@ -668,7 +751,7 @@ fn fetch_mediawiki_search(
     page: u32,
     query_empty: bool,
 ) -> Result<SearchOutcome, String> {
-    let resp = ureq::get(&url).call().map_err(|e| e.to_string())?;
+    let resp = discover_http_get(&url, MEDIAWIKI_ALLOWED_HOSTS)?;
     let body = resp.into_string().map_err(|e| e.to_string())?;
     let parsed: MediaWikiResponse =
         serde_json::from_str(&body).map_err(|e| format!("Invalid MediaWiki response: {e}"))?;
@@ -734,7 +817,7 @@ fn fetch_mediawiki_search(
 /// Runs on a background thread: download a book's plain text (capped).
 /// `into_reader` + `take` bounds the read instead of loading unbounded text.
 fn fetch_book_text(book: GutendexBook, url: String) -> Result<DownloadOutcome, String> {
-    let resp = ureq::get(&url).call().map_err(|e| e.to_string())?;
+    let resp = discover_http_get(&url, GUTENBERG_ALLOWED_HOSTS)?;
     let reader = resp.into_reader();
     let mut bytes = Vec::new();
     reader
@@ -759,7 +842,7 @@ fn fetch_mediawiki_text(
     learning_language: String,
     url: String,
 ) -> Result<DownloadOutcome, String> {
-    let resp = ureq::get(&url).call().map_err(|e| e.to_string())?;
+    let resp = discover_http_get(&url, MEDIAWIKI_ALLOWED_HOSTS)?;
     let reader = resp.into_reader();
     let mut bytes = Vec::new();
     reader

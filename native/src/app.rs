@@ -696,6 +696,39 @@ pub enum AiStreamMsg {
 /// plain JSON body in one shot (production `explainWord` in
 /// `ai-explainer.ts`, minus its Tauri proxy). Exactly one terminal
 /// message (`Done` or `Err`) is sent last.
+/// Normalize an OpenAI-compatible chat endpoint URL so bare local base URLs
+/// (e.g. Ollama `http://localhost:11434` or `http://localhost:11434/v1`) resolve
+/// to `/v1/chat/completions` instead of returning 404 (discussion #295).
+pub(crate) fn normalize_ai_chat_endpoint(endpoint: &str) -> String {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.ends_with("/chat/completions") || trimmed.ends_with("/completions") {
+        return trimmed.to_string();
+    }
+    if trimmed.ends_with("/v1") {
+        return format!("{trimmed}/chat/completions");
+    }
+    if let Some((_scheme, rest)) = trimmed.split_once("://") {
+        if !rest.contains('/') {
+            return format!("{trimmed}/v1/chat/completions");
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Allowlist external URLs passed to OS handlers on desktop (issue #93):
+/// reject empty strings, control characters, and non-`http(s)` schemes.
+pub(crate) fn is_allowed_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 pub(crate) fn ai_explain_worker(
     endpoint: &str,
     model: &str,
@@ -727,7 +760,10 @@ pub(crate) fn ai_explain_worker(
             body["reasoning_effort"] = serde_json::json!(effort);
         }
         let body = body.to_string();
-        let mut request = agent.post(endpoint).set("Content-Type", "application/json");
+        let normalized = normalize_ai_chat_endpoint(endpoint);
+        let mut request = agent
+            .post(&normalized)
+            .set("Content-Type", "application/json");
         if !api_key.is_empty() {
             request = request.set("Authorization", &format!("Bearer {api_key}"));
         }
