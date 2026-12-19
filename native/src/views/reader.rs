@@ -3281,32 +3281,35 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 if compact_reader {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        let btn_w = 40.0;
-                        let combo_w = (ui.available_width() - 2.0 * btn_w - 14.0).max(110.0);
-                        egui::ComboBox::from_id_salt("reader-text-select")
-                            .selected_text(current_title.clone())
-                            .width(combo_w)
-                            .wrap_mode(egui::TextWrapMode::Truncate)
-                            .show_ui(ui, |ui| {
-                                for (option_id, option_title) in &text_options {
-                                    if ui
-                                        .selectable_label(
-                                            option_id == &text_id,
-                                            option_title.clone(),
-                                        )
-                                        .clicked()
-                                        && option_id != &text_id
-                                    {
-                                        text_switch_to.set(Some(option_id.clone()));
+                        let btn_w = 44.0;
+                        let combo_w = (ui.available_width() - 2.0 * btn_w - 14.0).max(100.0);
+                        ui.allocate_ui(egui::vec2(combo_w, 34.0), |ui| {
+                            ui.set_max_width(combo_w);
+                            egui::ComboBox::from_id_salt("reader-text-select")
+                                .selected_text(current_title.clone())
+                                .width(combo_w)
+                                .wrap_mode(egui::TextWrapMode::Truncate)
+                                .show_ui(ui, |ui| {
+                                    for (option_id, option_title) in &text_options {
+                                        if ui
+                                            .selectable_label(
+                                                option_id == &text_id,
+                                                option_title.clone(),
+                                            )
+                                            .clicked()
+                                            && option_id != &text_id
+                                        {
+                                            text_switch_to.set(Some(option_id.clone()));
+                                        }
                                     }
-                                }
-                            });
+                                });
+                        });
                         if ui
-                            .add(
+                            .add_sized(
+                                egui::vec2(btn_w, 34.0),
                                 egui::Button::new(
                                     egui::RichText::new("A-").small().color(theme_tokens.ink),
                                 )
-                                .min_size(egui::vec2(btn_w, 34.0))
                                 .fill(theme_tokens.panel_strong)
                                 .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
                             )
@@ -3318,11 +3321,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             app.save();
                         }
                         if ui
-                            .add(
+                            .add_sized(
+                                egui::vec2(btn_w, 34.0),
                                 egui::Button::new(
                                     egui::RichText::new("A+").small().color(theme_tokens.ink),
                                 )
-                                .min_size(egui::vec2(btn_w, 34.0))
                                 .fill(theme_tokens.panel_strong)
                                 .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
                             )
