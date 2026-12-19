@@ -106,6 +106,22 @@ impl View {
             View::Help => "Alt+?",
         }
     }
+
+    pub fn icon(self) -> crate::svg_assets::UiIcon {
+        use crate::svg_assets::UiIcon;
+        match self {
+            View::Library => UiIcon::NavLibrary,
+            View::Reader => UiIcon::NavReader,
+            View::Translator => UiIcon::NavTranslator,
+            View::Discover => UiIcon::NavDiscover,
+            View::Vocabulary => UiIcon::NavVocabulary,
+            View::Flashcards => UiIcon::NavFlashcards,
+            View::Graphs => UiIcon::NavGraphs,
+            View::Export => UiIcon::NavExport,
+            View::Settings => UiIcon::NavSettings,
+            View::Help => UiIcon::NavHelp,
+        }
+    }
 }
 
 /// Design tokens ported from `src/web/theme.css` (familiar/alt/classic dark
@@ -299,7 +315,7 @@ fn apply_theme(ctx: &egui::Context, theme: &str, touch_controls: bool) {
     visuals.faint_bg_color = t.panel_strong;
     visuals.hyperlink_color = t.accent;
     visuals.selection.bg_fill = t.accent.gamma_multiply(0.45);
-    visuals.selection.stroke = egui::Stroke::new(1.0, t.accent);
+    visuals.selection.stroke = egui::Stroke::new(2.0, t.accent);
 
     let line_stroke = egui::Stroke::new(1.0, t.line);
     let widget =
@@ -314,8 +330,10 @@ fn apply_theme(ctx: &egui::Context, theme: &str, touch_controls: bool) {
     visuals.widgets.noninteractive = widget(t.panel, t.panel_strong, t.ink);
     visuals.widgets.inactive = widget(t.panel_strong, t.panel, t.ink);
     visuals.widgets.hovered = widget(t.accent.gamma_multiply(0.30), t.panel_strong, t.ink);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.2, t.accent.gamma_multiply(0.65));
     visuals.widgets.active = widget(t.accent, t.accent, t.accent_ink);
     visuals.widgets.open = widget(t.panel_strong, t.panel_strong, t.ink);
+    visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
 
     let mut style = egui::Style::default();
     style.visuals = visuals;
@@ -342,6 +360,10 @@ fn apply_theme(ctx: &egui::Context, theme: &str, touch_controls: bool) {
         style.spacing.item_spacing = egui::vec2(14.0, 12.0);
         style.spacing.button_padding = egui::vec2(16.0, 11.0);
         style.spacing.interact_size = egui::vec2(44.0, 32.0);
+    } else if cfg!(target_os = "android") {
+        style.spacing.item_spacing = egui::vec2(12.0, 10.0);
+        style.spacing.button_padding = egui::vec2(14.0, 9.0);
+        style.spacing.interact_size = egui::vec2(44.0, 38.0);
     } else {
         style.spacing.item_spacing = egui::vec2(12.0, 10.0);
         style.spacing.button_padding = egui::vec2(12.0, 7.0);
@@ -1308,7 +1330,12 @@ impl WordHunterApp {
                     }
                 }
 
-                ui.label(egui::RichText::new("→").small().color(tokens.muted));
+                crate::svg_assets::inline_icon(
+                    ui,
+                    14.0,
+                    crate::svg_assets::UiIcon::ArrowRight,
+                    tokens.muted,
+                );
 
                 // Right flag: learning language / profile (all 13 languages + custom profiles).
                 let (learn_rect, learn_resp) =
@@ -1444,98 +1471,35 @@ impl WordHunterApp {
     }
 }
 
-/// Minimal line icons drawn with the painter (production uses Lucide icons;
-/// these stand-ins keep the same visual weight without an icon font).
+/// Paints a 1:1 production Lucide SVG navigation icon centered at `center`.
 fn paint_nav_icon(painter: &egui::Painter, center: egui::Pos2, view: View, color: egui::Color32) {
-    let stroke = egui::Stroke::new(1.5, color);
-    let r = egui::CornerRadius::same(2);
-    let rect = |x1: f32, y1: f32, x2: f32, y2: f32| {
-        painter.rect_stroke(
-            egui::Rect::from_min_max(center + egui::vec2(x1, y1), center + egui::vec2(x2, y2)),
-            r,
-            stroke,
-            egui::StrokeKind::Inside,
-        );
-    };
-    let line = |a: egui::Vec2, b: egui::Vec2| {
-        painter.line_segment([center + a, center + b], stroke);
-    };
-    match view {
-        View::Library => {
-            // Closed book with spine.
-            rect(-6.0, -8.0, 6.0, 8.0);
-            line(egui::vec2(-2.0, -8.0), egui::vec2(-2.0, 8.0));
-        }
-        View::Reader => {
-            // Open book: two pages.
-            rect(-9.0, -7.0, 0.0, 7.0);
-            rect(0.0, -7.0, 9.0, 7.0);
-        }
-        View::Translator => {
-            // Globe with meridians.
-            painter.circle_stroke(center, 8.0, stroke);
-            line(egui::vec2(-8.0, 0.0), egui::vec2(8.0, 0.0));
-            line(egui::vec2(-3.5, -7.0), egui::vec2(-3.5, 7.0));
-            line(egui::vec2(3.5, -7.0), egui::vec2(3.5, 7.0));
-        }
-        View::Vocabulary => {
-            // List with bullets.
-            for y in [-5.0, 0.0, 5.0] {
-                painter.circle_filled(center + egui::vec2(-6.5, y), 1.4, color);
-                line(egui::vec2(-3.0, y), egui::vec2(8.0, y));
-            }
-        }
-        View::Flashcards => {
-            // Stacked cards.
-            rect(1.0, -8.0, 10.0, 5.0);
-            rect(-9.0, -5.0, 7.0, 9.0);
-        }
-        View::Graphs => {
-            // Ascending bars.
-            for (x, top) in [(-8.0, 1.0), (-2.5, -3.0), (3.5, -8.0)] {
-                painter.rect_filled(
-                    egui::Rect::from_min_max(
-                        center + egui::vec2(x, top),
-                        center + egui::vec2(x + 4.0, 8.0),
-                    ),
-                    r,
-                    color,
-                );
-            }
-        }
-        View::Discover => {
-            // Magnifying glass.
-            painter.circle_stroke(center + egui::vec2(-2.0, -2.0), 5.5, stroke);
-            line(egui::vec2(2.0, 2.0), egui::vec2(7.5, 7.5));
-        }
-        View::Export => {
-            // Arrow leaving a tray (share/export).
-            line(egui::vec2(0.0, 4.0), egui::vec2(0.0, -7.0));
-            line(egui::vec2(-4.0, -3.0), egui::vec2(0.0, -7.0));
-            line(egui::vec2(4.0, -3.0), egui::vec2(0.0, -7.0));
-            line(egui::vec2(-8.0, 2.0), egui::vec2(-8.0, 8.0));
-            line(egui::vec2(-8.0, 8.0), egui::vec2(8.0, 8.0));
-            line(egui::vec2(8.0, 8.0), egui::vec2(8.0, 2.0));
-        }
-        View::Settings => {
-            // Gear: ring with spokes.
-            painter.circle_stroke(center, 4.5, stroke);
-            for i in 0..6 {
-                let a = (i as f32) * std::f32::consts::PI / 3.0;
-                let dir = egui::vec2(a.cos(), a.sin());
-                line(dir * 6.0, dir * 8.5);
-            }
-        }
-        View::Help => {
-            painter.text(
-                center,
-                egui::Align2::CENTER_CENTER,
-                "?",
-                egui::FontId::proportional(16.0),
-                color,
-            );
-        }
+    crate::svg_assets::paint_icon_at(painter.ctx(), painter, center, 18.0, view.icon(), color);
+}
+
+/// Paint a subtle `/` keyboard-shortcut keycap inside the right edge of a Search field.
+pub(crate) fn paint_search_slash_badge(ui: &egui::Ui, rect: egui::Rect, tokens: &ThemeTokens) {
+    if rect.width() < 90.0 {
+        return;
     }
+    let badge = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - 14.0, rect.center().y),
+        egui::vec2(17.0, 17.0),
+    );
+    ui.painter()
+        .rect_filled(badge, egui::CornerRadius::same(4), tokens.bg);
+    ui.painter().rect_stroke(
+        badge,
+        egui::CornerRadius::same(4),
+        egui::Stroke::new(0.8, tokens.line),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        badge.center(),
+        egui::Align2::CENTER_CENTER,
+        "/",
+        egui::FontId::proportional(10.5),
+        tokens.muted,
+    );
 }
 
 /// Paints the production SVG flag for `code` (rasterized once and cached).
@@ -1671,83 +1635,46 @@ impl eframe::App for WordHunterApp {
                         }
                         None => (0, 0, 0),
                     };
-                    let circle_btn = |ui: &mut egui::Ui, glyph: &str, hover: &str| {
-                        ui.add(
-                            egui::Button::new(
-                                egui::RichText::new(glyph).size(16.0).color(tokens.ink),
-                            )
-                            .corner_radius(egui::CornerRadius::same(16))
-                            .min_size(egui::vec2(32.0, 32.0))
-                            .fill(tokens.panel_strong)
-                            .stroke(egui::Stroke::new(1.0, tokens.line)),
-                        )
-                        .on_hover_text(hover)
-                        .clicked()
-                    };
-                    let circle_refresh_btn = |ui: &mut egui::Ui, hover: &str| {
-                        let resp = ui
-                            .add(
-                                egui::Button::new("")
-                                    .corner_radius(egui::CornerRadius::same(16))
-                                    .min_size(egui::vec2(32.0, 32.0))
-                                    .fill(tokens.panel_strong)
-                                    .stroke(egui::Stroke::new(1.0, tokens.line)),
-                            )
-                            .on_hover_text(hover);
-                        let c = resp.rect.center();
-                        let r = 6.5;
-                        let s = egui::Stroke::new(1.6, tokens.ink);
-                        let mut arc = Vec::with_capacity(13);
-                        let start = -0.35_f32;
-                        let end = std::f32::consts::TAU - 1.15;
-                        for i in 0..=12 {
-                            let a = start + (end - start) * (i as f32 / 12.0);
-                            arc.push(c + egui::vec2(a.cos() * r, a.sin() * r));
-                        }
-                        ui.painter().add(egui::Shape::line(arc, s));
-                        let tip = c + egui::vec2(start.cos() * r, start.sin() * r);
-                        ui.painter()
-                            .line_segment([tip, tip + egui::vec2(-3.8, -1.6)], s);
-                        ui.painter()
-                            .line_segment([tip, tip + egui::vec2(0.8, -3.8)], s);
-                        resp.clicked()
-                    };
-                    let paint_mini_pencil = |ui: &mut egui::Ui, color: egui::Color32| {
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                        let c = rect.center();
-                        let s = egui::Stroke::new(1.4, color);
-                        ui.painter().line_segment(
-                            [c + egui::vec2(-3.8, 3.8), c + egui::vec2(3.6, -3.6)],
-                            s,
-                        );
-                        ui.painter().line_segment(
-                            [c + egui::vec2(-3.8, 3.8), c + egui::vec2(-4.8, 4.8)],
-                            s,
-                        );
-                        ui.painter().line_segment(
-                            [c + egui::vec2(2.0, -5.2), c + egui::vec2(5.2, -2.0)],
-                            s,
-                        );
-                    };
+                    let circle_icon_btn =
+                        |ui: &mut egui::Ui, icon: crate::svg_assets::UiIcon, size: f32, hover: &str| {
+                            let resp = ui
+                                .add(
+                                    egui::Button::new("")
+                                        .corner_radius(egui::CornerRadius::same(16))
+                                        .min_size(egui::vec2(32.0, 32.0))
+                                        .fill(tokens.panel_strong)
+                                        .stroke(egui::Stroke::new(1.0, tokens.line)),
+                                )
+                                .on_hover_text(hover);
+                            crate::svg_assets::paint_icon_at(
+                                ui.ctx(),
+                                ui.painter(),
+                                resp.rect.center(),
+                                size,
+                                icon,
+                                tokens.ink,
+                            );
+                            resp.clicked()
+                        };
+                    let active_theme_icon = crate::svg_assets::theme_icon(&theme);
                     if compact {
                         // Pocket header: hamburger + title on row 1, counts +
                         // circular refresh/theme buttons on row 2 (matching
                         // docs/screenshots/pocket-library.png).
                         ui.horizontal(|ui| {
-                            let (rect, response) = ui
-                                .allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
+                            let (rect, response) =
+                                ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
+                            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                             let p = ui.painter().clone();
                             p.rect_filled(rect, egui::CornerRadius::same(6), tokens.accent);
-                            for dy in [-6.0, 0.0, 6.0] {
-                                p.line_segment(
-                                    [
-                                        rect.center() + egui::vec2(-8.0, dy),
-                                        rect.center() + egui::vec2(8.0, dy),
-                                    ],
-                                    egui::Stroke::new(2.0, tokens.accent_ink),
-                                );
-                            }
+                            crate::svg_assets::paint_icon_at(
+                                ui.ctx(),
+                                &p,
+                                rect.center(),
+                                20.0,
+                                crate::svg_assets::UiIcon::Menu,
+                                tokens.accent_ink,
+                            );
                             if response.clicked() {
                                 self.sidebar_open = !self.sidebar_open;
                             }
@@ -1763,39 +1690,40 @@ impl eframe::App for WordHunterApp {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.label(
-                                egui::RichText::new(format!("✓ {known}"))
-                                    .small()
-                                    .color(tokens.green),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                paint_mini_pencil(ui, tokens.blue);
-                                ui.label(
-                                    egui::RichText::new(format!("{learning}"))
-                                        .small()
-                                        .color(tokens.blue),
-                                );
-                            });
-                            ui.label(
-                                egui::RichText::new(format!("★ {new_words}"))
-                                    .small()
-                                    .color(tokens.muted),
-                            );
+                            for (icon, count, color) in [
+                                (crate::svg_assets::UiIcon::Check, known, tokens.green),
+                                (crate::svg_assets::UiIcon::Pencil, learning, tokens.blue),
+                                (crate::svg_assets::UiIcon::Star, new_words, tokens.muted),
+                            ] {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    crate::svg_assets::inline_icon(ui, 13.0, icon, color);
+                                    ui.label(
+                                        egui::RichText::new(format!("{count}"))
+                                            .small()
+                                            .color(color),
+                                    );
+                                });
+                            }
                             ui.label(
                                 egui::RichText::new(format!("{words} in vocab"))
                                     .small()
                                     .strong()
                                     .color(tokens.ink),
                             );
-                            if circle_refresh_btn(ui, "Reload data") {
+                            if circle_icon_btn(
+                                ui,
+                                crate::svg_assets::UiIcon::Reload,
+                                16.0,
+                                "Reload data",
+                            ) {
                                 if let Ok(data) = self.store.load() {
                                     self.data = data;
                                     self.reload_locale();
                                     self.set_status("Data reloaded");
                                 }
                             }
-                            if circle_btn(ui, "◐", "Theme") {
+                            if circle_icon_btn(ui, active_theme_icon, 17.0, "Theme") {
                                 self.cycle_theme();
                             }
                         });
@@ -1822,10 +1750,15 @@ impl eframe::App for WordHunterApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if circle_btn(ui, "◐", "Theme") {
+                                    if circle_icon_btn(ui, active_theme_icon, 17.0, "Theme") {
                                         self.cycle_theme();
                                     }
-                                    if circle_refresh_btn(ui, "Reload data") {
+                                    if circle_icon_btn(
+                                        ui,
+                                        crate::svg_assets::UiIcon::Reload,
+                                        16.0,
+                                        "Reload data",
+                                    ) {
                                         if let Ok(data) = self.store.load() {
                                             self.data = data;
                                             self.reload_locale();
@@ -1840,19 +1773,36 @@ impl eframe::App for WordHunterApp {
                                     );
                                     ui.add_space(12.0);
                                     ui.label(
-                                        egui::RichText::new(format!("★ {new_words}"))
+                                        egui::RichText::new(format!("{new_words}"))
                                             .color(tokens.muted),
+                                    );
+                                    crate::svg_assets::inline_icon(
+                                        ui,
+                                        14.0,
+                                        crate::svg_assets::UiIcon::Star,
+                                        tokens.muted,
                                     );
                                     ui.add_space(12.0);
                                     ui.label(
                                         egui::RichText::new(format!("{learning}"))
                                             .color(tokens.blue),
                                     );
-                                    paint_mini_pencil(ui, tokens.blue);
+                                    crate::svg_assets::inline_icon(
+                                        ui,
+                                        14.0,
+                                        crate::svg_assets::UiIcon::Pencil,
+                                        tokens.blue,
+                                    );
                                     ui.add_space(12.0);
                                     ui.label(
-                                        egui::RichText::new(format!("✓ {known}"))
+                                        egui::RichText::new(format!("{known}"))
                                             .color(tokens.green),
+                                    );
+                                    crate::svg_assets::inline_icon(
+                                        ui,
+                                        14.0,
+                                        crate::svg_assets::UiIcon::Check,
+                                        tokens.green,
                                     );
                                 },
                             );
@@ -1861,6 +1811,140 @@ impl eframe::App for WordHunterApp {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(10.0);
+                }
+
+                // First-run privacy & network transparency banner (production D4).
+                if !focus_reader && !self.data.prefs.privacy_choice_made {
+                    let banner_title = self.t("privacy.bannerTitle");
+                    let banner_body = self.t("privacy.bannerBody");
+                    let offline_label = self.t("privacy.offlineChoice");
+                    let online_label = self.t("privacy.onlineChoice");
+                    let settings_label = self.t("privacy.reviewSettings");
+                    let mut action: Option<u8> = None;
+                    egui::Frame::new()
+                        .fill(tokens.panel)
+                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(14))
+                        .show(ui, |ui| {
+                            let wide = ui.available_width() >= 760.0;
+                            let mut draw_buttons = |ui: &mut egui::Ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(&offline_label)
+                                                .strong()
+                                                .color(tokens.accent_ink),
+                                        )
+                                        .fill(tokens.accent)
+                                        .min_size(egui::vec2(0.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(1);
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(&online_label).color(tokens.ink),
+                                        )
+                                        .fill(tokens.panel_strong)
+                                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                                        .min_size(egui::vec2(0.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(2);
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(&settings_label).color(tokens.muted),
+                                        )
+                                        .fill(egui::Color32::TRANSPARENT)
+                                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                                        .min_size(egui::vec2(0.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(3);
+                                }
+                            };
+                            if wide {
+                                ui.horizontal(|ui| {
+                                    let copy_w = (ui.available_width() - 360.0).max(200.0);
+                                    ui.vertical(|ui| {
+                                        ui.set_width(copy_w);
+                                        ui.label(
+                                            egui::RichText::new(&banner_title)
+                                                .strong()
+                                                .color(tokens.ink),
+                                        );
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            egui::RichText::new(&banner_body)
+                                                .small()
+                                                .color(tokens.muted),
+                                        );
+                                    });
+                                    ui.add_space(12.0);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                draw_buttons(ui);
+                                            });
+                                        },
+                                    );
+                                });
+                            } else {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&banner_title)
+                                            .strong()
+                                            .color(tokens.ink),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        egui::RichText::new(&banner_body)
+                                            .small()
+                                            .color(tokens.muted),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        draw_buttons(ui);
+                                    });
+                                });
+                            }
+                        });
+                    ui.add_space(10.0);
+                    match action {
+                        Some(1) => {
+                            self.data.prefs.auto_translate_words = false;
+                            self.data.prefs.use_edge_tts = false;
+                            self.data.prefs.auto_tts_on_word_focus = false;
+                            self.data.prefs.auto_tts_on_flashcard_open = false;
+                            self.data.prefs.disable_update_check = true;
+                            self.data.prefs.privacy_choice_made = true;
+                            self.save();
+                            let msg = self.t("toast.privacyOfflineApplied");
+                            self.set_status(msg);
+                        }
+                        Some(2) => {
+                            self.data.prefs.privacy_choice_made = true;
+                            self.save();
+                            let msg = self.t("toast.privacyOnlineConfirmed");
+                            self.set_status(msg);
+                        }
+                        Some(3) => {
+                            self.data.prefs.privacy_choice_made = true;
+                            self.save();
+                            self.view = View::Settings;
+                        }
+                        _ => {}
+                    }
                 }
 
                 match self.view {
