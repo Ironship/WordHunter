@@ -166,13 +166,13 @@ struct VocabRow {
     example: String,
 }
 
-/// 34x34 icon button painted with `draw` over the button rect.
+/// Square icon button painted with a cached 1:1 production SVG icon.
 fn icon_button(
     ui: &mut egui::Ui,
     fill: egui::Color32,
     stroke: egui::Color32,
     fg: egui::Color32,
-    draw: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32),
+    icon: crate::svg_assets::UiIcon,
     btn: f32,
 ) -> egui::Response {
     let response = ui.add(
@@ -181,156 +181,44 @@ fn icon_button(
             .fill(fill)
             .stroke(egui::Stroke::new(1.0, stroke)),
     );
-    draw(ui.painter(), response.rect, fg);
+    let icon_size = (btn * 0.52).clamp(14.0, 18.0);
+    crate::svg_assets::paint_icon_at(
+        ui.ctx(),
+        ui.painter(),
+        response.rect.center(),
+        icon_size,
+        icon,
+        fg,
+    );
     response
 }
 
-/// Pencil at 45°: two parallel shaft lines, blunt tip and top cap.
-fn paint_edit_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let c = rect.center();
-    let s = egui::Stroke::new(1.5, color);
-    let line = |a: egui::Vec2, b: egui::Vec2| {
-        painter.line_segment([c + a, c + b], s);
+fn delete_icon_button(
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+    btn: f32,
+) -> egui::Response {
+    let response = ui.add(
+        egui::Button::new("")
+            .min_size(egui::vec2(btn, btn))
+            .fill(tokens.panel_strong)
+            .stroke(egui::Stroke::new(1.0, tokens.line)),
+    );
+    let tint = if response.hovered() {
+        tokens.red
+    } else {
+        tokens.ink.gamma_multiply(0.80)
     };
-    line(egui::vec2(-8.0, 7.0), egui::vec2(4.0, -5.0));
-    line(egui::vec2(-4.0, 8.0), egui::vec2(8.0, -4.0));
-    line(egui::vec2(-8.0, 7.0), egui::vec2(-4.0, 8.0));
-    line(egui::vec2(4.0, -5.0), egui::vec2(8.0, -4.0));
-    line(egui::vec2(-5.0, 4.0), egui::vec2(-1.0, 5.0));
-}
-
-/// Speaker: box + cone trapezoid and two sound arcs.
-fn paint_speaker_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let c = rect.center();
-    let s = egui::Stroke::new(1.5, color);
-    painter.rect_filled(
-        egui::Rect::from_min_max(c + egui::vec2(-9.0, -3.0), c + egui::vec2(-4.0, 3.0)),
-        egui::CornerRadius::ZERO,
-        color,
+    let icon_size = (btn * 0.52).clamp(14.0, 18.0);
+    crate::svg_assets::paint_icon_at(
+        ui.ctx(),
+        ui.painter(),
+        response.rect.center(),
+        icon_size,
+        crate::svg_assets::UiIcon::Trash,
+        tint,
     );
-    painter.add(egui::epaint::Shape::convex_polygon(
-        vec![
-            c + egui::vec2(-4.0, -3.0),
-            c + egui::vec2(3.0, -8.0),
-            c + egui::vec2(3.0, 8.0),
-            c + egui::vec2(-4.0, 3.0),
-        ],
-        color,
-        egui::Stroke::NONE,
-    ));
-    let line = |a: egui::Vec2, b: egui::Vec2| {
-        painter.line_segment([c + a, c + b], s);
-    };
-    line(egui::vec2(5.0, -6.0), egui::vec2(8.0, -3.0));
-    line(egui::vec2(8.0, -3.0), egui::vec2(8.0, 3.0));
-    line(egui::vec2(8.0, 3.0), egui::vec2(5.0, 6.0));
-}
-
-/// Dictionary book: rectangle with spine and two text lines.
-fn paint_book_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let c = rect.center();
-    let s = egui::Stroke::new(1.5, color);
-    painter.rect_stroke(
-        egui::Rect::from_min_max(c + egui::vec2(-7.0, -8.0), c + egui::vec2(7.0, 8.0)),
-        egui::CornerRadius::same(2),
-        s,
-        egui::StrokeKind::Inside,
-    );
-    let line = |a: egui::Vec2, b: egui::Vec2| {
-        painter.line_segment([c + a, c + b], s);
-    };
-    line(egui::vec2(-3.0, -8.0), egui::vec2(-3.0, 8.0));
-    line(egui::vec2(0.0, -3.0), egui::vec2(5.0, -3.0));
-    line(egui::vec2(0.0, 1.0), egui::vec2(5.0, 1.0));
-}
-
-/// Trash can: bin, lid and handle.
-fn paint_trash_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let c = rect.center();
-    let s = egui::Stroke::new(1.5, color);
-    painter.rect_stroke(
-        egui::Rect::from_min_max(c + egui::vec2(-6.0, -2.0), c + egui::vec2(6.0, 8.0)),
-        egui::CornerRadius::same(2),
-        s,
-        egui::StrokeKind::Inside,
-    );
-    let line = |a: egui::Vec2, b: egui::Vec2| {
-        painter.line_segment([c + a, c + b], s);
-    };
-    line(egui::vec2(-8.0, -2.0), egui::vec2(8.0, -2.0));
-    line(egui::vec2(-2.0, -5.0), egui::vec2(2.0, -5.0));
-    line(egui::vec2(-2.0, -5.0), egui::vec2(-2.0, -2.0));
-    line(egui::vec2(2.0, -5.0), egui::vec2(2.0, -2.0));
-    line(egui::vec2(-2.0, 1.0), egui::vec2(-2.0, 6.0));
-    line(egui::vec2(2.0, 1.0), egui::vec2(2.0, 6.0));
-}
-
-/// Video camera (YouGlish).
-fn paint_video_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let c = rect.center();
-    let s = egui::Stroke::new(1.5, color);
-    painter.rect_stroke(
-        egui::Rect::from_min_max(c + egui::vec2(-8.0, -5.0), c + egui::vec2(2.0, 5.0)),
-        egui::CornerRadius::same(2),
-        s,
-        egui::StrokeKind::Inside,
-    );
-    painter.add(egui::Shape::line(
-        vec![
-            c + egui::vec2(2.0, -1.5),
-            c + egui::vec2(7.5, -5.0),
-            c + egui::vec2(7.5, 5.0),
-            c + egui::vec2(2.0, 1.5),
-        ],
-        s,
-    ));
-}
-
-/// Checkmark (Known).
-fn paint_check_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let c = rect.center();
-    let s = egui::Stroke::new(1.8, color);
-    painter.line_segment([c + egui::vec2(-6.5, 0.5), c + egui::vec2(-1.5, 5.5)], s);
-    painter.line_segment([c + egui::vec2(-1.5, 5.5), c + egui::vec2(7.0, -5.0)], s);
-}
-
-/// Eye-off (Ignore).
-fn paint_eye_off_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let c = rect.center();
-    let s = egui::Stroke::new(1.5, color);
-    painter.circle_stroke(c, 3.8, s);
-    painter.line_segment([c + egui::vec2(-7.5, 0.0), c + egui::vec2(-4.0, 0.0)], s);
-    painter.line_segment([c + egui::vec2(4.0, 0.0), c + egui::vec2(7.5, 0.0)], s);
-    painter.line_segment([c + egui::vec2(-6.0, -6.0), c + egui::vec2(6.0, 6.0)], s);
-}
-
-/// Export TXT document icon.
-fn paint_file_txt_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let c = rect.center();
-    let s = egui::Stroke::new(1.5, color);
-    painter.rect_stroke(
-        egui::Rect::from_min_max(c + egui::vec2(-6.0, -7.5), c + egui::vec2(6.0, 7.5)),
-        egui::CornerRadius::same(2),
-        s,
-        egui::StrokeKind::Inside,
-    );
-    painter.line_segment([c + egui::vec2(-3.0, -2.5), c + egui::vec2(3.0, -2.5)], s);
-    painter.line_segment([c + egui::vec2(-3.0, 1.0), c + egui::vec2(3.0, 1.0)], s);
-    painter.line_segment([c + egui::vec2(-3.0, 4.5), c + egui::vec2(1.0, 4.5)], s);
-}
-
-/// Export Anki cards icon.
-fn paint_cards_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let c = rect.center();
-    let s = egui::Stroke::new(1.5, color);
-    painter.rect_stroke(
-        egui::Rect::from_min_max(c + egui::vec2(-7.0, -4.0), c + egui::vec2(3.0, 6.5)),
-        egui::CornerRadius::same(2),
-        s,
-        egui::StrokeKind::Inside,
-    );
-    painter.line_segment([c + egui::vec2(-2.5, -7.0), c + egui::vec2(7.0, -7.0)], s);
-    painter.line_segment([c + egui::vec2(7.0, -7.0), c + egui::vec2(7.0, 3.0)], s);
+    response
 }
 
 fn youglish_lang_name(code: &str) -> &'static str {
@@ -397,11 +285,18 @@ fn vocab_search_field(
                 .strong()
                 .color(tokens.muted),
         );
-        ui.add(
+        let resp = ui.add(
             egui::TextEdit::singleline(&mut state.search)
                 .hint_text(app.t("vocab.searchPlaceholder"))
+                .margin(egui::Margin {
+                    left: 8,
+                    right: 24,
+                    top: 4,
+                    bottom: 4,
+                })
                 .desired_width(width),
         );
+        crate::app::paint_search_slash_badge(ui, resp.rect, tokens);
     });
 }
 
@@ -680,7 +575,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 tokens.panel_strong,
                                 tokens.line,
                                 tokens.ink,
-                                paint_cards_icon,
+                                crate::svg_assets::UiIcon::Cards,
                                 32.0,
                             )
                             .on_hover_text("Export visible words to Anki (TSV)")
@@ -693,7 +588,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 tokens.panel_strong,
                                 tokens.line,
                                 tokens.ink,
-                                paint_file_txt_icon,
+                                crate::svg_assets::UiIcon::FileText,
                                 32.0,
                             )
                             .on_hover_text("Export visible words to TXT")
@@ -727,7 +622,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             tokens.panel_strong,
                                             tokens.line,
                                             tokens.ink,
-                                            paint_file_txt_icon,
+                                            crate::svg_assets::UiIcon::FileText,
                                             32.0,
                                         )
                                         .on_hover_text("Export visible words to TXT")
@@ -740,7 +635,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             tokens.panel_strong,
                                             tokens.line,
                                             tokens.ink,
-                                            paint_cards_icon,
+                                            crate::svg_assets::UiIcon::Cards,
                                             32.0,
                                         )
                                         .on_hover_text("Export visible words to Anki (TSV)")
@@ -832,18 +727,78 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 };
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                     for status in VocabStatus::all() {
-                        let mut checked = state.status_filter.contains(&status);
-                        if ui
-                            .checkbox(&mut checked, status_label(app, status))
-                            .changed()
-                        {
+                        let checked = state.status_filter.contains(&status);
+                        let label = status_label(app, status);
+                        let font = egui::FontId::proportional(13.0);
+                        let text_w = ui
+                            .painter()
+                            .layout_no_wrap(label.clone(), font.clone(), tokens.ink)
+                            .size()
+                            .x;
+                        let chip_w = 15.0 + 7.0 + text_w + 18.0;
+                        let chip_h = if cfg!(target_os = "android") {
+                            36.0
+                        } else {
+                            30.0
+                        };
+                        let resp = ui.add(
+                            egui::Button::new("")
+                                .fill(if checked {
+                                    tokens.accent.gamma_multiply(0.14)
+                                } else {
+                                    tokens.panel_strong
+                                })
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    if checked {
+                                        tokens.accent.gamma_multiply(0.75)
+                                    } else {
+                                        tokens.line
+                                    },
+                                ))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .min_size(egui::vec2(chip_w, chip_h)),
+                        );
+                        let box_rect = egui::Rect::from_center_size(
+                            egui::pos2(resp.rect.left() + 16.0, resp.rect.center().y),
+                            egui::vec2(15.0, 15.0),
+                        );
+                        if checked {
+                            ui.painter().rect_filled(
+                                box_rect,
+                                egui::CornerRadius::same(3),
+                                tokens.accent,
+                            );
+                            crate::svg_assets::paint_icon_at(
+                                ui.ctx(),
+                                ui.painter(),
+                                box_rect.center(),
+                                11.0,
+                                crate::svg_assets::UiIcon::Check,
+                                tokens.accent_ink,
+                            );
+                        } else {
+                            ui.painter().rect_stroke(
+                                box_rect,
+                                egui::CornerRadius::same(3),
+                                egui::Stroke::new(1.2, tokens.muted),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        ui.painter().text(
+                            egui::pos2(box_rect.right() + 7.0, resp.rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            font,
+                            if checked { tokens.ink } else { tokens.muted },
+                        );
+                        if resp.clicked() {
                             if checked {
-                                if !state.status_filter.contains(&status) {
-                                    state.status_filter.push(status);
-                                }
-                            } else {
                                 state.status_filter.retain(|s| *s != status);
+                            } else if !state.status_filter.contains(&status) {
+                                state.status_filter.push(status);
                             }
                         }
                     }
@@ -1049,10 +1004,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     ui.add_space(slack);
                                 },
                             );
-                            // Translation cell (bold, wraps within the column).
+                            // Translation cell (bold, wraps within the column, vertically centered).
                             ui.allocate_ui_with_layout(
                                 egui::vec2(cols.translation, row_h),
-                                egui::Layout::left_to_right(egui::Align::Min),
+                                egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     let mut translation_text =
                                         egui::RichText::new(row.translation.clone())
@@ -1071,11 +1026,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     );
                                 },
                             );
-                            // Example cell (flexible width computed above, wraps).
+                            // Example cell (flexible width computed above, wraps, vertically centered).
                             if cols.example > 0.0 {
                             ui.allocate_ui_with_layout(
                                 egui::vec2(example_w, row_h),
-                                egui::Layout::left_to_right(egui::Align::Min),
+                                egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(10.0);
                                     let response = ui
@@ -1104,6 +1059,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     let gap = if cols.btn < 28.0 { 3.0 } else { 4.0 };
+                                    let calm_fg = tokens.ink.gamma_multiply(0.80);
+                                    let learn_active = row.status == VocabStatus::Learning;
+                                    let known_active = row.status == VocabStatus::Known;
+                                    let ignored_active = row.status == VocabStatus::Ignored;
                                     if cols.btn >= 30.0 {
                                         let grid_w = 4.0 * cols.btn + 3.0 * gap;
                                         ui.add_space((cols.actions - grid_w).max(0.0));
@@ -1115,8 +1074,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     ui,
                                                     tokens.panel_strong,
                                                     tokens.line,
-                                                    tokens.ink,
-                                                    paint_edit_icon,
+                                                    calm_fg,
+                                                    crate::svg_assets::UiIcon::Edit,
                                                     cols.btn,
                                                 )
                                                 .on_hover_text("Edit")
@@ -1128,8 +1087,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     ui,
                                                     tokens.panel_strong,
                                                     tokens.line,
-                                                    tokens.ink,
-                                                    paint_speaker_icon,
+                                                    calm_fg,
+                                                    crate::svg_assets::UiIcon::Speaker,
                                                     cols.btn,
                                                 )
                                                 .on_hover_text("Speak")
@@ -1142,8 +1101,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     ui,
                                                     tokens.panel_strong,
                                                     tokens.line,
-                                                    tokens.ink,
-                                                    paint_video_icon,
+                                                    calm_fg,
+                                                    crate::svg_assets::UiIcon::Video,
                                                     cols.btn,
                                                 )
                                                 .on_hover_text("YouGlish")
@@ -1157,10 +1116,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 }
                                                 if icon_button(
                                                     ui,
-                                                    tokens.panel_strong,
-                                                    tokens.line,
-                                                    tokens.blue,
-                                                    paint_edit_icon,
+                                                    if learn_active {
+                                                        tokens.blue.gamma_multiply(0.16)
+                                                    } else {
+                                                        tokens.panel_strong
+                                                    },
+                                                    if learn_active {
+                                                        tokens.blue
+                                                    } else {
+                                                        tokens.line
+                                                    },
+                                                    if learn_active {
+                                                        tokens.blue
+                                                    } else {
+                                                        calm_fg
+                                                    },
+                                                    crate::svg_assets::UiIcon::Pencil,
                                                     cols.btn,
                                                 )
                                                 .on_hover_text(app.t("vocab.btnLearning"))
@@ -1176,10 +1147,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 ui.spacing_mut().item_spacing.x = gap;
                                                 if icon_button(
                                                     ui,
-                                                    tokens.panel_strong,
-                                                    tokens.line,
-                                                    tokens.green,
-                                                    paint_check_icon,
+                                                    if known_active {
+                                                        tokens.green.gamma_multiply(0.16)
+                                                    } else {
+                                                        tokens.panel_strong
+                                                    },
+                                                    if known_active {
+                                                        tokens.green
+                                                    } else {
+                                                        tokens.line
+                                                    },
+                                                    if known_active {
+                                                        tokens.green
+                                                    } else {
+                                                        calm_fg
+                                                    },
+                                                    crate::svg_assets::UiIcon::Check,
                                                     cols.btn,
                                                 )
                                                 .on_hover_text(app.t("vocab.btnKnown"))
@@ -1192,10 +1175,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 }
                                                 if icon_button(
                                                     ui,
-                                                    tokens.panel_strong,
-                                                    tokens.line,
-                                                    tokens.muted,
-                                                    paint_eye_off_icon,
+                                                    if ignored_active {
+                                                        tokens.muted.gamma_multiply(0.20)
+                                                    } else {
+                                                        tokens.panel_strong
+                                                    },
+                                                    if ignored_active {
+                                                        tokens.muted
+                                                    } else {
+                                                        tokens.line
+                                                    },
+                                                    if ignored_active {
+                                                        tokens.ink
+                                                    } else {
+                                                        calm_fg
+                                                    },
+                                                    crate::svg_assets::UiIcon::EyeOff,
                                                     cols.btn,
                                                 )
                                                 .on_hover_text(app.t("vocab.btnIgnore"))
@@ -1225,16 +1220,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         confirmed_delete_key =
                                                             Some(row.key.clone());
                                                     }
-                                                } else if icon_button(
-                                                    ui,
-                                                    tokens.panel_strong,
-                                                    tokens.line,
-                                                    tokens.red,
-                                                    paint_trash_icon,
-                                                    cols.btn,
-                                                )
-                                                .on_hover_text(app.t("vocab.btnDelete"))
-                                                .clicked()
+                                                } else if delete_icon_button(ui, &tokens, cols.btn)
+                                                    .on_hover_text(app.t("vocab.btnDelete"))
+                                                    .clicked()
                                                 {
                                                     state.armed_delete_key = Some(row.key.clone());
                                                 }
@@ -1249,8 +1237,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             ui,
                                             tokens.panel_strong,
                                             tokens.line,
-                                            tokens.ink,
-                                            paint_edit_icon,
+                                            calm_fg,
+                                            crate::svg_assets::UiIcon::Edit,
                                             cols.btn,
                                         )
                                         .on_hover_text("Edit")
@@ -1262,8 +1250,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             ui,
                                             tokens.panel_strong,
                                             tokens.line,
-                                            tokens.ink,
-                                            paint_speaker_icon,
+                                            calm_fg,
+                                            crate::svg_assets::UiIcon::Speaker,
                                             cols.btn,
                                         )
                                         .on_hover_text("Speak")
@@ -1275,8 +1263,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             ui,
                                             tokens.panel_strong,
                                             tokens.line,
-                                            tokens.ink,
-                                            paint_book_icon,
+                                            calm_fg,
+                                            crate::svg_assets::UiIcon::Book,
                                             cols.btn,
                                         )
                                         .on_hover_text("Dictionary")
@@ -1305,16 +1293,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             {
                                                 confirmed_delete_key = Some(row.key.clone());
                                             }
-                                        } else if icon_button(
-                                            ui,
-                                            tokens.panel_strong,
-                                            tokens.line,
-                                            tokens.red,
-                                            paint_trash_icon,
-                                            cols.btn,
-                                        )
-                                        .on_hover_text(app.t("vocab.btnDelete"))
-                                        .clicked()
+                                        } else if delete_icon_button(ui, &tokens, cols.btn)
+                                            .on_hover_text(app.t("vocab.btnDelete"))
+                                            .clicked()
                                         {
                                             state.armed_delete_key = Some(row.key.clone());
                                         }
