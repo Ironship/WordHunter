@@ -33,6 +33,10 @@ pub struct ReaderState {
     pub position_chars: usize,
     /// Text id for which the saved position was already scrolled to.
     pub scroll_restored_for: Option<String>,
+    /// Last paragraph index seen at the top of the reader viewport `(text_id, p_idx)`.
+    pub last_scrolled_para: Option<(String, usize)>,
+    /// Debounced save deadline after user scrolling (discussion #59 pt 2).
+    pub scroll_save_due: Option<Instant>,
     /// Index among WORD tokens flattened across paragraphs (reading order)
     /// of the word last selected by mouse or keyboard navigation.
     pub nav_ordinal: Option<usize>,
@@ -223,6 +227,8 @@ impl Default for ReaderState {
             show_word_panel: true,
             position_chars: 0,
             scroll_restored_for: None,
+            last_scrolled_para: None,
+            scroll_save_due: None,
             nav_ordinal: None,
             nav_scroll_para: None,
             phrase_anchor: None,
@@ -1495,6 +1501,7 @@ fn show_pdf_page_header(
     colors: &TokenColors,
     pdf_zoom: &mut f64,
     pdf_view_mode: &mut String,
+    pdf_highlight_thickness: &str,
     zoom_out_label: &str,
     zoom_in_label: &str,
     zoom_reset_label: &str,
@@ -1635,10 +1642,15 @@ fn show_pdf_page_header(
                                 egui::StrokeKind::Inside,
                             );
                         } else {
+                            let (stroke_w, alpha) = match pdf_highlight_thickness {
+                                "thin" => (1.0, 0.75),
+                                "thick" => (2.8, 0.95),
+                                _ => (1.8, 0.85),
+                            };
                             ui.painter().rect_stroke(
                                 word_rect,
                                 egui::CornerRadius::same(2),
-                                egui::Stroke::new(1.0, color.gamma_multiply(0.75)),
+                                egui::Stroke::new(stroke_w, color.gamma_multiply(alpha)),
                                 egui::StrokeKind::Inside,
                             );
                         }
@@ -4062,8 +4074,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // and starts with no selection carried over.
     let mut switched_text = false;
     if let Some(target_id) = text_switch_to.take() {
+        if app.reader.scroll_save_due.take().is_some() {
+            app.save();
+        }
         app.selected_text_id = Some(target_id);
         app.reader.scroll_restored_for = None;
+        app.reader.last_scrolled_para = None;
         app.reader.nav_ordinal = None;
         app.reader.phrase_anchor = None;
         app.reader.pending_delete_key = None;
@@ -4211,10 +4227,48 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // Floating card (production word panel): the panel frame itself
     // is the card — panel fill, hairline border, rounded corners,
     // with an outer margin so the app background shows around it.
+    // Status-tinted word card (issue #60): linear RGB blend against panel/line
+    // so the card communicates New / Learning / Known / Ignored without hurting
+    // text contrast.
+    let blend_color = |base: egui::Color32, tint: egui::Color32, alpha: f32| -> egui::Color32 {
+        let mix = |b: u8, t: u8| -> u8 {
+            ((b as f32) * (1.0 - alpha) + (t as f32) * alpha)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        egui::Color32::from_rgb(
+            mix(base.r(), tint.r()),
+            mix(base.g(), tint.g()),
+            mix(base.b(), tint.b()),
+        )
+    };
+    let selected_status_color: Option<egui::Color32> = app
+        .selected_word_key
+        .as_deref()
+        .and_then(|key| app.data.profiles.get(&lang).and_then(|p| p.vocab.get(key)))
+        .map(|entry| match entry.status {
+            VocabStatus::New => token_colors.new,
+            VocabStatus::Learning => {
+                if token_colors.dynamic {
+                    token_colors.learning_levels[crate::model::get_srs_level(entry.repetition) - 1]
+                } else {
+                    token_colors.learning
+                }
+            }
+            VocabStatus::Known => token_colors.known,
+            VocabStatus::Ignored => token_colors.ignored,
+        });
     let word_panel_frame = || {
+        let (fill, border) = match selected_status_color {
+            Some(tint) => (
+                blend_color(theme_tokens.panel, tint, 0.09),
+                blend_color(theme_tokens.line, tint, 0.45),
+            ),
+            None => (theme_tokens.panel, theme_tokens.line),
+        };
         egui::Frame::new()
-            .fill(theme_tokens.panel)
-            .stroke(egui::Stroke::new(1.0, theme_tokens.line))
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, border))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(16))
             .outer_margin(egui::Margin::same(10))
@@ -4652,6 +4706,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             &token_colors,
                                             &mut app.reader.pdf_zoom,
                                             &mut app.reader.pdf_view_mode,
+                                            &app.data.prefs.pdf_highlight_thickness,
                                             &zoom_out_label,
                                             &zoom_in_label,
                                             &zoom_reset_label,
@@ -4752,6 +4807,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         f32::INFINITY
                                     })
                                     .show(ui, |ui| {
+                                        let scroll_clip = ui.clip_rect();
+                                        let mut first_visible_para: Option<usize> = None;
                                         for (p_idx, paragraph) in paragraphs.iter().enumerate() {
                                             let tokens = &tokenized[p_idx];
                                             // Word-pagination slice: only
@@ -5103,6 +5160,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                             nav_scroll_para = None;
                                                         }
 
+                                                        if first_visible_para.is_none()
+                                                            && response.rect.bottom()
+                                                                > scroll_clip.top() + 8.0
+                                                        {
+                                                            first_visible_para = Some(p_idx);
+                                                        }
+
                                                         if response.clicked() {
                                                             if let Some(pos) = response.interact_pointer_pos() {
                                                                 // Galley::cursor_from_pos takes galley-local coords
@@ -5176,7 +5240,57 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
                                             ui.add_space(font_size * 0.35);
                                         }
+                                        if restore_paragraph.is_none()
+                                            && app.reader.scroll_restored_for.as_deref()
+                                                != Some(text_id.as_str())
+                                        {
+                                            app.reader.scroll_restored_for = Some(text_id.clone());
+                                        }
+                                        // Persist scroll position (debounced) when the user scrolls
+                                        // to a different paragraph on long texts / Wikipedia articles
+                                        // (discussion #59 pt 2).
+                                        if app.reader.scroll_restored_for.as_deref()
+                                            == Some(text_id.as_str())
+                                            && nav_scroll_para.is_none()
+                                        {
+                                            if let Some(p_idx) = first_visible_para {
+                                                let prev_same_text = app
+                                                    .reader
+                                                    .last_scrolled_para
+                                                    .as_ref()
+                                                    .is_some_and(|(id, _)| id == &text_id);
+                                                let changed = app
+                                                    .reader
+                                                    .last_scrolled_para
+                                                    .as_ref()
+                                                    != Some(&(text_id.clone(), p_idx));
+                                                if changed {
+                                                    if prev_same_text {
+                                                        let pos = paragraph_char_offsets[p_idx];
+                                                        app.reader.position_chars = pos;
+                                                        app.data.update_text_position(&text_id, pos);
+                                                        app.reader.scroll_save_due = Some(
+                                                            Instant::now()
+                                                                + std::time::Duration::from_millis(
+                                                                    1200,
+                                                                ),
+                                                        );
+                                                    }
+                                                    app.reader.last_scrolled_para =
+                                                        Some((text_id.clone(), p_idx));
+                                                }
+                                            }
+                                        }
                                     });
+                                if let Some(due) = app.reader.scroll_save_due {
+                                    let now = Instant::now();
+                                    if now >= due {
+                                        app.reader.scroll_save_due = None;
+                                        app.save();
+                                    } else {
+                                        ui.ctx().request_repaint_after(due.saturating_duration_since(now));
+                                    }
+                                }
                                 // Word-pagination controls (production
                                 // `paginationHtml`, shown only when the
                                 // text spans more than one page).

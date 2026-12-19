@@ -645,6 +645,13 @@ fn parse_records_dir(
                 }
                 None => false,
             },
+            "pdfHighlightThickness" => match nonempty_str(value) {
+                Some(s) if ["thin", "medium", "thick"].contains(&s.as_str()) => {
+                    data.prefs.pdf_highlight_thickness = s;
+                    true
+                }
+                _ => false,
+            },
             "autoLearnOnClick" => match ybool(value) {
                 Some(b) => {
                     data.prefs.auto_learn_on_click = b;
@@ -1909,6 +1916,10 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
         ("hideKnownIgnored", prefs.hide_known_ignored.into()),
         ("highlightNewTokens", prefs.highlight_new.into()),
         ("highlightTokens", prefs.highlight_tokens.into()),
+        (
+            "pdfHighlightThickness",
+            prefs.pdf_highlight_thickness.clone().into(),
+        ),
         ("autoLearnOnClick", prefs.auto_learn_on_click.into()),
         ("dictionaryUrl", prefs.dictionary_url.clone().into()),
         (

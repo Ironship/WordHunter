@@ -949,6 +949,10 @@ pub struct Prefs {
     /// (production `highlightTokens`, default on).
     #[serde(default = "default_true")]
     pub highlight_tokens: bool,
+    /// Outline thickness for OCR word boxes on PDF pages (`"thin"` / `"medium"` / `"thick"`,
+    /// discussion #59 pt 1).
+    #[serde(default = "default_pdf_highlight_thickness")]
+    pub pdf_highlight_thickness: String,
     /// Mark a freshly clicked unknown word as Learning right away
     /// (production `autoLearnOnClick`, default off).
     #[serde(default)]
@@ -1291,6 +1295,9 @@ pub fn word_panel_item_visible(items: &[WordPanelItemSetting], id: &str) -> bool
 fn default_anki_statuses() -> Vec<String> {
     vec!["learning".to_string()]
 }
+fn default_pdf_highlight_thickness() -> String {
+    "medium".to_string()
+}
 fn default_reader_font() -> String {
     "serif".to_string()
 }
@@ -1473,6 +1480,7 @@ impl Default for Prefs {
             hide_known_ignored: true,
             highlight_new: false,
             highlight_tokens: true,
+            pdf_highlight_thickness: default_pdf_highlight_thickness(),
             auto_learn_on_click: false,
             tts_word_highlight: true,
             tts_word_highlight_default_version: 1,

@@ -840,6 +840,36 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             app.save();
                         }
                     });
+                    // PDF OCR word box outline thickness (discussion #59 pt 1).
+                    label_row(ui, tokens, "PDF word outline", |ui| {
+                        let current = app.data.prefs.pdf_highlight_thickness.as_str();
+                        let selected = match current {
+                            "thin" => "Thin (1 px)",
+                            "thick" => "Thick (2.8 px)",
+                            _ => "Medium (1.8 px)",
+                        };
+                        let mut next: Option<&'static str> = None;
+                        egui::ComboBox::from_id_salt("settings-pdf-highlight-thickness")
+                            .selected_text(selected)
+                            .width(160.0)
+                            .show_ui(ui, |ui| {
+                                for (val, label) in [
+                                    ("thin", "Thin (1 px)"),
+                                    ("medium", "Medium (1.8 px)"),
+                                    ("thick", "Thick (2.8 px)"),
+                                ] {
+                                    if ui.selectable_label(current == val, label).clicked() {
+                                        next = Some(val);
+                                    }
+                                }
+                            });
+                        if let Some(val) = next {
+                            if val != app.data.prefs.pdf_highlight_thickness {
+                                app.data.prefs.pdf_highlight_thickness = val.to_string();
+                                app.save();
+                            }
+                        }
+                    });
                     // Status token colors (production `colorNew` etc.).
                     label_row(ui, tokens, &app.t("settings.statusColors"), |ui| {
                         let mut edits: [(egui::Color32, &'static str, &'static str); 4] = [
