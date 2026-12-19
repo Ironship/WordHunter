@@ -1540,8 +1540,9 @@ fn library_filter_row(
     tokens: &crate::app::ThemeTokens,
     st: &mut LibraryState,
 ) {
-    ui.add_space(8.0);
+    ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
         let field_label = |ui: &mut egui::Ui, text: String| {
             ui.label(
                 egui::RichText::new(text)
@@ -1550,117 +1551,154 @@ fn library_filter_row(
                     .color(tokens.muted),
             );
         };
-        field_label(ui, tr(app, "library.level", "Level"));
-        let level_options: Vec<(String, String)> = vec![
-            ("all".to_string(), tr(app, "library.levelAll", "All")),
-            ("A1".to_string(), "A1".to_string()),
-            ("A2".to_string(), "A2".to_string()),
-            ("B1".to_string(), "B1".to_string()),
-            ("B2".to_string(), "B2".to_string()),
-            ("C1".to_string(), "C1".to_string()),
-            ("C2".to_string(), "C2".to_string()),
-        ];
-        let level_current = if st.level_filter.is_empty() {
-            "all".to_string()
-        } else {
-            st.level_filter.clone()
-        };
-        if let Some(v) = filter_combo(ui, "library-level", &level_options, &level_current, None) {
-            st.level_filter = v;
-        }
-        ui.add_space(8.0);
-        field_label(ui, tr(app, "library.archiveFilter", "Status"));
-        let archive_options: Vec<(String, String)> = vec![
-            (
-                "active".to_string(),
-                tr(app, "library.archiveActive", "Active"),
-            ),
-            (
-                "archived".to_string(),
-                tr(app, "library.archiveArchived", "Archive"),
-            ),
-            ("all".to_string(), tr(app, "library.archiveAll", "All")),
-        ];
-        let archive_current = if st.archive_filter.is_empty() {
-            "active".to_string()
-        } else {
-            st.archive_filter.clone()
-        };
-        if let Some(v) = filter_combo(
-            ui,
-            "library-archive",
-            &archive_options,
-            &archive_current,
-            None,
-        ) {
-            st.archive_filter = v;
-        }
-        ui.add_space(8.0);
-        field_label(ui, tr(app, "library.sort", "Sort"));
-        let sort_options: Vec<(String, String)> = vec![
-            (
-                "title".to_string(),
-                tr(app, "library.sortByTitle", "By title"),
-            ),
-            (
-                "author".to_string(),
-                tr(app, "library.sortByAuthor", "By author"),
-            ),
-            (
-                "length".to_string(),
-                tr(app, "library.sortByLength", "By length"),
-            ),
-            (
-                "known".to_string(),
-                tr(app, "library.sortByKnown", "Known words"),
-            ),
-            ("new".to_string(), tr(app, "library.sortByNew", "New words")),
-            (
-                "learning".to_string(),
-                tr(app, "library.sortByLearning", "Learning words"),
-            ),
-            (
-                "progress".to_string(),
-                tr(app, "library.sortByProgress", "By progress"),
-            ),
-            ("year".to_string(), tr(app, "library.sortByYear", "By date")),
-        ];
-        let sort_current = if st.sort_key.is_empty() {
-            "title".to_string()
-        } else {
-            st.sort_key.clone()
-        };
-        if let Some(v) = filter_combo(ui, "library-sort", &sort_options, &sort_current, None) {
-            st.sort_key = v;
-        }
-        let reverse_button = ui
-            .add(
-                egui::Button::new(egui::RichText::new("⇅").color(if st.sort_reverse {
+        // Wrap each label + control pair vertically so a label (e.g. "Sort")
+        // can never orphan onto a previous line away from its dropdown.
+        ui.vertical(|ui| {
+            field_label(ui, tr(app, "library.level", "Level"));
+            let level_options: Vec<(String, String)> = vec![
+                ("all".to_string(), tr(app, "library.levelAll", "All")),
+                ("A1".to_string(), "A1".to_string()),
+                ("A2".to_string(), "A2".to_string()),
+                ("B1".to_string(), "B1".to_string()),
+                ("B2".to_string(), "B2".to_string()),
+                ("C1".to_string(), "C1".to_string()),
+                ("C2".to_string(), "C2".to_string()),
+            ];
+            let level_current = if st.level_filter.is_empty() {
+                "all".to_string()
+            } else {
+                st.level_filter.clone()
+            };
+            if let Some(v) = filter_combo(
+                ui,
+                "library-level",
+                &level_options,
+                &level_current,
+                Some(72.0),
+            ) {
+                st.level_filter = v;
+            }
+        });
+        ui.vertical(|ui| {
+            field_label(ui, tr(app, "library.archiveFilter", "Status"));
+            let archive_options: Vec<(String, String)> = vec![
+                (
+                    "active".to_string(),
+                    tr(app, "library.archiveActive", "Active"),
+                ),
+                (
+                    "archived".to_string(),
+                    tr(app, "library.archiveArchived", "Archive"),
+                ),
+                ("all".to_string(), tr(app, "library.archiveAll", "All")),
+            ];
+            let archive_current = if st.archive_filter.is_empty() {
+                "active".to_string()
+            } else {
+                st.archive_filter.clone()
+            };
+            if let Some(v) = filter_combo(
+                ui,
+                "library-archive",
+                &archive_options,
+                &archive_current,
+                Some(84.0),
+            ) {
+                st.archive_filter = v;
+            }
+        });
+        ui.vertical(|ui| {
+            field_label(ui, tr(app, "library.sort", "Sort"));
+            let sort_options: Vec<(String, String)> = vec![
+                (
+                    "title".to_string(),
+                    tr(app, "library.sortByTitle", "By title"),
+                ),
+                (
+                    "author".to_string(),
+                    tr(app, "library.sortByAuthor", "By author"),
+                ),
+                (
+                    "length".to_string(),
+                    tr(app, "library.sortByLength", "By length"),
+                ),
+                (
+                    "known".to_string(),
+                    tr(app, "library.sortByKnown", "Known words"),
+                ),
+                ("new".to_string(), tr(app, "library.sortByNew", "New words")),
+                (
+                    "learning".to_string(),
+                    tr(app, "library.sortByLearning", "Learning words"),
+                ),
+                (
+                    "progress".to_string(),
+                    tr(app, "library.sortByProgress", "By progress"),
+                ),
+                ("year".to_string(), tr(app, "library.sortByYear", "By date")),
+            ];
+            let sort_current = if st.sort_key.is_empty() {
+                "title".to_string()
+            } else {
+                st.sort_key.clone()
+            };
+            if let Some(v) =
+                filter_combo(ui, "library-sort", &sort_options, &sort_current, Some(102.0))
+            {
+                st.sort_key = v;
+            }
+        });
+        ui.vertical(|ui| {
+            ui.add_space(17.0);
+            let dir_icon = if st.sort_reverse {
+                crate::svg_assets::UiIcon::ArrowDown
+            } else {
+                crate::svg_assets::UiIcon::ArrowUp
+            };
+            let hover = if st.sort_reverse {
+                "Sort descending (click for ascending)"
+            } else {
+                "Sort ascending (click for descending)"
+            };
+            let rev_resp = ui
+                .add(
+                    egui::Button::new("")
+                        .min_size(egui::vec2(28.0, 24.0))
+                        .fill(if st.sort_reverse {
+                            tokens.accent
+                        } else {
+                            tokens.panel_strong
+                        })
+                        .stroke(egui::Stroke::new(1.0, tokens.line)),
+                )
+                .on_hover_text(hover);
+            crate::svg_assets::paint_icon_at(
+                ui.ctx(),
+                ui.painter(),
+                rev_resp.rect.center(),
+                14.0,
+                dir_icon,
+                if st.sort_reverse {
                     tokens.accent_ink
                 } else {
                     tokens.ink
-                }))
-                .fill(if st.sort_reverse {
-                    tokens.accent
-                } else {
-                    tokens.panel_strong
-                })
-                .stroke(egui::Stroke::new(1.0, tokens.line)),
-            )
-            .on_hover_text(tr(app, "library.sortReverse", "Reverse sort"));
-        if reverse_button.clicked() {
-            st.sort_reverse = !st.sort_reverse;
-        }
+                },
+            );
+            if rev_resp.clicked() {
+                st.sort_reverse = !st.sort_reverse;
+            }
+        });
     });
 }
 
 /// Desktop single-row filter controls with labels stacked above each control
-/// so Search, Level, Status, Sort, and the reverse toggle share one baseline.
+/// so Search, Level, Status, Sort, and the directional arrow share one baseline.
 fn library_filter_row_desktop(
     ui: &mut egui::Ui,
     app: &WordHunterApp,
     tokens: &crate::app::ThemeTokens,
     st: &mut LibraryState,
+    compact_widths: bool,
 ) {
     let field_label = |ui: &mut egui::Ui, text: String| {
         ui.label(
@@ -1670,14 +1708,25 @@ fn library_filter_row_desktop(
                 .color(tokens.muted),
         );
     };
-    ui.spacing_mut().item_spacing.x = 10.0;
+    let search_w = if compact_widths { 116.0 } else { 142.0 };
+    let level_w = if compact_widths { 64.0 } else { 76.0 };
+    let status_w = if compact_widths { 76.0 } else { 88.0 };
+    let sort_w = if compact_widths { 92.0 } else { 104.0 };
+    ui.spacing_mut().item_spacing.x = if compact_widths { 7.0 } else { 10.0 };
     ui.vertical(|ui| {
         field_label(ui, tr(app, "library.search", "Search"));
-        ui.add(
+        let search_resp = ui.add(
             egui::TextEdit::singleline(&mut st.search)
                 .hint_text(tr(app, "library.searchPlaceholder", "Kafka, Goethe, B1…"))
-                .desired_width(136.0),
+                .margin(egui::Margin {
+                    left: 8,
+                    right: 24,
+                    top: 4,
+                    bottom: 4,
+                })
+                .desired_width(search_w),
         );
+        crate::app::paint_search_slash_badge(ui, search_resp.rect, tokens);
     });
     ui.vertical(|ui| {
         field_label(ui, tr(app, "library.level", "Level"));
@@ -1700,7 +1749,7 @@ fn library_filter_row_desktop(
             "library-level",
             &level_options,
             &level_current,
-            Some(76.0),
+            Some(level_w),
         ) {
             st.level_filter = v;
         }
@@ -1728,7 +1777,7 @@ fn library_filter_row_desktop(
             "library-archive",
             &archive_options,
             &archive_current,
-            Some(88.0),
+            Some(status_w),
         ) {
             st.archive_filter = v;
         }
@@ -1773,30 +1822,48 @@ fn library_filter_row_desktop(
             "library-sort",
             &sort_options,
             &sort_current,
-            Some(104.0),
+            Some(sort_w),
         ) {
             st.sort_key = v;
         }
     });
     ui.vertical(|ui| {
         ui.add_space(17.0);
-        let reverse_button = ui
+        let dir_icon = if st.sort_reverse {
+            crate::svg_assets::UiIcon::ArrowDown
+        } else {
+            crate::svg_assets::UiIcon::ArrowUp
+        };
+        let hover = if st.sort_reverse {
+            "Sort descending (click for ascending)"
+        } else {
+            "Sort ascending (click for descending)"
+        };
+        let rev_resp = ui
             .add(
-                egui::Button::new(egui::RichText::new("⇅").color(if st.sort_reverse {
-                    tokens.accent_ink
-                } else {
-                    tokens.ink
-                }))
-                .min_size(egui::vec2(28.0, 22.0))
-                .fill(if st.sort_reverse {
-                    tokens.accent
-                } else {
-                    tokens.panel_strong
-                })
-                .stroke(egui::Stroke::new(1.0, tokens.line)),
+                egui::Button::new("")
+                    .min_size(egui::vec2(28.0, 24.0))
+                    .fill(if st.sort_reverse {
+                        tokens.accent
+                    } else {
+                        tokens.panel_strong
+                    })
+                    .stroke(egui::Stroke::new(1.0, tokens.line)),
             )
-            .on_hover_text(tr(app, "library.sortReverse", "Reverse sort"));
-        if reverse_button.clicked() {
+            .on_hover_text(hover);
+        crate::svg_assets::paint_icon_at(
+            ui.ctx(),
+            ui.painter(),
+            rev_resp.rect.center(),
+            14.0,
+            dir_icon,
+            if st.sort_reverse {
+                tokens.accent_ink
+            } else {
+                tokens.ink
+            },
+        );
+        if rev_resp.clicked() {
             st.sort_reverse = !st.sort_reverse;
         }
     });
@@ -1931,13 +1998,14 @@ fn paint_segmented_bar(
     tokens: &crate::app::ThemeTokens,
 ) {
     let w = ui.available_width().max(40.0);
-    let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(w, 5.0), egui::Sense::hover());
+    let bar_h = 7.0;
+    let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(w, bar_h), egui::Sense::hover());
     let p = ui.painter();
-    let r = egui::CornerRadius::same(3);
-    p.rect_filled(bar_rect, r, tokens.panel_strong);
+    let r = egui::CornerRadius::same(4);
+    p.rect_filled(bar_rect, r, tokens.line.gamma_multiply(0.75));
     let known_w = (w * (known_pct.min(100) as f32 / 100.0)).round();
     if known_w > 0.0 {
-        let known_rect = egui::Rect::from_min_size(bar_rect.min, egui::vec2(known_w, 5.0));
+        let known_rect = egui::Rect::from_min_size(bar_rect.min, egui::vec2(known_w, bar_h));
         p.rect_filled(known_rect, r, tokens.green);
     }
     let learn_w =
@@ -1945,7 +2013,7 @@ fn paint_segmented_bar(
     if learn_w > 0.0 {
         let learn_rect = egui::Rect::from_min_size(
             egui::pos2(bar_rect.left() + known_w, bar_rect.top()),
-            egui::vec2(learn_w, 5.0),
+            egui::vec2(learn_w, bar_h),
         );
         p.rect_filled(learn_rect, r, tokens.blue);
     }
@@ -2289,19 +2357,38 @@ fn show_import_card(
             );
         }
         _ => {
-            // --- Import books / texts button ---
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new(tr(app, "import.fileLabel", "Import books / texts"))
-                            .color(tokens.ink),
-                    )
+            // --- Choose files action button (distinct verb from dropdown above) ---
+            let choose_label = tr(app, "import.chooseFiles", "Choose files…");
+            let choose_resp = ui.add(
+                egui::Button::new("")
                     .fill(tokens.panel_strong)
                     .stroke(egui::Stroke::new(1.0, tokens.line))
                     .min_size(egui::vec2(ui.available_width(), 38.0)),
-                )
-                .clicked()
-            {
+            );
+            let font = egui::FontId::proportional(14.5);
+            let text_w = ui
+                .painter()
+                .layout_no_wrap(choose_label.clone(), font.clone(), tokens.ink)
+                .size()
+                .x;
+            let total_w = 16.0 + 8.0 + text_w;
+            let start_x = choose_resp.rect.center().x - total_w * 0.5;
+            crate::svg_assets::paint_icon_at(
+                ui.ctx(),
+                ui.painter(),
+                egui::pos2(start_x + 8.0, choose_resp.rect.center().y),
+                16.0,
+                crate::svg_assets::UiIcon::FileText,
+                tokens.ink,
+            );
+            ui.painter().text(
+                egui::pos2(start_x + 24.0, choose_resp.rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                choose_label,
+                font,
+                tokens.ink,
+            );
+            if choose_resp.clicked() {
                 #[cfg(not(target_os = "android"))]
                 {
                     if let Some(path) = rfd::FileDialog::new()
@@ -2708,15 +2795,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     });
 
-    // --- Import column (right on desktop; on-demand modal when compact) -----
-    let compact = ui.available_width() < 700.0;
+    // --- Import column (docked only on wide desktop >= 940px content; modal otherwise) ---
+    let compact = ui.available_width() < 560.0;
+    let dock_import = ui.available_width() >= 940.0;
     let import_card_frame = egui::Frame::new()
         .fill(tokens.panel)
         .stroke(egui::Stroke::new(1.0, tokens.line))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(16))
         .outer_margin(egui::Margin::same(8));
-    let (add_request, youtube_request) = if compact {
+    let (add_request, youtube_request) = if !dock_import {
         let mobile_open = state_lock().mobile_import_open;
         if mobile_open {
             let mut add_req = None;
@@ -2730,7 +2818,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 .movable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .fixed_size(egui::vec2(
-                    (screen.width() - 24.0).max(280.0),
+                    (screen.width() - 24.0).clamp(280.0, 560.0),
                     (screen.height() - 48.0).max(320.0),
                 ))
                 .frame(
@@ -2904,17 +2992,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         .stroke(egui::Stroke::new(1.0, tokens.line)),
                                 )
                                 .on_hover_text("Filters");
-                            let cc = chevron_resp.rect.center();
-                            let dy = if st.mobile_filters_open { -2.5 } else { 2.5 };
-                            let s = egui::Stroke::new(1.8, tokens.ink);
-                            ui.painter().add(egui::Shape::line(
-                                vec![
-                                    cc + egui::vec2(-5.5, -dy),
-                                    cc + egui::vec2(0.0, dy),
-                                    cc + egui::vec2(5.5, -dy),
-                                ],
-                                s,
-                            ));
+                            crate::svg_assets::paint_icon_at(
+                                ui.ctx(),
+                                ui.painter(),
+                                chevron_resp.rect.center(),
+                                16.0,
+                                if st.mobile_filters_open {
+                                    crate::svg_assets::UiIcon::ChevronUp
+                                } else {
+                                    crate::svg_assets::UiIcon::ChevronDown
+                                },
+                                tokens.ink,
+                            );
                             if chevron_resp.clicked() {
                                 st.mobile_filters_open = !st.mobile_filters_open;
                             }
@@ -2922,39 +3011,106 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     });
                     if st.mobile_filters_open {
                         ui.add_space(8.0);
-                        ui.add(
+                        let search_resp = ui.add(
                             egui::TextEdit::singleline(&mut st.search)
                                 .hint_text(tr(
                                     app,
                                     "library.searchPlaceholder",
                                     "Kafka, Goethe, B1…",
                                 ))
+                                .margin(egui::Margin {
+                                    left: 8,
+                                    right: 24,
+                                    top: 4,
+                                    bottom: 4,
+                                })
                                 .desired_width(ui.available_width()),
                         );
+                        crate::app::paint_search_slash_badge(ui, search_resp.rect, &tokens);
                         library_filter_row(ui, app, &tokens, &mut st);
                     }
                 } else {
-                    let stacked_header = ui.available_width() < 760.0;
-                    if stacked_header {
+                    let single_row_header = ui.available_width() >= 620.0;
+                    if !single_row_header {
                         ui.vertical(|ui| {
-                            title_block(ui);
+                            ui.horizontal(|ui| {
+                                title_block(ui);
+                                if !dock_import {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new(tr(
+                                                            app,
+                                                            "library.import",
+                                                            "Import",
+                                                        ))
+                                                        .color(tokens.ink),
+                                                    )
+                                                    .fill(tokens.panel_strong)
+                                                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                                                    .min_size(egui::vec2(72.0, 32.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                st.mobile_import_open = true;
+                                            }
+                                        },
+                                    );
+                                }
+                            });
                             ui.add_space(6.0);
-                            ui.add(
+                            let search_resp = ui.add(
                                 egui::TextEdit::singleline(&mut st.search)
                                     .hint_text(tr(
                                         app,
                                         "library.searchPlaceholder",
                                         "Kafka, Goethe, B1…",
                                     ))
+                                    .margin(egui::Margin {
+                                        left: 8,
+                                        right: 24,
+                                        top: 4,
+                                        bottom: 4,
+                                    })
                                     .desired_width(ui.available_width().min(260.0)),
                             );
+                            crate::app::paint_search_slash_badge(ui, search_resp.rect, &tokens);
                             library_filter_row(ui, app, &tokens, &mut st);
                         });
                     } else {
+                        let compact_widths = ui.available_width() < 780.0;
                         ui.horizontal(|ui| {
                             title_block(ui);
-                            ui.add_space(16.0);
-                            library_filter_row_desktop(ui, app, &tokens, &mut st);
+                            ui.add_space(if compact_widths { 10.0 } else { 16.0 });
+                            library_filter_row_desktop(ui, app, &tokens, &mut st, compact_widths);
+                            if !dock_import {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(tr(
+                                                        app,
+                                                        "library.import",
+                                                        "Import",
+                                                    ))
+                                                    .color(tokens.ink),
+                                                )
+                                                .fill(tokens.panel_strong)
+                                                .stroke(egui::Stroke::new(1.0, tokens.line))
+                                                .min_size(egui::vec2(66.0, 32.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            st.mobile_import_open = true;
+                                        }
+                                    },
+                                );
+                            }
                         });
                     }
                 }
@@ -3115,9 +3271,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             let stats_mode =
                                                 app.data.prefs.card_stats_mode.as_str();
                                             let stat_locale = app.data.prefs.locale.as_str();
-                                            ui.horizontal_wrapped(|ui| {
+                                            ui.columns(3, |cols| {
                                                 stat_label(
-                                                    ui,
+                                                    &mut cols[0],
                                                     row.known_pct,
                                                     row.known_count,
                                                     stats_mode,
@@ -3126,9 +3282,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     tokens.green,
                                                     tokens.muted,
                                                 );
-                                                ui.add_space(12.0);
                                                 stat_label(
-                                                    ui,
+                                                    &mut cols[1],
                                                     row.learning_pct,
                                                     row.learning_count,
                                                     stats_mode,
@@ -3137,9 +3292,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     tokens.blue,
                                                     tokens.muted,
                                                 );
-                                                ui.add_space(12.0);
                                                 stat_label(
-                                                    ui,
+                                                    &mut cols[2],
                                                     row.new_pct,
                                                     row.new_count,
                                                     stats_mode,
@@ -3152,8 +3306,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             ui.add_space(4.0);
                                             ui.separator();
                                             ui.add_space(2.0);
-                                            ui.horizontal(|ui| {
-                                                ui.vertical(|ui| {
+                                            ui.columns(2, |cols| {
+                                                cols[0].vertical(|ui| {
                                                     ui.label(
                                                         egui::RichText::new(format_count(
                                                             row.words,
@@ -3168,8 +3322,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                             .color(tokens.muted),
                                                     );
                                                 });
-                                                ui.add_space(16.0);
-                                                ui.vertical(|ui| {
+                                                cols[1].vertical(|ui| {
                                                     ui.label(
                                                         egui::RichText::new(format_count(
                                                             row.unique_words,
@@ -3230,30 +3383,64 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             cancel_clicked.set(true);
                                         }
                                     } else {
-                                        let read_width = (ui.available_width() - 48.0).max(90.0);
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new("▶  Read")
-                                                        .strong()
-                                                        .color(tokens.accent_ink),
-                                                )
+                                        let menu_size = if cfg!(target_os = "android") {
+                                            44.0
+                                        } else {
+                                            38.0
+                                        };
+                                        let read_width =
+                                            (ui.available_width() - menu_size - 10.0).max(90.0);
+                                        let read_resp = ui.add(
+                                            egui::Button::new("")
                                                 .fill(tokens.accent)
                                                 .min_size(egui::vec2(read_width, 38.0)),
+                                        );
+                                        let read_label = tr(app, "library.read", "Read");
+                                        let rfont = egui::FontId::proportional(14.5);
+                                        let rtw = ui
+                                            .painter()
+                                            .layout_no_wrap(
+                                                read_label.clone(),
+                                                rfont.clone(),
+                                                tokens.accent_ink,
                                             )
-                                            .clicked()
-                                        {
+                                            .size()
+                                            .x;
+                                        let rstart =
+                                            read_resp.rect.center().x - (15.0 + 7.0 + rtw) * 0.5;
+                                        crate::svg_assets::paint_icon_at(
+                                            ui.ctx(),
+                                            ui.painter(),
+                                            egui::pos2(rstart + 7.5, read_resp.rect.center().y),
+                                            15.0,
+                                            crate::svg_assets::UiIcon::Play,
+                                            tokens.accent_ink,
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rstart + 22.0, read_resp.rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            read_label,
+                                            rfont,
+                                            tokens.accent_ink,
+                                        );
+                                        if read_resp.clicked() {
                                             open_clicked.set(true);
                                         }
-                                        let menu_resp = ui.add(
-                                            egui::Button::new(
-                                                egui::RichText::new("⋯")
-                                                    .size(18.0)
-                                                    .color(tokens.muted),
+                                        let menu_resp = ui
+                                            .add(
+                                                egui::Button::new("")
+                                                    .fill(tokens.panel_strong)
+                                                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                                                    .min_size(egui::vec2(menu_size, 38.0)),
                                             )
-                                            .fill(egui::Color32::TRANSPARENT)
-                                            .stroke(egui::Stroke::NONE)
-                                            .min_size(egui::vec2(38.0, 38.0)),
+                                            .on_hover_text("More actions");
+                                        crate::svg_assets::paint_icon_at(
+                                            ui.ctx(),
+                                            ui.painter(),
+                                            menu_resp.rect.center(),
+                                            18.0,
+                                            crate::svg_assets::UiIcon::MoreHorizontal,
+                                            tokens.ink,
                                         );
                                         egui::Popup::menu(&menu_resp).show(|ui| {
                                             ui.set_min_width(140.0);
