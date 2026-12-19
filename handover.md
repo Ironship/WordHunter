@@ -1,7 +1,7 @@
 # WordHunter — Native (Rust/egui) Migration Handover
 
 > Written 2026-12-18 (updated 2026-12-19) for a successor AI model taking over the migration.
-> Branch: `feat/egui-native-oneshot` (99 commits ahead of `main`, HEAD is the commit updating this file).
+> Branch: `feat/egui-native-oneshot` (101 commits ahead of `main`, HEAD is the commit updating this file).
 > The user speaks Polish — answer in Polish. This document is in English for the model.
 
 ## 0. TL;DR
@@ -26,7 +26,8 @@ Verify by running existing tests, cargo/clippy, and GUI runs instead.
 | `src-tauri/` | Production Rust backend (reference implementation for most features) |
 | `src/web/` | Production TypeScript frontend (reference for GUI behavior, locales in `src/web/i18n/*.json`) |
 | `native/` | The native egui app (this migration) |
-| `native/src/lib.rs` | App entry, fonts, window placement (Dell-first), `android_main` + JNI seeding |
+| `native/src/lib.rs` | App entry, desktop `wgpu` (Vulkan/Metal) + `glow` renderer selection (`WORDHUNTER_NATIVE_RENDERER=wgpu|glow`), fonts, window placement (Dell-first), `android_main` + JNI seeding |
+| `native/src/profiler.rs` | Opt-in frame profiler & deterministic scroll benchmark (`WORDHUNTER_NATIVE_PROFILE`, `WORDHUNTER_NATIVE_BENCH_SCROLL`, `WORDHUNTER_NATIVE_BENCH_TEXT`, `WORDHUNTER_NATIVE_SELECT_FIRST_WORD`) — zero overhead when unset |
 | `native/src/main.rs` | Desktop binary entry |
 | `native/src/app.rs` | Shell (sidebar/header), theme, shared AI SSE worker, view routing |
 | `native/src/model.rs` | Data model: `Prefs`, `TextDoc`, `WordEntry`, bookmarks, colors |
@@ -306,10 +307,25 @@ only *called* on Android). Seeded in `android_main` from `AndroidApp::vm_as_ptr(
 
 | | Native egui | Tauri original |
 |---|---|---|
-| Binary | 22,320,640 B (~21.29 MB, incl. 60 starter books + SVG covers + 49 Lucide/UI SVGs + `resvg`); Android release APK 10,670,494 B (~10.18 MB) | portable 41,277,440 B; installed = 7 processes |
+| Binary | 25,887,232 B (~24.69 MB, incl. `wgpu` Vulkan/Metal + `glow` fallback + 60 starter books + SVG covers + 49 Lucide/UI SVGs + `resvg`); Android release APK 10,695,070 B (~10.20 MB, `glow` only) | portable 41,277,440 B; installed = 7 processes |
 | Launch → window | 575/903/1217 ms (median 903) | launch→port 3301/4103 ms |
 | Idle memory | ~114 MB RSS, one process | ΣWorkingSet 676 MB / ΣPrivate 660 MB (main 169 + WebView2 tree) |
 | Idle CPU | 0.00 s per 10 s | — |
+
+Reader scroll benchmark (`Perspektiven im Gespräch: Deutsch B2`, 26 pages, 4,902 unique words,
+`1920×1080` fullscreen on `DELL P2419H`, `NVIDIA GeForce RTX 4090`, driver `617.14`,
+120 frames after 5 warmup frames, `WORDHUNTER_NATIVE_BENCH_SCROLL=120`):
+
+| Backend | CPU-limited FPS | `total` mean / p50 / p95 / p99 | `tokenize` mean | `stats` mean | `layout` mean | `paint` mean |
+|---|---:|---|---:|---:|---:|---:|
+| **BEFORE** (`Glow/OpenGL`, uncached) | **19.5 FPS** | `51.335` / `50.741` / `53.545` / `54.124` ms | `45.754` ms | `1.500` ms | `0.206` ms | `0.000` ms |
+| **AFTER** (`Wgpu/Vulkan`, RTX 4090) | **2,177.3 FPS** (~112×) | `0.459` / `0.402` / `0.462` / `0.635` ms (max `5.873` ms) | `0.000` ms | `0.000` ms | `0.043` ms | `0.000` ms |
+| **AFTER** (`Glow/OpenGL`, RTX 4090) | **2,373.9 FPS** (~122×) | `0.421` / `0.398` / `0.582` / `0.630` ms (max `0.718` ms) | `0.000` ms | `0.000` ms | `0.000` ms | `0.002` ms |
+
+Notes on GPU backend (`wgpu` v30 via `eframe::wgpu_no_default_features`): DX12 was excluded on
+Windows to avoid a `windows@0.54.0` (`cpal`/`rodio`) vs `windows@0.62.2` (`wgpu-hal`) conflict in
+`gpu-allocator`; desktop uses `wgpu` Vulkan/Metal (`WORDHUNTER_NATIVE_RENDERER=wgpu`, default) with
+`Glow/OpenGL` fallback (`WORDHUNTER_NATIVE_RENDERER=glow`). Android stays strictly on `Glow`.
 
 Save round-trip at 1,017 records (Tauri release portable): 222 ms warm / 529 ms cold.
 Native release store at 1,017 vocab records + 5 texts (`state.yaml` 623,028 B,
@@ -337,7 +353,7 @@ and **53.73 ms 1-word delete** (1 tombstone).
 5. ~~Android SAF pickers (all sites) + Android native TTS + `TMPDIR` fix~~ **Done** (`7e190fb`).
 6. ~~Native save timing at 1,017 records~~ **Done** (`0c8c1ee`, `docs/performance-native-1000.json`).
 7. ~~Real SVG flags (`resvg`), 60 starter books, experiment chrome removal, mobile Import modal, Library/Reader/Vocab/Flashcards polish, Android vector icons, AI `/v1/models` discovery~~ **Done** (`73e072d`..`5d64b27`).
-8. Keep clippy at baseline (46 warnings) and `cargo fmt` clean; commit per feature, push branch.
+8. `cargo fmt --check` clean; `rustc` stays at 4 warnings / 0 errors; `cargo clippy --lib` exits 0 (`146` warnings under Rust `1.100.1` default lints, mostly pre-existing style lints in `reader.rs`). Commit per feature, push branch.
 
 ## 12. Working style expected by the user
 
@@ -348,8 +364,11 @@ and **53.73 ms 1-word delete** (1 tombstone).
 - Branch workflow: `feat/egui-native-oneshot`, descriptive commit messages, push after committing.
 - Never add unit tests (project rule, `AGENTS.md`). Scratch probes belong in `%TEMP%`, not the repo.
 
-## 13. Commit highlights (newest first, see `git log` for all 99)
+## 13. Commit highlights (newest first, see `git log` for all 101)
 
+- *(this commit)* GPU rendering (`wgpu` Vulkan/Metal on desktop + `glow` fallback/Android), opt-in `profiler.rs` (`19.5 FPS` → `2,177 FPS` Wgpu / `2,374 FPS` Glow), 3-tier Reader cache (`CachedReaderDoc` + `CachedPageLayout` + viewport culling), `app.rs` `data_rev`/theme/topbar caching, lazy Library starter-book stats, cached/viewport-culled Vocabulary list, fullscreen alignment across all views (flush Reader card + inner centered text, 3-col Library, centered Discover/Translator/Settings/Export/Graphs/Help, flush Graphs `Range`), and spacious Reader Word Panel (`340..=720` clamp, 2×2 semantic `STATUS` buttons, single-row `[M][Space][Y][X]`, collapsible shortcuts). Verified on `DELL P2419H` (`1920×1080`, `844` real vocab entries / `758` active) and `emulator-5554` (`10,695,070 B` APK, `WHJNI` TTS `ready=true`).
+- `abb2d83` Use shared WordHunter production `records/v1` directory and `native-state.yaml` by default on desktop (excluding `pref` from tombstones so Tauri-only prefs like `pref:__discover` are preserved).
+- `8d10625` Handover update after historical GitHub issues/discussions fixes.
 - `4a5c116` Normalize Ollama AI endpoints (`Disc #295`) + quick-fill button, Anki TSV import target status (`Disc #279`), desktop `http(s)` URL allowlist (`#93`), Discover HTTP timeouts & redirect host allowlist (`#103`).
 - `08796d9` Reader debounced scroll-position persistence (`Disc #59 pt 2`), status-tinted word card & mobile bottom sheet (`#60`, verified on `emulator-5554`), configurable PDF OCR outline thickness (`Disc #59 pt 1`).
 - `3d4b4a1` Track `translation_source` / `translation_language` / `translation_auto_rejected` (`#289`) so switching UI language re-translates automatic entries without touching manual/imported ones.

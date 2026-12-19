@@ -394,6 +394,14 @@ pub struct WordHunterApp {
     /// Last applied `uiScale` percent; the egui zoom factor is
     /// reapplied only when the pref changes.
     last_ui_scale: f64,
+    /// Monotonic revision bumped whenever `self.data` mutates (saves, reloads,
+    /// language switches) so view caches invalidate in O(1).
+    pub data_rev: u64,
+    /// Last applied `(theme, touch_controls)` so `apply_theme` skips
+    /// `ctx.global_style_mut` on unchanged frames.
+    last_applied_theme: Option<(String, bool)>,
+    /// Cached topbar vocabulary summary `(lang, data_rev, total, known, learning, new)`.
+    topbar_counts_cache: Option<(String, u64, usize, usize, usize, usize)>,
     strings: HashMap<String, String>,
     /// Pending GitHub latest-release check (background thread, polled
     /// every frame like the Discover view's workers).
@@ -857,6 +865,9 @@ impl WordHunterApp {
             show_onboarding,
             last_font_theme: None,
             last_ui_scale: 0.0,
+            data_rev: 1,
+            last_applied_theme: None,
+            topbar_counts_cache: None,
             strings,
             pending_update_check: None,
             update_check_manual: false,
@@ -870,6 +881,33 @@ impl WordHunterApp {
         if let Ok(name) = std::env::var("WORDHUNTER_NATIVE_INITIAL_VIEW") {
             if let Some(view) = View::from_name(&name) {
                 app.view = view;
+            }
+        }
+        // Optional benchmark text override (WORDHUNTER_NATIVE_BENCH_TEXT matches
+        // user text or bundled starter-book id/title substring and opens Reader).
+        if let Some(needle) = crate::profiler::bench_text_filter() {
+            let needle_lc = needle.to_lowercase();
+            let matched_user = app
+                .data
+                .texts
+                .iter()
+                .find(|t| {
+                    t.id.to_lowercase().contains(&needle_lc)
+                        || t.title.to_lowercase().contains(&needle_lc)
+                })
+                .map(|t| t.id.clone());
+            let matched_builtin = matched_user.or_else(|| {
+                crate::starter_books::catalog()
+                    .iter()
+                    .find(|b| {
+                        b.id.to_lowercase().contains(&needle_lc)
+                            || b.title.to_lowercase().contains(&needle_lc)
+                    })
+                    .map(|b| b.id.clone())
+            });
+            if let Some(id) = matched_builtin {
+                app.selected_text_id = Some(id);
+                app.view = View::Reader;
             }
         }
         // Startup update check (production gate: checks wait for the
@@ -1247,6 +1285,7 @@ impl WordHunterApp {
             }
             self.data.prefs.language_onboarding_done = true;
             self.show_onboarding = false;
+            self.bump_data_rev();
             self.save();
         }
     }
@@ -1255,7 +1294,12 @@ impl WordHunterApp {
         self.data.current_lang()
     }
 
+    pub fn bump_data_rev(&mut self) {
+        self.data_rev = self.data_rev.wrapping_add(1).max(1);
+    }
+
     pub fn save(&mut self) {
+        self.bump_data_rev();
         match self.store.save(&self.data) {
             Ok(()) => {}
             Err(e) => self.set_status(format!("Save failed: {e}")),
@@ -1545,17 +1589,24 @@ pub(crate) fn paint_flag(painter: &egui::Painter, rect: egui::Rect, code: &str) 
 
 impl eframe::App for WordHunterApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::profiler::begin_frame();
         let ctx = ui.ctx().clone();
         let theme = self.data.prefs.theme.clone();
         if self.last_font_theme.as_deref() != Some(theme.as_str()) {
             crate::set_app_fonts(&ctx, theme == "pixel");
             self.last_font_theme = Some(theme.clone());
         }
-        apply_theme(
-            &ctx,
-            &theme,
-            self.data.prefs.touch_controls && !cfg!(target_os = "android"),
-        );
+        let touch_flag = self.data.prefs.touch_controls && !cfg!(target_os = "android");
+        let need_theme = self
+            .last_applied_theme
+            .as_ref()
+            .is_none_or(|(prev_theme, prev_touch)| {
+                prev_theme != &theme || *prev_touch != touch_flag
+            });
+        if need_theme {
+            apply_theme(&ctx, &theme, touch_flag);
+            self.last_applied_theme = Some((theme.clone(), touch_flag));
+        }
         let tokens = tokens_for(&theme);
         // Interface scale (production `uiScale`, percent): apply the
         // egui zoom factor only when the pref changes.
@@ -1653,23 +1704,41 @@ impl eframe::App for WordHunterApp {
             )
             .show(ui, |ui| {
                 if !focus_reader {
-                    let words = self.data.profile().map(|p| p.vocab.len()).unwrap_or(0);
-                    let (known, learning, new_words) = match self.data.profile() {
-                        Some(p) => {
-                            let mut known = 0usize;
-                            let mut learning = 0usize;
-                            let mut new_words = 0usize;
-                            for w in p.vocab.values() {
-                                match w.status.as_str() {
-                                    "known" => known += 1,
-                                    "learning" => learning += 1,
-                                    "new" => new_words += 1,
-                                    _ => {}
-                                }
-                            }
-                            (known, learning, new_words)
+                    let cur_lang = self.current_lang();
+                    let (words, known, learning, new_words) = match &self.topbar_counts_cache {
+                        Some((cached_lang, cached_rev, w, k, l, n))
+                            if cached_lang == &cur_lang && *cached_rev == self.data_rev =>
+                        {
+                            (*w, *k, *l, *n)
                         }
-                        None => (0, 0, 0),
+                        _ => {
+                            let computed = match self.data.profile() {
+                                Some(p) => {
+                                    let mut known = 0usize;
+                                    let mut learning = 0usize;
+                                    let mut new_words = 0usize;
+                                    for w in p.vocab.values() {
+                                        match w.status.as_str() {
+                                            "known" => known += 1,
+                                            "learning" => learning += 1,
+                                            "new" => new_words += 1,
+                                            _ => {}
+                                        }
+                                    }
+                                    (p.vocab.len(), known, learning, new_words)
+                                }
+                                None => (0, 0, 0, 0),
+                            };
+                            self.topbar_counts_cache = Some((
+                                cur_lang,
+                                self.data_rev,
+                                computed.0,
+                                computed.1,
+                                computed.2,
+                                computed.3,
+                            ));
+                            computed
+                        }
                     };
                     let circle_icon_btn = |ui: &mut egui::Ui,
                                            icon: crate::svg_assets::UiIcon,
@@ -1757,6 +1826,7 @@ impl eframe::App for WordHunterApp {
                             ) {
                                 if let Ok(data) = self.store.load() {
                                     self.data = data;
+                                    self.bump_data_rev();
                                     self.reload_locale();
                                     self.set_status("Data reloaded");
                                 }
@@ -1799,6 +1869,7 @@ impl eframe::App for WordHunterApp {
                                     ) {
                                         if let Ok(data) = self.store.load() {
                                             self.data = data;
+                                            self.bump_data_rev();
                                             self.reload_locale();
                                             self.set_status("Data reloaded");
                                         }
@@ -2045,5 +2116,6 @@ impl eframe::App for WordHunterApp {
         if self.update_available.is_some() {
             self.show_update_window(ui.ctx());
         }
+        crate::profiler::end_frame(ui.ctx());
     }
 }

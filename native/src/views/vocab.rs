@@ -55,6 +55,12 @@ struct VocabUiState {
     /// Row whose delete button was clicked once (two-step confirm); the
     /// second click on the same row deletes the entry.
     armed_delete_key: Option<String>,
+    /// Cached filtered rows & counts keyed by `(lang, data_rev, search, source, status_filter)`.
+    cached_sig: Option<(String, u64, String, Option<String>, Vec<VocabStatus>)>,
+    cached_counts: [usize; 4],
+    cached_total: usize,
+    cached_source_titles: Vec<String>,
+    cached_rows: Vec<VocabRow>,
 }
 
 impl Default for VocabUiState {
@@ -73,6 +79,11 @@ impl Default for VocabUiState {
             editor_image_url: String::new(),
             last_synced_key: None,
             armed_delete_key: None,
+            cached_sig: None,
+            cached_counts: [0; 4],
+            cached_total: 0,
+            cached_source_titles: Vec::new(),
+            cached_rows: Vec::new(),
         }
     }
 }
@@ -158,6 +169,7 @@ fn percent_encode(value: &str) -> String {
     out
 }
 
+#[derive(Debug, Clone)]
 struct VocabRow {
     key: String,
     word: String,
@@ -380,7 +392,10 @@ fn vocab_columns(avail: f32) -> VocabCols {
     let gap = if avail < 480.0 { 3.0 } else { 4.0 };
     // Desktop fits the 7 production action icons in a crisp 4+3 two-row grid.
     let actions = 4.0 * btn + 3.0 * gap + if narrow { 0.0 } else { 14.0 };
-    let word = (avail * 0.19).clamp(48.0, COL_WORD);
+    let wide_table = avail >= 1100.0;
+    let word_cap = if wide_table { 230.0 } else { COL_WORD };
+    let trans_cap = if wide_table { 320.0 } else { COL_TRANSLATION };
+    let word = (avail * 0.19).clamp(48.0, word_cap);
     // Status floor must cover the widest pill in the matching font tier:
     // 14px/pad-18 needs ~86px (PL "Ignorowane"), 12px/pad-12 needs ~70px.
     // Below 480px the floor stays 76px so the minimum-width row still fits.
@@ -390,7 +405,7 @@ fn vocab_columns(avail: f32) -> VocabCols {
     let (translation, example) = if avail < 480.0 {
         (rest.max(54.0), 0.0)
     } else {
-        let t = (rest * 0.45).clamp(90.0, COL_TRANSLATION);
+        let t = (rest * 0.42).clamp(90.0, trans_cap);
         (t, (rest - t).max(40.0))
     };
     VocabCols {
@@ -409,23 +424,93 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     // Page title/eyebrow come from the app shell header.
 
-    // Per-status counts for the current profile.
-    let (counts, total) = match app.data.profile() {
-        Some(profile) => {
-            let mut counts = [0usize; 4];
-            for entry in profile.vocab.values() {
-                let idx = match entry.status {
-                    VocabStatus::New => 0,
-                    VocabStatus::Learning => 1,
-                    VocabStatus::Known => 2,
-                    VocabStatus::Ignored => 3,
-                };
-                counts[idx] += 1;
+    let lang = app.current_lang();
+    let cache_sig = (
+        lang.clone(),
+        app.data_rev,
+        state.search.clone(),
+        state.source_filter.clone(),
+        state.status_filter.clone(),
+    );
+    if state.cached_sig.as_ref() != Some(&cache_sig) {
+        let (counts, total) = match app.data.profile() {
+            Some(profile) => {
+                let mut counts = [0usize; 4];
+                for entry in profile.vocab.values() {
+                    let idx = match entry.status {
+                        VocabStatus::New => 0,
+                        VocabStatus::Learning => 1,
+                        VocabStatus::Known => 2,
+                        VocabStatus::Ignored => 3,
+                    };
+                    counts[idx] += 1;
+                }
+                (counts, profile.vocab.len())
             }
-            (counts, profile.vocab.len())
+            None => ([0usize; 4], 0),
+        };
+        let mut source_titles: Vec<String> = Vec::new();
+        if let Some(profile) = app.data.profile() {
+            for entry in profile.vocab.values() {
+                if !entry.source_title.is_empty() && !source_titles.contains(&entry.source_title) {
+                    source_titles.push(entry.source_title.clone());
+                }
+            }
         }
-        None => ([0usize; 4], 0),
-    };
+        source_titles.sort();
+
+        let variants: Vec<String> = tokenizer::normalize_search_variants(&state.search)
+            .into_iter()
+            .map(|v| v.to_lowercase())
+            .filter(|v| !v.is_empty())
+            .collect();
+        let mut rows: Vec<VocabRow> = Vec::new();
+        if let Some(profile) = app.data.profile() {
+            for (key, entry) in &profile.vocab {
+                if !state.status_filter.contains(&entry.status) {
+                    continue;
+                }
+                if let Some(wanted) = &state.source_filter {
+                    if entry.source_title != *wanted {
+                        continue;
+                    }
+                }
+                if !variants.is_empty() {
+                    let hay_key = key.to_lowercase();
+                    let hay_word = entry.word.to_lowercase();
+                    let hay_translation = entry.translation.to_lowercase();
+                    let matched = variants.iter().any(|v| {
+                        hay_key.contains(v.as_str())
+                            || hay_word.contains(v.as_str())
+                            || hay_translation.contains(v.as_str())
+                    });
+                    if !matched {
+                        continue;
+                    }
+                }
+                rows.push(VocabRow {
+                    key: key.clone(),
+                    word: if entry.word.is_empty() {
+                        key.clone()
+                    } else {
+                        entry.word.clone()
+                    },
+                    status: entry.status,
+                    translation: entry.translation.clone(),
+                    example: entry.example.clone(),
+                });
+            }
+        }
+        state.cached_counts = counts;
+        state.cached_total = total;
+        state.cached_source_titles = source_titles;
+        state.cached_rows = rows;
+        state.cached_sig = Some(cache_sig);
+    }
+    let counts = state.cached_counts;
+    let total = state.cached_total;
+    let source_titles = state.cached_source_titles.clone();
+    let total_filtered = state.cached_rows.len();
     let statuses = VocabStatus::all();
     let mut counts_line = format!("Total: {total}");
     for (i, status) in statuses.iter().enumerate() {
@@ -435,64 +520,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             counts[i]
         ));
     }
-
-    // Distinct non-empty word sources in the profile, for the source
-    // dropdown (empty-source entries are only shown under "All texts").
-    let mut source_titles: Vec<String> = Vec::new();
-    if let Some(profile) = app.data.profile() {
-        for entry in profile.vocab.values() {
-            if !entry.source_title.is_empty() && !source_titles.contains(&entry.source_title) {
-                source_titles.push(entry.source_title.clone());
-            }
-        }
-    }
-    source_titles.sort();
-
-    // Filtered rows (snapshot clones; BTreeMap iteration is key-ordered).
-    let variants: Vec<String> = tokenizer::normalize_search_variants(&state.search)
-        .into_iter()
-        .map(|v| v.to_lowercase())
-        .filter(|v| !v.is_empty())
-        .collect();
-    let mut rows: Vec<VocabRow> = Vec::new();
-    if let Some(profile) = app.data.profile() {
-        for (key, entry) in &profile.vocab {
-            if !state.status_filter.contains(&entry.status) {
-                continue;
-            }
-            if let Some(wanted) = &state.source_filter {
-                if entry.source_title != *wanted {
-                    continue;
-                }
-            }
-            if !variants.is_empty() {
-                let hay_key = key.to_lowercase();
-                let hay_word = entry.word.to_lowercase();
-                let hay_translation = entry.translation.to_lowercase();
-                let matched = variants.iter().any(|v| {
-                    hay_key.contains(v.as_str())
-                        || hay_word.contains(v.as_str())
-                        || hay_translation.contains(v.as_str())
-                });
-                if !matched {
-                    continue;
-                }
-            }
-            rows.push(VocabRow {
-                key: key.clone(),
-                word: if entry.word.is_empty() {
-                    key.clone()
-                } else {
-                    entry.word.clone()
-                },
-                status: entry.status,
-                translation: entry.translation.clone(),
-                example: entry.example.clone(),
-            });
-        }
-    }
-    let total_filtered = rows.len();
-    let lang = app.current_lang();
     let dictionary_template = app.data.prefs.dictionary_url.clone();
 
     // Row actions collected while rendering, applied after the widgets.
@@ -509,9 +536,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     #[cfg(target_os = "android")]
     if let Some(outcome) = crate::android_jni::poll_document_picker_for("vocab-export-txt") {
         if let Ok(uri) = outcome {
-            let txt = build_visible_txt(&rows);
+            let txt = build_visible_txt(&state.cached_rows);
             match crate::android_jni::write_bytes_to_picker_uri(&uri, txt.as_bytes()) {
-                Ok(()) => app.set_status(format!("Exported {} words to TXT.", rows.len())),
+                Ok(()) => app.set_status(format!(
+                    "Exported {} words to TXT.",
+                    state.cached_rows.len()
+                )),
                 Err(e) => app.set_status(format!("Export failed: {e}")),
             }
         }
@@ -519,16 +549,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     #[cfg(target_os = "android")]
     if let Some(outcome) = crate::android_jni::poll_document_picker_for("vocab-export-anki") {
         if let Ok(uri) = outcome {
-            let tsv = build_visible_anki_tsv(&rows);
+            let tsv = build_visible_anki_tsv(&state.cached_rows);
             match crate::android_jni::write_bytes_to_picker_uri(&uri, tsv.as_bytes()) {
-                Ok(()) => app.set_status(format!("Exported {} words to Anki TSV.", rows.len())),
+                Ok(()) => app.set_status(format!(
+                    "Exported {} words to Anki TSV.",
+                    state.cached_rows.len()
+                )),
                 Err(e) => app.set_status(format!("Export failed: {e}")),
             }
         }
     }
 
     // --- Full-height word-list card (matches pc-word-base.png) -------------
-    let max_height = (ui.available_height() - 180.0).max(160.0);
     egui::Frame::new()
         .fill(tokens.panel)
         .stroke(egui::Stroke::new(1.0, tokens.line))
@@ -878,23 +910,61 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
             ui.add_space(4.0);
 
-            // Manual rows: fixed cells + flexible example + icon actions.
+            // Manual rows: fixed cells + flexible example + icon actions (viewport-culled).
+            let footer_reserve = if total_filtered > MAX_RENDERED_ROWS {
+                28.0
+            } else {
+                0.0
+            };
+            let list_max_h = (ui.available_height() - footer_reserve).max(160.0);
+            let mut next_armed_delete = state.armed_delete_key.clone();
+            let rows_slice: &[VocabRow] = &state.cached_rows;
             egui::ScrollArea::vertical()
                 .id_salt("vocab-list")
-                .max_height(max_height)
-                .show(ui, |ui| {
-                    if rows.is_empty() {
+                .auto_shrink([false, false])
+                .max_height(list_max_h)
+                .show_viewport(ui, |ui, viewport| {
+                    if rows_slice.is_empty() {
                         ui.label(app.t("vocab.empty"));
                         return;
                     }
-                    for (row_idx, row) in rows.iter().take(MAX_RENDERED_ROWS).enumerate() {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let total_row_w = ui.available_width();
+                    let min_row_h = if cols.btn >= 30.0 { 72.0 } else { 40.0 };
+                    let mut cursor_y = 0.0_f32;
+                    for (row_idx, row) in rows_slice.iter().take(MAX_RENDERED_ROWS).enumerate() {
+                        let example_w = cols.example;
+                        let lines = estimated_lines(&row.translation, cols.translation, 7.0).max(
+                            if example_w > 0.0 {
+                                estimated_lines(&row.example, example_w, 6.0)
+                            } else {
+                                1
+                            },
+                        );
+                        let row_h = (lines as f32 * 19.0 + 12.0).max(min_row_h);
+                        let slot_h = row_h + 12.0 + if row_idx > 0 { 1.0 } else { 0.0 };
+                        let row_visible = cursor_y + slot_h >= viewport.top() - 120.0
+                            && cursor_y <= viewport.bottom() + 120.0;
+                        cursor_y += slot_h;
+                        if !row_visible {
+                            ui.add_space(slot_h);
+                            continue;
+                        }
                         if row_idx > 0 {
-                            ui.separator();
+                            let (sep_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(total_row_w, 1.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                sep_rect,
+                                egui::CornerRadius::ZERO,
+                                tokens.line.gamma_multiply(0.6),
+                            );
                         }
                         ui.add_space(6.0);
                         let is_selected =
                             app.selected_word_key.as_deref() == Some(row.key.as_str());
-                        let armed = state.armed_delete_key.as_deref() == Some(row.key.as_str());
+                        let armed = next_armed_delete.as_deref() == Some(row.key.as_str());
                         let status_color = match row.status {
                             VocabStatus::New => tokens.red,
                             VocabStatus::Learning => tokens.amber,
@@ -905,15 +975,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             // Zero item spacing so cells start exactly at the
                             // painted header band's COL_* offsets.
                             ui.spacing_mut().item_spacing.x = 0.0;
-                            let example_w = cols.example;
-                            let lines = estimated_lines(&row.translation, cols.translation, 7.0)
-                                .max(if example_w > 0.0 {
-                                    estimated_lines(&row.example, example_w, 6.0)
-                                } else {
-                                    1
-                                });
-                            let min_row_h = if cols.btn >= 30.0 { 72.0 } else { 40.0 };
-                            let row_h = (lines as f32 * 19.0 + 12.0).max(min_row_h);
                             // Word cell (plain bold label; click selects the entry).
                             ui.allocate_ui_with_layout(
                                 egui::vec2(cols.word, row_h),
@@ -1224,7 +1285,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     .on_hover_text(app.t("vocab.btnDelete"))
                                                     .clicked()
                                                 {
-                                                    state.armed_delete_key = Some(row.key.clone());
+                                                    next_armed_delete = Some(row.key.clone());
                                                 }
                                             });
                                         });
@@ -1297,7 +1358,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             .on_hover_text(app.t("vocab.btnDelete"))
                                             .clicked()
                                         {
-                                            state.armed_delete_key = Some(row.key.clone());
+                                            next_armed_delete = Some(row.key.clone());
                                         }
                                     }
                                 },
@@ -1306,6 +1367,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         ui.add_space(6.0);
                     }
                 });
+            state.armed_delete_key = next_armed_delete;
             if total_filtered > MAX_RENDERED_ROWS {
                 ui.label(format!(
                     "Too many results ({total_filtered}) — refine the search (showing first {MAX_RENDERED_ROWS})."
@@ -1327,7 +1389,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         app.selected_word_key = None;
     }
     if export_txt_clicked {
-        let txt = build_visible_txt(&rows);
+        let txt = build_visible_txt(&state.cached_rows);
+        let export_count = state.cached_rows.len();
         #[cfg(not(target_os = "android"))]
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name("vocabulary.txt")
@@ -1335,7 +1398,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .save_file()
         {
             match std::fs::write(&path, txt) {
-                Ok(()) => app.set_status(format!("Exported {} words to TXT.", rows.len())),
+                Ok(()) => app.set_status(format!("Exported {export_count} words to TXT.")),
                 Err(e) => app.set_status(format!("Export failed: {e}")),
             }
         }
@@ -1349,7 +1412,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     }
     if export_anki_clicked {
-        let tsv = build_visible_anki_tsv(&rows);
+        let tsv = build_visible_anki_tsv(&state.cached_rows);
+        let export_count = state.cached_rows.len();
         #[cfg(not(target_os = "android"))]
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name("vocabulary-anki.tsv")
@@ -1357,7 +1421,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .save_file()
         {
             match std::fs::write(&path, tsv) {
-                Ok(()) => app.set_status(format!("Exported {} words to Anki TSV.", rows.len())),
+                Ok(()) => app.set_status(format!("Exported {export_count} words to Anki TSV.")),
                 Err(e) => app.set_status(format!("Export failed: {e}")),
             }
         }

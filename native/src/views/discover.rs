@@ -1412,8 +1412,21 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
 
     // --- Top card: intro, Gutendex note, search row ---------------------------
+    let avail_discover = ui.available_width();
+    let max_discover_w = avail_discover.min(1260.0);
+    let discover_pad = ((avail_discover - max_discover_w) / 2.0).max(0.0);
     let mut search_clicked = false;
-    egui::Frame::new()
+    let mut download_request: Option<GutendexBook> = None;
+    let mut mw_download_request: Option<(MediaWikiBook, String)> = None;
+    let mut load_more_clicked = false;
+    let learning_language_now = app.current_lang();
+    ui.horizontal(|ui| {
+        if discover_pad > 0.0 {
+            ui.add_space(discover_pad);
+        }
+        ui.vertical(|ui| {
+            ui.set_width(max_discover_w);
+            egui::Frame::new()
         .fill(tokens.panel)
         .stroke(egui::Stroke::new(1.0, tokens.line))
         .corner_radius(egui::CornerRadius::same(8))
@@ -1678,8 +1691,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             ui.add_space(4.0);
             {
                 let mut st = state_lock();
-                ui.horizontal_wrapped(|ui| {
-                    let input_width = (ui.available_width() - 122.0).max(160.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let search_label = tr(app, "discover.submit", "Search");
+                    let sfont = egui::FontId::proportional(14.5);
+                    let stw = ui
+                        .painter()
+                        .layout_no_wrap(search_label.clone(), sfont.clone(), tokens.accent_ink)
+                        .size()
+                        .x;
+                    let btn_w = (stw + 46.0).max(96.0);
+                    let input_width = (ui.available_width() - btn_w - 8.0).max(160.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut st.query)
                             .hint_text(tr(
@@ -1699,18 +1721,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         search_clicked = true;
                     }
-                    let search_label = tr(app, "discover.submit", "Search");
-                    let sfont = egui::FontId::proportional(14.5);
-                    let stw = ui
-                        .painter()
-                        .layout_no_wrap(search_label.clone(), sfont.clone(), tokens.accent_ink)
-                        .size()
-                        .x;
                     let sresp = ui.add_enabled(
                         !is_searching,
                         egui::Button::new("")
                             .fill(tokens.accent)
-                            .min_size(egui::vec2((stw + 46.0).max(96.0), 34.0)),
+                            .min_size(egui::vec2(btn_w, 34.0)),
                     );
                     let sstart = sresp.rect.center().x - (15.0 + 6.0 + stw) * 0.5;
                     crate::svg_assets::paint_icon_at(
@@ -1899,11 +1914,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     };
     let downloading_id = state_lock().downloading_id;
     let mw_downloading_id = state_lock().mw_downloading_id.clone();
-    let learning_language_now = app.current_lang();
 
-    let mut download_request: Option<GutendexBook> = None;
-    let mut mw_download_request: Option<(MediaWikiBook, String)> = None;
-    let mut load_more_clicked = false;
     egui::ScrollArea::vertical()
         .id_salt("discover-results-scroll")
         .auto_shrink([false, false])
@@ -2259,6 +2270,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 });
             }
         });
+        });
+    });
 
     if load_more_clicked {
         let (query, source, sort, gut_page, mw_page, mw_token, level) = {

@@ -234,6 +234,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .id_salt("settings-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let avail_w = ui.available_width();
+            let col_w = avail_w.min(1040.0);
+            let pad = ((avail_w - col_w) / 2.0).max(0.0);
+            ui.horizontal(|ui| {
+                if pad > 0.0 {
+                    ui.add_space(pad);
+                }
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
             // --- Appearance: theme + interface language ---------------------------
             section_card(
                 ui,
@@ -1749,6 +1758,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = None;
                 }
+            });
+                });
             });
         });
 }

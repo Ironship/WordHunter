@@ -499,6 +499,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .id_salt("export-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let avail_w = ui.available_width();
+            let col_w = avail_w.min(1040.0);
+            let pad = ((avail_w - col_w) / 2.0).max(0.0);
+            ui.horizontal(|ui| {
+                if pad > 0.0 {
+                    ui.add_space(pad);
+                }
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
     let current_lang = app.current_lang();
     let selected_statuses = selected_anki_statuses(app);
     let (profile_words, selected_words) = match app.data.profile() {
@@ -1101,5 +1110,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         }
     });
+                });
+            });
     });
 }

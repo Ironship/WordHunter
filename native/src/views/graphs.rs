@@ -371,202 +371,228 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .id_salt("graphs-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            card_frame(&tokens).show(ui, |ui| {
-                // --- Header: eyebrow/title left, Range dropdown right ----
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(app.t("graphs.eyebrow").to_uppercase())
-                                .small()
-                                .strong()
-                                .color(tokens.muted),
-                        );
-                        ui.label(
-                            egui::RichText::new(app.t("graphs.heading"))
-                                .size(22.0)
-                                .strong()
-                                .font(crate::app::heading_font(22.0, &app.data.prefs.theme))
-                                .color(tokens.ink),
-                        );
-                    });
-                    // Spacer pushes Range flush right; subtract the two
-                    // item spacings (title↔space, space↔range), or the
-                    // row overflows the card by 2×gap.
-                    let gap = ui.spacing().item_spacing.x;
-                    ui.add_space((ui.available_width() - 110.0 - gap * 2.0).max(0.0));
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(app.t("graphs.range"))
-                                .small()
-                                .strong()
-                                .color(tokens.muted),
-                        );
-                        let range_label = match selected_range {
-                            GraphRange::Recent => app.t("graphs.rangeRecent"),
-                            GraphRange::All => app.t("graphs.rangeAll"),
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(format!("{range_label} ▾"))
-                                        .strong()
-                                        .color(tokens.ink),
-                                )
-                                .fill(tokens.panel_strong)
-                                .stroke(egui::Stroke::new(1.0, tokens.line))
-                                .min_size(egui::vec2(110.0, 0.0)),
-                            )
-                            .clicked()
-                        {
-                            selected_range = match selected_range {
-                                GraphRange::Recent => GraphRange::All,
-                                GraphRange::All => GraphRange::Recent,
-                            };
-                            app.data.prefs.graph_range = match selected_range {
-                                GraphRange::Recent => "recent",
-                                GraphRange::All => "all",
-                            }
-                            .to_string();
-                            app.save();
-                        }
-                    });
-                });
-                ui.add_space(10.0);
-                ui.separator();
-
-                if total == 0 {
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new(app.t("graphs.empty")).color(tokens.muted));
+            let avail_w = ui.available_width();
+            let col_w = avail_w.min(1360.0);
+            let pad = ((avail_w - col_w) / 2.0).max(0.0);
+            ui.horizontal(|ui| {
+                if pad > 0.0 {
+                    ui.add_space(pad);
                 }
-
-                // --- Stats row: 5 columns separated by vertical hairlines ---------
-                ui.add_space(10.0);
-                let stats: [(i64, egui::Color32, String); 5] = [
-                    (total, tokens.ink, app.t("graphs.totalCards")),
-                    (due_today, tokens.red, app.t("graphs.dueToday")),
-                    (tomorrow, tokens.blue, app.t("graphs.tomorrow")),
-                    (mature, tokens.green, app.t("graphs.mature")),
-                    (active_srs, tokens.blue, app.t("graphs.active")),
-                ];
-                ui.horizontal(|ui| {
-                    // Subtract the 4 inter-column item spacings: without
-                    // this the row is `avail + 4 * gap` wide and pushes
-                    // the whole card past the right edge on narrow
-                    // (Pocket) widths.
-                    let gap = ui.spacing().item_spacing.x;
-                    let col_w = ((ui.available_width() - gap * 4.0) / 5.0).max(40.0);
-                    let col_h = if col_w < 72.0 { 68.0 } else { 52.0 };
-                    for (idx, (value, color, label)) in stats.iter().enumerate() {
-                        let resp = ui.allocate_ui_with_layout(
-                            egui::vec2(col_w, col_h),
-                            egui::Layout::top_down(egui::Align::Center),
-                            |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+                    card_frame(&tokens).show(ui, |ui| {
+                        // --- Header: eyebrow/title left, Range dropdown right ----
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
                                 ui.label(
-                                    egui::RichText::new(value.to_string())
+                                    egui::RichText::new(app.t("graphs.eyebrow").to_uppercase())
+                                        .small()
+                                        .strong()
+                                        .color(tokens.muted),
+                                );
+                                ui.label(
+                                    egui::RichText::new(app.t("graphs.heading"))
                                         .size(22.0)
                                         .strong()
                                         .font(crate::app::heading_font(22.0, &app.data.prefs.theme))
-                                        .color(*color),
+                                        .color(tokens.ink),
                                 );
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(label.to_uppercase())
-                                            .size(10.0)
-                                            .color(tokens.muted),
-                                    )
-                                    .wrap(),
-                                );
-                            },
-                        );
-                        if idx < stats.len() - 1 {
-                            let rect = resp.response.rect;
-                            ui.painter().line_segment(
-                                [
-                                    rect.right_top() + egui::vec2(0.0, 4.0),
-                                    rect.right_bottom() - egui::vec2(0.0, 4.0),
-                                ],
-                                egui::Stroke::new(1.0, tokens.line.gamma_multiply(0.6)),
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(126.0, 48.0),
+                                        egui::Layout::top_down(egui::Align::Max),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(app.t("graphs.range"))
+                                                    .small()
+                                                    .strong()
+                                                    .color(tokens.muted),
+                                            );
+                                            let range_label = match selected_range {
+                                                GraphRange::Recent => app.t("graphs.rangeRecent"),
+                                                GraphRange::All => app.t("graphs.rangeAll"),
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new(format!(
+                                                            "{range_label} ▾"
+                                                        ))
+                                                        .strong()
+                                                        .color(tokens.ink),
+                                                    )
+                                                    .fill(tokens.panel_strong)
+                                                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                                                    .min_size(egui::vec2(118.0, 0.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                selected_range = match selected_range {
+                                                    GraphRange::Recent => GraphRange::All,
+                                                    GraphRange::All => GraphRange::Recent,
+                                                };
+                                                app.data.prefs.graph_range = match selected_range {
+                                                    GraphRange::Recent => "recent",
+                                                    GraphRange::All => "all",
+                                                }
+                                                .to_string();
+                                                app.save();
+                                            }
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(10.0);
+                        ui.separator();
+
+                        if total == 0 {
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(app.t("graphs.empty")).color(tokens.muted),
                             );
                         }
-                    }
+
+                        // --- Stats row: 5 columns separated by vertical hairlines ---------
+                        ui.add_space(10.0);
+                        let stats: [(i64, egui::Color32, String); 5] = [
+                            (total, tokens.ink, app.t("graphs.totalCards")),
+                            (due_today, tokens.red, app.t("graphs.dueToday")),
+                            (tomorrow, tokens.blue, app.t("graphs.tomorrow")),
+                            (mature, tokens.green, app.t("graphs.mature")),
+                            (active_srs, tokens.blue, app.t("graphs.active")),
+                        ];
+                        ui.horizontal(|ui| {
+                            // Subtract the 4 inter-column item spacings: without
+                            // this the row is `avail + 4 * gap` wide and pushes
+                            // the whole card past the right edge on narrow
+                            // (Pocket) widths.
+                            let gap = ui.spacing().item_spacing.x;
+                            let col_w = ((ui.available_width() - gap * 4.0) / 5.0).max(40.0);
+                            let col_h = if col_w < 72.0 { 68.0 } else { 52.0 };
+                            for (idx, (value, color, label)) in stats.iter().enumerate() {
+                                let resp = ui.allocate_ui_with_layout(
+                                    egui::vec2(col_w, col_h),
+                                    egui::Layout::top_down(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(value.to_string())
+                                                .size(22.0)
+                                                .strong()
+                                                .font(crate::app::heading_font(
+                                                    22.0,
+                                                    &app.data.prefs.theme,
+                                                ))
+                                                .color(*color),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(label.to_uppercase())
+                                                    .size(10.0)
+                                                    .color(tokens.muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                );
+                                if idx < stats.len() - 1 {
+                                    let rect = resp.response.rect;
+                                    ui.painter().line_segment(
+                                        [
+                                            rect.right_top() + egui::vec2(0.0, 4.0),
+                                            rect.right_bottom() - egui::vec2(0.0, 4.0),
+                                        ],
+                                        egui::Stroke::new(1.0, tokens.line.gamma_multiply(0.6)),
+                                    );
+                                }
+                            }
+                        });
+                        ui.add_space(10.0);
+                        ui.separator();
+
+                        // --- Review heatmap ------------------------------------------------
+                        ui.add_space(10.0);
+                        let months: [&str; 12] = [
+                            month_labels.get(0).map(|s| s.as_str()).unwrap_or("Jan"),
+                            month_labels.get(1).map(|s| s.as_str()).unwrap_or("Feb"),
+                            month_labels.get(2).map(|s| s.as_str()).unwrap_or("Mar"),
+                            month_labels.get(3).map(|s| s.as_str()).unwrap_or("Apr"),
+                            month_labels.get(4).map(|s| s.as_str()).unwrap_or("May"),
+                            month_labels.get(5).map(|s| s.as_str()).unwrap_or("Jun"),
+                            month_labels.get(6).map(|s| s.as_str()).unwrap_or("Jul"),
+                            month_labels.get(7).map(|s| s.as_str()).unwrap_or("Aug"),
+                            month_labels.get(8).map(|s| s.as_str()).unwrap_or("Sep"),
+                            month_labels.get(9).map(|s| s.as_str()).unwrap_or("Oct"),
+                            month_labels.get(10).map(|s| s.as_str()).unwrap_or("Nov"),
+                            month_labels.get(11).map(|s| s.as_str()).unwrap_or("Dec"),
+                        ];
+                        heatmap(ui, &reviews_by_day, today_days, range_days, &months);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(
+                                egui::RichText::new(app.t("graphs.less"))
+                                    .small()
+                                    .color(tokens.muted),
+                            );
+                            let painter = ui.painter().clone();
+                            for count in 1..=5 {
+                                let (_, swatch) = ui.allocate_space(egui::vec2(14.0, 14.0));
+                                painter.rect_filled(
+                                    swatch,
+                                    3.0,
+                                    heat_color(count, tokens.panel_strong),
+                                );
+                            }
+                            ui.label(
+                                egui::RichText::new(app.t("graphs.more"))
+                                    .small()
+                                    .color(tokens.muted),
+                            );
+                        });
+
+                        // --- CEFR vocabulary-progress chart (inside the same card) ----------
+                        ui.add_space(18.0);
+                        cefr_section(
+                            app,
+                            ui,
+                            &tokens,
+                            today_days,
+                            &known_added_days,
+                            known_added_undated,
+                            &potential_added_days,
+                            potential_added_undated,
+                            &reviews_by_day,
+                            &added_by_day,
+                        );
+
+                        // --- Production chart grid (due/status/intervals/ease/
+                        // repetitions/added/weekday/mature/FSRS) -------------------
+                        ui.add_space(14.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        charts_grid(
+                            app,
+                            ui,
+                            &tokens,
+                            &entries_snapshot,
+                            &month_labels,
+                            today_days,
+                            selected_range,
+                        );
+                        ui.add_space(6.0);
+
+                        // --- AI summary (production `.graphs-ai-summary` below the
+                        // charts; there the button is hidden unless configured, here
+                        // it stays visible but disabled without an endpoint) --------
+                        ui.add_space(14.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        ai_summary_section(app, ui, &tokens, &ai_stats_text);
+                    });
                 });
-                ui.add_space(10.0);
-                ui.separator();
-
-                // --- Review heatmap ------------------------------------------------
-                ui.add_space(10.0);
-                let months: [&str; 12] = [
-                    month_labels.get(0).map(|s| s.as_str()).unwrap_or("Jan"),
-                    month_labels.get(1).map(|s| s.as_str()).unwrap_or("Feb"),
-                    month_labels.get(2).map(|s| s.as_str()).unwrap_or("Mar"),
-                    month_labels.get(3).map(|s| s.as_str()).unwrap_or("Apr"),
-                    month_labels.get(4).map(|s| s.as_str()).unwrap_or("May"),
-                    month_labels.get(5).map(|s| s.as_str()).unwrap_or("Jun"),
-                    month_labels.get(6).map(|s| s.as_str()).unwrap_or("Jul"),
-                    month_labels.get(7).map(|s| s.as_str()).unwrap_or("Aug"),
-                    month_labels.get(8).map(|s| s.as_str()).unwrap_or("Sep"),
-                    month_labels.get(9).map(|s| s.as_str()).unwrap_or("Oct"),
-                    month_labels.get(10).map(|s| s.as_str()).unwrap_or("Nov"),
-                    month_labels.get(11).map(|s| s.as_str()).unwrap_or("Dec"),
-                ];
-                heatmap(ui, &reviews_by_day, today_days, range_days, &months);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(
-                        egui::RichText::new(app.t("graphs.less"))
-                            .small()
-                            .color(tokens.muted),
-                    );
-                    let painter = ui.painter().clone();
-                    for count in 1..=5 {
-                        let (_, swatch) = ui.allocate_space(egui::vec2(14.0, 14.0));
-                        painter.rect_filled(swatch, 3.0, heat_color(count, tokens.panel_strong));
-                    }
-                    ui.label(
-                        egui::RichText::new(app.t("graphs.more"))
-                            .small()
-                            .color(tokens.muted),
-                    );
-                });
-
-                // --- CEFR vocabulary-progress chart (inside the same card) ----------
-                ui.add_space(18.0);
-                cefr_section(
-                    app,
-                    ui,
-                    &tokens,
-                    today_days,
-                    &known_added_days,
-                    known_added_undated,
-                    &potential_added_days,
-                    potential_added_undated,
-                    &reviews_by_day,
-                    &added_by_day,
-                );
-
-                // --- Production chart grid (due/status/intervals/ease/
-                // repetitions/added/weekday/mature/FSRS) -------------------
-                ui.add_space(14.0);
-                ui.separator();
-                ui.add_space(10.0);
-                charts_grid(
-                    app,
-                    ui,
-                    &tokens,
-                    &entries_snapshot,
-                    &month_labels,
-                    today_days,
-                    selected_range,
-                );
-                ui.add_space(6.0);
-
-                // --- AI summary (production `.graphs-ai-summary` below the
-                // charts; there the button is hidden unless configured, here
-                // it stays visible but disabled without an endpoint) --------
-                ui.add_space(14.0);
-                ui.separator();
-                ui.add_space(10.0);
-                ai_summary_section(app, ui, &tokens, &ai_stats_text);
             });
         });
 }

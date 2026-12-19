@@ -76,238 +76,249 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .id_salt("help-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // Pocket guidance (production shows this panel on Pocket only).
-            if ui.available_width() < 700.0 {
-                section(
-                    ui,
-                    app,
-                    &tokens,
-                    "help.pocketEyebrow",
-                    "help.pocketHeading",
-                    |ui| {
-                        para(ui, &tokens, app, "help.pocketIntro");
-                        subheading(ui, &tokens, app, "help.pocketControlsTitle");
-                        para(ui, &tokens, app, "help.pocketControlsBody");
-                        subheading(ui, &tokens, app, "help.pocketTransferTitle");
-                        para(ui, &tokens, app, "help.pocketTransferBody");
-                        subheading(ui, &tokens, app, "help.pocketLimitsTitle");
-                        para(ui, &tokens, app, "help.pocketLimitsBody");
-                    },
-                );
-            }
+            let avail_w = ui.available_width();
+            let col_w = avail_w.min(1040.0);
+            let pad = ((avail_w - col_w) / 2.0).max(0.0);
+            ui.horizontal(|ui| {
+                if pad > 0.0 {
+                    ui.add_space(pad);
+                }
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+                    // Pocket guidance (production shows this panel on Pocket only).
+                    if ui.available_width() < 700.0 {
+                        section(
+                            ui,
+                            app,
+                            &tokens,
+                            "help.pocketEyebrow",
+                            "help.pocketHeading",
+                            |ui| {
+                                para(ui, &tokens, app, "help.pocketIntro");
+                                subheading(ui, &tokens, app, "help.pocketControlsTitle");
+                                para(ui, &tokens, app, "help.pocketControlsBody");
+                                subheading(ui, &tokens, app, "help.pocketTransferTitle");
+                                para(ui, &tokens, app, "help.pocketTransferBody");
+                                subheading(ui, &tokens, app, "help.pocketLimitsTitle");
+                                para(ui, &tokens, app, "help.pocketLimitsBody");
+                            },
+                        );
+                    }
 
-            section(ui, app, &tokens, "help.eyebrow", "help.heading", |ui| {
-                para(ui, &tokens, app, "help.shortcutScope");
-                subheading(ui, &tokens, app, "help.navTitle");
-                bullets(
-                    ui,
-                    &tokens,
-                    app,
-                    &[
-                        "help.navKeys.library",
-                        "help.navKeys.reader",
-                        "help.navKeys.translator",
-                        "help.navKeys.discover",
-                        "help.navKeys.vocab",
-                        "help.navKeys.flashcards",
-                        "help.navKeys.graphs",
-                        "help.navKeys.export",
-                        "help.navKeys.settings",
-                        "help.navKeys.help",
-                        "help.navKeys.search",
-                        "help.navKeys.theme",
-                        "help.navKeys.offlineDictionary",
-                        "help.navKeys.escape",
-                    ],
-                );
-                subheading(ui, &tokens, app, "help.readerTitle");
-                bullets(
-                    ui,
-                    &tokens,
-                    app,
-                    &[
-                        "help.readerKeys.select",
-                        "help.readerKeys.font",
-                        "help.readerKeys.focus",
-                        "help.readerKeys.page",
-                        "help.readerKeys.imgSuggest",
-                        "help.readerKeys.inTextReview",
-                        "help.readerKeys.activate",
-                        "help.readerKeys.continuousTts",
-                        "help.readerKeys.bookmark",
-                    ],
-                );
-                subheading(ui, &tokens, app, "help.focusTitle");
-                bullets(
-                    ui,
-                    &tokens,
-                    app,
-                    &[
-                        "help.focusKeys.prevNext",
-                        "help.focusKeys.line",
-                        "help.focusKeys.escape",
-                        "help.focusKeys.selectMultiple",
-                        "help.focusKeys.panel",
-                        "help.focusKeys.firstLast",
-                    ],
-                );
-                subheading(ui, &tokens, app, "help.actionTitle");
-                bullets(
-                    ui,
-                    &tokens,
-                    app,
-                    &[
-                        "help.actionKeys.merge",
-                        "help.actionKeys.smartSuggest",
-                        "help.actionKeys.ttsWord",
-                        "help.actionKeys.ttsSentence",
-                        "help.actionKeys.dict",
-                        "help.actionKeys.youglish",
-                        "help.actionKeys.status",
-                        "help.actionKeys.editFields",
-                        "help.actionKeys.copyWord",
-                        "help.actionKeys.removeStatus",
-                    ],
-                );
-                subheading(ui, &tokens, app, "help.flashcardsTitle");
-                bullets(
-                    ui,
-                    &tokens,
-                    app,
-                    &[
-                        "help.flashcardsKeys.flip",
-                        "help.flashcardsKeys.prevNext",
-                        "help.flashcardsKeys.score",
-                        "help.flashcardsKeys.ttsWord",
-                        "help.flashcardsKeys.ttsSentence",
-                        "help.flashcardsKeys.dict",
-                        "help.flashcardsKeys.youglish",
-                        "help.flashcardsKeys.searchImage",
-                    ],
-                );
-                subheading(ui, &tokens, app, "help.editorTitle");
-                bullets(
-                    ui,
-                    &tokens,
-                    app,
-                    &["help.editorKeys.word", "help.editorKeys.book"],
-                );
+                    section(ui, app, &tokens, "help.eyebrow", "help.heading", |ui| {
+                        para(ui, &tokens, app, "help.shortcutScope");
+                        subheading(ui, &tokens, app, "help.navTitle");
+                        bullets(
+                            ui,
+                            &tokens,
+                            app,
+                            &[
+                                "help.navKeys.library",
+                                "help.navKeys.reader",
+                                "help.navKeys.translator",
+                                "help.navKeys.discover",
+                                "help.navKeys.vocab",
+                                "help.navKeys.flashcards",
+                                "help.navKeys.graphs",
+                                "help.navKeys.export",
+                                "help.navKeys.settings",
+                                "help.navKeys.help",
+                                "help.navKeys.search",
+                                "help.navKeys.theme",
+                                "help.navKeys.offlineDictionary",
+                                "help.navKeys.escape",
+                            ],
+                        );
+                        subheading(ui, &tokens, app, "help.readerTitle");
+                        bullets(
+                            ui,
+                            &tokens,
+                            app,
+                            &[
+                                "help.readerKeys.select",
+                                "help.readerKeys.font",
+                                "help.readerKeys.focus",
+                                "help.readerKeys.page",
+                                "help.readerKeys.imgSuggest",
+                                "help.readerKeys.inTextReview",
+                                "help.readerKeys.activate",
+                                "help.readerKeys.continuousTts",
+                                "help.readerKeys.bookmark",
+                            ],
+                        );
+                        subheading(ui, &tokens, app, "help.focusTitle");
+                        bullets(
+                            ui,
+                            &tokens,
+                            app,
+                            &[
+                                "help.focusKeys.prevNext",
+                                "help.focusKeys.line",
+                                "help.focusKeys.escape",
+                                "help.focusKeys.selectMultiple",
+                                "help.focusKeys.panel",
+                                "help.focusKeys.firstLast",
+                            ],
+                        );
+                        subheading(ui, &tokens, app, "help.actionTitle");
+                        bullets(
+                            ui,
+                            &tokens,
+                            app,
+                            &[
+                                "help.actionKeys.merge",
+                                "help.actionKeys.smartSuggest",
+                                "help.actionKeys.ttsWord",
+                                "help.actionKeys.ttsSentence",
+                                "help.actionKeys.dict",
+                                "help.actionKeys.youglish",
+                                "help.actionKeys.status",
+                                "help.actionKeys.editFields",
+                                "help.actionKeys.copyWord",
+                                "help.actionKeys.removeStatus",
+                            ],
+                        );
+                        subheading(ui, &tokens, app, "help.flashcardsTitle");
+                        bullets(
+                            ui,
+                            &tokens,
+                            app,
+                            &[
+                                "help.flashcardsKeys.flip",
+                                "help.flashcardsKeys.prevNext",
+                                "help.flashcardsKeys.score",
+                                "help.flashcardsKeys.ttsWord",
+                                "help.flashcardsKeys.ttsSentence",
+                                "help.flashcardsKeys.dict",
+                                "help.flashcardsKeys.youglish",
+                                "help.flashcardsKeys.searchImage",
+                            ],
+                        );
+                        subheading(ui, &tokens, app, "help.editorTitle");
+                        bullets(
+                            ui,
+                            &tokens,
+                            app,
+                            &["help.editorKeys.word", "help.editorKeys.book"],
+                        );
+                    });
+
+                    section(
+                        ui,
+                        app,
+                        &tokens,
+                        "help.supportEyebrow",
+                        "help.supportTitle",
+                        |ui| {
+                            para(ui, &tokens, app, "help.supportIntro");
+                            bullets(
+                                ui,
+                                &tokens,
+                                app,
+                                &[
+                                    "help.supportWindows",
+                                    "help.supportMac",
+                                    "help.supportLinux",
+                                    "help.supportAndroid",
+                                    "help.supportExternal",
+                                ],
+                            );
+                        },
+                    );
+
+                    section(ui, app, &tokens, "help.sm2Eyebrow", "help.sm2Title", |ui| {
+                        para(ui, &tokens, app, "help.sm2Body1");
+                        para(ui, &tokens, app, "help.sm2BodyFsrs");
+                        para(ui, &tokens, app, "help.sm2Body2");
+                        bullets(
+                            ui,
+                            &tokens,
+                            app,
+                            &[
+                                "help.sm2Grade02",
+                                "help.sm2Grade3",
+                                "help.sm2Grade4",
+                                "help.sm2Grade5",
+                            ],
+                        );
+                    });
+
+                    section(
+                        ui,
+                        app,
+                        &tokens,
+                        "help.tipsEyebrow",
+                        "help.tipsTitle",
+                        |ui| {
+                            bullets(
+                                ui,
+                                &tokens,
+                                app,
+                                &[
+                                    "help.tip1",
+                                    "help.tip2",
+                                    "help.tip3",
+                                    "help.tip4",
+                                    "help.tip5",
+                                    "help.tip6",
+                                    "help.tip7",
+                                    "help.tip8",
+                                ],
+                            );
+                        },
+                    );
+
+                    section(
+                        ui,
+                        app,
+                        &tokens,
+                        "help.creditsEyebrow",
+                        "help.creditsTitle",
+                        |ui| {
+                            bullets(
+                                ui,
+                                &tokens,
+                                app,
+                                &[
+                                    "help.creditGutenberg",
+                                    "help.creditWikipedia",
+                                    "help.creditYouglish",
+                                    "help.creditSrs",
+                                    "help.creditSqlite",
+                                    "help.creditOfflineTranslator",
+                                    "help.creditPyside",
+                                    "help.creditInter",
+                                    "help.creditFonts",
+                                    "help.creditNotices",
+                                ],
+                            );
+                        },
+                    );
+
+                    section(
+                        ui,
+                        app,
+                        &tokens,
+                        "help.contactEyebrow",
+                        "help.contactTitle",
+                        |ui| {
+                            bullets(
+                                ui,
+                                &tokens,
+                                app,
+                                &[
+                                    "help.contactGithub",
+                                    "help.contactDiscussions",
+                                    "help.contactIssues",
+                                    "help.contactAuthor",
+                                    "help.contactLicense",
+                                    "help.whatsNew",
+                                    "help.version",
+                                ],
+                            );
+                        },
+                    );
+                });
             });
-
-            section(
-                ui,
-                app,
-                &tokens,
-                "help.supportEyebrow",
-                "help.supportTitle",
-                |ui| {
-                    para(ui, &tokens, app, "help.supportIntro");
-                    bullets(
-                        ui,
-                        &tokens,
-                        app,
-                        &[
-                            "help.supportWindows",
-                            "help.supportMac",
-                            "help.supportLinux",
-                            "help.supportAndroid",
-                            "help.supportExternal",
-                        ],
-                    );
-                },
-            );
-
-            section(ui, app, &tokens, "help.sm2Eyebrow", "help.sm2Title", |ui| {
-                para(ui, &tokens, app, "help.sm2Body1");
-                para(ui, &tokens, app, "help.sm2BodyFsrs");
-                para(ui, &tokens, app, "help.sm2Body2");
-                bullets(
-                    ui,
-                    &tokens,
-                    app,
-                    &[
-                        "help.sm2Grade02",
-                        "help.sm2Grade3",
-                        "help.sm2Grade4",
-                        "help.sm2Grade5",
-                    ],
-                );
-            });
-
-            section(
-                ui,
-                app,
-                &tokens,
-                "help.tipsEyebrow",
-                "help.tipsTitle",
-                |ui| {
-                    bullets(
-                        ui,
-                        &tokens,
-                        app,
-                        &[
-                            "help.tip1",
-                            "help.tip2",
-                            "help.tip3",
-                            "help.tip4",
-                            "help.tip5",
-                            "help.tip6",
-                            "help.tip7",
-                            "help.tip8",
-                        ],
-                    );
-                },
-            );
-
-            section(
-                ui,
-                app,
-                &tokens,
-                "help.creditsEyebrow",
-                "help.creditsTitle",
-                |ui| {
-                    bullets(
-                        ui,
-                        &tokens,
-                        app,
-                        &[
-                            "help.creditGutenberg",
-                            "help.creditWikipedia",
-                            "help.creditYouglish",
-                            "help.creditSrs",
-                            "help.creditSqlite",
-                            "help.creditOfflineTranslator",
-                            "help.creditPyside",
-                            "help.creditInter",
-                            "help.creditFonts",
-                            "help.creditNotices",
-                        ],
-                    );
-                },
-            );
-
-            section(
-                ui,
-                app,
-                &tokens,
-                "help.contactEyebrow",
-                "help.contactTitle",
-                |ui| {
-                    bullets(
-                        ui,
-                        &tokens,
-                        app,
-                        &[
-                            "help.contactGithub",
-                            "help.contactDiscussions",
-                            "help.contactIssues",
-                            "help.contactAuthor",
-                            "help.contactLicense",
-                            "help.whatsNew",
-                            "help.version",
-                        ],
-                    );
-                },
-            );
         });
 }

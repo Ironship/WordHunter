@@ -2,6 +2,7 @@ mod android_jni;
 mod app;
 pub mod import_formats;
 mod model;
+pub mod profiler;
 mod srs;
 pub mod starter_books;
 mod store;
@@ -565,15 +566,46 @@ pub fn run_desktop() -> eframe::Result {
     if let Some((x, y)) = preferred_monitor::position(1440.0, 900.0) {
         viewport = viewport.with_position(egui::pos2(x, y));
     }
+    #[cfg(not(target_os = "android"))]
+    let renderer = match std::env::var("WORDHUNTER_NATIVE_RENDERER")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "glow" | "gl" | "opengl" => eframe::Renderer::Glow,
+        _ => eframe::Renderer::Wgpu,
+    };
+    #[cfg(target_os = "android")]
+    let renderer = eframe::Renderer::Glow;
     let options = eframe::NativeOptions {
         viewport,
-        renderer: eframe::Renderer::Glow,
+        renderer,
         ..Default::default()
     };
     eframe::run_native(
         "Word Hunter",
         options,
         Box::new(|cc| {
+            #[cfg(not(target_os = "android"))]
+            if let Some(rs) = cc.wgpu_render_state.as_ref() {
+                let info = rs.adapter.get_info();
+                profiler::set_gpu_info(format!(
+                    "Wgpu/{:?} | adapter={} | type={:?} | driver={} ({})",
+                    info.backend, info.name, info.device_type, info.driver, info.driver_info
+                ));
+            }
+            if profiler::gpu_info_empty() {
+                if let Some(gl) = cc.gl.as_ref() {
+                    use eframe::glow::HasContext as _;
+                    let vendor = unsafe { gl.get_parameter_string(eframe::glow::VENDOR) };
+                    let renderer = unsafe { gl.get_parameter_string(eframe::glow::RENDERER) };
+                    let version = unsafe { gl.get_parameter_string(eframe::glow::VERSION) };
+                    profiler::set_gpu_info(format!(
+                        "Glow/OpenGL | vendor={vendor} | renderer={renderer} | version={version}"
+                    ));
+                }
+            }
             install_system_fonts(&cc.egui_ctx);
             Ok(Box::new(app::WordHunterApp::new()))
         }),
@@ -619,6 +651,16 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         "Word Hunter",
         options,
         Box::new(|cc| {
+            #[cfg(feature = "glow")]
+            if let Some(gl) = cc.gl.as_ref() {
+                use eframe::glow::HasContext as _;
+                let vendor = unsafe { gl.get_parameter_string(eframe::glow::VENDOR) };
+                let renderer = unsafe { gl.get_parameter_string(eframe::glow::RENDERER) };
+                let version = unsafe { gl.get_parameter_string(eframe::glow::VERSION) };
+                profiler::set_gpu_info(format!(
+                    "Glow/OpenGL | vendor={vendor} | renderer={renderer} | version={version}"
+                ));
+            }
             install_system_fonts(&cc.egui_ctx);
             Ok(Box::new(app::WordHunterApp::new()))
         }),

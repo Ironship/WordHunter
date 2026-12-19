@@ -150,255 +150,280 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 }
 
 fn show_panels(app: &mut WordHunterApp, ui: &mut egui::Ui, tokens: &crate::app::ThemeTokens) {
-    egui::Frame::new()
-        .fill(tokens.panel)
-        .stroke(egui::Stroke::new(1.0, tokens.line))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(18))
-        .show(ui, |ui| {
-            // Language controls row (production translator-controls).
-            let (mut from_lang, mut to_lang, loading) = {
-                let mut st = state_lock();
-                if st.from_lang.is_none() {
-                    st.from_lang = Some(if app.data.prefs.translation_source_language.is_empty() {
-                        app.current_lang()
-                    } else {
-                        app.data.prefs.translation_source_language.clone()
-                    });
-                }
-                if st.to_lang.is_none() {
-                    st.to_lang = Some(if app.data.prefs.translation_target_language.is_empty() {
-                        app.data.prefs.locale.clone()
-                    } else {
-                        app.data.prefs.translation_target_language.clone()
-                    });
-                }
-                (
-                    st.from_lang.clone().unwrap(),
-                    st.to_lang.clone().unwrap(),
-                    st.loading,
-                )
-            };
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new("FROM")
-                        .small()
-                        .strong()
-                        .color(tokens.muted),
-                );
-                if let Some(picked) = lang_combo(ui, "translator-from", &from_lang) {
-                    from_lang = picked;
-                    state_lock().from_lang = Some(from_lang.clone());
-                    app.data.prefs.translation_source_language = from_lang.clone();
-                    app.save();
-                }
-                if ui.button("<->").clicked() {
-                    std::mem::swap(&mut from_lang, &mut to_lang);
-                    let mut st = state_lock();
-                    st.from_lang = Some(from_lang.clone());
-                    st.to_lang = Some(to_lang.clone());
-                    drop(st);
-                    app.data.prefs.translation_source_language = from_lang.clone();
-                    app.data.prefs.translation_target_language = to_lang.clone();
-                    app.save();
-                }
-                ui.label(
-                    egui::RichText::new("TO")
-                        .small()
-                        .strong()
-                        .color(tokens.muted),
-                );
-                if let Some(picked) = lang_combo(ui, "translator-to", &to_lang) {
-                    to_lang = picked;
-                    state_lock().to_lang = Some(to_lang.clone());
-                    app.data.prefs.translation_target_language = to_lang.clone();
-                    app.save();
-                }
-            });
-            ui.add_space(10.0);
-
-            // Source/result fields (two columns on wide layouts, stacked
-            // on Pocket widths — mirroring the production media query).
-            let cell_w = ((ui.available_width() - 16.0) / 2.0).max(180.0);
-            let stacked = ui.available_width() < 700.0;
-            let mut input_text;
-            let mut output_text;
-            {
-                let st = state_lock();
-                input_text = st.input.clone();
-                output_text = st.output.clone();
-            }
-            let field = |ui: &mut egui::Ui,
-                         label: &str,
-                         value: &mut String,
-                         hint: String,
-                         interactive: bool| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new(label)
-                            .small()
-                            .strong()
-                            .color(tokens.muted),
-                    );
-                    let edit = egui::TextEdit::multiline(value)
-                        .desired_width(if stacked {
-                            ui.available_width()
-                        } else {
-                            cell_w
-                        })
-                        .desired_rows(8)
-                        .hint_text(hint);
-                    let edit = if interactive {
-                        edit
-                    } else {
-                        edit.interactive(false)
-                    };
-                    ui.add(edit);
-                });
-            };
-            if stacked {
-                field(
-                    ui,
-                    "SOURCE TEXT",
-                    &mut input_text,
-                    app.t("translator.sourcePlaceholder"),
-                    true,
-                );
-                ui.add_space(10.0);
-                field(ui, "TRANSLATION", &mut output_text, String::new(), false);
-            } else {
-                // Fixed-width cells (egui::Grid sizes columns by minimum
-                // content width, which crushed the source field).
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(cell_w, 220.0),
-                        egui::Layout::left_to_right(egui::Align::Min),
-                        |ui| {
-                            field(
-                                ui,
-                                "SOURCE TEXT",
-                                &mut input_text,
-                                app.t("translator.sourcePlaceholder"),
-                                true,
-                            );
-                        },
-                    );
-                    ui.add_space(16.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(cell_w, 220.0),
-                        egui::Layout::left_to_right(egui::Align::Min),
-                        |ui| {
-                            field(ui, "TRANSLATION", &mut output_text, String::new(), false);
-                        },
-                    );
-                });
-            }
-            {
-                let mut st = state_lock();
-                if st.input != input_text {
-                    st.input = input_text.clone();
-                }
-                // Output field is display-only; state stays authoritative.
-                let _ = &output_text;
-            }
-
-            ui.add_space(10.0);
-            let trimmed = input_text.trim().to_string();
-            let can_translate = !trimmed.is_empty() && !loading;
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        can_translate,
-                        egui::Button::new(
-                            egui::RichText::new("Translate")
-                                .strong()
-                                .color(tokens.accent_ink),
+    let avail_w = ui.available_width();
+    let col_w = avail_w.min(1240.0);
+    let pad = ((avail_w - col_w) / 2.0).max(0.0);
+    let rows = if ui.available_height() >= 700.0 {
+        12
+    } else {
+        8
+    };
+    ui.horizontal(|ui| {
+        if pad > 0.0 {
+            ui.add_space(pad);
+        }
+        ui.vertical(|ui| {
+            ui.set_width(col_w);
+            egui::Frame::new()
+                .fill(tokens.panel)
+                .stroke(egui::Stroke::new(1.0, tokens.line))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(18))
+                .show(ui, |ui| {
+                    // Language controls row (production translator-controls).
+                    let (mut from_lang, mut to_lang, loading) = {
+                        let mut st = state_lock();
+                        if st.from_lang.is_none() {
+                            st.from_lang =
+                                Some(if app.data.prefs.translation_source_language.is_empty() {
+                                    app.current_lang()
+                                } else {
+                                    app.data.prefs.translation_source_language.clone()
+                                });
+                        }
+                        if st.to_lang.is_none() {
+                            st.to_lang =
+                                Some(if app.data.prefs.translation_target_language.is_empty() {
+                                    app.data.prefs.locale.clone()
+                                } else {
+                                    app.data.prefs.translation_target_language.clone()
+                                });
+                        }
+                        (
+                            st.from_lang.clone().unwrap(),
+                            st.to_lang.clone().unwrap(),
+                            st.loading,
                         )
-                        .fill(tokens.accent)
-                        .min_size(egui::vec2(130.0, 34.0)),
-                    )
-                    .clicked()
-                {
-                    let provider = app.data.prefs.translation_provider.clone();
-                    let deepl_key = app.data.prefs.deepl_api_key.clone();
-                    let lm_endpoint = app.data.prefs.lmstudio_endpoint.clone();
-                    let lm_model = app.data.prefs.lmstudio_model.clone();
-                    let src = from_lang.clone();
-                    let tgt = to_lang.clone();
-                    let text = trimmed.clone();
-                    let (tx, rx) = mpsc::channel();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(crate::views::reader::translate_text(
-                            &provider,
-                            &deepl_key,
-                            &lm_endpoint,
-                            &lm_model,
-                            &text,
-                            &src,
-                            &tgt,
-                        ));
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new("FROM")
+                                .small()
+                                .strong()
+                                .color(tokens.muted),
+                        );
+                        if let Some(picked) = lang_combo(ui, "translator-from", &from_lang) {
+                            from_lang = picked;
+                            state_lock().from_lang = Some(from_lang.clone());
+                            app.data.prefs.translation_source_language = from_lang.clone();
+                            app.save();
+                        }
+                        if ui.button("<->").clicked() {
+                            std::mem::swap(&mut from_lang, &mut to_lang);
+                            let mut st = state_lock();
+                            st.from_lang = Some(from_lang.clone());
+                            st.to_lang = Some(to_lang.clone());
+                            drop(st);
+                            app.data.prefs.translation_source_language = from_lang.clone();
+                            app.data.prefs.translation_target_language = to_lang.clone();
+                            app.save();
+                        }
+                        ui.label(
+                            egui::RichText::new("TO")
+                                .small()
+                                .strong()
+                                .color(tokens.muted),
+                        );
+                        if let Some(picked) = lang_combo(ui, "translator-to", &to_lang) {
+                            to_lang = picked;
+                            state_lock().to_lang = Some(to_lang.clone());
+                            app.data.prefs.translation_target_language = to_lang.clone();
+                            app.save();
+                        }
                     });
-                    let mut st = state_lock();
-                    st.receiver = Some(rx);
-                    st.loading = true;
-                    ui.ctx().request_repaint();
-                }
-                if loading {
-                    ui.spinner();
-                    ui.label(egui::RichText::new("Translating…").color(tokens.muted));
-                }
-                let provider_label = match app.data.prefs.translation_provider.as_str() {
-                    "deepl" => "DeepL",
-                    "lmstudio" => "LM Studio",
-                    "offline" => "Offline (Argos)",
-                    _ => "Google",
-                };
-                ui.label(
-                    egui::RichText::new(format!("Provider: {provider_label} (Settings)"))
-                        .small()
-                        .color(tokens.muted),
-                );
-            });
+                    ui.add_space(10.0);
 
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        !trimmed.is_empty(),
-                        egui::Button::new("Open dictionary").fill(tokens.panel_strong),
-                    )
-                    .clicked()
-                {
-                    let url = app
-                        .data
-                        .prefs
-                        .dictionary_url
-                        .replace("{{word}}", &percent_encode(&trimmed));
-                    if open_url(&url) {
-                        app.set_status("Opened dictionary in browser.");
-                    } else {
-                        app.set_status(format!("Could not open browser for: {url}"));
+                    // Source/result fields (two columns on wide layouts, stacked
+                    // on Pocket widths — mirroring the production media query).
+                    let stacked = ui.available_width() < 700.0;
+                    let cell_w = ((ui.available_width() - 16.0) / 2.0).max(180.0);
+                    let mut input_text;
+                    let mut output_text;
+                    {
+                        let st = state_lock();
+                        input_text = st.input.clone();
+                        output_text = st.output.clone();
                     }
-                }
-                if ui
-                    .add_enabled(
-                        !trimmed.is_empty(),
-                        egui::Button::new("Open Google Translate").fill(tokens.panel_strong),
-                    )
-                    .clicked()
-                {
-                    let url = format!(
-                        "https://translate.google.com/?sl={}&tl={}&text={}",
-                        from_lang,
-                        to_lang,
-                        percent_encode(&trimmed)
-                    );
-                    if open_url(&url) {
-                        app.set_status("Opened Google Translate in browser.");
+                    let field = |ui: &mut egui::Ui,
+                                 label: &str,
+                                 value: &mut String,
+                                 hint: String,
+                                 interactive: bool| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .small()
+                                    .strong()
+                                    .color(tokens.muted),
+                            );
+                            let edit = egui::TextEdit::multiline(value)
+                                .desired_width(if stacked {
+                                    ui.available_width()
+                                } else {
+                                    cell_w
+                                })
+                                .desired_rows(rows)
+                                .hint_text(hint);
+                            let edit = if interactive {
+                                edit
+                            } else {
+                                edit.interactive(false)
+                            };
+                            ui.add(edit);
+                        });
+                    };
+                    if stacked {
+                        field(
+                            ui,
+                            "SOURCE TEXT",
+                            &mut input_text,
+                            app.t("translator.sourcePlaceholder"),
+                            true,
+                        );
+                        ui.add_space(10.0);
+                        field(ui, "TRANSLATION", &mut output_text, String::new(), false);
                     } else {
-                        app.set_status(format!("Could not open browser for: {url}"));
+                        // Single 16px horizontal gap (no double item_spacing + add_space overflow).
+                        let field_h = (rows as f32 * 22.0 + 44.0).max(220.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 16.0;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(cell_w, field_h),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    field(
+                                        ui,
+                                        "SOURCE TEXT",
+                                        &mut input_text,
+                                        app.t("translator.sourcePlaceholder"),
+                                        true,
+                                    );
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(cell_w, field_h),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    field(
+                                        ui,
+                                        "TRANSLATION",
+                                        &mut output_text,
+                                        String::new(),
+                                        false,
+                                    );
+                                },
+                            );
+                        });
                     }
-                }
-            });
+                    {
+                        let mut st = state_lock();
+                        if st.input != input_text {
+                            st.input = input_text.clone();
+                        }
+                        // Output field is display-only; state stays authoritative.
+                        let _ = &output_text;
+                    }
+
+                    ui.add_space(10.0);
+                    let trimmed = input_text.trim().to_string();
+                    let can_translate = !trimmed.is_empty() && !loading;
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                can_translate,
+                                egui::Button::new(
+                                    egui::RichText::new("Translate")
+                                        .strong()
+                                        .color(tokens.accent_ink),
+                                )
+                                .fill(tokens.accent)
+                                .min_size(egui::vec2(130.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            let provider = app.data.prefs.translation_provider.clone();
+                            let deepl_key = app.data.prefs.deepl_api_key.clone();
+                            let lm_endpoint = app.data.prefs.lmstudio_endpoint.clone();
+                            let lm_model = app.data.prefs.lmstudio_model.clone();
+                            let src = from_lang.clone();
+                            let tgt = to_lang.clone();
+                            let text = trimmed.clone();
+                            let (tx, rx) = mpsc::channel();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(crate::views::reader::translate_text(
+                                    &provider,
+                                    &deepl_key,
+                                    &lm_endpoint,
+                                    &lm_model,
+                                    &text,
+                                    &src,
+                                    &tgt,
+                                ));
+                            });
+                            let mut st = state_lock();
+                            st.receiver = Some(rx);
+                            st.loading = true;
+                            ui.ctx().request_repaint();
+                        }
+                        if loading {
+                            ui.spinner();
+                            ui.label(egui::RichText::new("Translating…").color(tokens.muted));
+                        }
+                        let provider_label = match app.data.prefs.translation_provider.as_str() {
+                            "deepl" => "DeepL",
+                            "lmstudio" => "LM Studio",
+                            "offline" => "Offline (Argos)",
+                            _ => "Google",
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("Provider: {provider_label} (Settings)"))
+                                .small()
+                                .color(tokens.muted),
+                        );
+                    });
+
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                !trimmed.is_empty(),
+                                egui::Button::new("Open dictionary").fill(tokens.panel_strong),
+                            )
+                            .clicked()
+                        {
+                            let url = app
+                                .data
+                                .prefs
+                                .dictionary_url
+                                .replace("{{word}}", &percent_encode(&trimmed));
+                            if open_url(&url) {
+                                app.set_status("Opened dictionary in browser.");
+                            } else {
+                                app.set_status(format!("Could not open browser for: {url}"));
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                !trimmed.is_empty(),
+                                egui::Button::new("Open Google Translate")
+                                    .fill(tokens.panel_strong),
+                            )
+                            .clicked()
+                        {
+                            let url = format!(
+                                "https://translate.google.com/?sl={}&tl={}&text={}",
+                                from_lang,
+                                to_lang,
+                                percent_encode(&trimmed)
+                            );
+                            if open_url(&url) {
+                                app.set_status("Opened Google Translate in browser.");
+                            } else {
+                                app.set_status(format!("Could not open browser for: {url}"));
+                            }
+                        }
+                    });
+                });
         });
+    });
 }

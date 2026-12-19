@@ -2673,8 +2673,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             if !matched_query {
                 continue;
             }
-            let text_owned = crate::starter_books::text_for(&meta.id).unwrap_or_default();
-            let stats = compute_stats(&meta.id, &meta.lang, &text_owned, &mut st);
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            vocab_sig.hash(&mut h);
+            let builtin_cache_key = (meta.id.clone(), h.finish());
+            let stats = if let Some(hit) = st.stats_cache.get(&builtin_cache_key) {
+                *hit
+            } else {
+                let text_owned = crate::starter_books::text_for(&meta.id).unwrap_or_default();
+                let computed = compute_stats(&meta.id, &meta.lang, &text_owned, &mut st);
+                if st.stats_cache.len() > 256 {
+                    st.stats_cache.clear();
+                }
+                st.stats_cache.insert(builtin_cache_key, computed);
+                computed
+            };
             let cover_url = if meta.cover_path.trim().is_empty() {
                 String::new()
             } else {
@@ -2870,10 +2882,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .frame(
                 egui::Frame::new()
                     .fill(tokens.bg)
-                    .inner_margin(egui::Margin::same(0)),
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 0,
+                        top: 4,
+                        bottom: 0,
+                    }),
             )
             .show(ui, |ui| {
                 import_card_frame
+                    .outer_margin(egui::Margin::ZERO)
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("library-import-scroll")
@@ -3137,12 +3155,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             // content overflow under the import panel, and
             // allocate_ui_with_layout with infinite height made this scroll
             // area render nothing at all.
-            // One column when the catalog column is too narrow for
-            // two cards side by side (cover + text need ~340px each;
-            // at 1024px windows two columns overflowed under the
-            // import panel).
-            let num_columns = if compact || ui.available_width() < 760.0 {
+            // Responsive book grid: 1 col compact/narrow, 2 cols standard,
+            // 3 cols on wide fullscreen monitors so cards don't stretch excessively.
+            let num_columns = if compact || ui.available_width() < 740.0 {
                 1
+            } else if ui.available_width() >= 1220.0 {
+                3
             } else {
                 2
             };

@@ -1449,12 +1449,12 @@ pub fn reader_max_width_px(preset: &str) -> Option<f32> {
 }
 
 /// Production apply-time clamp for `readerSidebarWidth`
-/// (300..=720, falsy/NaN → 380).
+/// (340..=720 so status buttons and action badges never cramp; falsy/NaN → 380).
 pub fn clamp_reader_sidebar_width(value: i64) -> i64 {
     if value <= 0 {
         380
     } else {
-        value.clamp(300, 720)
+        value.clamp(340, 720)
     }
 }
 
@@ -1671,15 +1671,6 @@ impl AppData {
 
     pub fn is_builtin_text(id: &str) -> bool {
         crate::starter_books::find(id).is_some()
-    }
-
-    /// Resolve a user text or a bundled starter book by id.
-    pub fn resolve_text(&self, id: &str) -> Option<TextDoc> {
-        if let Some(doc) = self.text(id) {
-            return Some(doc.clone());
-        }
-        let pos = self.prefs.builtin_positions.get(id).copied().unwrap_or(0);
-        crate::starter_books::as_text_doc(id, pos)
     }
 
     /// Update the reading position for either a user text or a built-in book.
