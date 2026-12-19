@@ -154,49 +154,7 @@ fn production_dir_draft() -> &'static Mutex<Option<String>> {
 /// ~/.local/share. A production install with a custom data folder shows up
 /// as a different path — the field is editable for that case.
 fn default_production_dir() -> std::path::PathBuf {
-    const APP_NAME: &str = "WordHunter";
-    #[cfg(windows)]
-    {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            if !appdata.trim().is_empty() {
-                return std::path::PathBuf::from(appdata).join(APP_NAME);
-            }
-        }
-        if let Ok(home) = std::env::var("USERPROFILE") {
-            if !home.trim().is_empty() {
-                return std::path::PathBuf::from(home)
-                    .join("AppData")
-                    .join("Roaming")
-                    .join(APP_NAME);
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            if !home.trim().is_empty() {
-                return std::path::PathBuf::from(home)
-                    .join("Library/Application Support")
-                    .join(APP_NAME);
-            }
-        }
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-            if !xdg.trim().is_empty() {
-                return std::path::PathBuf::from(xdg).join(APP_NAME);
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            if !home.trim().is_empty() {
-                return std::path::PathBuf::from(home)
-                    .join(".local/share")
-                    .join(APP_NAME);
-            }
-        }
-    }
-    std::path::PathBuf::from(APP_NAME)
+    crate::store::default_production_dir()
 }
 
 /// One production-style settings card: panel fill, hairline border (red-tinted
@@ -1675,8 +1633,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 muted_note(
                     ui,
                     tokens,
-                    "Reads the Tauri app's records/v1 store (read-only). \
-             Native state.yaml is overwritten after confirm."
+                    "Desktop uses the shared WordHunter records/v1 store by default \
+             (set WORDHUNTER_NATIVE_RECORDS_DIR=none to isolate). Use this button \
+             to manually re-import from any records/v1 directory."
                         .to_string(),
                 );
                 ui.add_space(6.0);
@@ -1703,6 +1662,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let dir = std::path::Path::new(&path_str);
                     match crate::store::import_production(dir) {
                         Ok((data, report)) => {
+                            let src_dir = crate::store::live_data_dir_from_records_dir(dir);
+                            if let Some(dst_dir) = app.store.path().parent() {
+                                if src_dir != dst_dir {
+                                    crate::store::sync_book_images_dir(&src_dir, dst_dir);
+                                }
+                            }
                             app.data = data;
                             app.save();
                             app.reload_locale();

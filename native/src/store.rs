@@ -150,15 +150,88 @@ impl Default for Store {
     }
 }
 
-/// Opt-in live records root from `WORDHUNTER_NATIVE_RECORDS_DIR` (absolute
-/// or relative; normally the production `records/v1` folder itself, but a
-/// data dir containing `records/v1` is also accepted — see
-/// `resolve_records_root`). Unset or empty/whitespace-only disables the
-/// mode entirely, leaving only the state.yaml store.
+/// Default production data directory shared with the Tauri desktop app
+/// (`%APPDATA%\WordHunter` on Windows, `~/Library/Application Support/WordHunter`
+/// on macOS, `$XDG_DATA_HOME/WordHunter` or `~/.local/share/WordHunter` on Linux).
+pub fn default_production_dir() -> PathBuf {
+    const APP_NAME: &str = "WordHunter";
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                return PathBuf::from(appdata).join(APP_NAME);
+            }
+        }
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home)
+                    .join("AppData")
+                    .join("Roaming")
+                    .join(APP_NAME);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home)
+                    .join("Library/Application Support")
+                    .join(APP_NAME);
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join(APP_NAME);
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home).join(".local/share").join(APP_NAME);
+            }
+        }
+    }
+    PathBuf::from(APP_NAME)
+}
+
+/// Live production records root.
+///
+/// Precedence:
+/// 1. `WORDHUNTER_NATIVE_RECORDS_DIR`: `"none"|"off"|"0"|"false"` disables live
+///    mirroring; any other non-empty path enables it at that location (accepts
+///    either `records/v1` itself or a parent data dir containing it).
+/// 2. `WORDHUNTER_NATIVE_DATA`: when explicitly set (isolated test runs, CI,
+///    and Android `android_main`), live mirroring stays off unless opted in.
+/// 3. Default on desktop: share the Tauri app's `<default_production_dir>/records/v1`
+///    store directly so vocabulary, texts, and progress stay live across both apps.
 fn records_dir_from_env() -> Option<PathBuf> {
-    match std::env::var("WORDHUNTER_NATIVE_RECORDS_DIR") {
-        Ok(v) if !v.trim().is_empty() => Some(PathBuf::from(v)),
-        _ => None,
+    if let Ok(v) = std::env::var("WORDHUNTER_NATIVE_RECORDS_DIR") {
+        let trimmed = v.trim();
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "none" | "off" | "0" | "false"
+        ) {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(data_override) = std::env::var("WORDHUNTER_NATIVE_DATA") {
+        if !data_override.trim().is_empty() {
+            return None;
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Some(default_production_dir().join("records").join("v1"))
+    }
+    #[cfg(target_os = "android")]
+    {
+        None
     }
 }
 
@@ -192,33 +265,7 @@ pub fn data_file_path() -> PathBuf {
             return PathBuf::from(v);
         }
     }
-    #[cfg(windows)]
-    {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            return PathBuf::from(appdata)
-                .join("WordHunterNative")
-                .join("state.yaml");
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home)
-                .join("Library/Application Support/WordHunterNative/state.yaml");
-        }
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-            if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("wordhunter-native/state.yaml");
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(".local/share/wordhunter-native/state.yaml");
-        }
-    }
-    PathBuf::from("wordhunter-native-data/state.yaml")
+    default_production_dir().join("native-state.yaml")
 }
 
 // ---------------------------------------------------------------------------
@@ -1602,7 +1649,7 @@ pub fn live_data_dir_from_records_dir(records_dir: &Path) -> PathBuf {
 /// Best-effort sync of `<src_data_dir>/books/*/images/*` into
 /// `<dst_data_dir>/books/*/images/*`, skipping files whose destination
 /// already exists with matching byte length and mtime >= source.
-fn sync_book_images_dir(src_data_dir: &Path, dst_data_dir: &Path) {
+pub(crate) fn sync_book_images_dir(src_data_dir: &Path, dst_data_dir: &Path) {
     let books_root = src_data_dir.join("books");
     let Ok(book_entries) = std::fs::read_dir(&books_root) else {
         return;
@@ -1638,6 +1685,9 @@ fn sync_book_images_dir(src_data_dir: &Path, dst_data_dir: &Path) {
             let Some(name_raw) = image_entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
+            if name_raw.contains(".sync-conflict-") {
+                continue;
+            }
             let Some(name) = sanitize_book_asset_id(&name_raw) else {
                 continue;
             };
@@ -2543,11 +2593,12 @@ fn write_live_records_tree_cached(
         }
     };
 
+    let deletable_kinds = ["profile", "vocab", "text", "book"];
     let tombstone_keys: BTreeSet<String> = cache
         .live_hashes
         .iter()
         .filter(|(key, (kind, _))| {
-            !desired.contains_key(*key) && generated_kinds.contains(&kind.as_str())
+            !desired.contains_key(*key) && deletable_kinds.contains(&kind.as_str())
         })
         .map(|(key, _)| key.clone())
         .collect();
