@@ -1828,10 +1828,10 @@ impl eframe::App for WordHunterApp {
                         .corner_radius(egui::CornerRadius::same(8))
                         .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
-                            let wide = ui.available_width() >= 760.0;
-                            let mut draw_buttons = |ui: &mut egui::Ui| {
-                                if ui
-                                    .add(
+                            let wide = ui.available_width() >= 820.0;
+                            let mut draw_btn = |ui: &mut egui::Ui, id: u8| {
+                                let resp = match id {
+                                    1 => ui.add(
                                         egui::Button::new(
                                             egui::RichText::new(&offline_label)
                                                 .strong()
@@ -1839,26 +1839,16 @@ impl eframe::App for WordHunterApp {
                                         )
                                         .fill(tokens.accent)
                                         .min_size(egui::vec2(0.0, 34.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(1);
-                                }
-                                if ui
-                                    .add(
+                                    ),
+                                    2 => ui.add(
                                         egui::Button::new(
                                             egui::RichText::new(&online_label).color(tokens.ink),
                                         )
                                         .fill(tokens.panel_strong)
                                         .stroke(egui::Stroke::new(1.0, tokens.line))
                                         .min_size(egui::vec2(0.0, 34.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(2);
-                                }
-                                if ui
-                                    .add(
+                                    ),
+                                    _ => ui.add(
                                         egui::Button::new(
                                             egui::RichText::new(&settings_label)
                                                 .color(tokens.muted),
@@ -1866,15 +1856,15 @@ impl eframe::App for WordHunterApp {
                                         .fill(egui::Color32::TRANSPARENT)
                                         .stroke(egui::Stroke::new(1.0, tokens.line))
                                         .min_size(egui::vec2(0.0, 34.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(3);
+                                    ),
+                                };
+                                if resp.clicked() {
+                                    action = Some(id);
                                 }
                             };
                             if wide {
                                 ui.horizontal(|ui| {
-                                    let copy_w = (ui.available_width() - 360.0).max(200.0);
+                                    let copy_w = (ui.available_width() - 390.0).max(200.0);
                                     ui.vertical(|ui| {
                                         ui.set_width(copy_w);
                                         ui.label(
@@ -1889,14 +1879,16 @@ impl eframe::App for WordHunterApp {
                                                 .color(tokens.muted),
                                         );
                                     });
-                                    ui.add_space(12.0);
+                                    ui.add_space(16.0);
+                                    // Place in reverse under right_to_left so buttons read
+                                    // left-to-right: Stay offline | Keep online features | Settings.
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 8.0;
-                                                draw_buttons(ui);
-                                            });
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            draw_btn(ui, 3);
+                                            draw_btn(ui, 2);
+                                            draw_btn(ui, 1);
                                         },
                                     );
                                 });
@@ -1916,7 +1908,9 @@ impl eframe::App for WordHunterApp {
                                     ui.add_space(8.0);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
-                                        draw_buttons(ui);
+                                        draw_btn(ui, 1);
+                                        draw_btn(ui, 2);
+                                        draw_btn(ui, 3);
                                     });
                                 });
                             }
