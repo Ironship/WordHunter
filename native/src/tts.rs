@@ -40,7 +40,7 @@ fn voice_for(lang: &str) -> &'static str {
         "ru" => "ru-RU-DmitryNeural",
         "ja" => "ja-JP-KeitaNeural",
         "zh" => "zh-CN-YunjianNeural",
-        "el" => "el-GR-NestorasNeural",
+        "el" | "grc" => "el-GR-NestorasNeural",
         "pt" => "pt-BR-FranciscaNeural",
         _ => "en-US-AriaNeural",
     }
@@ -223,10 +223,10 @@ impl fmt::Debug for TtsPlayer {
 
 #[cfg(not(target_os = "android"))]
 impl TtsPlayer {
+    /// Lazy constructor — opens no audio device until the first `play` call,
+    /// avoiding startup stalls and idle device holds.
     pub fn new() -> Self {
-        TtsPlayer {
-            inner: Self::open(),
-        }
+        TtsPlayer { inner: None }
     }
 
     fn open() -> Option<(rodio::OutputStream, rodio::Sink)> {
@@ -236,6 +236,7 @@ impl TtsPlayer {
     }
 
     /// Decode `mp3` and queue it for playback, replacing anything current.
+    /// Reopens the output stream once if the previous device became stale.
     /// Returns the approximate duration in seconds (used by the reader for
     /// read-along highlighting): the decoder's reported duration, or an
     /// estimate from the byte length (Edge TTS streams ~48 kbit/s MP3) when
@@ -243,13 +244,6 @@ impl TtsPlayer {
     pub fn play(&mut self, mp3: Vec<u8>) -> Result<f32, String> {
         use rodio::Source;
 
-        if self.inner.is_none() {
-            self.inner = Self::open();
-        }
-        let Some((_, sink)) = self.inner.as_mut() else {
-            return Err("No audio output device is available.".to_string());
-        };
-        sink.stop();
         let byte_len = mp3.len();
         let source = rodio::Decoder::new(std::io::Cursor::new(mp3))
             .map_err(|error| format!("Could not decode TTS audio: {error}"))?;
@@ -257,6 +251,13 @@ impl TtsPlayer {
             .total_duration()
             .map(|duration| duration.as_secs_f32())
             .unwrap_or_else(|| (byte_len as f32 / 6000.0).max(0.3));
+        if self.inner.is_none() {
+            self.inner = Self::open();
+        }
+        let Some((_, sink)) = self.inner.as_mut() else {
+            return Err("No audio output device is available.".to_string());
+        };
+        sink.stop();
         sink.append(source);
         Ok(duration)
     }
@@ -497,28 +498,155 @@ fn render_tones_wav(tones: &[ToneSpec]) -> Vec<u8> {
     wav
 }
 
-/// Play `tones` on a detached thread through a one-shot rodio sink, so
-/// the UI thread never blocks on audio. Every failure (no output
-/// device, decode error) is silently ignored.
+/// Shared audio worker for one-shot UI tones and cancellable word speech.
+/// Opens `rodio::OutputStream` lazily and drops it after ~5s of idleness so
+/// rapid clicks never spawn overlapping threads or audio handles.
 #[cfg(not(target_os = "android"))]
-fn play_tones(tones: &'static [ToneSpec]) {
-    if tones.is_empty() {
-        return;
+mod audio_worker {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{mpsc, OnceLock};
+    use std::time::{Duration, Instant};
+
+    enum Msg {
+        Tones(&'static [super::ToneSpec]),
+        Speech { generation: u64, mp3: Vec<u8> },
     }
-    let _ = std::thread::Builder::new()
-        .name("status-sound".to_string())
-        .spawn(move || {
-            let wav = render_tones_wav(tones);
-            if let Ok((stream, handle)) = rodio::OutputStream::try_default() {
-                let _ = &stream; // keep the stream alive until playback ends
-                if let Ok(sink) = rodio::Sink::try_new(&handle) {
-                    if let Ok(source) = rodio::Decoder::new(std::io::Cursor::new(wav)) {
-                        sink.append(source);
-                        sink.sleep_until_end();
+
+    const IDLE_RELEASE: Duration = Duration::from_secs(5);
+    static SPEECH_GEN: AtomicU64 = AtomicU64::new(0);
+    static SENDER: OnceLock<mpsc::Sender<Msg>> = OnceLock::new();
+
+    fn sender() -> &'static mpsc::Sender<Msg> {
+        SENDER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Msg>();
+            let _ = std::thread::Builder::new()
+                .name("wh-audio".to_string())
+                .spawn(move || worker_loop(rx));
+            tx
+        })
+    }
+
+    fn open_stream() -> Option<(rodio::OutputStream, rodio::OutputStreamHandle)> {
+        rodio::OutputStream::try_default().ok()
+    }
+
+    fn worker_loop(rx: mpsc::Receiver<Msg>) {
+        let mut device: Option<(rodio::OutputStream, rodio::OutputStreamHandle)> = None;
+        let mut speech_sink: Option<rodio::Sink> = None;
+        let mut tone_sink: Option<rodio::Sink> = None;
+        let mut last_active = Instant::now();
+
+        loop {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(Msg::Tones(tones)) => {
+                    let wav = super::render_tones_wav(tones);
+                    if device.is_none() {
+                        device = open_stream();
+                    }
+                    if let Some((_, handle)) = device.as_ref() {
+                        if let Ok(source) = rodio::Decoder::new(std::io::Cursor::new(wav)) {
+                            let sink = tone_sink
+                                .take()
+                                .or_else(|| rodio::Sink::try_new(handle).ok());
+                            if let Some(s) = sink {
+                                s.stop();
+                                s.append(source);
+                                tone_sink = Some(s);
+                            } else if let Ok(s) = rodio::Sink::try_new(handle) {
+                                s.append(source);
+                                tone_sink = Some(s);
+                            }
+                        }
+                    }
+                    last_active = Instant::now();
+                }
+                Ok(Msg::Speech { generation, mp3 }) => {
+                    if generation != SPEECH_GEN.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if device.is_none() {
+                        device = open_stream();
+                    }
+                    let decoded = rodio::Decoder::new(std::io::Cursor::new(mp3));
+                    if let (Some((_, handle)), Ok(source)) = (device.as_ref(), decoded) {
+                        let sink = speech_sink
+                            .take()
+                            .or_else(|| rodio::Sink::try_new(handle).ok());
+                        if let Some(s) = sink {
+                            s.stop();
+                            s.append(source);
+                            speech_sink = Some(s);
+                        }
+                    }
+                    last_active = Instant::now();
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let busy = speech_sink.as_ref().is_some_and(|s| !s.empty())
+                        || tone_sink.as_ref().is_some_and(|s| !s.empty());
+                    if busy {
+                        last_active = Instant::now();
+                    } else if device.is_some() && last_active.elapsed() >= IDLE_RELEASE {
+                        speech_sink = None;
+                        tone_sink = None;
+                        device = None;
                     }
                 }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-        });
+        }
+    }
+
+    pub fn play_tones(tones: &'static [super::ToneSpec]) {
+        if !tones.is_empty() {
+            let _ = sender().send(Msg::Tones(tones));
+        }
+    }
+
+    pub fn speak_word_async(text: String, lang: String, rate: String, use_edge: bool) {
+        if !use_edge || text.trim().is_empty() {
+            return;
+        }
+        let generation = SPEECH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = std::thread::Builder::new()
+            .name("wh-tts-fetch".to_string())
+            .spawn(move || {
+                if generation != SPEECH_GEN.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Ok(mp3) = super::synthesize(&text, &lang, &rate, use_edge) {
+                    if generation == SPEECH_GEN.load(Ordering::Acquire) {
+                        let _ = sender().send(Msg::Speech { generation, mp3 });
+                    }
+                }
+            });
+    }
+}
+
+/// Queue `tones` on the shared background audio worker so the UI thread never
+/// blocks and rapid status changes reuse a single audio output stream.
+#[cfg(not(target_os = "android"))]
+fn play_tones(tones: &'static [ToneSpec]) {
+    audio_worker::play_tones(tones);
+}
+
+/// Speak a single word asynchronously via Edge TTS on the shared audio worker.
+/// Calling it again cancels any earlier pending/active word utterance so rapid
+/// clicks never spawn overlapping `OutputStream` instances.
+#[cfg(not(target_os = "android"))]
+pub fn speak_word_async(text: String, lang: String, rate: String, use_edge: bool) {
+    audio_worker::speak_word_async(text, lang, rate, use_edge);
+}
+
+#[cfg(target_os = "android")]
+pub fn speak_word_async(text: String, lang: String, rate: String, _use_edge: bool) {
+    let preset = if rate.starts_with('-') {
+        "slow"
+    } else if rate.starts_with("+2") || rate.starts_with("+3") {
+        "fast"
+    } else {
+        "normal"
+    };
+    let _ = speak_android(&text, &lang, preset);
 }
 
 /// Play the short feedback motif for a word status (production

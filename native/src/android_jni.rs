@@ -8,20 +8,27 @@
 //! elsewhere every entry point gracefully reports unavailable,
 //! matching the old desktop-only stubs.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 static JAVA_VM: OnceLock<usize> = OnceLock::new();
-static ACTIVITY: OnceLock<usize> = OnceLock::new();
+static ACTIVITY: AtomicUsize = AtomicUsize::new(0);
 
-/// Seed the VM pointer and the Activity jobject (called once from
-/// `android_main` before the event loop consumes the app).
+/// Seed the VM pointer and the Activity jobject (called from `android_main`
+/// before the event loop consumes the app).
 pub fn init(vm_ptr: usize, activity_ptr: usize) {
     let _ = JAVA_VM.set(vm_ptr);
-    let _ = ACTIVITY.set(activity_ptr);
+    ACTIVITY.store(activity_ptr, Ordering::Release);
+}
+
+/// Clear the stored Activity pointer when `android_main` exits so background
+/// threads cannot touch a destroyed Activity jobject.
+pub fn shutdown() {
+    ACTIVITY.store(0, Ordering::Release);
 }
 
 fn activity_jobject_raw() -> Option<jni::sys::jobject> {
-    let activity = *ACTIVITY.get()?;
+    let activity = ACTIVITY.load(Ordering::Acquire);
     if activity == 0 {
         return None;
     }
@@ -37,8 +44,8 @@ fn activity_jobject_raw() -> Option<jni::sys::jobject> {
 }
 
 /// Low-volume diagnostic logging to logcat (tag `WHJNI`); no-op off
-/// Android. Only URL-open / PDF-render calls log here.
-fn jlog(prio: i32, msg: String) {
+/// Android.
+pub fn jlog(prio: i32, msg: String) {
     #[cfg(target_os = "android")]
     {
         extern "C" {
@@ -196,6 +203,20 @@ fn picker_tag_slot() -> &'static std::sync::Mutex<Option<String>> {
     TAG.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+/// Safely convert a `JString` to an owned Rust `String` without panicking
+/// on modified UTF-8 or JNI errors.
+fn try_to_string(env: &mut jni::Env, s: &jni::objects::JString) -> Option<String> {
+    s.try_to_string(env).ok()
+}
+
+/// Clear any pending JNI exception before invoking a cleanup method so
+/// `close()` / `recycle()` runs cleanly.
+fn close_safely(env: &mut jni::Env, obj: &jni::objects::JObject, method: &jni::strings::JNIStr) {
+    let _ = env.exception_clear();
+    let _ = env.call_method(obj, method, jni::jni_sig!("()V"), &[]);
+    let _ = env.exception_clear();
+}
+
 fn read_picker_field(
     env: &mut jni::Env,
     activity: &jni::objects::JObject,
@@ -215,7 +236,7 @@ fn read_picker_field(
     } else {
         // SAFETY: static field type is String (checked by signature).
         let s: JString = unsafe { JString::from_raw(env, obj.as_raw()) };
-        Ok(Some(s.to_string()))
+        Ok(try_to_string(env, &s))
     }
 }
 
@@ -508,15 +529,23 @@ pub fn write_bytes_to_picker_uri(uri: &str, bytes: &[u8]) -> Result<(), String> 
             return Err("openOutputStream returned null".into());
         }
         let write_res = (|| -> Result<(), Box<dyn std::error::Error>> {
-            for chunk in bytes.chunks(64 * 1024) {
-                let arr: JByteArray = env.new_byte_array(chunk.len())?;
-                let signed: Vec<i8> = chunk.iter().map(|b| *b as i8).collect();
-                arr.set_region(env, 0, &signed)?;
+            const CHUNK: usize = 64 * 1024;
+            let arr: JByteArray = env.new_byte_array(CHUNK)?;
+            let mut signed = vec![0i8; CHUNK];
+            for chunk in bytes.chunks(CHUNK) {
+                for (dst, src) in signed[..chunk.len()].iter_mut().zip(chunk.iter()) {
+                    *dst = *src as i8;
+                }
+                arr.set_region(env, 0, &signed[..chunk.len()])?;
                 env.call_method(
                     &stream,
                     jni::jni_str!("write"),
-                    jni::jni_sig!("([B)V"),
-                    &[JValue::Object(&arr)],
+                    jni::jni_sig!("([BII)V"),
+                    &[
+                        JValue::Object(&arr),
+                        JValue::Int(0),
+                        JValue::Int(chunk.len() as i32),
+                    ],
                 )?
                 .v()?;
             }
@@ -524,7 +553,7 @@ pub fn write_bytes_to_picker_uri(uri: &str, bytes: &[u8]) -> Result<(), String> 
                 .v()?;
             Ok(())
         })();
-        let _ = env.call_method(&stream, jni::jni_str!("close"), jni::jni_sig!("()V"), &[]);
+        close_safely(env, &stream, jni::jni_str!("close"));
         write_res
     });
     match &result {
@@ -697,10 +726,10 @@ pub fn copy_picker_uri_to_file(uri: &str) -> Result<std::path::PathBuf, String> 
                 .l()?;
             let null_obj = JObject::default();
 
+            const MAX_IMPORT_BYTES: u64 = 128 * 1024 * 1024;
             // Display name (for the extension + title), best effort.
             let mut display_name: Option<String> = None;
-            let cursor: JObject = env
-            .call_method(
+            let cursor_opt: Option<JObject> = match env.call_method(
                 &resolver,
                 jni::jni_str!("query"),
                 jni::jni_sig!(
@@ -713,58 +742,68 @@ pub fn copy_picker_uri_to_file(uri: &str) -> Result<std::path::PathBuf, String> 
                     JValue::Object(&null_obj),
                     JValue::Object(&null_obj),
                 ],
-            )?
-            .l()?;
-            if !cursor.is_null() {
-                let col_name = env.new_string("_display_name")?;
-                let col_idx = env
-                    .call_method(
-                        &cursor,
-                        jni::jni_str!("getColumnIndex"),
-                        jni::jni_sig!("(Ljava/lang/String;)I"),
-                        &[JValue::Object(&col_name)],
-                    )?
-                    .i()?;
-                let has_row = env
-                    .call_method(
-                        &cursor,
-                        jni::jni_str!("moveToFirst"),
-                        jni::jni_sig!("()Z"),
-                        &[],
-                    )?
-                    .z()?;
-                if col_idx >= 0 && has_row {
-                    let value: JObject = env
+            ) {
+                Ok(v) => v.l().ok().filter(|c| !c.is_null()),
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    None
+                }
+            };
+            if let Some(cursor) = cursor_opt {
+                let query_res = (|| -> Result<Option<String>, jni::errors::Error> {
+                    let col_name = env.new_string("_display_name")?;
+                    let col_idx = env
                         .call_method(
                             &cursor,
-                            jni::jni_str!("getString"),
-                            jni::jni_sig!("(I)Ljava/lang/String;"),
-                            &[JValue::Int(col_idx)],
+                            jni::jni_str!("getColumnIndex"),
+                            jni::jni_sig!("(Ljava/lang/String;)I"),
+                            &[JValue::Object(&col_name)],
                         )?
-                        .l()?;
-                    if !value.is_null() {
-                        // SAFETY: getString returns a String.
-                        let s: JString = unsafe { JString::from_raw(env, value.as_raw()) };
-                        display_name = Some(s.to_string());
+                        .i()?;
+                    let has_row = env
+                        .call_method(
+                            &cursor,
+                            jni::jni_str!("moveToFirst"),
+                            jni::jni_sig!("()Z"),
+                            &[],
+                        )?
+                        .z()?;
+                    if col_idx >= 0 && has_row {
+                        let value: JObject = env
+                            .call_method(
+                                &cursor,
+                                jni::jni_str!("getString"),
+                                jni::jni_sig!("(I)Ljava/lang/String;"),
+                                &[JValue::Int(col_idx)],
+                            )?
+                            .l()?;
+                        if !value.is_null() {
+                            // SAFETY: getString returns a String.
+                            let s: JString = unsafe { JString::from_raw(env, value.as_raw()) };
+                            return Ok(try_to_string(env, &s));
+                        }
                     }
+                    Ok(None)
+                })();
+                if let Ok(found) = query_res {
+                    display_name = found;
                 }
-                let _ = env.call_method(&cursor, jni::jni_str!("close"), jni::jni_sig!("()V"), &[]);
+                close_safely(env, &cursor, jni::jni_str!("close"));
             }
-            let mime: Option<String> = {
-                let obj: JObject = env
-                    .call_method(
-                        &resolver,
-                        jni::jni_str!("getType"),
-                        jni::jni_sig!("(Landroid/net/Uri;)Ljava/lang/String;"),
-                        &[JValue::Object(&uri_obj)],
-                    )?
-                    .l()?;
-                if obj.is_null() {
-                    None
-                } else {
+            let mime: Option<String> = match env.call_method(
+                &resolver,
+                jni::jni_str!("getType"),
+                jni::jni_sig!("(Landroid/net/Uri;)Ljava/lang/String;"),
+                &[JValue::Object(&uri_obj)],
+            ) {
+                Ok(v) => v.l().ok().filter(|o| !o.is_null()).and_then(|obj| {
                     // SAFETY: getType returns a String.
                     let s: JString = unsafe { JString::from_raw(env, obj.as_raw()) };
-                    Some(s.to_string())
+                    try_to_string(env, &s)
+                }),
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    None
                 }
             };
 
@@ -795,7 +834,9 @@ pub fn copy_picker_uri_to_file(uri: &str) -> Result<std::path::PathBuf, String> 
                 .l()?;
             // SAFETY: getAbsolutePath returns a String.
             let files_path: JString = unsafe { JString::from_raw(env, files_path_obj.as_raw()) };
-            let imports_dir = std::path::PathBuf::from(files_path.to_string()).join("imports");
+            let files_path_str = try_to_string(env, &files_path)
+                .ok_or::<Box<dyn std::error::Error>>("Could not read app files dir".into())?;
+            let imports_dir = std::path::PathBuf::from(files_path_str).join("imports");
             std::fs::create_dir_all(&imports_dir)?;
 
             let stem = filename
@@ -824,32 +865,49 @@ pub fn copy_picker_uri_to_file(uri: &str) -> Result<std::path::PathBuf, String> 
             if stream.is_null() {
                 return Err("openInputStream returned null".into());
             }
-            let buf: JByteArray = env.new_byte_array(64 * 1024)?;
-            let mut file = std::fs::File::create(&dest)?;
-            let mut total: u64 = 0;
-            loop {
-                let read = env
-                    .call_method(
-                        &stream,
-                        jni::jni_str!("read"),
-                        jni::jni_sig!("([B)I"),
-                        &[JValue::Object(&buf)],
-                    )?
-                    .i()?;
-                if read < 0 {
-                    break;
+            let copy_res = (|| -> Result<u64, Box<dyn std::error::Error>> {
+                const CHUNK: usize = 64 * 1024;
+                let buf: JByteArray = env.new_byte_array(CHUNK)?;
+                let mut chunk = vec![0i8; CHUNK];
+                let mut bytes = vec![0u8; CHUNK];
+                let mut file = std::fs::File::create(&dest)?;
+                let mut total: u64 = 0;
+                loop {
+                    let read = env
+                        .call_method(
+                            &stream,
+                            jni::jni_str!("read"),
+                            jni::jni_sig!("([B)I"),
+                            &[JValue::Object(&buf)],
+                        )?
+                        .i()?;
+                    if read < 0 {
+                        break;
+                    }
+                    if read > 0 {
+                        let n = (read as usize).min(CHUNK);
+                        total = total.saturating_add(n as u64);
+                        if total > MAX_IMPORT_BYTES {
+                            return Err("Imported file exceeds 128 MiB limit.".into());
+                        }
+                        buf.get_region(env, 0, &mut chunk[..n])?;
+                        for (dst, src) in bytes[..n].iter_mut().zip(chunk[..n].iter()) {
+                            *dst = *src as u8;
+                        }
+                        file.write_all(&bytes[..n])?;
+                    }
                 }
-                if read > 0 {
-                    let n = read as usize;
-                    let mut chunk = vec![0i8; n];
-                    buf.get_region(env, 0, &mut chunk)?;
-                    let bytes: Vec<u8> = chunk.iter().map(|b| *b as u8).collect();
-                    file.write_all(&bytes)?;
-                    total += n as u64;
+                file.flush()?;
+                Ok(total)
+            })();
+            close_safely(env, &stream, jni::jni_str!("close"));
+            let total = match copy_res {
+                Ok(total) => total,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(e);
                 }
-            }
-            drop(file);
-            let _ = env.call_method(&stream, jni::jni_str!("close"), jni::jni_sig!("()V"), &[]);
+            };
             jlog(
                 4,
                 format!(
@@ -904,35 +962,51 @@ pub fn render_pdf_page_png_android(path: &str, page: u32, dpi: u32) -> Result<Ve
             )?
             .l()?;
 
-        // PdfRenderer(fd); page count bounds-checks the 1-based page.
+        // PdfRenderer(fd); ensure fd is closed if PdfRenderer construction fails.
         let renderer_class = env.find_class(jni::jni_str!("android/graphics/pdf/PdfRenderer"))?;
-        let renderer: JObject = env.new_object(
+        let renderer: JObject = match env.new_object(
             &renderer_class,
             jni::jni_sig!("(Landroid/os/ParcelFileDescriptor;)V"),
             &[JValue::Object(&fd)],
-        )?;
-        let page_count = env
-            .call_method(
-                &renderer,
-                jni::jni_str!("getPageCount"),
-                jni::jni_sig!("()I"),
-                &[],
-            )?
-            .i()?;
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                close_safely(env, &fd, jni::jni_str!("close"));
+                return Err(e.into());
+            }
+        };
+        let page_count = match env.call_method(
+            &renderer,
+            jni::jni_str!("getPageCount"),
+            jni::jni_sig!("()I"),
+            &[],
+        ) {
+            Ok(v) => v.i()?,
+            Err(e) => {
+                close_safely(env, &renderer, jni::jni_str!("close"));
+                close_safely(env, &fd, jni::jni_str!("close"));
+                return Err(e.into());
+            }
+        };
         let page_index = page as i32 - 1;
         if page_index < 0 || page_index >= page_count {
-            let _ = env.call_method(&renderer, jni::jni_str!("close"), jni::jni_sig!("()V"), &[]);
-            let _ = env.call_method(&fd, jni::jni_str!("close"), jni::jni_sig!("()V"), &[]);
+            close_safely(env, &renderer, jni::jni_str!("close"));
+            close_safely(env, &fd, jni::jni_str!("close"));
             return Err("PDF page index is out of range.".into());
         }
-        let page_obj: JObject = env
-            .call_method(
-                &renderer,
-                jni::jni_str!("openPage"),
-                jni::jni_sig!("(I)Landroid/graphics/pdf/PdfRenderer$Page;"),
-                &[JValue::Int(page_index)],
-            )?
-            .l()?;
+        let page_obj: JObject = match env.call_method(
+            &renderer,
+            jni::jni_str!("openPage"),
+            jni::jni_sig!("(I)Landroid/graphics/pdf/PdfRenderer$Page;"),
+            &[JValue::Int(page_index)],
+        ) {
+            Ok(v) => v.l()?,
+            Err(e) => {
+                close_safely(env, &renderer, jni::jni_str!("close"));
+                close_safely(env, &fd, jni::jni_str!("close"));
+                return Err(e.into());
+            }
+        };
         let result = (|| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
             let src_w = env
                 .call_method(
@@ -952,11 +1026,28 @@ pub fn render_pdf_page_png_android(path: &str, page: u32, dpi: u32) -> Result<Ve
                 )?
                 .i()?
                 .max(1);
-            let target_w = ((src_w as i64 * dpi as i64) / 72).clamp(1, 2400) as i32;
-            let target_h = (((src_h as i64 * dpi as i64) + 71) / 72).max(1) as i32;
-            if target_w as i64 * target_h as i64 > MAX_BITMAP_PIXELS {
+            // Uniform scaling keeping aspect ratio within 2400px max side and MAX_BITMAP_PIXELS.
+            let mut scale = (dpi.clamp(36, 300) as f64) / 72.0;
+            let raw_w = (src_w as f64) * scale;
+            let raw_h = (src_h as f64) * scale;
+            let max_side = raw_w.max(raw_h);
+            if max_side > 2400.0 {
+                scale *= 2400.0 / max_side;
+            }
+            let pixels = (src_w as f64 * scale) * (src_h as f64 * scale);
+            if pixels > MAX_BITMAP_PIXELS as f64 {
+                scale *= (MAX_BITMAP_PIXELS as f64 / pixels).sqrt();
+            }
+            let target_w_i64 = ((src_w as f64 * scale).round() as i64).max(1);
+            let target_h_i64 = ((src_h as f64 * scale).round() as i64).max(1);
+            if target_w_i64 > i32::MAX as i64
+                || target_h_i64 > i32::MAX as i64
+                || target_w_i64.saturating_mul(target_h_i64) > MAX_BITMAP_PIXELS
+            {
                 return Err("PDF page dimensions are too large to render safely.".into());
             }
+            let target_w = target_w_i64 as i32;
+            let target_h = target_h_i64 as i32;
             // Bitmap.createBitmap(w, h, ARGB_8888), erase white.
             // ARGB_8888 lives on the Bitmap$Config enum, not Bitmap.
             let bitmap_class = env.find_class(jni::jni_str!("android/graphics/Bitmap"))?;
@@ -980,76 +1071,79 @@ pub fn render_pdf_page_png_android(path: &str, page: u32, dpi: u32) -> Result<Ve
                     ],
                 )?
                 .l()?;
-            env.call_method(
-                &bitmap,
-                jni::jni_str!("eraseColor"),
-                jni::jni_sig!("(I)V"),
-                &[JValue::Int(-1)],
-            )?
-            .v()?;
-            // Page.render(bitmap, null, null, RENDER_MODE_FOR_DISPLAY=1).
-            env.call_method(
-                &page_obj,
-                jni::jni_str!("render"),
-                jni::jni_sig!(
-                    "(Landroid/graphics/Bitmap;Landroid/graphics/Rect;Landroid/graphics/Matrix;I)V"
-                ),
-                &[
-                    JValue::Object(&bitmap),
-                    JValue::Object(&null_obj),
-                    JValue::Object(&null_obj),
-                    JValue::Int(1),
-                ],
-            )?
-            .v()?;
-            // Compress to PNG into a ByteArrayOutputStream.
-            let png_format_class =
-                env.find_class(jni::jni_str!("android/graphics/Bitmap$CompressFormat"))?;
-            let png_format: JObject = env
-                .get_static_field(
-                    &png_format_class,
-                    jni::jni_str!("PNG"),
-                    jni::jni_sig!("Landroid/graphics/Bitmap$CompressFormat;"),
-                )?
-                .l()?;
-            let baos_class = env.find_class(jni::jni_str!("java/io/ByteArrayOutputStream"))?;
-            let baos: JObject = env.new_object(&baos_class, jni::jni_sig!("()V"), &[])?;
-            let compressed = env
-                .call_method(
+            let bmp_res = (|| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+                env.call_method(
                     &bitmap,
-                    jni::jni_str!("compress"),
+                    jni::jni_str!("eraseColor"),
+                    jni::jni_sig!("(I)V"),
+                    &[JValue::Int(-1)],
+                )?
+                .v()?;
+                // Page.render(bitmap, null, null, RENDER_MODE_FOR_DISPLAY=1).
+                env.call_method(
+                    &page_obj,
+                    jni::jni_str!("render"),
                     jni::jni_sig!(
-                        "(Landroid/graphics/Bitmap$CompressFormat;ILjava/io/OutputStream;)Z"
+                        "(Landroid/graphics/Bitmap;Landroid/graphics/Rect;Landroid/graphics/Matrix;I)V"
                     ),
                     &[
-                        JValue::Object(&png_format),
-                        JValue::Int(100),
-                        JValue::Object(&baos),
+                        JValue::Object(&bitmap),
+                        JValue::Object(&null_obj),
+                        JValue::Object(&null_obj),
+                        JValue::Int(1),
                     ],
                 )?
-                .z()?;
-            if !compressed {
-                return Err("PDF page compression failed.".into());
-            }
-            let bytes_obj: JObject = env
-                .call_method(
-                    &baos,
-                    jni::jni_str!("toByteArray"),
-                    jni::jni_sig!("()[B"),
-                    &[],
-                )?
-                .l()?;
-            // SAFETY: toByteArray() just returned this byte array.
-            let bytes: JByteArray = unsafe { JByteArray::from_raw(env, bytes_obj.as_raw()) };
-            let len = bytes.len(env)?;
-            let mut buf = vec![0i8; len as usize];
-            bytes.get_region(env, 0, &mut buf)?;
-            let _ = env.call_method(&bitmap, jni::jni_str!("recycle"), jni::jni_sig!("()V"), &[]);
-            Ok(buf.into_iter().map(|b| b as u8).collect())
+                .v()?;
+                // Compress to PNG into a ByteArrayOutputStream.
+                let png_format_class =
+                    env.find_class(jni::jni_str!("android/graphics/Bitmap$CompressFormat"))?;
+                let png_format: JObject = env
+                    .get_static_field(
+                        &png_format_class,
+                        jni::jni_str!("PNG"),
+                        jni::jni_sig!("Landroid/graphics/Bitmap$CompressFormat;"),
+                    )?
+                    .l()?;
+                let baos_class = env.find_class(jni::jni_str!("java/io/ByteArrayOutputStream"))?;
+                let baos: JObject = env.new_object(&baos_class, jni::jni_sig!("()V"), &[])?;
+                let compressed = env
+                    .call_method(
+                        &bitmap,
+                        jni::jni_str!("compress"),
+                        jni::jni_sig!(
+                            "(Landroid/graphics/Bitmap$CompressFormat;ILjava/io/OutputStream;)Z"
+                        ),
+                        &[
+                            JValue::Object(&png_format),
+                            JValue::Int(100),
+                            JValue::Object(&baos),
+                        ],
+                    )?
+                    .z()?;
+                if !compressed {
+                    return Err("PDF page compression failed.".into());
+                }
+                let bytes_obj: JObject = env
+                    .call_method(
+                        &baos,
+                        jni::jni_str!("toByteArray"),
+                        jni::jni_sig!("()[B"),
+                        &[],
+                    )?
+                    .l()?;
+                // SAFETY: toByteArray() just returned this byte array.
+                let bytes: JByteArray = unsafe { JByteArray::from_raw(env, bytes_obj.as_raw()) };
+                let len = bytes.len(env)?;
+                let mut buf = vec![0i8; len as usize];
+                bytes.get_region(env, 0, &mut buf)?;
+                Ok(buf.into_iter().map(|b| b as u8).collect())
+            })();
+            close_safely(env, &bitmap, jni::jni_str!("recycle"));
+            bmp_res
         })();
-        let _ = env.call_method(&page_obj, jni::jni_str!("close"), jni::jni_sig!("()V"), &[]);
-        let _ = env.call_method(&renderer, jni::jni_str!("close"), jni::jni_sig!("()V"), &[]);
-        let _ = env.call_method(&fd, jni::jni_str!("close"), jni::jni_sig!("()V"), &[]);
+        close_safely(env, &page_obj, jni::jni_str!("close"));
+        close_safely(env, &renderer, jni::jni_str!("close"));
+        close_safely(env, &fd, jni::jni_str!("close"));
         result
     });
     match &result {

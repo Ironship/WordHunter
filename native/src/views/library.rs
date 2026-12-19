@@ -4,7 +4,6 @@ use crate::app::{View, WordHunterApp};
 use crate::model::{now_iso, TextDoc, VocabStatus, WordEntry};
 use eframe::egui;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::{mpsc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,7 +36,11 @@ struct LibraryState {
     move_open: bool,
     move_id: Option<String>,
     move_target_lang: String,
-    stats_cache: HashMap<(String, u64), CachedCardStats>,
+    stats_cache: HashMap<(String, u64, String), CachedCardStats>,
+    cached_rows_sig: Option<(String, u64, String, String, String, String, bool, String)>,
+    cached_rows: Vec<RowData>,
+    file_import_rx: Option<mpsc::Receiver<BgFileImportOutcome>>,
+    file_import_label: String,
     youtube_url: String,
     confirming_delete: Option<String>,
     /// In-flight WoW post-import auto-translation batch (key -> translation).
@@ -51,12 +54,16 @@ struct LibraryState {
     /// its result opens the track picker (or downloads a lone track).
     youtube_listing_rx: Option<mpsc::Receiver<Result<crate::import_formats::YtVideoInfo, String>>>,
     youtube_listing: bool,
+    youtube_listing_url: String,
+    youtube_listing_lang: String,
     /// (title, author, thumbnail_url) from the listing step, applied to
     /// the created book when the download completes.
     youtube_pending_meta: Option<(String, String, String)>,
+    youtube_pending_lang: String,
     /// Track-picker dialog state (production track selection).
     youtube_picker_open: bool,
     youtube_picker_url: String,
+    youtube_picker_lang: String,
     youtube_picker_info: Option<crate::import_formats::YtVideoInfo>,
     youtube_picker_selected: usize,
     /// Edit-book dialog drafts (production `edit-modal.ts`): fields
@@ -101,6 +108,7 @@ fn tr(app: &WordHunterApp, key: &str, fallback: &str) -> String {
     }
 }
 
+#[derive(Clone)]
 struct RowData {
     id: String,
     title: String,
@@ -300,7 +308,7 @@ fn import_wow_addon(app: &mut WordHunterApp, path: &Path) {
         };
         let local_status_ms = local_updated_ms;
 
-        let imported_status_ms = row.status_changed_at * 1000;
+        let imported_status_ms = row.status_changed_at.saturating_mul(1000);
         if imported_status_ms >= local_status_ms {
             let status_iso = wow_unix_iso(row.status_changed_at);
             if entry.status == row.status {
@@ -322,19 +330,22 @@ fn import_wow_addon(app: &mut WordHunterApp, path: &Path) {
             }
         }
         if !row.translation.is_empty()
-            && (row.updated_at * 1000 >= local_updated_ms || entry.translation.is_empty())
+            && (row.updated_at.saturating_mul(1000) >= local_updated_ms
+                || entry.translation.is_empty())
         {
             entry.translation = row.translation.clone();
             entry.updated_at = wow_unix_iso(row.updated_at);
         }
         if !row.note.is_empty()
-            && (row.note_updated_at * 1000 >= local_updated_ms || entry.note.is_empty())
+            && (row.note_updated_at.saturating_mul(1000) >= local_updated_ms
+                || entry.note.is_empty())
         {
             entry.note = row.note.clone();
             entry.updated_at = wow_unix_iso(row.note_updated_at);
         }
         if row.first_seen_at > 0
-            && (entry.added_at.is_empty() || row.first_seen_at * 1000 < wow_iso_ms(&entry.added_at))
+            && (entry.added_at.is_empty()
+                || row.first_seen_at.saturating_mul(1000) < wow_iso_ms(&entry.added_at))
         {
             entry.added_at = wow_unix_iso(row.first_seen_at);
         }
@@ -394,7 +405,10 @@ fn import_wow_addon(app: &mut WordHunterApp, path: &Path) {
 /// `maybeAutoTranslateWord`) and the DeepL-without-key provider gate
 /// (reader parity); per-word failures are skipped silently.
 fn start_wow_auto_translate(app: &WordHunterApp, candidates: Vec<(String, String)>) {
-    if candidates.is_empty() || !app.data.prefs.auto_translate_words {
+    if candidates.is_empty()
+        || !app.data.prefs.auto_translate_words
+        || !app.data.prefs.online_auto_allowed()
+    {
         return;
     }
     if app
@@ -485,17 +499,21 @@ fn poll_wow_auto_translate(app: &mut WordHunterApp) -> bool {
 
 /// Spawn the track-listing worker for `url` (60s yt-dlp budget inside).
 fn spawn_youtube_listing(app: &mut WordHunterApp, ui: &egui::Ui, url: String) {
+    let captured_lang = app.current_lang();
+    let captured_url = url.clone();
     let (tx, rx) = mpsc::channel();
     {
         let mut st = state_lock();
         st.youtube_listing_rx = Some(rx);
         st.youtube_listing = true;
+        st.youtube_listing_url = captured_url;
+        st.youtube_listing_lang = captured_lang;
     }
     std::thread::spawn(move || {
         let _ = tx.send(crate::import_formats::youtube_video_tracks(&url));
     });
     app.set_status("Fetching caption tracks…");
-    ui.ctx().request_repaint_after_secs(0.25);
+    ui.ctx().request_repaint_after_secs(0.15);
 }
 
 /// Spawn the caption download worker for one chosen track; `meta` is the
@@ -504,6 +522,7 @@ fn spawn_youtube_download(
     app: &mut WordHunterApp,
     ui: &egui::Ui,
     url: String,
+    lang: String,
     track: crate::import_formats::YtTrack,
     meta: (String, String, String),
 ) {
@@ -513,6 +532,7 @@ fn spawn_youtube_download(
         st.youtube_rx = Some(rx);
         st.youtube_loading = true;
         st.youtube_pending_meta = Some(meta);
+        st.youtube_pending_lang = lang;
     }
     std::thread::spawn(move || {
         let _ = tx.send(crate::import_formats::youtube_captions_for_track(
@@ -520,7 +540,7 @@ fn spawn_youtube_download(
         ));
     });
     app.set_status("Fetching captions…");
-    ui.ctx().request_repaint_after_secs(0.25);
+    ui.ctx().request_repaint_after_secs(0.15);
 }
 
 /// Poll the track-listing worker; returns true while still pending. A
@@ -531,7 +551,14 @@ fn poll_youtube_listing(app: &mut WordHunterApp, ui: &egui::Ui) -> bool {
     };
     match rx.try_recv() {
         Ok(Ok(info)) => {
-            state_lock().youtube_listing = false;
+            let (captured_url, captured_lang) = {
+                let mut st = state_lock();
+                st.youtube_listing = false;
+                (
+                    st.youtube_listing_url.clone(),
+                    st.youtube_listing_lang.clone(),
+                )
+            };
             if info.tracks.is_empty() {
                 app.set_status("No captions found for this video.");
             } else if info.tracks.len() == 1 {
@@ -541,13 +568,13 @@ fn poll_youtube_listing(app: &mut WordHunterApp, ui: &egui::Ui) -> bool {
                     info.author.clone(),
                     info.thumbnail_url.clone(),
                 );
-                let url = state_lock().youtube_url.clone();
-                spawn_youtube_download(app, ui, url, track, meta);
+                spawn_youtube_download(app, ui, captured_url, captured_lang, track, meta);
             } else {
                 let mut st = state_lock();
                 st.youtube_picker_selected = info.tracks.iter().position(|t| !t.auto).unwrap_or(0);
                 st.youtube_picker_info = Some(info);
-                st.youtube_picker_url = st.youtube_url.clone();
+                st.youtube_picker_url = captured_url;
+                st.youtube_picker_lang = captured_lang;
                 st.youtube_picker_open = true;
             }
             false
@@ -594,7 +621,12 @@ fn show_youtube_picker(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .resizable(false)
         .default_width(420.0)
         .show(ui.ctx(), |ui| {
-            ui.set_width(400.0);
+            let screen = ui.ctx().content_rect();
+            ui.set_width((screen.width() - 48.0).clamp(240.0, 420.0));
+            egui::ScrollArea::vertical()
+                .id_salt("yt-picker-scroll")
+                .max_height((screen.height() - 120.0).max(180.0))
+                .show(ui, |ui| {
             if !info.title.trim().is_empty() {
                 ui.label(
                     egui::RichText::new(info.title.clone())
@@ -637,16 +669,18 @@ fn show_youtube_picker(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     download_clicked = true;
                 }
             });
+                });
         });
     if let Some(i) = picked {
         state_lock().youtube_picker_selected = i;
     }
     if download_clicked {
-        let (url, track, meta) = {
+        let (url, lang, track, meta) = {
             let mut st = state_lock();
             st.youtube_picker_open = false;
             let info = st.youtube_picker_info.take();
             let url = st.youtube_picker_url.clone();
+            let lang = st.youtube_picker_lang.clone();
             match info {
                 Some(info) => {
                     let idx = st
@@ -658,13 +692,13 @@ fn show_youtube_picker(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         info.author.clone(),
                         info.thumbnail_url.clone(),
                     );
-                    (Some(url), track, Some(meta))
+                    (Some(url), lang, track, Some(meta))
                 }
-                None => (None, None, None),
+                None => (None, lang, None, None),
             }
         };
         if let (Some(url), Some(track), Some(meta)) = (url, track, meta) {
-            spawn_youtube_download(app, ui, url, track, meta);
+            spawn_youtube_download(app, ui, url, lang, track, meta);
         }
     } else if cancel_clicked || !new_open {
         let mut st = state_lock();
@@ -695,9 +729,10 @@ fn open_edit_book(app: &mut WordHunterApp, id: &str) {
         return;
     };
     let readonly_text = !doc.pdf_ocr_pages.is_empty()
+        || doc.id.starts_with("mw-")
         || matches!(
-            doc.kind.as_str(),
-            "gutenberg" | "Wikipedia" | "Wikinews" | "book"
+            doc.kind.to_ascii_lowercase().as_str(),
+            "gutenberg" | "wikipedia" | "wikinews" | "book"
         );
     let tags_joined = crate::model::clean_tag_list(&doc.tags).join(", ");
     let original = edit_snapshot(
@@ -767,18 +802,21 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut keep_clicked = false;
     let mut upload_clicked = false;
     let mut remove_cover_clicked = false;
-    let window_pos = ui.ctx().content_rect().center() - egui::vec2(250.0, 330.0);
+    let screen = ui.ctx().content_rect();
+    let modal_w = (screen.width() - 48.0).clamp(260.0, 480.0);
+    let modal_h = (screen.height() - 120.0).max(200.0);
+    let window_pos = screen.center() - egui::vec2(modal_w * 0.5, modal_h * 0.5);
     egui::Window::new(tr(app, "editBook.title", "Edit book"))
         .open(&mut new_open)
         .collapsible(false)
         .resizable(true)
-        .default_width(480.0)
+        .default_width(modal_w)
         .default_pos(window_pos)
         .show(ui.ctx(), |ui| {
-            ui.set_width(460.0);
+            ui.set_width((modal_w - 20.0).max(240.0));
             egui::ScrollArea::vertical()
                 .id_salt("edit-book-scroll")
-                .max_height(560.0)
+                .max_height(modal_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.label(tr(app, "editBook.titleLabel", "Title"));
@@ -1263,8 +1301,14 @@ fn poll_youtube_captions(app: &mut WordHunterApp) -> bool {
     };
     match rx.try_recv() {
         Ok(Ok(text)) => {
-            state_lock().youtube_loading = false;
-            let meta = state_lock().youtube_pending_meta.take();
+            let (meta, captured_lang) = {
+                let mut st = state_lock();
+                st.youtube_loading = false;
+                (
+                    st.youtube_pending_meta.take(),
+                    std::mem::take(&mut st.youtube_pending_lang),
+                )
+            };
             if text.trim().is_empty() {
                 app.set_status("Imported captions are empty.");
             } else {
@@ -1284,7 +1328,11 @@ fn poll_youtube_captions(app: &mut WordHunterApp) -> bool {
                         (title, String::new(), String::new())
                     }
                 };
-                let lang = app.current_lang();
+                let lang = if captured_lang.trim().is_empty() {
+                    app.current_lang()
+                } else {
+                    captured_lang
+                };
                 add_text(
                     app,
                     &title,
@@ -1719,8 +1767,10 @@ fn library_filter_row_desktop(
     ui.spacing_mut().item_spacing.x = if compact_widths { 7.0 } else { 10.0 };
     ui.vertical(|ui| {
         field_label(ui, tr(app, "library.search", "Search"));
+        let search_id = ui.make_persistent_id("library-search-input");
         let search_resp = ui.add(
             egui::TextEdit::singleline(&mut st.search)
+                .id(search_id)
                 .hint_text(tr(app, "library.searchPlaceholder", "Kafka, Goethe, B1…"))
                 .margin(egui::Margin {
                     left: 8,
@@ -1730,6 +1780,19 @@ fn library_filter_row_desktop(
                 })
                 .desired_width(search_w),
         );
+        if !st.edit_open
+            && !st.youtube_picker_open
+            && !st.move_open
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|i| {
+                i.key_pressed(egui::Key::Slash)
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.command
+                    && !i.modifiers.alt
+            })
+        {
+            search_resp.request_focus();
+        }
         crate::app::paint_search_slash_badge(ui, search_resp.rect, tokens);
     });
     ui.vertical(|ui| {
@@ -1927,6 +1990,78 @@ type FileImportResult = Result<
 
 /// Import one picked file (desktop rfd dialog or Android SAF copy)
 /// by extension dispatch, exactly like production's file import.
+struct BgFileImportOutcome {
+    title: String,
+    lang: String,
+    extension: String,
+    source_path: String,
+    result: FileImportResult,
+}
+
+const MAX_PLAIN_TEXT_IMPORT_BYTES: u64 = 32 * 1024 * 1024;
+
+fn read_plain_text_capped(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Could not import file: {e}"))?;
+    if meta.len() > MAX_PLAIN_TEXT_IMPORT_BYTES {
+        return Err("Text file exceeds the 32 MiB import limit.".to_string());
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("Could not import file: {e}"))
+}
+
+fn poll_bg_file_import(app: &mut WordHunterApp) -> bool {
+    let Some(rx) = state_lock().file_import_rx.take() else {
+        return false;
+    };
+    match rx.try_recv() {
+        Ok(outcome) => {
+            state_lock().file_import_label.clear();
+            #[cfg(target_os = "android")]
+            if outcome.extension != "pdf" && !outcome.source_path.is_empty() {
+                let _ = std::fs::remove_file(&outcome.source_path);
+            }
+            match outcome.result {
+                Ok((content, _cover, _author, _pages, _engine)) if content.trim().is_empty() => {
+                    app.set_status("Imported file is empty.");
+                }
+                Ok((content, cover, author, ocr_pages, ocr_engine)) => {
+                    let keep_source_path = if outcome.extension == "pdf" {
+                        outcome.source_path.as_str()
+                    } else {
+                        ""
+                    };
+                    add_text(
+                        app,
+                        &outcome.title,
+                        &author,
+                        &outcome.lang,
+                        &content,
+                        "file",
+                        "",
+                        cover.as_deref().unwrap_or(""),
+                        keep_source_path,
+                        ocr_pages,
+                        &ocr_engine,
+                    );
+                }
+                Err(e) => app.set_status(e),
+            }
+            false
+        }
+        Err(mpsc::TryRecvError::Empty) => {
+            state_lock().file_import_rx = Some(rx);
+            true
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            state_lock().file_import_label.clear();
+            app.set_status("File import stopped unexpectedly.");
+            false
+        }
+    }
+}
+
+/// Import one picked file (desktop rfd dialog or Android SAF copy)
+/// by extension dispatch, running heavy parsers (EPUB/PDF/OCR/MOBI) on a
+/// background thread so the UI never freezes.
 fn import_picked_file(app: &mut WordHunterApp, path: &Path) {
     let extension = path
         .extension()
@@ -1935,62 +2070,89 @@ fn import_picked_file(app: &mut WordHunterApp, path: &Path) {
     if extension == "lua" {
         // WordHunterWoW SavedVariables: vocabulary rows, not a text.
         import_wow_addon(app, path);
-    } else {
-        // Same language `add_text` below gives the new TextDoc, so
-        // OCR (PDF fallback / images) recognizes in that language.
-        let lang = app.current_lang();
-        let imported: FileImportResult = match extension.as_str() {
-            "epub" => crate::import_formats::epub_text_and_cover(path)
-                .map(|(text, cover, author)| (text, cover, author, Vec::new(), String::new())),
-            // Text layer first; scanned PDFs fall back to OCR
-            // (with per-page word boxes) here.
-            "pdf" => crate::import_formats::pdf_import(path, &lang)
-                .map(|(text, pages, engine)| (text, None, String::new(), pages, engine)),
-            "jpg" | "jpeg" | "png" | "webp" => crate::import_formats::image_ocr_import(path, &lang)
-                .map(|(text, pages, engine)| (text, None, String::new(), pages, engine)),
-            "mobi" | "azw" | "azw3" => crate::import_formats::mobi_text_and_cover(path)
-                .map(|(text, cover, author)| (text, cover, author, Vec::new(), String::new())),
-            "srt" | "vtt" => crate::import_formats::subtitle_text(path)
-                .map(|text| (text, None, String::new(), Vec::new(), String::new())),
-            _ => std::fs::read_to_string(path)
-                .map(|text| (text, None, String::new(), Vec::new(), String::new()))
-                .map_err(|e| format!("Could not import file: {e}")),
-        };
-        match imported {
-            Ok((content, _cover, _author, _pages, _engine)) if content.trim().is_empty() => {
-                app.set_status("Imported file is empty.");
-            }
-            Ok((content, cover, author, ocr_pages, ocr_engine)) => {
-                let title = path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Untitled".to_string());
-                // PDF imports (text layer or OCR) keep the file
-                // path so the reader can render page images.
-                let source_path = if extension == "pdf" {
-                    path.to_string_lossy().into_owned()
-                } else {
-                    String::new()
-                };
-                // EPUB/MOBI carry their dc:creator here; other
-                // formats pass "" (add_text keeps it empty).
-                add_text(
-                    app,
-                    &title,
-                    &author,
-                    &lang,
-                    &content,
-                    "file",
-                    "",
-                    cover.as_deref().unwrap_or(""),
-                    &source_path,
-                    ocr_pages,
-                    &ocr_engine,
-                );
-            }
-            Err(e) => {
-                app.set_status(e);
-            }
+        #[cfg(target_os = "android")]
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let lang = app.current_lang();
+    let title = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Untitled".to_string());
+    let path_owned = path.to_path_buf();
+    let source_path = path.to_string_lossy().into_owned();
+    let is_heavy = matches!(
+        extension.as_str(),
+        "epub" | "pdf" | "jpg" | "jpeg" | "png" | "webp" | "mobi" | "azw" | "azw3"
+    );
+    if is_heavy {
+        if state_lock().file_import_rx.is_some() {
+            app.set_status("Another file import is already running.");
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut st = state_lock();
+            st.file_import_rx = Some(rx);
+            st.file_import_label = format!("Importing {title}…");
+        }
+        app.set_status(format!("Importing {title}…"));
+        let ext_bg = extension.clone();
+        let lang_bg = lang.clone();
+        std::thread::spawn(move || {
+            let result: FileImportResult = match ext_bg.as_str() {
+                "epub" => crate::import_formats::epub_text_and_cover(&path_owned)
+                    .map(|(text, cover, author)| (text, cover, author, Vec::new(), String::new())),
+                "pdf" => crate::import_formats::pdf_import(&path_owned, &lang_bg)
+                    .map(|(text, pages, engine)| (text, None, String::new(), pages, engine)),
+                "jpg" | "jpeg" | "png" | "webp" => {
+                    crate::import_formats::image_ocr_import(&path_owned, &lang_bg)
+                        .map(|(text, pages, engine)| (text, None, String::new(), pages, engine))
+                }
+                "mobi" | "azw" | "azw3" => crate::import_formats::mobi_text_and_cover(&path_owned)
+                    .map(|(text, cover, author)| (text, cover, author, Vec::new(), String::new())),
+                _ => read_plain_text_capped(&path_owned)
+                    .map(|text| (text, None, String::new(), Vec::new(), String::new())),
+            };
+            let _ = tx.send(BgFileImportOutcome {
+                title,
+                lang: lang_bg,
+                extension: ext_bg,
+                source_path,
+                result,
+            });
+        });
+        return;
+    }
+    let imported: FileImportResult = match extension.as_str() {
+        "srt" | "vtt" => crate::import_formats::subtitle_text(path)
+            .map(|text| (text, None, String::new(), Vec::new(), String::new())),
+        _ => read_plain_text_capped(path)
+            .map(|text| (text, None, String::new(), Vec::new(), String::new())),
+    };
+    #[cfg(target_os = "android")]
+    let _ = std::fs::remove_file(path);
+    match imported {
+        Ok((content, _cover, _author, _pages, _engine)) if content.trim().is_empty() => {
+            app.set_status("Imported file is empty.");
+        }
+        Ok((content, cover, author, ocr_pages, ocr_engine)) => {
+            add_text(
+                app,
+                &title,
+                &author,
+                &lang,
+                &content,
+                "file",
+                "",
+                cover.as_deref().unwrap_or(""),
+                "",
+                ocr_pages,
+                &ocr_engine,
+            );
+        }
+        Err(e) => {
+            app.set_status(e);
         }
     }
 }
@@ -2261,11 +2423,18 @@ fn show_import_card(
             .selected_text(type_label)
             .width(ui.available_width())
             .show_ui(ui, |ui| {
-                for (val, label) in [
+                #[cfg(not(target_os = "android"))]
+                let options: &[(&str, &str)] = &[
                     ("files", "Import books / texts"),
                     ("youtube", "Import YouTube captions"),
                     ("wow", "Import WordHunterWoW (.lua)"),
-                ] {
+                ];
+                #[cfg(target_os = "android")]
+                let options: &[(&str, &str)] = &[
+                    ("files", "Import books / texts"),
+                    ("wow", "Import WordHunterWoW (.lua)"),
+                ];
+                for &(val, label) in options {
                     if ui.selectable_label(current == val, label).clicked() {
                         current = val.to_string();
                     }
@@ -2523,13 +2692,31 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     // --- Poll WoW post-import auto-translation batch -------------------------
     if poll_wow_auto_translate(app) {
-        ui.ctx().request_repaint();
+        ui.ctx().request_repaint_after_secs(0.15);
+    }
+    if poll_bg_file_import(app) {
+        ui.ctx().request_repaint_after_secs(0.15);
+    }
+    let bg_import_label = state_lock().file_import_label.clone();
+    if !bg_import_label.is_empty() {
+        egui::Frame::new()
+            .fill(tokens.panel_strong)
+            .stroke(egui::Stroke::new(1.0, tokens.accent))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(egui::RichText::new(&bg_import_label).color(tokens.ink));
+                });
+            });
+        ui.add_space(6.0);
     }
     if poll_youtube_captions(app) {
-        ui.ctx().request_repaint_after_secs(0.25);
+        ui.ctx().request_repaint_after_secs(0.15);
     }
     if poll_youtube_listing(app, ui) {
-        ui.ctx().request_repaint_after_secs(0.25);
+        ui.ctx().request_repaint_after_secs(0.15);
     }
     show_youtube_picker(app, ui);
     show_edit_book_window(app, ui);
@@ -2537,21 +2724,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     let current_lang = app.current_lang();
     let algo = app.data.prefs.word_detection_algorithm.clone();
-
-    // Hash the active profile's vocab statuses once per frame so card stats
-    // are cached and starter books are not re-tokenized on every repaint.
-    let vocab_sig: u64 = {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        current_lang.hash(&mut hasher);
-        algo.hash(&mut hasher);
-        if let Some(profile) = app.data.profiles.get(&current_lang) {
-            for (k, v) in &profile.vocab {
-                k.hash(&mut hasher);
-                v.status.as_str().hash(&mut hasher);
-            }
-        }
-        hasher.finish()
-    };
 
     // --- Text rows (built-in starter books first, then user texts) ---------
     let (query, level_filter, archive_filter, sort_key, sort_reverse) = {
@@ -2563,6 +2735,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             st.sort_key.clone(),
             st.sort_reverse,
         )
+    };
+    let rows_sig = (
+        current_lang.clone(),
+        app.data_rev,
+        query.clone(),
+        level_filter.clone(),
+        archive_filter.clone(),
+        sort_key.clone(),
+        sort_reverse,
+        algo.clone(),
+    );
+    let cached_hit = {
+        let st = state_lock();
+        if st.cached_rows_sig.as_ref() == Some(&rows_sig) {
+            Some(st.cached_rows.clone())
+        } else {
+            None
+        }
     };
     let archived_ids: std::collections::HashSet<String> = app
         .data
@@ -2577,78 +2767,74 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let untitled = tr(app, "library.untitled", "Untitled");
     let empty_msg = tr(app, "library.empty", "No texts match.");
 
-    let compute_stats = |id: &str,
-                         language: &str,
-                         content: &str,
-                         st: &mut LibraryState|
-     -> CachedCardStats {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        vocab_sig.hash(&mut h);
-        content.len().hash(&mut h);
-        if let Some(head) = content.as_bytes().get(..32) {
-            head.hash(&mut h);
-        }
-        let sig = h.finish();
-        let cache_key = (id.to_string(), sig);
-        if let Some(hit) = st.stats_cache.get(&cache_key) {
-            return *hit;
-        }
-        let profile = app.data.profiles.get(language);
-        let mut unique: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let (mut occurrences, mut known, mut learning) = (0usize, 0usize, 0usize);
-        crate::tokenizer::for_each_token(content, language, Some(algo.as_str()), |kind, token| {
-            if kind != crate::tokenizer::TokenKind::Word {
-                return;
+    let rows: Vec<RowData> = if let Some(hit) = cached_hit {
+        hit
+    } else {
+        let data_rev = app.data_rev;
+        let compute_stats = |id: &str,
+                             language: &str,
+                             content: &str,
+                             st: &mut LibraryState|
+         -> CachedCardStats {
+            let cache_key = (id.to_string(), data_rev, algo.clone());
+            if let Some(hit) = st.stats_cache.get(&cache_key) {
+                return *hit;
             }
-            occurrences += 1;
-            let key = crate::tokenizer::vocabulary_word_key(token, language);
-            match profile.and_then(|p| p.vocab.get(&key)).map(|e| e.status) {
-                Some(VocabStatus::Known | VocabStatus::Ignored) => known += 1,
-                Some(VocabStatus::Learning) => learning += 1,
-                _ => {}
-            }
-            unique.insert(key);
-        });
-        let (known_pct, learning_pct, new_pct) = if occurrences == 0 {
-            (0, 0, 0)
-        } else {
-            let known_pct = known * 100 / occurrences;
-            let learning_pct = learning * 100 / occurrences;
-            (
+            let profile = app.data.profiles.get(language);
+            let mut unique: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let (mut occurrences, mut known, mut learning) = (0usize, 0usize, 0usize);
+            crate::tokenizer::for_each_token(content, language, Some(algo.as_str()), |kind, token| {
+                if kind != crate::tokenizer::TokenKind::Word {
+                    return;
+                }
+                occurrences += 1;
+                let key = crate::tokenizer::vocabulary_word_key(token, language);
+                match profile.and_then(|p| p.vocab.get(&key)).map(|e| e.status) {
+                    Some(VocabStatus::Known | VocabStatus::Ignored) => known += 1,
+                    Some(VocabStatus::Learning) => learning += 1,
+                    _ => {}
+                }
+                unique.insert(key);
+            });
+            let (known_pct, learning_pct, new_pct) = if occurrences == 0 {
+                (0, 0, 0)
+            } else {
+                let known_pct = known * 100 / occurrences;
+                let learning_pct = learning * 100 / occurrences;
+                (
+                    known_pct,
+                    learning_pct,
+                    100usize.saturating_sub(known_pct + learning_pct),
+                )
+            };
+            let stats = CachedCardStats {
+                words: occurrences,
+                unique_words: unique.len(),
+                known_count: known,
+                learning_count: learning,
+                new_count: occurrences.saturating_sub(known + learning),
                 known_pct,
                 learning_pct,
-                100usize.saturating_sub(known_pct + learning_pct),
-            )
+                new_pct,
+            };
+            if st.stats_cache.len() > 256 {
+                st.stats_cache.clear();
+            }
+            st.stats_cache.insert(cache_key, stats);
+            stats
         };
-        let stats = CachedCardStats {
-            words: occurrences,
-            unique_words: unique.len(),
-            known_count: known,
-            learning_count: learning,
-            new_count: occurrences.saturating_sub(known + learning),
-            known_pct,
-            learning_pct,
-            new_pct,
-        };
-        if st.stats_cache.len() > 256 {
-            st.stats_cache.clear();
-        }
-        st.stats_cache.insert(cache_key, stats);
-        stats
-    };
 
-    let mut rows: Vec<RowData> = Vec::new();
-    let archive = if archive_filter.is_empty() {
-        "active"
-    } else {
-        archive_filter.as_str()
-    };
-    let level_want = if level_filter.is_empty() {
-        "all"
-    } else {
-        level_filter.as_str()
-    };
-    {
+        let mut built: Vec<RowData> = Vec::new();
+        let archive = if archive_filter.is_empty() {
+            "active"
+        } else {
+            archive_filter.as_str()
+        };
+        let level_want = if level_filter.is_empty() {
+            "all"
+        } else {
+            level_filter.as_str()
+        };
         let mut st = state_lock();
         // 1. Visible built-in starter books for the active learning language.
         for meta in crate::starter_books::for_lang(&current_lang) {
@@ -2662,7 +2848,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             if archive == "archived" && !is_archived {
                 continue;
             }
-            if level_want != "all" && !meta.level.is_empty() && meta.level != level_want {
+            if level_want != "all" && meta.level != level_want {
                 continue;
             }
             let matched_query = query.is_empty()
@@ -2673,26 +2859,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             if !matched_query {
                 continue;
             }
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            vocab_sig.hash(&mut h);
-            let builtin_cache_key = (meta.id.clone(), h.finish());
-            let stats = if let Some(hit) = st.stats_cache.get(&builtin_cache_key) {
-                *hit
-            } else {
-                let text_owned = crate::starter_books::text_for(&meta.id).unwrap_or_default();
-                let computed = compute_stats(&meta.id, &meta.lang, &text_owned, &mut st);
-                if st.stats_cache.len() > 256 {
-                    st.stats_cache.clear();
-                }
-                st.stats_cache.insert(builtin_cache_key, computed);
-                computed
-            };
+            let text_arc = crate::starter_books::text_for(&meta.id);
+            let text_slice = text_arc.as_deref().unwrap_or("");
+            let stats = compute_stats(&meta.id, &meta.lang, text_slice, &mut st);
             let cover_url = if meta.cover_path.trim().is_empty() {
                 String::new()
             } else {
                 format!("builtin-svg:{}", meta.cover_path)
             };
-            rows.push(RowData {
+            built.push(RowData {
                 id: meta.id.clone(),
                 title: meta.title.clone(),
                 author: meta.author.clone(),
@@ -2725,7 +2900,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             if archive == "archived" && !is_archived {
                 continue;
             }
-            if level_want != "all" && !t.level.is_empty() && t.level != level_want {
+            if level_want != "all" && t.level != level_want {
                 continue;
             }
             let matched_query = query.is_empty()
@@ -2737,10 +2912,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             if !matched_query {
                 continue;
             }
-            let chars = t.content.chars().count();
+            let has_more = t.content.chars().nth(160).is_some();
             let truncated: String = t.content.chars().take(160).collect();
             let mut description = truncated.split_whitespace().collect::<Vec<_>>().join(" ");
-            if chars > 160 && !description.is_empty() {
+            if has_more && !description.is_empty() {
                 description.push('…');
             }
             let t_lang = if t.language.trim().is_empty() {
@@ -2749,7 +2924,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 t.language.as_str()
             };
             let stats = compute_stats(&t.id, t_lang, &t.content, &mut st);
-            rows.push(RowData {
+            built.push(RowData {
                 id: t.id.clone(),
                 title: if t.title.trim().is_empty() {
                     untitled.clone()
@@ -2780,36 +2955,35 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 archived: is_archived,
             });
         }
-    }
-
-    // Production sort (`getSortValue`): stat keys are descending by
-    // default (negated values), year ascending, title/author lexical;
-    // the reverse toggle flips the comparison.
-    rows.sort_by(|a, b| {
-        let ord = match sort_key.as_str() {
-            "author" => a
-                .author
-                .to_lowercase()
-                .cmp(&b.author.to_lowercase())
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
-            "length" => b.words.cmp(&a.words),
-            "known" => b.known_count.cmp(&a.known_count),
-            "new" => b.new_count.cmp(&a.new_count),
-            "learning" => b.learning_count.cmp(&a.learning_count),
-            "progress" => {
-                let lhs = a.known_count as u128 * b.words.max(1) as u128;
-                let rhs = b.known_count as u128 * a.words.max(1) as u128;
-                rhs.cmp(&lhs)
+        built.sort_by(|a, b| {
+            let ord = match sort_key.as_str() {
+                "author" => a
+                    .author
+                    .to_lowercase()
+                    .cmp(&b.author.to_lowercase())
+                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+                "length" => b.words.cmp(&a.words),
+                "known" => b.known_count.cmp(&a.known_count),
+                "new" => b.new_count.cmp(&a.new_count),
+                "learning" => b.learning_count.cmp(&a.learning_count),
+                "progress" => {
+                    let lhs = a.known_count as u128 * b.words.max(1) as u128;
+                    let rhs = b.known_count as u128 * a.words.max(1) as u128;
+                    rhs.cmp(&lhs)
+                }
+                "year" => a.year.cmp(&b.year),
+                _ => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+            };
+            if sort_reverse {
+                ord.reverse()
+            } else {
+                ord
             }
-            "year" => a.year.cmp(&b.year),
-            _ => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
-        };
-        if sort_reverse {
-            ord.reverse()
-        } else {
-            ord
-        }
-    });
+        });
+        st.cached_rows_sig = Some(rows_sig);
+        st.cached_rows = built.clone();
+        built
+    };
 
     // --- Import column (docked only on wide desktop >= 940px content; modal otherwise) ---
     let compact = ui.available_width() < 560.0;

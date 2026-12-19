@@ -23,43 +23,62 @@ public class MainActivity extends NativeActivity {
     public static final int PICKER_CREATE_REQUEST = 0xAC72;
     public static volatile String pickerResultUri = null;
 
+    private final Object ttsLock = new Object();
     private TextToSpeech tts;
     private volatile boolean ttsReady = false;
     private volatile boolean ttsSpeaking = false;
+    private volatile String activeUtteranceId = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         try {
-            tts = new TextToSpeech(this, new TextToSpeech.OnInitListener() {
-                @Override
-                public void onInit(int status) {
-                    ttsReady = (status == TextToSpeech.SUCCESS);
-                    Log.i("WHJNI", "Android TextToSpeech init status=" + status + " ready=" + ttsReady);
-                }
-            });
-            tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-                @Override
-                public void onStart(String utteranceId) {
-                    ttsSpeaking = true;
-                }
+            synchronized (ttsLock) {
+                tts = new TextToSpeech(this, new TextToSpeech.OnInitListener() {
+                    @Override
+                    public void onInit(int status) {
+                        ttsReady = (status == TextToSpeech.SUCCESS);
+                        Log.i("WHJNI", "Android TextToSpeech init status=" + status + " ready=" + ttsReady);
+                    }
+                });
+                tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                    @Override
+                    public void onStart(String utteranceId) {
+                        if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
+                            ttsSpeaking = true;
+                        }
+                    }
 
-                @Override
-                public void onDone(String utteranceId) {
-                    ttsSpeaking = false;
-                }
+                    @Override
+                    public void onDone(String utteranceId) {
+                        if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
+                            ttsSpeaking = false;
+                        }
+                    }
 
-                @Override
-                @SuppressWarnings("deprecation")
-                public void onError(String utteranceId) {
-                    ttsSpeaking = false;
-                }
+                    @Override
+                    @SuppressWarnings("deprecation")
+                    public void onError(String utteranceId) {
+                        if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
+                            ttsSpeaking = false;
+                        }
+                    }
 
-                @Override
-                public void onStop(String utteranceId, boolean interrupted) {
-                    ttsSpeaking = false;
-                }
-            });
+                    @Override
+                    public void onError(String utteranceId, int errorCode) {
+                        if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
+                            ttsSpeaking = false;
+                        }
+                    }
+
+                    @Override
+                    public void onStop(String utteranceId, boolean interrupted) {
+                        if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
+                            ttsSpeaking = false;
+                        }
+                    }
+                });
+            }
         } catch (Throwable t) {
             ttsReady = false;
             Log.e("WHJNI", "Android TextToSpeech creation failed", t);
@@ -68,17 +87,20 @@ public class MainActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
-        try {
-            if (tts != null) {
-                tts.stop();
-                tts.shutdown();
-                tts = null;
+        synchronized (ttsLock) {
+            try {
+                if (tts != null) {
+                    tts.stop();
+                    tts.shutdown();
+                    tts = null;
+                }
+            } catch (Throwable t) {
+                Log.w("WHJNI", "Android TextToSpeech shutdown warning", t);
             }
-        } catch (Throwable t) {
-            Log.w("WHJNI", "Android TextToSpeech shutdown warning", t);
+            activeUtteranceId = null;
+            ttsReady = false;
+            ttsSpeaking = false;
         }
-        ttsReady = false;
-        ttsSpeaking = false;
         super.onDestroy();
     }
 
@@ -116,46 +138,57 @@ public class MainActivity extends NativeActivity {
     }
 
     public boolean speakTts(String text, String lang, float rate) {
-        TextToSpeech engine = tts;
-        if (engine == null || !ttsReady || text == null || text.trim().isEmpty()) {
-            Log.w("WHJNI", "speakTts unavailable ready=" + ttsReady + " hasEngine=" + (engine != null));
-            return false;
+        synchronized (ttsLock) {
+            TextToSpeech engine = tts;
+            if (engine == null || !ttsReady || text == null || text.trim().isEmpty()) {
+                Log.w("WHJNI", "speakTts unavailable ready=" + ttsReady + " hasEngine=" + (engine != null));
+                return false;
+            }
+            String tag = mapTtsLanguageTag(lang);
+            Locale locale = Locale.forLanguageTag(tag);
+            int langRes = engine.setLanguage(locale);
+            if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                Log.w("WHJNI", "speakTts language unsupported: " + tag + " code=" + langRes);
+                return false;
+            }
+            float clamped = Math.max(0.5f, Math.min(2.0f, rate));
+            engine.setSpeechRate(clamped);
+            String utteranceId = "wh-" + System.nanoTime();
+            activeUtteranceId = utteranceId;
+            ttsSpeaking = true;
+            int rc = engine.speak(
+                text,
+                TextToSpeech.QUEUE_FLUSH,
+                null,
+                utteranceId
+            );
+            if (rc != TextToSpeech.SUCCESS) {
+                if (utteranceId.equals(activeUtteranceId)) {
+                    ttsSpeaking = false;
+                }
+                Log.w("WHJNI", "speakTts failed rc=" + rc);
+                return false;
+            }
+            return true;
         }
-        String tag = mapTtsLanguageTag(lang);
-        Locale locale = Locale.forLanguageTag(tag);
-        int langRes = engine.setLanguage(locale);
-        if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-            Log.w("WHJNI", "speakTts language unsupported: " + tag + " code=" + langRes);
-            return false;
-        }
-        float clamped = Math.max(0.5f, Math.min(2.0f, rate));
-        engine.setSpeechRate(clamped);
-        ttsSpeaking = true;
-        int rc = engine.speak(
-            text,
-            TextToSpeech.QUEUE_FLUSH,
-            null,
-            "wh-" + System.nanoTime()
-        );
-        if (rc != TextToSpeech.SUCCESS) {
-            ttsSpeaking = false;
-            Log.w("WHJNI", "speakTts failed rc=" + rc);
-            return false;
-        }
-        return true;
     }
 
     public void stopTts() {
-        ttsSpeaking = false;
-        TextToSpeech engine = tts;
-        if (engine != null) {
-            engine.stop();
+        synchronized (ttsLock) {
+            activeUtteranceId = null;
+            ttsSpeaking = false;
+            TextToSpeech engine = tts;
+            if (engine != null) {
+                engine.stop();
+            }
         }
     }
 
     public boolean isTtsSpeaking() {
-        TextToSpeech engine = tts;
-        return ttsSpeaking || (engine != null && engine.isSpeaking());
+        synchronized (ttsLock) {
+            TextToSpeech engine = tts;
+            return ttsSpeaking || (engine != null && engine.isSpeaking());
+        }
     }
 
     public boolean isTtsReady() {

@@ -44,6 +44,7 @@ struct AiSummaryState {
     loading: bool,
     text: Option<String>,
     error: Option<String>,
+    for_lang: Option<String>,
     receiver: Option<mpsc::Receiver<Result<crate::app::AiStreamMsg, String>>>,
 }
 
@@ -54,6 +55,7 @@ fn ai_summary_state() -> &'static Mutex<AiSummaryState> {
             loading: false,
             text: None,
             error: None,
+            for_lang: None,
             receiver: None,
         })
     })
@@ -165,34 +167,46 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // Page title/eyebrow come from the app shell header.
 
     let today_days = days_since_epoch();
+    let cur_lang = app.current_lang();
 
     // Poll the AI summary worker (reader `ai_receiver` pattern).
     let mut ai_status_error: Option<String> = None;
     {
         let mut state = ai_summary_state().lock().unwrap_or_else(|e| e.into_inner());
+        if state.for_lang.as_deref() != Some(cur_lang.as_str()) {
+            state.text = None;
+            state.error = None;
+            if state.receiver.is_none() {
+                state.for_lang = Some(cur_lang.clone());
+            }
+        }
         if let Some(rx) = state.receiver.take() {
             match rx.try_recv() {
                 Ok(Ok(crate::app::AiStreamMsg::Partial(text))) => {
-                    // Cumulative streaming update: show it live and
-                    // stay loading until the terminal Done arrives.
-                    state.text = Some(text);
-                    state.error = None;
+                    if state.for_lang.as_deref() == Some(cur_lang.as_str()) {
+                        state.text = Some(text);
+                        state.error = None;
+                    }
                     state.receiver = Some(rx);
                     ui.ctx().request_repaint_after_secs(0.1);
                 }
                 Ok(Ok(crate::app::AiStreamMsg::Done(text))) => {
-                    state.text = Some(text);
-                    state.error = None;
+                    if state.for_lang.as_deref() == Some(cur_lang.as_str()) {
+                        state.text = Some(text);
+                        state.error = None;
+                    }
                     state.loading = false;
                 }
                 Ok(Err(error)) => {
                     state.loading = false;
-                    state.error = Some(app.t("reader.aiExplainError"));
-                    ai_status_error = Some(format!("AI summary failed: {error}"));
+                    if state.for_lang.as_deref() == Some(cur_lang.as_str()) {
+                        state.error = Some(app.t("reader.aiExplainError"));
+                        ai_status_error = Some(format!("AI summary failed: {error}"));
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     state.receiver = Some(rx);
-                    ui.ctx().request_repaint();
+                    ui.ctx().request_repaint_after_secs(0.1);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     state.loading = false;
@@ -241,17 +255,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         reviews_by_day = profile.reviews_by_day.clone();
         for w in profile.vocab.values() {
             entries_snapshot.push(w.clone());
-            if w.added_at.len() >= 10 {
-                *added_by_day
-                    .entry(w.added_at[..10].to_string())
-                    .or_insert(0) += 1;
+            if let Some(prefix) = w.added_at.get(..10) {
+                *added_by_day.entry(prefix.to_string()).or_insert(0) += 1;
             }
             let day_of = |s: &str| -> Option<i64> {
-                if s.len() >= 10 {
-                    iso_to_days(&s[..10])
-                } else {
-                    None
-                }
+                s.get(..10).and_then(iso_to_days)
             };
             // Production knownAt/progressAt fallback chains (no knownAt
             // field natively): known uses updated→lastReviewed→added,
@@ -744,18 +752,20 @@ fn ai_summary_section(
         );
         let (tx, rx) = mpsc::channel();
         {
+            let cur_lang = app.current_lang();
             let mut state = ai_summary_state().lock().unwrap_or_else(|e| e.into_inner());
             state.receiver = Some(rx);
             state.loading = true;
             state.text = None;
             state.error = None;
+            state.for_lang = Some(cur_lang);
         }
         std::thread::spawn(move || {
             crate::app::ai_explain_worker(
                 &endpoint, &model, &api_key, &effort, &system, &user, &tx,
             );
         });
-        ui.ctx().request_repaint();
+        ui.ctx().request_repaint_after_secs(0.1);
     }
 
     if loading {
@@ -1432,11 +1442,12 @@ fn paint_donut(
     let center = egui::pos2(rect.center().x, rect.center().y);
     let r = (height / 2.0 - 12.0).min(width / 2.0 - 10.0).max(10.0);
     let ir = r * inner_ratio;
-    let total = total.max(1);
+    let raw_total = total.max(0);
+    let denom = raw_total.max(1);
     let mut angle = -std::f32::consts::FRAC_PI_2;
     let mut ranges: Vec<(f32, f32)> = Vec::with_capacity(slices.len());
     for (_, val, color) in slices {
-        let sweep = (*val).max(0) as f32 / total as f32 * std::f32::consts::TAU;
+        let sweep = (*val).max(0) as f32 / denom as f32 * std::f32::consts::TAU;
         if sweep > 0.0 {
             // Triangle fan (each sub-triangle is convex, unlike a
             // >180-degree slice polygon).
@@ -1470,7 +1481,7 @@ fn paint_donut(
     painter.text(
         egui::pos2(center.x, center.y - 5.0),
         egui::Align2::CENTER_CENTER,
-        total.to_string(),
+        raw_total.to_string(),
         egui::FontId::proportional(20.0),
         tokens.ink,
     );
@@ -1541,6 +1552,7 @@ pub(crate) fn due_forecast_bins(
     today_days: i64,
     all_time: bool,
     auto_add_learning_only: bool,
+    algorithm: &str,
     overdue_label: &str,
     today_label: &str,
     month_labels: &[String],
@@ -1632,7 +1644,7 @@ pub(crate) fn due_forecast_bins(
                 buckets[delta as usize] += 1;
             }
             if delta <= 0 {
-                let (_, sim_next) = srs::simulate_next_review(e, 4, "");
+                let (_, sim_next) = srs::simulate_next_review(e, 4, algorithm);
                 if let Some(sd) = iso_to_days(&sim_next).map(|d| d - today_days) {
                     if sd > 0 && sd < horizon as i64 {
                         buckets[sd as usize] += 1;
@@ -1791,58 +1803,59 @@ fn added_bins(
     month_labels: &[String],
     color: egui::Color32,
 ) -> Vec<ChartBin> {
-    let dated: Vec<i64> = entries
-        .iter()
-        .filter(|e| e.status != VocabStatus::Ignored)
-        .filter_map(|e| {
-            if e.added_at.len() >= 10 {
-                iso_to_days(&e.added_at[..10])
-            } else {
-                None
-            }
-        })
-        .collect();
+    let mut by_month: BTreeMap<(i64, i64), i64> = BTreeMap::new();
+    let mut by_year: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut first_day: Option<i64> = None;
+    for e in entries {
+        if e.status == VocabStatus::Ignored {
+            continue;
+        }
+        let Some(d) = e.added_at.get(..10).and_then(iso_to_days) else {
+            continue;
+        };
+        let (y, m) = iso_year_month(d);
+        if !(1970..=2100).contains(&y) {
+            continue;
+        }
+        *by_month.entry((y, m)).or_insert(0) += 1;
+        *by_year.entry(y).or_insert(0) += 1;
+        first_day = Some(first_day.map_or(d, |cur| cur.min(d)));
+    }
     let (ty, tm) = iso_year_month(today_days);
     if !all_time {
-        let mut bins: Vec<ChartBin> = Vec::new();
+        let mut bins: Vec<ChartBin> = Vec::with_capacity(12);
         for back in (0..12).rev() {
             let total_month = ty * 12 + (tm - 1) - back;
             let (y, m) = (total_month.div_euclid(12), total_month.rem_euclid(12) + 1);
-            let val = dated
-                .iter()
-                .filter(|d| {
-                    let (ey, em) = iso_year_month(**d);
-                    ey == y && em == m
-                })
-                .count() as i64;
             bins.push(ChartBin {
                 label: month_name(month_labels, m),
-                val,
+                val: by_month.get(&(y, m)).copied().unwrap_or(0),
                 color,
             });
         }
         return bins;
     }
-    if dated.is_empty() {
+    let Some(first) = first_day else {
         return vec![ChartBin {
             label: month_name(month_labels, tm),
             val: 0,
             color,
         }];
-    }
-    let first = *dated.iter().min().unwrap_or(&today_days);
+    };
     let (fy, fm) = iso_year_month(first);
-    let month_span = (ty - fy) * 12 + (tm - fm);
+    let fy = fy.clamp(1970, 2100);
+    let ty = ty.clamp(fy, 2100);
+    let month_span = ((ty - fy) * 12 + (tm - fm)).max(0);
     if month_span > 24 {
         return (fy..=ty)
             .map(|y| ChartBin {
                 label: y.to_string(),
-                val: dated.iter().filter(|d| iso_year_month(**d).0 == y).count() as i64,
+                val: by_year.get(&y).copied().unwrap_or(0),
                 color,
             })
             .collect();
     }
-    let mut bins: Vec<ChartBin> = Vec::new();
+    let mut bins: Vec<ChartBin> = Vec::with_capacity(month_span as usize + 1);
     for offset in 0..=month_span {
         let total_month = fy * 12 + (fm - 1) + offset;
         let (y, m) = (total_month.div_euclid(12), total_month.rem_euclid(12) + 1);
@@ -1853,10 +1866,7 @@ fn added_bins(
         };
         bins.push(ChartBin {
             label,
-            val: dated
-                .iter()
-                .filter(|d| iso_year_month(**d) == (y, m))
-                .count() as i64,
+            val: by_month.get(&(y, m)).copied().unwrap_or(0),
             color,
         });
     }
@@ -1879,10 +1889,12 @@ fn weekday_counts(entries: &[WordEntry], reviews_by_day: &BTreeMap<String, i64>)
         }
     }
     for e in entries {
-        if e.status == VocabStatus::Ignored || e.last_reviewed_at.len() < 10 {
+        if e.status == VocabStatus::Ignored {
             continue;
         }
-        let day_str = &e.last_reviewed_at[..10];
+        let Some(day_str) = e.last_reviewed_at.get(..10) else {
+            continue;
+        };
         if !first_counted.is_empty() && day_str >= first_counted {
             continue;
         }
@@ -1917,7 +1929,11 @@ fn fsrs_points(entries: &[WordEntry]) -> Vec<(f64, f64)> {
     entries
         .iter()
         .filter(|e| {
-            e.status != VocabStatus::Ignored && e.srs_algorithm == "fsrs" && e.stability > 0.0
+            e.status != VocabStatus::Ignored
+                && e.srs_algorithm == "fsrs"
+                && e.stability.is_finite()
+                && e.difficulty.is_finite()
+                && e.stability > 0.0
         })
         .map(|e| (e.stability, e.difficulty))
         .collect()
@@ -2017,6 +2033,7 @@ fn charts_grid(
         today_days,
         all_time,
         auto_add_learning_only,
+        &app.data.prefs.srs_algorithm,
         &app.t("graphs.overdue"),
         &app.t("graphs.today"),
         month_labels,
@@ -2352,10 +2369,10 @@ pub(crate) fn heatmap(
         let mut bg =
             egui::Rect::from_min_size(pos + egui::vec2(10.0, 10.0), egui::vec2(text_w, 20.0));
         if bg.max.x > rect.max.x {
-            bg = bg.translate(egui::vec2(-(bg.max.x - rect.min.x), 0.0));
+            bg = bg.translate(egui::vec2(-(bg.max.x - rect.max.x), 0.0));
         }
         if bg.max.y > rect.max.y {
-            bg = bg.translate(egui::vec2(0.0, -(bg.max.y - rect.min.y)));
+            bg = bg.translate(egui::vec2(0.0, -(bg.max.y - rect.max.y)));
         }
         painter.rect_filled(
             bg,

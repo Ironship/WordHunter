@@ -88,11 +88,15 @@ pub fn gpu_info_empty() -> bool {
     st.gpu_info.is_empty()
 }
 
+pub fn gpu_info() -> String {
+    let st = state().lock().unwrap_or_else(|e| e.into_inner());
+    st.gpu_info.clone()
+}
+
 pub fn set_gpu_info(info: String) {
-    if !enabled() && info.is_empty() {
-        return;
+    if enabled() {
+        eprintln!("GPU_INFO: {info}");
     }
-    eprintln!("GPU_INFO: {info}");
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     st.gpu_info = info;
 }

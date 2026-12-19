@@ -456,14 +456,27 @@ struct DecodedImage {
     rgba: Vec<u8>,
 }
 
-/// Shared word-image cache, keyed by URL: egui textures (ctx-bound) plus
-/// in-flight fetch receivers and URLs that failed (never retried in this
-/// session; failures render as no image).
+fn hash_url_key(url: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut h);
+    h.finish()
+}
+
+const MAX_CONCURRENT_IMAGE_FETCHES: usize = 4;
+const MAX_FAILED_IMAGE_KEYS: usize = 512;
+static INFLIGHT_IMAGE_FETCHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static ALLOW_ONLINE_IMAGES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Shared word-image cache, keyed by URL hash: egui textures (ctx-bound) plus
+/// in-flight fetch receivers and failed URL hashes (capped at 512).
 #[derive(Default)]
 struct ImageCacheState {
-    textures: HashMap<String, egui::TextureHandle>,
-    pending: HashMap<String, mpsc::Receiver<Option<DecodedImage>>>,
-    failed: HashSet<String>,
+    textures: HashMap<u64, egui::TextureHandle>,
+    pending: HashMap<u64, mpsc::Receiver<Option<DecodedImage>>>,
+    failed: HashSet<u64>,
 }
 
 fn image_cache() -> &'static Mutex<ImageCacheState> {
@@ -521,18 +534,25 @@ fn fetch_and_decode_image(url: &str) -> Option<DecodedImage> {
         }
         decode_base64(&data_url[comma + 1..])?
     } else if url.starts_with("http://") || url.starts_with("https://") {
+        if !ALLOW_ONLINE_IMAGES.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         let agent = ureq::AgentBuilder::new()
             .timeout(std::time::Duration::from_secs(15))
             .build();
         let response = agent
             .get(url)
-            .set("User-Agent", "WordHunterNative/0.1")
+            .set("User-Agent", "WordHunter-Native/1.2")
             .call()
             .ok()?;
         let mut fetched = Vec::new();
         {
             use std::io::Read as _;
-            response.into_reader().read_to_end(&mut fetched).ok()?;
+            response
+                .into_reader()
+                .take(25 * 1024 * 1024 + 1)
+                .read_to_end(&mut fetched)
+                .ok()?;
         }
         fetched
     } else {
@@ -562,21 +582,26 @@ fn image_texture(ui: &mut egui::Ui, url: &str) -> Option<egui::TextureHandle> {
     if url.is_empty() {
         return None;
     }
+    let is_remote = url.starts_with("http://") || url.starts_with("https://");
+    if is_remote && !ALLOW_ONLINE_IMAGES.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let key = hash_url_key(url);
     let texture = {
         let mut cache = image_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(texture) = cache.textures.get(url) {
+        if let Some(texture) = cache.textures.get(&key) {
             Some(texture.clone())
-        } else if cache.failed.contains(url) {
+        } else if cache.failed.contains(&key) {
             None
         } else {
             let mut ready: Option<Option<DecodedImage>> = None;
-            if let Some(rx) = cache.pending.get(url) {
+            if let Some(rx) = cache.pending.get(&key) {
                 match rx.try_recv() {
                     Ok(decoded) => ready = Some(decoded),
                     Err(mpsc::TryRecvError::Empty) => {
-                        ui.ctx().request_repaint_after_secs(0.25);
+                        ui.ctx().request_repaint_after_secs(0.15);
                     }
                     Err(mpsc::TryRecvError::Disconnected) => ready = Some(None),
                 }
@@ -588,31 +613,42 @@ fn image_texture(ui: &mut egui::Ui, url: &str) -> Option<egui::TextureHandle> {
                         &decoded.rgba,
                     );
                     let texture = ui.ctx().load_texture(
-                        format!("word-image:{url}"),
+                        format!("word-image:{key:x}"),
                         color_image,
                         egui::TextureOptions::default(),
                     );
-                    cache.pending.remove(url);
+                    cache.pending.remove(&key);
                     if cache.textures.len() >= 128 {
-                        if let Some(evict) = cache.textures.keys().next().cloned() {
+                        if let Some(evict) = cache.textures.keys().next().copied() {
                             cache.textures.remove(&evict);
                         }
                     }
-                    cache.textures.insert(url.to_string(), texture.clone());
+                    cache.textures.insert(key, texture.clone());
                     Some(texture)
                 }
                 Some(None) => {
-                    cache.pending.remove(url);
-                    cache.failed.insert(url.to_string());
+                    cache.pending.remove(&key);
+                    if cache.failed.len() >= MAX_FAILED_IMAGE_KEYS {
+                        cache.failed.clear();
+                    }
+                    cache.failed.insert(key);
                     None
                 }
                 None => {
-                    if !cache.pending.contains_key(url) {
+                    if !cache.pending.contains_key(&key)
+                        && INFLIGHT_IMAGE_FETCHES.load(std::sync::atomic::Ordering::Relaxed)
+                            < MAX_CONCURRENT_IMAGE_FETCHES
+                    {
+                        INFLIGHT_IMAGE_FETCHES
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         let (tx, rx) = mpsc::channel();
-                        cache.pending.insert(url.to_string(), rx);
+                        cache.pending.insert(key, rx);
                         let worker_url = url.to_string();
                         std::thread::spawn(move || {
-                            let _ = tx.send(fetch_and_decode_image(&worker_url));
+                            let decoded = fetch_and_decode_image(&worker_url);
+                            INFLIGHT_IMAGE_FETCHES
+                                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                            let _ = tx.send(decoded);
                         });
                     }
                     None
@@ -839,6 +875,12 @@ pub(crate) fn show_image_picker_window(
         .resizable(false)
         .default_width(520.0)
         .show(ctx, |ui| {
+            let screen = ui.ctx().content_rect();
+            ui.set_width((screen.width() - 48.0).clamp(240.0, 520.0));
+            egui::ScrollArea::vertical()
+                .id_salt("fc-image-picker-scroll")
+                .max_height((screen.height() - 120.0).max(200.0))
+                .show(ui, |ui| {
             if loading {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -899,6 +941,7 @@ pub(crate) fn show_image_picker_window(
                         outcome = ImagePickerOutcome::Cancel;
                     }
                 });
+            });
             });
         });
     outcome
@@ -1041,6 +1084,7 @@ fn review_chart_section(
                 today_days,
                 false,
                 auto_add_learning_only,
+                &app.data.prefs.srs_algorithm,
                 &app.t("graphs.overdue"),
                 &app.t("graphs.today"),
                 &month_labels,
@@ -1141,7 +1185,12 @@ fn review_chart_section(
             .iter()
             .filter(|(_, e)| in_queue(e) && delta_of(e) <= 0)
             .collect();
-        due.sort_by_key(|(k, _)| queue.iter().position(|q| q == k).unwrap_or(usize::MAX));
+        let queue_pos: HashMap<&str, usize> = queue
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i))
+            .collect();
+        due.sort_by_key(|(k, _)| queue_pos.get(k.as_str()).copied().unwrap_or(usize::MAX));
         let mut future: Vec<&(String, WordEntry)> = entries
             .iter()
             .filter(|(_, e)| in_queue(e) && delta_of(e) > 0)
@@ -1243,6 +1292,10 @@ fn review_chart_section(
 }
 
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
+    ALLOW_ONLINE_IMAGES.store(
+        app.data.prefs.online_auto_allowed(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let tokens = crate::app::tokens_for(&app.data.prefs.theme);
     // Page title/eyebrow come from the app shell header.
 
@@ -1253,6 +1306,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // whenever the active card changes).
     let lang = app.current_lang();
     let auto_add_learning_only = app.data.prefs.auto_add_learning_only;
+    let today_str = crate::model::today_iso();
     let (due_keys, total_vocab, known_count) = match app.data.profile() {
         Some(profile) => {
             let total = profile.vocab.len();
@@ -1265,7 +1319,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 .vocab
                 .iter()
                 .filter(|(_, e)| {
-                    srs::is_in_review_queue(e, auto_add_learning_only) && srs::is_due(e)
+                    srs::is_in_review_queue(e, auto_add_learning_only)
+                        && srs::is_due_on(e, &today_str)
                 })
                 .map(|(key, _)| key.clone())
                 .collect();
@@ -1425,7 +1480,8 @@ fn show_column(
         // (production ai-note-append) while it is still the current card;
         // a non-empty note defers to the Append/Replace/Cancel dialog.
         if let Some((k, l, text)) = ai_done {
-            if app.flashcards.current_key.as_deref() == Some(k.as_str())
+            if app.current_lang() == l
+                && app.flashcards.current_key.as_deref() == Some(k.as_str())
                 && matches!(
                     app.persist_ai_explanation(&l, &k, &text),
                     crate::app::AiNotePersist::NeedsChoice
@@ -1534,6 +1590,10 @@ fn show_column(
                 .color(tokens.muted),
             );
         });
+        review_chart_section(app, ui, &tokens, queue);
+        let mut ai_note_pending = app.flashcards.ai_note_choice.clone();
+        app.show_ai_note_choice_dialog(ui.ctx(), &mut ai_note_pending);
+        app.flashcards.ai_note_choice = ai_note_pending;
         return;
     }
 
@@ -1574,7 +1634,9 @@ fn show_column(
 
     // Keyboard: Space reveals, Enter toggles, arrows navigate, 1–5 grade,
     // Ctrl+E explains with AI, I adds image, M opens dictionary, Y opens YouGlish.
-    let typing = ui.ctx().egui_wants_keyboard_input();
+    let typing = ui.ctx().egui_wants_keyboard_input()
+        || app.flashcards.image_picker_open
+        || app.flashcards.ai_note_choice.is_some();
     let (
         space_pressed,
         enter_pressed,
@@ -1698,7 +1760,7 @@ fn show_column(
             ui.add_space(pad);
         }
         ui.allocate_ui_with_layout(
-            egui::vec2(col_w, ui.available_height()),
+            egui::vec2(col_w, 0.0),
             egui::Layout::left_to_right(egui::Align::Min),
             |ui| {
                 ui.vertical(|ui| {
@@ -1742,22 +1804,25 @@ fn show_column(
                                                 ))
                                                 .color(tokens.ink),
                                         );
-                                        let resp = ui.add(
-                                            egui::Button::new("")
-                                                .min_size(egui::vec2(30.0, 30.0))
-                                                .corner_radius(egui::CornerRadius::same(15))
-                                                .fill(tokens.panel_strong)
-                                                .stroke(egui::Stroke::new(1.0, tokens.line)),
-                                        );
-                                        paint_speaker_icon(ui.painter(), resp.rect, tokens.muted);
-                                        if resp.on_hover_text("Speak").clicked() {
-                                            let speak_word = if reverse {
-                                                word.clone()
-                                            } else {
-                                                display_headword.clone()
-                                            };
-                                            speak_request =
-                                                Some((speak_word, app.current_lang()));
+                                        if !reverse {
+                                            let resp = ui.add(
+                                                egui::Button::new("")
+                                                    .min_size(egui::vec2(30.0, 30.0))
+                                                    .corner_radius(egui::CornerRadius::same(15))
+                                                    .fill(tokens.panel_strong)
+                                                    .stroke(egui::Stroke::new(1.0, tokens.line)),
+                                            );
+                                            paint_speaker_icon(
+                                                ui.painter(),
+                                                resp.rect,
+                                                tokens.muted,
+                                            );
+                                            if resp.on_hover_text("Speak").clicked() {
+                                                speak_request = Some((
+                                                    display_headword.clone(),
+                                                    app.current_lang(),
+                                                ));
+                                            }
                                         }
                                     });
 
@@ -2156,11 +2221,8 @@ fn show_column(
                                     ui.spinner();
                                     ui.label("Asking AI…");
                                 });
-                            } else if let Some(error) = error {
-                                ui.label(
-                                    egui::RichText::new(error).small().color(tokens.muted),
-                                );
-                            } else if let Some(text) = text {
+                            }
+                            if let Some(text) = text {
                                 ui.add_space(4.0);
                                 ui.add(
                                     egui::Label::new(
@@ -2168,6 +2230,12 @@ fn show_column(
                                     )
                                     .wrap(),
                                 );
+                            } else if !loading {
+                                if let Some(error) = error {
+                                    ui.label(
+                                        egui::RichText::new(error).small().color(tokens.muted),
+                                    );
+                                }
                             }
                         }
                     }
@@ -2322,6 +2390,7 @@ fn show_column(
                         app.flashcards.order = shuffled(queue);
                         app.flashcards.current_key = app.flashcards.order.first().cloned();
                         app.flashcards.revealed = false;
+                        app.flashcards.ai_note_choice = None;
                     }
 
                     // --- Grades (production 1–5 with legend labels, shown when revealed) --
@@ -2434,6 +2503,7 @@ fn show_column(
             app.flashcards.order.retain(|k| k != &key);
             app.flashcards.current_key = None;
             app.flashcards.revealed = false;
+            app.flashcards.ai_note_choice = None;
             app.save();
             if app.data.prefs.status_sounds_enabled {
                 crate::tts::play_review_grade_sound(quality);
@@ -2451,16 +2521,12 @@ fn show_column(
     if let Some((word, speak_lang)) = speak_request {
         #[cfg(not(target_os = "android"))]
         {
-            let rate = crate::tts::tts_rate_percent(&app.data.prefs.tts_rate).to_string();
-            let use_edge = app.data.prefs.use_edge_tts;
-            std::thread::spawn(move || {
-                if let Ok(bytes) = crate::tts::synthesize(&word, &speak_lang, &rate, use_edge) {
-                    let mut player = crate::tts::TtsPlayer::new();
-                    if let Ok(duration) = player.play(bytes) {
-                        std::thread::sleep(std::time::Duration::from_secs_f32(duration + 1.0));
-                    }
-                }
-            });
+            if app.data.prefs.use_edge_tts && app.data.prefs.online_auto_allowed() {
+                let rate = crate::tts::tts_rate_percent(&app.data.prefs.tts_rate).to_string();
+                crate::tts::speak_word_async(word, speak_lang, rate, true);
+            } else {
+                app.set_status("Online Edge TTS is disabled or offline mode is active.");
+            }
         }
         #[cfg(target_os = "android")]
         {

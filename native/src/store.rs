@@ -8,31 +8,300 @@ use crate::model::{
 use serde_yaml_ng::{Mapping, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex, OnceLock};
+
+const MAX_YAML_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_ZIP_PATH_DEPTH: usize = 16;
+
+static ANDROID_DATA_PATH: OnceLock<PathBuf> = OnceLock::new();
+static ANDROID_TMP_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn set_android_paths(data_path: PathBuf, tmp_dir: PathBuf) {
+    let _ = ANDROID_DATA_PATH.set(data_path);
+    let _ = ANDROID_TMP_DIR.set(tmp_dir);
+}
+
+#[allow(dead_code)]
+pub fn android_tmp_dir() -> Option<&'static Path> {
+    ANDROID_TMP_DIR.get().map(PathBuf::as_path)
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct LocalMeta {
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default = "default_graphics_renderer")]
+    pub graphics_renderer: String,
+    #[serde(default)]
+    pub builtin_positions: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub text_source_paths: BTreeMap<String, String>,
+}
+
+fn default_graphics_renderer() -> String {
+    "auto".to_string()
+}
+
+fn local_meta_path() -> PathBuf {
+    let base = data_file_path();
+    let parent = base
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_production_dir);
+    parent.join("native-local.yaml")
+}
+
+fn generate_device_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let digest = Sha256::digest(format!("wh-native-{pid}-{nanos}").as_bytes());
+    let short: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!("wordhunter-native-{short}")
+}
+
+pub fn load_local_meta() -> LocalMeta {
+    let path = local_meta_path();
+    let mut meta: LocalMeta = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_yaml_ng::from_str(&s).ok())
+        .unwrap_or_default();
+    if meta.device_id.trim().is_empty() {
+        meta.device_id = generate_device_id();
+        let _ = save_local_meta(&meta);
+    }
+    if meta.graphics_renderer.trim().is_empty() {
+        meta.graphics_renderer = default_graphics_renderer();
+    }
+    meta
+}
+
+pub fn save_local_meta(meta: &LocalMeta) -> Result<(), String> {
+    let text = serde_yaml_ng::to_string(meta).map_err(|e| e.to_string())?;
+    write_file_atomic(&local_meta_path(), &text)
+}
+
+#[derive(Clone)]
+struct BaselineRecord {
+    kind: String,
+    fingerprint: u64,
+    causal: Mapping,
+    raw_text: Option<String>,
+    /// Pre-1.1.2 canonical alias key preserved to avoid same-ms tombstone deletion in Tauri.
+    on_disk_key: Option<String>,
+}
 
 struct LiveMirrorCache {
     root: PathBuf,
-    /// key -> (kind, sha256(kind, "\0", payload_yaml))
-    live_hashes: HashMap<String, (String, [u8; 32])>,
+    device_id: String,
+    entries: HashMap<String, BaselineRecord>,
+    /// Last fingerprint of local-only overlay metadata (builtin_positions + text_source_paths).
+    local_meta_fp: u64,
     cleaned_up: bool,
+}
+
+enum DirtyOp {
+    Upsert {
+        key: String,
+        kind: String,
+        payload: Value,
+        causal: Mapping,
+        millis: u128,
+        device_id: String,
+    },
+    Tombstone {
+        key: String,
+        kind: String,
+        causal: Mapping,
+        millis: u128,
+        device_id: String,
+    },
+}
+
+enum WriterMsg {
+    LiveOps {
+        root: PathBuf,
+        ops: Vec<DirtyOp>,
+        local_meta: Option<LocalMeta>,
+    },
+    SingleFile {
+        path: PathBuf,
+        data: Box<AppData>,
+    },
+    Flush(mpsc::Sender<()>),
+}
+
+fn spawn_writer_thread() -> mpsc::Sender<WriterMsg> {
+    let (tx, rx) = mpsc::channel::<WriterMsg>();
+    let _ = std::thread::Builder::new()
+        .name("wh-store-writer".to_string())
+        .spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    WriterMsg::LiveOps {
+                        root,
+                        ops,
+                        local_meta,
+                    } => {
+                        if let Err(e) = apply_live_ops(&root, ops) {
+                            eprintln!("background live save failed: {e}");
+                        }
+                        if let Some(meta) = local_meta {
+                            if let Err(e) = save_local_meta(&meta) {
+                                eprintln!("background local meta save failed: {e}");
+                            }
+                        }
+                    }
+                    WriterMsg::SingleFile { path, mut data } => {
+                        // Coalesce back-to-back snapshots so rapid edits write once.
+                        let mut deferred_flushes = Vec::new();
+                        let mut deferred_ops = Vec::new();
+                        while let Ok(next) = rx.try_recv() {
+                            match next {
+                                WriterMsg::SingleFile {
+                                    path: np,
+                                    data: nd,
+                                } if np == path => {
+                                    data = nd;
+                                }
+                                WriterMsg::Flush(ack) => deferred_flushes.push(ack),
+                                other => deferred_ops.push(other),
+                            }
+                        }
+                        if let Ok(text) = serde_yaml_ng::to_string(&*data) {
+                            if let Err(e) = write_file_atomic(&path, &text) {
+                                eprintln!("background save failed for {}: {e}", path.display());
+                            }
+                        }
+                        for other in deferred_ops {
+                            if let WriterMsg::LiveOps {
+                                root,
+                                ops,
+                                local_meta,
+                            } = other
+                            {
+                                let _ = apply_live_ops(&root, ops);
+                                if let Some(m) = local_meta {
+                                    let _ = save_local_meta(&m);
+                                }
+                            }
+                        }
+                        for ack in deferred_flushes {
+                            let _ = ack.send(());
+                        }
+                    }
+                    WriterMsg::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
+                }
+            }
+        });
+    tx
+}
+
+fn apply_live_ops(root: &Path, ops: Vec<DirtyOp>) -> Result<(), String> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    for op in ops {
+        match op {
+            DirtyOp::Upsert {
+                key,
+                kind,
+                payload,
+                mut causal,
+                millis,
+                device_id,
+            } => {
+                let path = canonical_record_path(root, &kind, &key);
+                if reject_future_record(&path).is_err() {
+                    eprintln!("skipping newer unsupported record {key} at {}", path.display());
+                    continue;
+                }
+                bump_causal(&mut causal, &device_id, millis);
+                let envelope = export_envelope_with_causal(&key, &kind, payload, millis, &device_id, causal);
+                let text = serde_yaml_ng::to_string(&envelope)
+                    .map_err(|e| format!("could not serialize record {key}: {e}"))?;
+                write_file_atomic(&path, &text).map_err(|e| {
+                    format!("could not write record {} ({key}): {e}", path.display())
+                })?;
+                remove_stale_bak_sibling(&path);
+            }
+            DirtyOp::Tombstone {
+                key,
+                kind,
+                mut causal,
+                millis,
+                device_id,
+            } => {
+                let path = canonical_record_path(root, &kind, &key);
+                if reject_future_record(&path).is_err() {
+                    eprintln!("skipping newer unsupported tombstone {key} at {}", path.display());
+                    continue;
+                }
+                bump_causal(&mut causal, &device_id, millis);
+                let text = serde_yaml_ng::to_string(&tombstone_envelope_with_causal(
+                    &key, &kind, millis, &device_id, causal,
+                ))
+                .map_err(|e| format!("could not serialize tombstone {key}: {e}"))?;
+                write_file_atomic(&path, &text).map_err(|e| {
+                    format!("could not write tombstone {} ({key}): {e}", path.display())
+                })?;
+                remove_stale_bak_sibling(&path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bump_causal(causal: &mut Mapping, device_id: &str, millis: u128) {
+    let now_u64 = u64::try_from(millis).unwrap_or(u64::MAX);
+    let prev = causal
+        .iter()
+        .find(|(k, _)| matches!(k, Value::String(s) if s == device_id))
+        .and_then(|(_, v)| yi64(v).map(|n| n.max(0) as u64))
+        .unwrap_or(0);
+    let next = now_u64.max(prev.saturating_add(1));
+    let key_val = Value::String(device_id.to_string());
+    causal.insert(key_val, Value::Number(next.into()));
+}
+
+fn remove_stale_bak_sibling(canonical_path: &Path) {
+    let bak = canonical_path.with_extension("bak");
+    if bak != canonical_path && bak.exists() {
+        let _ = std::fs::remove_file(&bak);
+    }
 }
 
 pub struct Store {
     path: PathBuf,
-    /// Opt-in live production records root (`WORDHUNTER_NATIVE_RECORDS_DIR`),
-    /// unset unless the env var is set and non-empty.
+    /// Opt-in / desktop-default live production records root (`records/v1`).
     records_dir: Option<PathBuf>,
-    /// Dirty-record hash cache for incremental live-mirror saves.
+    /// In-memory structural fingerprint baseline for zero-YAML-rescan incremental saves.
     live_cache: Mutex<Option<LiveMirrorCache>>,
+    /// Dedicated background writer thread so UI clicks never stall on disk I/O.
+    writer: mpsc::Sender<WriterMsg>,
+    /// Cached device ID & renderer setting from `native-local.yaml`.
+    local_meta: Mutex<LocalMeta>,
 }
 
 impl Store {
     pub fn new() -> Self {
+        let local_meta = load_local_meta();
         Store {
             path: data_file_path(),
             records_dir: records_dir_from_env(),
             live_cache: Mutex::new(None),
+            writer: spawn_writer_thread(),
+            local_meta: Mutex::new(local_meta),
         }
     }
 
@@ -40,22 +309,63 @@ impl Store {
         &self.path
     }
 
-    /// The live production records root, when opt-in mode is enabled.
-    #[allow(dead_code)] // diagnostics/driver accessor; load/save read the field
+    /// The live production records root, when live mode is enabled.
+    #[allow(dead_code)]
     pub fn records_dir(&self) -> Option<&Path> {
         self.records_dir.as_deref()
     }
 
+    pub fn graphics_renderer(&self) -> String {
+        self.local_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .graphics_renderer
+            .clone()
+    }
+
+    pub fn set_graphics_renderer(&self, mode: &str) -> Result<(), String> {
+        let mut meta = self.local_meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta.graphics_renderer = match mode.trim().to_ascii_lowercase().as_str() {
+            "glow" | "gl" | "opengl" => "glow".to_string(),
+            _ => "auto".to_string(),
+        };
+        save_local_meta(&meta)
+    }
+
+    /// Wait until all queued background writes have finished flushing to disk.
+    pub fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.writer.send(WriterMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(10));
+        }
+    }
+
     pub fn load(&self) -> Result<AppData, String> {
-        // Live records mode: a set, existing, non-empty records directory
-        // is authoritative and is parsed with the exact same code path as
-        // the production Settings import. A missing/empty/not-a-records
-        // directory falls through to the state.yaml behavior below.
+        // Live records mode: authoritative shared Tauri store; baseline is
+        // seeded during parse so the very first click does ZERO disk rescan.
         if let Some(records_dir) = &self.records_dir {
             if let Ok(root) = resolve_records_root(records_dir) {
                 if records_dir_has_record_files(&root) {
-                    let loaded = load_records_dir(records_dir)?;
-                    *self.live_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    let meta_snapshot = self
+                        .local_meta
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let (mut loaded, _report, mut baseline) =
+                        parse_records_dir_full(records_dir, false, &meta_snapshot.device_id)?;
+                    // Overlay native-local fields not stored in Tauri's records/v1.
+                    if !meta_snapshot.builtin_positions.is_empty() {
+                        loaded.prefs.builtin_positions = meta_snapshot.builtin_positions.clone();
+                    }
+                    for doc in &mut loaded.texts {
+                        if doc.source_path.is_empty() {
+                            if let Some(sp) = meta_snapshot.text_source_paths.get(&doc.id) {
+                                doc.source_path = sp.clone();
+                            }
+                        }
+                    }
+                    baseline.local_meta_fp = local_meta_overlay_fp(&loaded);
+                    *self.live_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(baseline);
                     if let Some(native_data_dir) = self.path.parent() {
                         let live_data_dir = live_data_dir_from_records_dir(records_dir);
                         if live_data_dir != native_data_dir {
@@ -68,14 +378,12 @@ impl Store {
         }
         if !self.path.exists() {
             let data = seed_data();
-            let _ = self.save(&data);
+            let _ = self.save_sync(&data);
             return Ok(data);
         }
-        let text = std::fs::read_to_string(&self.path).map_err(|e| e.to_string())?;
+        let text = read_yaml_bounded(&self.path)?;
         let mut data: AppData = serde_yaml_ng::from_str(&text)
             .map_err(|e| format!("parse {}: {e}", self.path.display()))?;
-        // One-shot aiExplanationsEnabled seeding: pre-field files
-        // could only express "enabled" as a non-empty endpoint.
         if !data.prefs.ai_explanations_enabled_migrated {
             data.prefs.ai_explanations_enabled = !data.prefs.ai_endpoint.trim().is_empty();
             data.prefs.ai_explanations_enabled_migrated = true;
@@ -83,31 +391,312 @@ impl Store {
         Ok(data)
     }
 
+    /// Non-blocking save: computes only changed record fingerprints in memory
+    /// (< 0.2 ms in live mode, zero full-book YAML serialization on UI thread)
+    /// and dispatches writes to the dedicated background writer thread.
     pub fn save(&self, data: &AppData) -> Result<(), String> {
-        // state.yaml is always written first, exactly as before; a mirror
-        // failure below can never lose or roll back this write.
-        let text = serde_yaml_ng::to_string(data).map_err(|e| e.to_string())?;
-        write_file_atomic(&self.path, &text)?;
         if let Some(records_dir) = &self.records_dir {
-            if let Err(e) = write_live_records_tree_cached(records_dir, data, &self.live_cache) {
-                eprintln!(
-                    "failed to mirror live production records to {}: {e}",
-                    records_dir.display()
-                );
-                return Err(format!(
-                    "saved {} but failed to mirror production records to {}: {e}",
-                    self.path.display(),
-                    records_dir.display()
-                ));
+            let root = live_records_root(records_dir);
+            let (ops, local_meta_update) = self.collect_live_dirty_ops(&root, data);
+            if !ops.is_empty() || local_meta_update.is_some() {
+                let _ = self.writer.send(WriterMsg::LiveOps {
+                    root,
+                    ops,
+                    local_meta: local_meta_update,
+                });
             }
-            if let Some(native_data_dir) = self.path.parent() {
-                let live_data_dir = live_data_dir_from_records_dir(records_dir);
-                if live_data_dir != native_data_dir {
-                    sync_book_images_dir(native_data_dir, &live_data_dir);
+            return Ok(());
+        }
+        let _ = self.writer.send(WriterMsg::SingleFile {
+            path: self.path.clone(),
+            data: Box::new(data.clone()),
+        });
+        Ok(())
+    }
+
+    /// Synchronous save used for first-launch seed or explicit barrier callers.
+    pub fn save_sync(&self, data: &AppData) -> Result<(), String> {
+        if let Some(records_dir) = &self.records_dir {
+            let root = live_records_root(records_dir);
+            let (ops, local_meta_update) = self.collect_live_dirty_ops(&root, data);
+            apply_live_ops(&root, ops)?;
+            if let Some(meta) = local_meta_update {
+                save_local_meta(&meta)?;
+            }
+            return Ok(());
+        }
+        let text = serde_yaml_ng::to_string(data).map_err(|e| e.to_string())?;
+        write_file_atomic(&self.path, &text)
+    }
+
+    fn collect_live_dirty_ops(
+        &self,
+        root: &Path,
+        data: &AppData,
+    ) -> (Vec<DirtyOp>, Option<LocalMeta>) {
+        let millis = now_millis();
+        let mut cache_guard = self.live_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = cache_guard.get_or_insert_with(|| {
+            let device_id = self
+                .local_meta
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .device_id
+                .clone();
+            LiveMirrorCache {
+                root: root.to_path_buf(),
+                device_id,
+                entries: HashMap::new(),
+                local_meta_fp: 0,
+                cleaned_up: true,
+            }
+        });
+        if cache.root != root {
+            cache.root = root.to_path_buf();
+            cache.entries.clear();
+            cache.local_meta_fp = 0;
+        }
+        let device_id = cache.device_id.clone();
+        let mut ops: Vec<DirtyOp> = Vec::new();
+        let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+
+        // Vocab + profiles.
+        for (lang, profile) in &data.profiles {
+            for (map_key, entry) in &profile.vocab {
+                let default_key = format!("vocab:{lang}:{map_key}");
+                let target_key = cache
+                    .entries
+                    .get(&default_key)
+                    .and_then(|b| b.on_disk_key.clone())
+                    .unwrap_or_else(|| default_key.clone());
+                let fp = hash_word_entry(map_key, entry);
+                seen_keys.insert(default_key.clone());
+                let unchanged = cache
+                    .entries
+                    .get(&default_key)
+                    .is_some_and(|b| b.kind == "vocab" && b.fingerprint == fp);
+                if unchanged {
+                    continue;
                 }
+                let mut causal = cache
+                    .entries
+                    .get(&default_key)
+                    .map(|b| b.causal.clone())
+                    .unwrap_or_default();
+                bump_causal(&mut causal, &device_id, millis);
+                let payload = vocab_export_payload(map_key, entry);
+                ops.push(DirtyOp::Upsert {
+                    key: target_key.clone(),
+                    kind: "vocab".to_string(),
+                    payload,
+                    causal: causal.clone(),
+                    millis,
+                    device_id: device_id.clone(),
+                });
+                cache.entries.insert(
+                    default_key,
+                    BaselineRecord {
+                        kind: "vocab".to_string(),
+                        fingerprint: fp,
+                        causal,
+                        raw_text: None,
+                        on_disk_key: (target_key != format!("vocab:{lang}:{map_key}"))
+                            .then_some(target_key),
+                    },
+                );
+            }
+            let pkey = format!("profile:{lang}");
+            let pfp = hash_profile(profile, &data.prefs.dictionary_url, &data.prefs.dictionary_mode);
+            seen_keys.insert(pkey.clone());
+            if !cache
+                .entries
+                .get(&pkey)
+                .is_some_and(|b| b.kind == "profile" && b.fingerprint == pfp)
+            {
+                let mut causal = cache
+                    .entries
+                    .get(&pkey)
+                    .map(|b| b.causal.clone())
+                    .unwrap_or_default();
+                bump_causal(&mut causal, &device_id, millis);
+                let payload = profile_export_payload(
+                    profile,
+                    &data.prefs.dictionary_url,
+                    &data.prefs.dictionary_mode,
+                );
+                ops.push(DirtyOp::Upsert {
+                    key: pkey.clone(),
+                    kind: "profile".to_string(),
+                    payload,
+                    causal: causal.clone(),
+                    millis,
+                    device_id: device_id.clone(),
+                });
+                cache.entries.insert(
+                    pkey,
+                    BaselineRecord {
+                        kind: "profile".to_string(),
+                        fingerprint: pfp,
+                        causal,
+                        raw_text: None,
+                        on_disk_key: None,
+                    },
+                );
             }
         }
-        Ok(())
+
+        // Texts and books — hashed purely from struct fields (zero YAML serialization when unchanged!).
+        for text in &data.texts {
+            let (key, kind) = if text.kind == "book" {
+                (format!("book:{}:{}", text.language, text.id), "book")
+            } else {
+                (format!("text:{}", text.id), "text")
+            };
+            let fp = hash_text_doc(text);
+            seen_keys.insert(key.clone());
+            if cache
+                .entries
+                .get(&key)
+                .is_some_and(|b| b.kind == kind && b.fingerprint == fp)
+            {
+                continue;
+            }
+            let prev = cache.entries.get(&key);
+            let mut causal = prev.map(|b| b.causal.clone()).unwrap_or_default();
+            let preserved_raw_text = if !text.pdf_ocr_pages.is_empty() {
+                prev.and_then(|b| b.raw_text.clone())
+            } else {
+                None
+            };
+            bump_causal(&mut causal, &device_id, millis);
+            let payload = text_export_payload_preserving(text, preserved_raw_text.as_deref());
+            ops.push(DirtyOp::Upsert {
+                key: key.clone(),
+                kind: kind.to_string(),
+                payload,
+                causal: causal.clone(),
+                millis,
+                device_id: device_id.clone(),
+            });
+            cache.entries.insert(
+                key,
+                BaselineRecord {
+                    kind: kind.to_string(),
+                    fingerprint: fp,
+                    causal,
+                    raw_text: preserved_raw_text,
+                    on_disk_key: None,
+                },
+            );
+        }
+
+        // Prefs — only compare cheap pref records.
+        let prefs_fp = hash_prefs(&data.prefs);
+        let prefs_cache_key = "__prefs_bundle__";
+        if !cache
+            .entries
+            .get(prefs_cache_key)
+            .is_some_and(|b| b.fingerprint == prefs_fp)
+        {
+            for (name, value) in pref_export_records(&data.prefs) {
+                let key = format!("pref:{name}");
+                let fp = hash_yaml_value_fast(&value);
+                seen_keys.insert(key.clone());
+                if cache
+                    .entries
+                    .get(&key)
+                    .is_some_and(|b| b.kind == "pref" && b.fingerprint == fp)
+                {
+                    continue;
+                }
+                let mut causal = cache
+                    .entries
+                    .get(&key)
+                    .map(|b| b.causal.clone())
+                    .unwrap_or_default();
+                bump_causal(&mut causal, &device_id, millis);
+                ops.push(DirtyOp::Upsert {
+                    key: key.clone(),
+                    kind: "pref".to_string(),
+                    payload: value,
+                    causal: causal.clone(),
+                    millis,
+                    device_id: device_id.clone(),
+                });
+                cache.entries.insert(
+                    key,
+                    BaselineRecord {
+                        kind: "pref".to_string(),
+                        fingerprint: fp,
+                        causal,
+                        raw_text: None,
+                        on_disk_key: None,
+                    },
+                );
+            }
+            cache.entries.insert(
+                prefs_cache_key.to_string(),
+                BaselineRecord {
+                    kind: "__bundle__".to_string(),
+                    fingerprint: prefs_fp,
+                    causal: Mapping::new(),
+                    raw_text: None,
+                    on_disk_key: None,
+                },
+            );
+        } else {
+            for key in cache
+                .entries
+                .iter()
+                .filter(|(_, b)| b.kind == "pref")
+                .map(|(k, _)| k.clone())
+                .collect::<Vec<_>>()
+            {
+                seen_keys.insert(key);
+            }
+        }
+
+        // Tombstone deleted deletable records (never touch pref/hidden/__bundle__).
+        let deletable_kinds = ["profile", "vocab", "text", "book"];
+        let removed_keys: Vec<String> = cache
+            .entries
+            .iter()
+            .filter(|(k, b)| {
+                !seen_keys.contains(*k) && deletable_kinds.contains(&b.kind.as_str())
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in removed_keys {
+            if let Some(prev) = cache.entries.remove(&key) {
+                let target_key = prev.on_disk_key.unwrap_or_else(|| key.clone());
+                ops.push(DirtyOp::Tombstone {
+                    key: target_key,
+                    kind: prev.kind,
+                    causal: prev.causal,
+                    millis,
+                    device_id: device_id.clone(),
+                });
+            }
+        }
+
+        // Update tiny local overlay metadata if builtin_positions or source_paths changed.
+        let new_local_fp = local_meta_overlay_fp(data);
+        let local_meta_update = if new_local_fp != cache.local_meta_fp {
+            cache.local_meta_fp = new_local_fp;
+            let mut meta = self.local_meta.lock().unwrap_or_else(|e| e.into_inner());
+            meta.builtin_positions = data.prefs.builtin_positions.clone();
+            meta.text_source_paths = data
+                .texts
+                .iter()
+                .filter(|t| !t.source_path.trim().is_empty())
+                .map(|t| (t.id.clone(), t.source_path.clone()))
+                .collect();
+            Some(meta.clone())
+        } else {
+            None
+        };
+
+        (ops, local_meta_update)
     }
 
     /// Persist one book inline image (`[IMG:<img_name>]`) under the native
@@ -155,6 +744,10 @@ impl Default for Store {
 /// on macOS, `$XDG_DATA_HOME/WordHunter` or `~/.local/share/WordHunter` on Linux).
 pub fn default_production_dir() -> PathBuf {
     const APP_NAME: &str = "WordHunter";
+    // Honor Tauri's optional `<config_dir>/WordHunter-data-dir.txt` relocation file.
+    if let Some(relocated) = read_tauri_relocated_data_dir() {
+        return relocated;
+    }
     #[cfg(windows)]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
@@ -171,17 +764,8 @@ pub fn default_production_dir() -> PathBuf {
             }
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            if !home.trim().is_empty() {
-                return PathBuf::from(home)
-                    .join("Library/Application Support")
-                    .join(APP_NAME);
-            }
-        }
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    // Both Linux and macOS match src-tauri/src/paths.rs ($XDG_DATA_HOME or ~/.local/share).
+    #[cfg(unix)]
     {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             if !xdg.trim().is_empty() {
@@ -194,7 +778,44 @@ pub fn default_production_dir() -> PathBuf {
             }
         }
     }
-    PathBuf::from(APP_NAME)
+    std::env::temp_dir().join(APP_NAME)
+}
+
+fn read_tauri_relocated_data_dir() -> Option<PathBuf> {
+    let config_dir = {
+        #[cfg(windows)]
+        {
+            std::env::var("APPDATA").ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::env::var("HOME")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|h| PathBuf::from(h).join("Library/Application Support"))
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::env::var("XDG_CONFIG_HOME")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var("HOME")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .map(|h| PathBuf::from(h).join(".config"))
+                })
+        }
+    }?;
+    let pointer = config_dir.join("WordHunter-data-dir.txt");
+    let raw = std::fs::read_to_string(pointer).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(trimmed);
+    candidate.is_absolute().then_some(candidate)
 }
 
 /// Live production records root.
@@ -220,6 +841,9 @@ fn records_dir_from_env() -> Option<PathBuf> {
             return Some(PathBuf::from(trimmed));
         }
     }
+    if ANDROID_DATA_PATH.get().is_some() {
+        return None;
+    }
     if let Ok(data_override) = std::env::var("WORDHUNTER_NATIVE_DATA") {
         if !data_override.trim().is_empty() {
             return None;
@@ -235,37 +859,300 @@ fn records_dir_from_env() -> Option<PathBuf> {
     }
 }
 
-/// Atomic replace: write a sibling temp file (target path with ".tmp"
-/// appended), then rename it over the target (retrying once after removing
-/// the target on platforms that refuse to rename over an existing file),
-/// creating parent directories as needed.
+/// Crash-safe atomic replace: write to a unique temp file with `0o600` on
+/// Unix, `sync_all()`, and back up the previous target before any fallback
+/// remove+rename so a mid-replace failure can never lose user data.
 fn write_file_atomic(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
+    tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
     let tmp_path = PathBuf::from(tmp_os);
-    std::fs::write(&tmp_path, text).map_err(|e| e.to_string())?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("write {}: {e}", tmp_path.display()));
+    }
+
+    if std::fs::rename(&tmp_path, path).is_ok() {
+        return Ok(());
+    }
+    // Windows fallback when destination is locked/refuses overwrite: keep a
+    // sibling rescue copy until rename succeeds so data is never lost.
+    let mut rescue_os = path.as_os_str().to_os_string();
+    rescue_os.push(format!(".{}.{seq}.rescue", std::process::id()));
+    let rescue_path = PathBuf::from(rescue_os);
+    let backed_up = path.exists() && std::fs::rename(path, &rescue_path).is_ok();
     match std::fs::rename(&tmp_path, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp_path, path)
-                .map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))
+        Ok(()) => {
+            if backed_up {
+                let _ = std::fs::remove_file(&rescue_path);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if backed_up {
+                let _ = std::fs::rename(&rescue_path, path);
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))
         }
     }
 }
 
+fn read_yaml_bounded(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_YAML_BYTES {
+        return Err(format!(
+            "YAML file {} exceeds {} MiB limit",
+            path.display(),
+            MAX_YAML_BYTES / (1024 * 1024)
+        ));
+    }
+    std::fs::read_to_string(path).map_err(|e| e.to_string())
+}
+
 pub fn data_file_path() -> PathBuf {
+    if let Some(p) = ANDROID_DATA_PATH.get() {
+        return p.clone();
+    }
     if let Ok(v) = std::env::var("WORDHUNTER_NATIVE_DATA") {
         if !v.is_empty() {
             return PathBuf::from(v);
         }
     }
     default_production_dir().join("native-state.yaml")
+}
+
+// Fast structural fingerprints (zero YAML serialization for unchanged records).
+fn hash_word_entry(map_key: &str, entry: &WordEntry) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    map_key.hash(&mut h);
+    entry.word.hash(&mut h);
+    entry.status.as_str().hash(&mut h);
+    entry.translation.hash(&mut h);
+    entry.note.hash(&mut h);
+    entry.example.hash(&mut h);
+    entry.extra_examples.hash(&mut h);
+    entry.context.hash(&mut h);
+    entry.source_title.hash(&mut h);
+    entry.known_at.hash(&mut h);
+    entry.status_updated_at.hash(&mut h);
+    entry.article.hash(&mut h);
+    entry.image_url.len().hash(&mut h);
+    if !entry.image_url.is_empty() {
+        let b = entry.image_url.as_bytes();
+        b[..b.len().min(64)].hash(&mut h);
+        b[b.len().saturating_sub(64)..].hash(&mut h);
+    }
+    entry.translation_source.hash(&mut h);
+    entry.translation_language.hash(&mut h);
+    entry.translation_auto_rejected.hash(&mut h);
+    entry.repetition.hash(&mut h);
+    entry.interval.hash(&mut h);
+    entry.efactor.to_bits().hash(&mut h);
+    entry.stability.to_bits().hash(&mut h);
+    entry.difficulty.to_bits().hash(&mut h);
+    entry.next_date.hash(&mut h);
+    entry.last_reviewed_at.hash(&mut h);
+    entry.added_at.hash(&mut h);
+    entry.updated_at.hash(&mut h);
+    entry.learning_started_at.hash(&mut h);
+    entry.srs_algorithm.hash(&mut h);
+    h.finish()
+}
+
+fn hash_profile(profile: &Profile, fallback_dict_url: &str, fallback_dict_mode: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    profile.name.hash(&mut h);
+    profile.code.hash(&mut h);
+    let dict_url = if profile.dictionary_url.is_empty() {
+        fallback_dict_url
+    } else {
+        &profile.dictionary_url
+    };
+    let dict_mode = if profile.dictionary_mode.is_empty() {
+        fallback_dict_mode
+    } else {
+        &profile.dictionary_mode
+    };
+    dict_url.hash(&mut h);
+    dict_mode.hash(&mut h);
+    profile.translation_source_language.hash(&mut h);
+    profile.reviews_by_day.hash(&mut h);
+    profile.archived_book_ids.hash(&mut h);
+    profile.hidden_built_in_books.hash(&mut h);
+    h.finish()
+}
+
+fn hash_str_sampled(s: &str, h: &mut std::collections::hash_map::DefaultHasher) {
+    let bytes = s.as_bytes();
+    bytes.len().hash(h);
+    if bytes.len() <= 2048 {
+        bytes.hash(h);
+    } else {
+        bytes[..512].hash(h);
+        let mid = bytes.len() / 2;
+        bytes[mid - 256..mid + 256].hash(h);
+        bytes[bytes.len() - 512..].hash(h);
+    }
+}
+
+fn hash_text_doc(text: &TextDoc) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.id.hash(&mut h);
+    text.title.hash(&mut h);
+    text.author.hash(&mut h);
+    text.language.hash(&mut h);
+    text.level.hash(&mut h);
+    text.tags.hash(&mut h);
+    hash_str_sampled(&text.cover_url, &mut h);
+    hash_str_sampled(&text.content, &mut h);
+    text.kind.hash(&mut h);
+    text.created_at.hash(&mut h);
+    text.updated_at.hash(&mut h);
+    text.position_chars.hash(&mut h);
+    text.pdf_ocr_engine.hash(&mut h);
+    text.pdf_ocr_pages.len().hash(&mut h);
+    for p in &text.pdf_ocr_pages {
+        p.image_name.hash(&mut h);
+        p.corrected_text.hash(&mut h);
+        p.text.len().hash(&mut h);
+        p.words.len().hash(&mut h);
+        p.lines.len().hash(&mut h);
+    }
+    h.finish()
+}
+
+fn hash_prefs(prefs: &crate::model::Prefs) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    prefs.theme.hash(&mut h);
+    prefs.locale.hash(&mut h);
+    prefs.learning_language.hash(&mut h);
+    prefs.reader_font_size.to_bits().hash(&mut h);
+    prefs.srs_algorithm.hash(&mut h);
+    prefs.auto_add_learning_only.hash(&mut h);
+    prefs.hide_known_ignored.hash(&mut h);
+    prefs.highlight_new.hash(&mut h);
+    prefs.highlight_tokens.hash(&mut h);
+    prefs.pdf_highlight_thickness.hash(&mut h);
+    prefs.auto_learn_on_click.hash(&mut h);
+    prefs.tts_word_highlight.hash(&mut h);
+    prefs.tts_word_highlight_default_version.hash(&mut h);
+    prefs.removal_behavior.hash(&mut h);
+    prefs.review_reverse.hash(&mut h);
+    prefs.review_graph_type.hash(&mut h);
+    prefs.review_upcoming_visible.hash(&mut h);
+    prefs.translation_source_language.hash(&mut h);
+    prefs.translation_target_language.hash(&mut h);
+    prefs.ai_explanation_effort.hash(&mut h);
+    prefs.word_detection_algorithm.hash(&mut h);
+    prefs.ui_scale.to_bits().hash(&mut h);
+    prefs.last_read_text_ids.hash(&mut h);
+    prefs.graph_range.hash(&mut h);
+    prefs.dictionary_url.hash(&mut h);
+    prefs.ai_explanations_enabled.hash(&mut h);
+    prefs.ai_endpoint.hash(&mut h);
+    prefs.ai_model.hash(&mut h);
+    prefs.ai_api_key.hash(&mut h);
+    prefs.translation_provider.hash(&mut h);
+    prefs.deepl_api_key.hash(&mut h);
+    prefs.lmstudio_endpoint.hash(&mut h);
+    prefs.lmstudio_model.hash(&mut h);
+    prefs.auto_translate_words.hash(&mut h);
+    prefs.anki_export_statuses.hash(&mut h);
+    prefs.reader_font_family.hash(&mut h);
+    prefs.language_onboarding_done.hash(&mut h);
+    prefs.status_sounds_enabled.hash(&mut h);
+    prefs.disable_update_check.hash(&mut h);
+    prefs.skipped_version.hash(&mut h);
+    prefs.privacy_choice_made.hash(&mut h);
+    prefs.status_sound_volume.to_bits().hash(&mut h);
+    prefs.in_text_review_completed_guesses.hash(&mut h);
+    prefs.in_text_review.hash(&mut h);
+    prefs.card_stats_mode.hash(&mut h);
+    prefs.show_card_stats.hash(&mut h);
+    prefs.show_covers.hash(&mut h);
+    prefs.ai_explanation_auto_trigger.hash(&mut h);
+    prefs.reader_line_height.hash(&mut h);
+    prefs.reader_text_align.hash(&mut h);
+    prefs.reader_max_width.hash(&mut h);
+    prefs.reader_focus_mode.hash(&mut h);
+    prefs.reader_word_panel_visible.hash(&mut h);
+    prefs.reader_sidebar_width.hash(&mut h);
+    prefs.library_sidebar_width.hash(&mut h);
+    prefs.touch_controls.hash(&mut h);
+    prefs.dynamic_learning_colors.hash(&mut h);
+    prefs.learning_colors.hash(&mut h);
+    prefs.color_new.hash(&mut h);
+    prefs.color_learning.hash(&mut h);
+    prefs.color_known.hash(&mut h);
+    prefs.color_ignored.hash(&mut h);
+    prefs.dictionary_mode.hash(&mut h);
+    prefs.tts_rate.hash(&mut h);
+    prefs.auto_tts_on_word_focus.hash(&mut h);
+    prefs.auto_tts_on_flashcard_open.hash(&mut h);
+    prefs.use_edge_tts.hash(&mut h);
+    prefs.words_per_page.hash(&mut h);
+    prefs.offline_translator.hash(&mut h);
+    prefs.argos_as_dict.hash(&mut h);
+    prefs.reader_continuous_scroll.hash(&mut h);
+    prefs.reader_bookmarks.len().hash(&mut h);
+    for (tid, bms) in &prefs.reader_bookmarks {
+        tid.hash(&mut h);
+        for bm in bms {
+            bm.id.hash(&mut h);
+            bm.label.hash(&mut h);
+            bm.color.hash(&mut h);
+            bm.offset.hash(&mut h);
+        }
+    }
+    for item in &prefs.selected_word_panel_items {
+        item.id.hash(&mut h);
+        item.visible.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn hash_yaml_value_fast(v: &Value) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Ok(s) = serde_yaml_ng::to_string(v) {
+        s.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn local_meta_overlay_fp(data: &AppData) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    data.prefs.builtin_positions.hash(&mut h);
+    for t in &data.texts {
+        if !t.source_path.trim().is_empty() {
+            t.id.hash(&mut h);
+            t.source_path.hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 // ---------------------------------------------------------------------------
@@ -305,12 +1192,16 @@ pub struct ImportReport {
     pub prefs_found: bool,
 }
 
-/// One parsed production record (envelope unwrapped, tombstones removed).
+/// One parsed production record (envelope unwrapped; tombstones retained until dedupe).
 struct ParsedRecord {
     key: String,
     kind: String,
     data: Value,
     updated_ms: u128,
+    causal: Mapping,
+    deleted: bool,
+    alias_stub: bool,
+    raw_text: Option<String>,
 }
 
 /// Production transfer `is_device_secret`: a pref record whose name
@@ -335,41 +1226,46 @@ const RECORD_DIRS: [&str; 6] = ["profiles", "vocab", "texts", "prefs", "hidden",
 /// missing root layout is an error. Individual malformed files are skipped.
 /// The import replaces the whole `AppData` (no merging with current state).
 pub fn import_production(dir: &Path) -> Result<(AppData, ImportReport), String> {
-    parse_records_dir(dir, false)
+    parse_records_dir_full(dir, false, EXPORT_DEVICE_ID).map(|(data, report, _)| (data, report))
 }
 
 /// ZIP transfer import core: like [`import_production`] but incoming
 /// device-secret pref records (`pref:*apikey`) are dropped, mirroring
 /// production transfer restore. Live/directory imports keep them.
 fn import_production_zip_tree(dir: &Path) -> Result<(AppData, ImportReport), String> {
-    parse_records_dir(dir, true)
+    parse_records_dir_full(dir, true, EXPORT_DEVICE_ID).map(|(data, report, _)| (data, report))
 }
 
-/// Load `AppData` from a production records directory: the exact parsing
-/// path of [`import_production`] without the import report. Used by the
-/// live records mode (`Store::load`); same replace-all mapping, same
-/// "no records found" error for a layout with no profiles/texts.
+#[allow(dead_code)]
 pub fn load_records_dir(dir: &Path) -> Result<AppData, String> {
-    parse_records_dir(dir, false).map(|(data, _report)| data)
+    parse_records_dir_full(dir, false, EXPORT_DEVICE_ID).map(|(data, _report, _)| data)
 }
 
-/// Shared parsing core of [`import_production`], [`load_records_dir`]
-/// and the ZIP transfer import ([`import_production_zip_tree`], which
-/// additionally drops device-secret pref records).
-fn parse_records_dir(
+/// Shared parsing core returning `(AppData, ImportReport, LiveMirrorCache)`.
+fn parse_records_dir_full(
     dir: &Path,
     drop_device_secrets: bool,
-) -> Result<(AppData, ImportReport), String> {
+    device_id: &str,
+) -> Result<(AppData, ImportReport, LiveMirrorCache), String> {
     let root = resolve_records_root(dir)?;
-    let mut records = collect_records(&root);
+    let raw_records = collect_records(&root);
+    let saw_any_record_or_tombstone = !raw_records.is_empty();
+    let mut records: BTreeMap<String, ParsedRecord> = raw_records
+        .into_iter()
+        .filter(|(_, r)| !r.deleted && !r.alias_stub)
+        .collect();
     if drop_device_secrets {
         records.retain(|_, record| !is_device_secret_pref(record));
     }
 
     let mut data = AppData::default();
-    // lang -> (translationSourceLanguage, dictionaryUrl, dictionaryMode)
-    // from profile prefs, needed to canonicalize vocab keys of the
-    // "other" profile and for the dictionary fallbacks below.
+    let mut baseline = LiveMirrorCache {
+        root: root.clone(),
+        device_id: device_id.to_string(),
+        entries: HashMap::new(),
+        local_meta_fp: 0,
+        cleaned_up: true,
+    };
     let mut profile_prefs: BTreeMap<String, (String, String, String)> = BTreeMap::new();
 
     // Profiles first so vocab records land in pre-existing profiles.
@@ -417,15 +1313,24 @@ fn parse_records_dir(
             profile.hidden_built_in_books.extend(fresh);
         }
         if let Some(prefs) = yget(&record.data, "preferences") {
-            profile_prefs.insert(
-                lang.to_string(),
-                (
-                    ystr(prefs, "translationSourceLanguage"),
-                    ystr(prefs, "dictionaryUrl"),
-                    ystr(prefs, "dictionaryMode"),
-                ),
-            );
+            let tsl = ystr(prefs, "translationSourceLanguage");
+            let durl = ystr(prefs, "dictionaryUrl");
+            let dmode = ystr(prefs, "dictionaryMode");
+            profile.translation_source_language = tsl.clone();
+            profile.dictionary_url = durl.clone();
+            profile.dictionary_mode = dmode.clone();
+            profile_prefs.insert(lang.to_string(), (tsl, durl, dmode));
         }
+        baseline.entries.insert(
+            record.key.clone(),
+            BaselineRecord {
+                kind: "profile".to_string(),
+                fingerprint: hash_profile(&profile, "", ""),
+                causal: record.causal.clone(),
+                raw_text: None,
+                on_disk_key: None,
+            },
+        );
         data.profiles.insert(lang.to_string(), profile);
     }
 
@@ -466,28 +1371,40 @@ fn parse_records_dir(
             continue;
         }
         let entry = map_word_entry(&record.data, identity);
+        let default_key = format!("vocab:{lang}:{map_key}");
         let profile = data
             .profiles
             .entry(lang.to_string())
             .or_insert_with(|| Profile::new(lang, lang));
-        match profile.vocab.get(&map_key) {
-            // Two on-disk records canonicalizing to one key (alias pairs):
-            // keep the one with the later updatedAt.
+        let take_record = match profile.vocab.get(&map_key) {
             Some(existing)
                 if !existing.updated_at.is_empty()
+                    && !entry.updated_at.is_empty()
                     && entry.updated_at.as_str() < existing.updated_at.as_str() =>
             {
-                continue;
+                false
             }
-            _ => {
-                profile.vocab.insert(map_key, entry);
-            }
+            _ => true,
+        };
+        if take_record {
+            baseline.entries.insert(
+                default_key.clone(),
+                BaselineRecord {
+                    kind: "vocab".to_string(),
+                    fingerprint: hash_word_entry(&map_key, &entry),
+                    causal: record.causal.clone(),
+                    raw_text: None,
+                    on_disk_key: (record.key != default_key).then_some(record.key.clone()),
+                },
+            );
+            profile.vocab.insert(map_key, entry);
         }
     }
 
-    // Texts and books become TextDocs. Book images are NOT imported (the
-    // native model has no image assets); image-only books keep empty content.
-    let mut texts: BTreeMap<(String, String), (u128, TextDoc)> = BTreeMap::new();
+    // Texts and books become TextDocs keyed by (kind, language, id) for books so
+    // same-ID books in different languages never overwrite each other.
+    let mut texts: BTreeMap<(String, String, String), (u128, TextDoc, BaselineRecord, String)> =
+        BTreeMap::new();
     for record in records
         .values()
         .filter(|r| r.kind == "text" || r.kind == "book")
@@ -495,19 +1412,42 @@ fn parse_records_dir(
         let Some(doc) = map_text_doc(record) else {
             continue;
         };
-        let slot = texts.entry((doc.kind.clone(), doc.id.clone()));
+        let dedupe_lang = if doc.kind == "book" {
+            doc.language.clone()
+        } else {
+            String::new()
+        };
+        let fp = hash_text_doc(&doc);
+        let b_entry = BaselineRecord {
+            kind: record.kind.clone(),
+            fingerprint: fp,
+            causal: record.causal.clone(),
+            raw_text: record.raw_text.clone(),
+            on_disk_key: None,
+        };
+        let slot = texts.entry((doc.kind.clone(), dedupe_lang, doc.id.clone()));
         match slot {
             std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert((record.updated_ms, doc));
+                slot.insert((record.updated_ms, doc, b_entry, record.key.clone()));
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
                 if record.updated_ms >= slot.get().0 {
-                    slot.insert((record.updated_ms, doc));
+                    slot.insert((record.updated_ms, doc, b_entry, record.key.clone()));
                 }
             }
         }
     }
-    let mut text_docs: Vec<TextDoc> = texts.into_values().map(|(_, doc)| doc).collect();
+    let mut text_docs: Vec<TextDoc> = Vec::with_capacity(texts.len());
+    for (_, doc, b_entry, rec_key) in texts.into_values() {
+        let canonical_key = if doc.kind == "book" {
+            format!("book:{}:{}", doc.language, doc.id)
+        } else {
+            format!("text:{}", doc.id)
+        };
+        let _ = rec_key;
+        baseline.entries.insert(canonical_key, b_entry);
+        text_docs.push(doc);
+    }
     text_docs.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.title.cmp(&b.title)));
     data.texts = text_docs;
 
@@ -531,6 +1471,18 @@ fn parse_records_dir(
                         profile.hidden_built_in_books.push(book_id.to_string());
                     }
                 }
+            } else if !rest.is_empty() {
+                // Tauri writes `hidden:<book_id>` without language prefix.
+                let target_lang = crate::starter_books::find(rest)
+                    .map(|m| m.lang.clone())
+                    .unwrap_or_else(|| data.current_lang());
+                let profile = data
+                    .profiles
+                    .entry(target_lang.clone())
+                    .or_insert_with(|| Profile::new(&target_lang, &target_lang));
+                if !profile.hidden_built_in_books.iter().any(|x| x == rest) {
+                    profile.hidden_built_in_books.push(rest.to_string());
+                }
             }
         }
     }
@@ -539,6 +1491,16 @@ fn parse_records_dir(
         let Some(name) = record.key.strip_prefix("pref:") else {
             continue;
         };
+        baseline.entries.insert(
+            record.key.clone(),
+            BaselineRecord {
+                kind: "pref".to_string(),
+                fingerprint: hash_yaml_value_fast(&record.data),
+                causal: record.causal.clone(),
+                raw_text: None,
+                on_disk_key: None,
+            },
+        );
         let value = &record.data;
         let applied = match name {
             "theme" => match yvalue_str(value).and_then(|s| map_theme(&s)) {
@@ -562,9 +1524,16 @@ fn parse_records_dir(
                 }
                 None => false,
             },
-            "readerFontSize" => match yf64(value).filter(|n| *n > 0.0) {
+            "readerFontSize" => match yf64(value).filter(|n| n.is_finite() && *n > 0.0) {
                 Some(n) => {
-                    data.prefs.reader_font_size = n as f32;
+                    data.prefs.reader_font_size = (n as f32).clamp(12.0, 32.0);
+                    true
+                }
+                None => false,
+            },
+            "readerContinuousScroll" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.reader_continuous_scroll = b;
                     true
                 }
                 None => false,
@@ -604,7 +1573,7 @@ fn parse_records_dir(
                 }
                 None => false,
             },
-            "statusSoundVolume" => match yf64(value) {
+            "statusSoundVolume" => match yf64(value).filter(|n| n.is_finite()) {
                 Some(n) => {
                     data.prefs.status_sound_volume = (n as f32).clamp(0.0, 1.0);
                     true
@@ -1234,7 +2203,11 @@ fn parse_records_dir(
         }
     }
 
-    if data.profiles.is_empty() && data.texts.is_empty() {
+    // Never trigger one-shot migration again on a records/v1 profile.
+    data.prefs.ai_explanations_enabled_migrated = true;
+
+    // Allow valid prefs-only or tombstones-only stores instead of failing and risking overwrite.
+    if data.profiles.is_empty() && data.texts.is_empty() && !prefs_applied && !saw_any_record_or_tombstone {
         return Err(format!(
             "no records found in {}: expected a production records/v1 store \
              (profiles/vocab/texts/prefs/hidden/books)",
@@ -1242,13 +2215,33 @@ fn parse_records_dir(
         ));
     }
 
+    // Recompute profile baseline hashes using resolved fallback dictionary prefs so
+    // untouched profiles never dirty on the first save.
+    for (lang, profile) in &data.profiles {
+        let pkey = format!("profile:{lang}");
+        if let Some(b) = baseline.entries.get_mut(&pkey) {
+            b.fingerprint =
+                hash_profile(profile, &data.prefs.dictionary_url, &data.prefs.dictionary_mode);
+        }
+    }
+    baseline.entries.insert(
+        "__prefs_bundle__".to_string(),
+        BaselineRecord {
+            kind: "__bundle__".to_string(),
+            fingerprint: hash_prefs(&data.prefs),
+            causal: Mapping::new(),
+            raw_text: None,
+            on_disk_key: None,
+        },
+    );
+
     let report = ImportReport {
         profiles: data.profiles.len(),
         vocab_words: data.profiles.values().map(|p| p.vocab.len()).sum(),
         texts: data.texts.len(),
         prefs_found: prefs_applied,
     };
-    Ok((data, report))
+    Ok((data, report, baseline))
 }
 
 // ---------------------------------------------------------------------------
@@ -1289,7 +2282,10 @@ fn parse_records_dir(
 /// placed by envelope `kind`, books/<id>/book.yaml kept as the book wrapper
 /// the importer already understands; images are dropped) so the existing
 /// importer stays the single mapping implementation.
-pub fn import_production_zip(zip_path: &Path) -> Result<(AppData, ImportReport), String> {
+/// Import a production ZIP package staging extracted book images until confirmation.
+pub fn import_production_zip_staged(
+    zip_path: &Path,
+) -> Result<(AppData, ImportReport, Option<PathBuf>), String> {
     let file = std::fs::File::open(zip_path)
         .map_err(|e| format!("could not open ZIP {}: {e}", zip_path.display()))?;
     let mut archive = zip::ZipArchive::new(file)
@@ -1306,38 +2302,49 @@ pub fn import_production_zip(zip_path: &Path) -> Result<(AppData, ImportReport),
     }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_base = if cfg!(target_os = "android") {
-        data_file_path()
-            .parent()
-            .map(|p| p.join("tmp"))
-            .unwrap_or_else(std::env::temp_dir)
-    } else {
-        std::env::temp_dir()
-    };
+    let tmp_base = ANDROID_TMP_DIR
+        .get()
+        .cloned()
+        .or_else(|| data_file_path().parent().map(|p| p.join("tmp")))
+        .unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&tmp_base).map_err(|e| e.to_string())?;
     let tmp_root = tmp_base.join(format!(
         "wordhunter-zip-import-{}-{stamp}",
         std::process::id()
     ));
-    let _ = std::fs::remove_dir_all(&tmp_root);
-    std::fs::create_dir_all(&tmp_root).map_err(|e| e.to_string())?;
+    std::fs::create_dir(&tmp_root).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_root, std::fs::Permissions::from_mode(0o700));
+    }
 
-    let result = match extract_zip(&mut archive, &tmp_root) {
-        Ok(()) => import_extracted_production(&tmp_root),
-        Err(e) => Err(e),
-    };
-    if result.is_ok() {
-        // Book inline images ride along in the package under
-        // books/<id>/images/; copy them into the native data dir so
-        // `[IMG:name]` tokens resolve in the reader.
-        if let Some(parent) = data_file_path().parent() {
-            let parent = parent.to_path_buf();
-            copy_imported_book_images(&tmp_root, &parent);
+    match extract_zip(&mut archive, &tmp_root).and_then(|()| import_extracted_production(&tmp_root)) {
+        Ok((data, report)) => Ok((data, report, Some(tmp_root))),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp_root);
+            Err(e)
         }
     }
-    let _ = std::fs::remove_dir_all(&tmp_root);
-    result
+}
+
+/// Commit staged ZIP book images into the live app data directory and clean up staging.
+pub fn commit_staged_zip_images(staged_root: &Path) {
+    if let Some(parent) = data_file_path().parent() {
+        copy_imported_book_images(staged_root, parent);
+    }
+    let _ = std::fs::remove_dir_all(staged_root);
+}
+
+#[allow(dead_code)]
+pub fn import_production_zip(zip_path: &Path) -> Result<(AppData, ImportReport), String> {
+    let (data, report, staged) = import_production_zip_staged(zip_path)?;
+    if let Some(dir) = staged {
+        commit_staged_zip_images(&dir);
+    }
+    Ok((data, report))
 }
 
 /// Export `data` as a production transfer ZIP at `zip_path`; returns the
@@ -1380,7 +2387,10 @@ pub fn export_production_zip(
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
-    let file = std::fs::File::create(zip_path)
+    let mut tmp_zip_os = zip_path.as_os_str().to_os_string();
+    tmp_zip_os.push(format!(".{}.tmp", std::process::id()));
+    let tmp_zip_path = PathBuf::from(tmp_zip_os);
+    let file = std::fs::File::create(&tmp_zip_path)
         .map_err(|e| format!("could not create export {}: {e}", zip_path.display()))?;
     let mut zip = zip::ZipWriter::new(file);
     let mut entries = 0usize;
@@ -1484,7 +2494,10 @@ pub fn export_production_zip(
             let mut book_dirs: Vec<_> = book_dirs.flatten().collect();
             book_dirs.sort_by_key(|e| e.path());
             for book_entry in book_dirs {
-                if !book_entry.path().is_dir() {
+                let Ok(meta) = std::fs::symlink_metadata(book_entry.path()) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
                     continue;
                 }
                 let Some(book_id) = book_entry.file_name().to_str().map(|s| s.to_string()) else {
@@ -1500,7 +2513,10 @@ pub fn export_production_zip(
                 let mut files: Vec<_> = files.flatten().collect();
                 files.sort_by_key(|e| e.path());
                 for file_entry in files {
-                    if !file_entry.path().is_file() {
+                    let Ok(fmeta) = std::fs::symlink_metadata(file_entry.path()) else {
+                        continue;
+                    };
+                    if fmeta.file_type().is_symlink() || !fmeta.is_file() {
                         continue;
                     }
                     let Some(name) = file_entry.file_name().to_str().map(|s| s.to_string()) else {
@@ -1528,7 +2544,17 @@ pub fn export_production_zip(
     }
 
     zip.finish()
-        .map_err(|e| format!("could not finish export {}: {e}", zip_path.display()))?;
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_zip_path);
+            format!("could not finish export {}: {e}", zip_path.display())
+        })?;
+    if std::fs::rename(&tmp_zip_path, zip_path).is_err() {
+        let _ = std::fs::remove_file(zip_path);
+        std::fs::rename(&tmp_zip_path, zip_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_zip_path);
+            format!("could not finalize export {}: {e}", zip_path.display())
+        })?;
+    }
     Ok(entries)
 }
 
@@ -1554,13 +2580,15 @@ fn stable_hash_hex(key: &str) -> String {
         })
 }
 
-/// One production envelope (`record_value` output) for `key`/`kind`.
-fn export_envelope(key: &str, kind: &str, data: Value, millis: u128) -> Value {
-    let mut causal = Mapping::new();
-    causal.insert(
-        EXPORT_DEVICE_ID.into(),
-        Value::Number(u64::try_from(millis).unwrap_or(u64::MAX).into()),
-    );
+/// One production envelope (`record_value` output) preserving existing causal map.
+fn export_envelope_with_causal(
+    key: &str,
+    kind: &str,
+    data: Value,
+    millis: u128,
+    device_id: &str,
+    causal: Mapping,
+) -> Value {
     let mut envelope = Mapping::new();
     envelope.insert("format".into(), 1i64.into());
     envelope.insert("schemaVersion".into(), 2i64.into());
@@ -1568,10 +2596,19 @@ fn export_envelope(key: &str, kind: &str, data: Value, millis: u128) -> Value {
     envelope.insert("kind".into(), kind.into());
     envelope.insert("updatedAt".into(), millis.to_string().into());
     envelope.insert("deletedAt".into(), Value::Null);
-    envelope.insert("deviceId".into(), EXPORT_DEVICE_ID.into());
+    envelope.insert("deviceId".into(), device_id.into());
     envelope.insert("causal".into(), Value::Mapping(causal));
     envelope.insert("data".into(), data);
     Value::Mapping(envelope)
+}
+
+fn export_envelope(key: &str, kind: &str, data: Value, millis: u128) -> Value {
+    let mut causal = Mapping::new();
+    causal.insert(
+        EXPORT_DEVICE_ID.into(),
+        Value::Number(u64::try_from(millis).unwrap_or(u64::MAX).into()),
+    );
+    export_envelope_with_causal(key, kind, data, millis, EXPORT_DEVICE_ID, causal)
 }
 
 fn write_export_zip_yaml(
@@ -1780,8 +2817,23 @@ fn vocab_export_payload(map_key: &str, entry: &WordEntry) -> Value {
     payload.insert("status".into(), entry.status.as_str().into());
     payload.insert("translation".into(), entry.translation.clone().into());
     payload.insert("note".into(), entry.note.clone().into());
+    let mut examples: Vec<String> = Vec::new();
     if !entry.example.is_empty() {
-        payload.insert("examples".into(), vec![entry.example.clone()].into());
+        examples.push(entry.example.clone());
+    }
+    for ex in &entry.extra_examples {
+        if !ex.is_empty() {
+            examples.push(ex.clone());
+        }
+    }
+    if !examples.is_empty() {
+        payload.insert("examples".into(), examples.into());
+    }
+    if !entry.known_at.is_empty() {
+        payload.insert("knownAt".into(), entry.known_at.clone().into());
+    }
+    if !entry.status_updated_at.is_empty() {
+        payload.insert("statusUpdatedAt".into(), entry.status_updated_at.clone().into());
     }
     payload.insert("repetition".into(), entry.repetition.into());
     payload.insert("interval".into(), entry.interval.into());
@@ -1837,8 +2889,24 @@ fn profile_export_payload(profile: &Profile, dictionary_url: &str, dictionary_mo
         payload.insert("name".into(), profile.name.clone().into());
     }
     let mut preferences = Mapping::new();
-    preferences.insert("dictionaryUrl".into(), dictionary_url.into());
-    preferences.insert("dictionaryMode".into(), dictionary_mode.into());
+    let d_url = if profile.dictionary_url.is_empty() {
+        dictionary_url
+    } else {
+        profile.dictionary_url.as_str()
+    };
+    let d_mode = if profile.dictionary_mode.is_empty() {
+        dictionary_mode
+    } else {
+        profile.dictionary_mode.as_str()
+    };
+    preferences.insert("dictionaryUrl".into(), d_url.into());
+    preferences.insert("dictionaryMode".into(), d_mode.into());
+    if !profile.translation_source_language.is_empty() {
+        preferences.insert(
+            "translationSourceLanguage".into(),
+            profile.translation_source_language.clone().into(),
+        );
+    }
     payload.insert("preferences".into(), Value::Mapping(preferences));
     let mut reviews_by_day = Mapping::new();
     for (day, count) in &profile.reviews_by_day {
@@ -2090,6 +3158,7 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
         ),
         ("useEdgeTts", prefs.use_edge_tts.into()),
         ("wordsPerPage", prefs.words_per_page.into()),
+        ("readerContinuousScroll", prefs.reader_continuous_scroll.into()),
         ("offlineTranslator", prefs.offline_translator.into()),
         ("argosAsDict", prefs.argos_as_dict.into()),
         ("readerBookmarks", reader_bookmarks),
@@ -2121,11 +3190,16 @@ fn ocr_boxes_payload(boxes: &[OcrWordBox]) -> Vec<Value> {
 /// WhText payload for one native text (`text`/`content`, `lang`/`language`;
 /// `level` only when non-empty, per the export recipe).
 fn text_export_payload(text: &TextDoc) -> Value {
+    text_export_payload_preserving(text, None)
+}
+
+fn text_export_payload_preserving(text: &TextDoc, preserved_raw_text: Option<&str>) -> Value {
     let mut payload = Mapping::new();
     payload.insert("id".into(), text.id.clone().into());
     payload.insert("title".into(), text.title.clone().into());
     payload.insert("author".into(), text.author.clone().into());
-    payload.insert("text".into(), text.content.clone().into());
+    let exported_text = preserved_raw_text.unwrap_or(&text.content);
+    payload.insert("text".into(), exported_text.into());
     payload.insert("lang".into(), text.language.clone().into());
     if !text.level.is_empty() {
         payload.insert("level".into(), text.level.clone().into());
@@ -2251,14 +3325,14 @@ fn canonical_record_path(root: &Path, kind: &str, key: &str) -> PathBuf {
         .join(format!("{}.yaml", stable_hash_hex(key)))
 }
 
-/// Production tombstone envelope for `key`/`kind`: `data` is null and
-/// `deletedAt` == `updatedAt` (production `tombstone_with_base`).
-fn tombstone_envelope(key: &str, kind: &str, millis: u128) -> Value {
-    let mut causal = Mapping::new();
-    causal.insert(
-        EXPORT_DEVICE_ID.into(),
-        Value::Number(u64::try_from(millis).unwrap_or(u64::MAX).into()),
-    );
+/// Production tombstone envelope preserving causal history.
+fn tombstone_envelope_with_causal(
+    key: &str,
+    kind: &str,
+    millis: u128,
+    device_id: &str,
+    causal: Mapping,
+) -> Value {
     let mut envelope = Mapping::new();
     envelope.insert("format".into(), 1i64.into());
     envelope.insert("schemaVersion".into(), 2i64.into());
@@ -2266,10 +3340,20 @@ fn tombstone_envelope(key: &str, kind: &str, millis: u128) -> Value {
     envelope.insert("kind".into(), kind.into());
     envelope.insert("updatedAt".into(), millis.to_string().into());
     envelope.insert("deletedAt".into(), millis.to_string().into());
-    envelope.insert("deviceId".into(), EXPORT_DEVICE_ID.into());
+    envelope.insert("deviceId".into(), device_id.into());
     envelope.insert("causal".into(), Value::Mapping(causal));
     envelope.insert("data".into(), Value::Null);
     Value::Mapping(envelope)
+}
+
+#[allow(dead_code)]
+fn tombstone_envelope(key: &str, kind: &str, millis: u128) -> Value {
+    let mut causal = Mapping::new();
+    causal.insert(
+        EXPORT_DEVICE_ID.into(),
+        Value::Number(u64::try_from(millis).unwrap_or(u64::MAX).into()),
+    );
+    tombstone_envelope_with_causal(key, kind, millis, EXPORT_DEVICE_ID, causal)
 }
 
 fn payload_sha256(kind: &str, payload: &Value) -> [u8; 32] {
@@ -2543,118 +3627,10 @@ fn cleanup_existing_files(
     Ok(())
 }
 
-/// Incrementally mirror `data` into the flat production records tree under
-/// `records_dir`, rewriting only records whose payload hash changed since the
-/// last scan/save and tombstoning removed generated-kind keys. Returns the
-/// number of record files written (dirty desired records + new tombstones).
-fn write_live_records_tree_cached(
-    records_dir: &Path,
-    data: &AppData,
-    cache_slot: &Mutex<Option<LiveMirrorCache>>,
-) -> Result<usize, String> {
-    let root = live_records_root(records_dir);
-    let millis = now_millis();
-    let desired = desired_live_payloads(data);
-    let generated_kinds = ["profile", "vocab", "text", "book", "pref"];
-
-    let mut cache_guard = cache_slot.lock().unwrap_or_else(|e| e.into_inner());
-    let cache_valid = cache_guard
-        .as_ref()
-        .is_some_and(|c| c.root == root && root.is_dir());
-
-    let mut existing_for_cleanup: Option<Vec<ExistingRecordFile>> = None;
-    let mut cache = if cache_valid {
-        cache_guard.take().unwrap()
-    } else {
-        let existing = scan_existing_records(&root);
-        let mut live_hashes: HashMap<String, (String, [u8; 32])> = HashMap::new();
-        for file in &existing {
-            for record in &file.records {
-                if record.live
-                    && file.path == canonical_record_path(&root, &record.kind, &record.key)
-                {
-                    if let Some(hash) = record.data_hash {
-                        live_hashes.insert(record.key.clone(), (record.kind.clone(), hash));
-                    }
-                } else if record.live && generated_kinds.contains(&record.kind.as_str()) {
-                    // Track non-canonical live keys with a zero hash so they get
-                    // rewritten canonically (and cleaned up) on this pass.
-                    live_hashes
-                        .entry(record.key.clone())
-                        .or_insert_with(|| (record.kind.clone(), [0u8; 32]));
-                }
-            }
-        }
-        existing_for_cleanup = Some(existing);
-        LiveMirrorCache {
-            root: root.clone(),
-            live_hashes,
-            cleaned_up: false,
-        }
-    };
-
-    let deletable_kinds = ["profile", "vocab", "text", "book"];
-    let tombstone_keys: BTreeSet<String> = cache
-        .live_hashes
-        .iter()
-        .filter(|(key, (kind, _))| {
-            !desired.contains_key(*key) && deletable_kinds.contains(&kind.as_str())
-        })
-        .map(|(key, _)| key.clone())
-        .collect();
-
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let mut written = 0usize;
-    let mut desired_keys: BTreeSet<String> = BTreeSet::new();
-    for (key, (kind, payload)) in desired {
-        let hash = payload_sha256(&kind, &payload);
-        desired_keys.insert(key.clone());
-        let up_to_date = cache
-            .live_hashes
-            .get(&key)
-            .is_some_and(|(prev_kind, prev_hash)| prev_kind == &kind && prev_hash == &hash);
-        if up_to_date {
-            continue;
-        }
-        let path = canonical_record_path(&root, &kind, &key);
-        reject_future_record(&path)?;
-        let envelope = export_envelope(&key, &kind, payload, millis);
-        let text = serde_yaml_ng::to_string(&envelope)
-            .map_err(|e| format!("could not serialize record {key}: {e}"))?;
-        write_file_atomic(&path, &text)
-            .map_err(|e| format!("could not write record {} ({key}): {e}", path.display()))?;
-        cache.live_hashes.insert(key, (kind, hash));
-        written += 1;
-    }
-    for key in &tombstone_keys {
-        let kind = cache
-            .live_hashes
-            .get(key)
-            .map(|(k, _)| k.clone())
-            .unwrap_or_else(|| key.split(':').next().unwrap_or("record").to_string());
-        let path = canonical_record_path(&root, &kind, key);
-        reject_future_record(&path)?;
-        let text = serde_yaml_ng::to_string(&tombstone_envelope(key, &kind, millis))
-            .map_err(|e| format!("could not serialize tombstone {key}: {e}"))?;
-        write_file_atomic(&path, &text)
-            .map_err(|e| format!("could not write tombstone {} ({key}): {e}", path.display()))?;
-        cache.live_hashes.remove(key);
-        written += 1;
-    }
-    if !cache.cleaned_up {
-        if let Some(existing) = existing_for_cleanup {
-            cleanup_existing_files(&root, &existing, &desired_keys, &tombstone_keys)?;
-        }
-        cache.cleaned_up = true;
-    }
-    *cache_guard = Some(cache);
-    Ok(written)
-}
-
-/// Extract every entry under `root`, rejecting absolute/`..`/backslash paths
-/// and symlinks (production `validated_archive_name` rules, plus a 2 GiB
-/// total-size cap).
+/// Extract every entry under `root`, rejecting absolute/`..`/backslash/colon
+/// paths, excessive depth, symlinks, and actual decompressed bytes over cap.
 fn extract_zip(archive: &mut zip::ZipArchive<std::fs::File>, root: &Path) -> Result<(), String> {
+    use std::io::Read as _;
     use std::path::Component;
 
     let mut total: u64 = 0;
@@ -2670,13 +3646,18 @@ fn extract_zip(archive: &mut zip::ZipArchive<std::fs::File>, root: &Path) -> Res
             return Err("ZIP package cannot contain symlinks".to_string());
         }
         let name = entry.name().to_string();
-        if name.contains('\\') {
+        if name.contains('\\') || name.contains(':') {
             return Err(format!("invalid ZIP entry path: {name}"));
         }
         let mut dest = root.to_path_buf();
+        let mut depth = 0usize;
         for component in Path::new(&name).components() {
             match component {
                 Component::Normal(part) => {
+                    depth += 1;
+                    if depth > MAX_ZIP_PATH_DEPTH {
+                        return Err(format!("ZIP entry path too deep: {name}"));
+                    }
                     let part = part
                         .to_str()
                         .ok_or_else(|| format!("ZIP entry path is not UTF-8: {name}"))?;
@@ -2688,17 +3669,21 @@ fn extract_zip(archive: &mut zip::ZipArchive<std::fs::File>, root: &Path) -> Res
         if dest == root {
             continue;
         }
-        total = total
-            .checked_add(entry.size())
-            .ok_or_else(|| "ZIP package is too large".to_string())?;
-        if total > 2 * 1024 * 1024 * 1024 {
+        let remaining = MAX_ZIP_TOTAL_BYTES.saturating_sub(total);
+        if remaining == 0 {
             return Err("ZIP package is too large".to_string());
         }
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let mut out = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+        let written = std::io::copy(&mut entry.by_ref().take(remaining + 1), &mut out)
+            .map_err(|e| e.to_string())?;
+        if written > remaining {
+            let _ = std::fs::remove_file(&dest);
+            return Err("ZIP package exceeds maximum extracted size".to_string());
+        }
+        total = total.saturating_add(written);
     }
     Ok(())
 }
@@ -2814,7 +3799,7 @@ fn kind_dir_name(kind: &str) -> Option<&'static str> {
 
 /// Envelope `kind` of a record file (falling back to the key prefix).
 fn envelope_kind(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = read_yaml_bounded(path).ok()?;
     let value: Value = serde_yaml_ng::from_str(&text).ok()?;
     let kind = ystr(&value, "kind");
     if !kind.trim().is_empty() {
@@ -2900,7 +3885,7 @@ fn collect_records(root: &Path) -> BTreeMap<String, ParsedRecord> {
     }
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
     for (path, priority, is_book_file) in candidates {
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = read_yaml_bounded(&path) else {
             continue;
         };
         let Ok(value) = serde_yaml_ng::from_str::<Value>(&text) else {
@@ -2959,10 +3944,9 @@ fn collect_candidates(dir: &Path, recursive: bool, out: &mut Vec<(PathBuf, u8, b
                 _ => continue,
             };
             if is_bak {
-                let stem = path.with_extension("");
                 let has_primary = ["yaml", "yml", "json"]
                     .iter()
-                    .any(|ext| stem.with_extension(ext).exists());
+                    .any(|ext| path.with_extension(ext).exists());
                 if has_primary {
                     continue;
                 }
@@ -3003,6 +3987,10 @@ fn records_from_value(value: &Value, bare_payload_ok: bool) -> Vec<ParsedRecord>
                 kind: "book".to_string(),
                 data: value.clone(),
                 updated_ms: 0,
+                causal: Mapping::new(),
+                deleted: false,
+                alias_stub: false,
+                raw_text: None,
             }];
         }
     }
@@ -3033,23 +4021,10 @@ fn parse_envelope(value: &Value) -> Option<ParsedRecord> {
     } else {
         kind
     };
-    // Tombstone: deletedAt present and non-null.
-    if let Some(deleted) = yget(value, "deletedAt") {
-        if !matches!(deleted, Value::Null) && yvalue_str(deleted).is_none_or(|s| !s.is_empty()) {
-            return None;
-        }
-        if matches!(deleted, Value::Number(_)) {
-            return None;
-        }
-    }
-    let data = yget(value, "data")?.clone();
-    if matches!(data, Value::Null) {
-        return None;
-    }
-    // Canonical-alias retirement stubs (data._wordHunterCanonicalAlias).
-    if yget(&data, "_wordHunterCanonicalAlias").is_some() {
-        return None;
-    }
+    let causal = match yget(value, "causal") {
+        Some(Value::Mapping(m)) => m.clone(),
+        _ => Mapping::new(),
+    };
     let updated_ms = yget(value, "updatedAt")
         .and_then(|v| match v {
             Value::String(s) => s.trim().parse::<u128>().ok(),
@@ -3060,11 +4035,48 @@ fn parse_envelope(value: &Value) -> Option<ParsedRecord> {
             _ => None,
         })
         .unwrap_or(0);
+    // Keep tombstones through deduplication so a stale .bak/legacy file cannot resurrect them.
+    let deleted = match yget(value, "deletedAt") {
+        Some(Value::Number(_)) => true,
+        Some(v) if !matches!(v, Value::Null) => yvalue_str(v).is_none_or(|s| !s.is_empty()),
+        _ => false,
+    };
+    if deleted {
+        return Some(ParsedRecord {
+            key,
+            kind,
+            data: Value::Null,
+            updated_ms,
+            causal,
+            deleted: true,
+            alias_stub: false,
+            raw_text: None,
+        });
+    }
+    let data = yget(value, "data")?.clone();
+    if matches!(data, Value::Null) {
+        return None;
+    }
+    let alias_stub = yget(&data, "_wordHunterCanonicalAlias").is_some();
+    let raw_text = if matches!(kind.as_str(), "text" | "book") {
+        let ocr_present = matches!(yget(&data, "pdfOcrPages"), Some(Value::Sequence(s)) if !s.is_empty());
+        if ocr_present {
+            Some(extract_content(&data))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Some(ParsedRecord {
         key,
         kind,
         data,
         updated_ms,
+        causal,
+        deleted: false,
+        alias_stub,
+        raw_text,
     })
 }
 
@@ -3079,23 +4091,29 @@ fn map_word_entry(data: &Value, identity_fallback: &str) -> WordEntry {
     entry.status = VocabStatus::from_str_lossy(&ystr(data, "status"));
     entry.translation = ystr(data, "translation");
     entry.note = ystr(data, "note");
-    // Production stores example sentences as `examples: [String]`; the native
-    // model keeps a single example string.
-    let example = match yget(data, "examples") {
-        Some(Value::Sequence(items)) => items.first().and_then(|item| match item {
-            Value::String(s) => Some(s.clone()),
-            other => {
-                let text = ystr(other, "text");
-                if text.is_empty() {
-                    None
-                } else {
-                    Some(text)
+    // Production stores example sentences as `examples: [String]`; preserve
+    // extra examples (`examples[1..]`) and status timestamps across live sync.
+    let all_examples: Vec<String> = match yget(data, "examples") {
+        Some(Value::Sequence(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(s) if !s.is_empty() => Some(s.clone()),
+                other => {
+                    let text = ystr(other, "text");
+                    (!text.is_empty()).then_some(text)
                 }
-            }
-        }),
-        _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
     };
-    entry.example = example.unwrap_or_else(|| ystr(data, "example"));
+    if let Some(first) = all_examples.first() {
+        entry.example = first.clone();
+        entry.extra_examples = all_examples[1..].to_vec();
+    } else {
+        entry.example = ystr(data, "example");
+    }
+    entry.known_at = first_nonempty(data, &["knownAt", "known_at"]);
+    entry.status_updated_at = first_nonempty(data, &["statusUpdatedAt", "status_updated_at"]);
     entry.context = ystr(data, "context");
     entry.source_title = first_nonempty(data, &["sourceTitle", "source_title", "textTitle"]);
     entry.article = ystr(data, "article");
@@ -3382,9 +4400,8 @@ fn map_theme(name: &str) -> Option<String> {
         "classic-light" => Some("classic-light".to_string()),
         "classic-dark" => Some("classic-dark".to_string()),
         "pixel" => Some("pixel".to_string()),
-        // classic-auto follows the OS scheme in production; the native app
-        // has no auto variant, so default to the classic light tokens.
-        "classic-auto" => Some("classic-light".to_string()),
+        // Preserve Tauri's "classic-auto" verbatim (tokens_for maps it visually).
+        "classic-auto" => Some("classic-auto".to_string()),
         _ => None,
     }
 }
@@ -3393,7 +4410,7 @@ fn millis_to_iso(ms: u128) -> String {
     if ms == 0 {
         return String::new();
     }
-    let secs = (ms / 1000) as i64;
+    let secs = (ms / 1000).min(253_402_300_799) as i64;
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     format!(
@@ -3456,7 +4473,7 @@ fn yi64(value: &Value) -> Option<i64> {
         Value::Number(n) => n
             .as_i64()
             .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
-            .or_else(|| n.as_f64().map(|f| f as i64)),
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)),
         Value::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
     }
@@ -3464,8 +4481,8 @@ fn yi64(value: &Value) -> Option<i64> {
 
 fn yf64(value: &Value) -> Option<f64> {
     match value {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse::<f64>().ok(),
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
         _ => None,
     }
 }

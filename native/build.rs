@@ -39,6 +39,10 @@ fn main() {
         .map(|e| e.path())
         .filter(|p| p.is_file())
         .filter_map(|p| {
+            let ext = p.extension().and_then(|e| e.to_str())?;
+            if !matches!(ext, "txt" | "svg") {
+                return None;
+            }
             let name = p.file_name()?.to_str()?.to_string();
             Some((name, p))
         })
@@ -60,4 +64,31 @@ fn main() {
 
     writer.finish().expect("finish starter-books.zip");
     let _ = Path::new(&zip_path);
+
+    embed_windows_resources(&manifest_dir);
 }
+
+#[cfg(windows)]
+fn embed_windows_resources(manifest_dir: &Path) {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let icon_path = manifest_dir
+        .join("..")
+        .join("src")
+        .join("assets")
+        .join("icon.ico");
+    println!("cargo:rerun-if-changed={}", icon_path.display());
+    if icon_path.exists() {
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon(icon_path.to_str().expect("utf-8 icon path"));
+        res.set("ProductName", "Word Hunter");
+        res.set("FileDescription", "Word Hunter (Native)");
+        res.set("CompanyName", "Ironship");
+        res.set("LegalCopyright", "Copyright (c) 2026 Word Hunter contributors");
+        res.compile().expect("failed to compile Windows resources");
+    }
+}
+
+#[cfg(not(windows))]
+fn embed_windows_resources(_manifest_dir: &Path) {}

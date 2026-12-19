@@ -1,3 +1,4 @@
+#[cfg(target_os = "android")]
 mod android_jni;
 mod app;
 pub mod import_formats;
@@ -52,6 +53,8 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
                 "/system/fonts/NotoSerifCJK-Regular.ttc",
                 "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
                 "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
                 "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
             ],
         ),
@@ -63,6 +66,8 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
                 "/system/fonts/NotoSerifCJK-Regular.ttc",
                 "/System/Library/Fonts/PingFang.ttc",
                 "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
                 "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
             ],
         ),
@@ -71,8 +76,10 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
             &[
                 r"C:\Windows\Fonts\georgia.ttf",
                 r"C:\Windows\Fonts\times.ttf",
+                "/system/fonts/NotoSerif-Regular.ttf",
                 "/System/Library/Fonts/Supplemental/Georgia.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+                "/usr/share/fonts/TTF/DejaVuSerif.ttf",
             ],
         ),
         (
@@ -80,8 +87,10 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
             &[
                 r"C:\Windows\Fonts\georgiab.ttf",
                 r"C:\Windows\Fonts\timesbd.ttf",
+                "/system/fonts/NotoSerif-Bold.ttf",
                 "/System/Library/Fonts/Supplemental/Georgia Bold.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+                "/usr/share/fonts/TTF/DejaVuSerif-Bold.ttf",
             ],
         ),
         (
@@ -89,8 +98,10 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
             &[
                 r"C:\Windows\Fonts\georgiai.ttf",
                 r"C:\Windows\Fonts\timesi.ttf",
+                "/system/fonts/NotoSerif-Italic.ttf",
                 "/System/Library/Fonts/Supplemental/Georgia Italic.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf",
+                "/usr/share/fonts/TTF/DejaVuSerif-Italic.ttf",
             ],
         ),
     ];
@@ -155,10 +166,12 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
             Arc::new(egui::FontData::from_static(bytes)),
         );
     }
-    eprintln!(
-        "loaded bundled fonts: inter, inter-bold, atkinson, atkinson-bold, \
-         opendyslexic, opendyslexic-bold, pixelify, pixelify-bold"
-    );
+    if profiler::enabled() {
+        eprintln!(
+            "loaded bundled fonts: inter, inter-bold, atkinson, atkinson-bold, \
+             opendyslexic, opendyslexic-bold, pixelify, pixelify-bold"
+        );
+    }
 
     // Bundled primary at the front of Proportional (position 0); egui's
     // defaults stay after it for glyph fallback, CJK is appended at the
@@ -168,36 +181,79 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
         list.insert(0, proportional_primary.to_string());
     }
 
+    // Cache resolved system font bytes across theme toggles and share a
+    // single FontData Arc when two logical slots (e.g. cjk-ja & cjk-zh on
+    // Linux/Android) resolve to the exact same .ttc file (~20-36 MB saved).
+    struct CachedSystemFont {
+        path: String,
+        data: Arc<egui::FontData>,
+    }
+    static SYSTEM_FONT_CACHE: std::sync::OnceLock<
+        std::collections::HashMap<&'static str, Option<CachedSystemFont>>,
+    > = std::sync::OnceLock::new();
+    let cached_fonts = SYSTEM_FONT_CACHE.get_or_init(|| {
+        let mut by_path: std::collections::HashMap<String, Arc<egui::FontData>> =
+            std::collections::HashMap::new();
+        let mut map = std::collections::HashMap::new();
+        for (name, paths) in candidates {
+            let mut found = None;
+            for path in *paths {
+                if let Some(existing) = by_path.get(*path) {
+                    found = Some(CachedSystemFont {
+                        path: (*path).to_string(),
+                        data: existing.clone(),
+                    });
+                    break;
+                }
+                if let Ok(bytes) = std::fs::read(path) {
+                    let data = Arc::new(egui::FontData::from_owned(bytes));
+                    by_path.insert((*path).to_string(), data.clone());
+                    if profiler::enabled() {
+                        eprintln!("loaded system font {name} from {path}");
+                    }
+                    found = Some(CachedSystemFont {
+                        path: (*path).to_string(),
+                        data,
+                    });
+                    break;
+                }
+            }
+            map.insert(*name, found);
+        }
+        map
+    });
+
     let mut loaded_cjk: Vec<String> = Vec::new();
+    let mut loaded_cjk_paths: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     let mut reader_serif_loaded = false;
     let mut reader_serif_bold_loaded = false;
     let mut reader_serif_italic_loaded = false;
 
-    for (name, paths) in candidates {
-        let mut loaded = false;
-        for path in *paths {
-            match std::fs::read(path) {
-                Ok(bytes) => {
-                    fonts.font_data.insert(
-                        name.to_string(),
-                        Arc::new(egui::FontData::from_owned(bytes)),
-                    );
-                    loaded = true;
-                    eprintln!("loaded system font {name} from {path}");
-                    break;
+    for (name, _paths) in candidates {
+        let entry = cached_fonts.get(*name).and_then(|o| o.as_ref());
+        let loaded = entry.is_some();
+        if let Some(cf) = entry {
+            if name.starts_with("cjk-") {
+                if let Some(existing_name) = loaded_cjk_paths.get(&cf.path) {
+                    if !loaded_cjk.contains(existing_name) {
+                        loaded_cjk.push(existing_name.clone());
+                    }
+                    continue;
                 }
-                Err(_) => continue,
+                loaded_cjk_paths.insert(cf.path.clone(), (*name).to_string());
             }
+            fonts.font_data.insert((*name).to_string(), cf.data.clone());
         }
         if name.starts_with("cjk-") {
             if loaded {
-                loaded_cjk.push(name.to_string());
+                loaded_cjk.push((*name).to_string());
                 // Lowest priority: only used for glyphs the primary fonts lack.
                 if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                    list.push(name.to_string());
+                    list.push((*name).to_string());
                 }
                 if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                    list.push(name.to_string());
+                    list.push((*name).to_string());
                 }
             }
         } else if *name == "reader-serif-bold" {
@@ -206,11 +262,6 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
             reader_serif_italic_loaded = loaded;
         } else if *name == "reader-serif" {
             reader_serif_loaded = loaded;
-            // Reader serif body: the loaded face first, CJK fallbacks
-            // after it so Japanese/Chinese reader text still resolves
-            // glyphs; when no face file was found the default
-            // proportional font stands in (same fallback this family
-            // has always used).
             let mut family = vec![if loaded {
                 (*name).to_string()
             } else {
@@ -516,21 +567,22 @@ mod preferred_monitor {
                     info.work.bottom,
                     dpi_x.max(72),
                 ));
+                return 0;
             }
             1
         }
     }
 
     /// Logical (point) position centering a window of the given inner size
-    /// on the preferred monitor, or `None` to keep the OS default.
+    /// on an explicitly requested monitor (`WORDHUNTER_NATIVE_MONITOR`).
+    /// Returns `None` by default so users get standard OS placement.
     pub fn position(inner_w: f32, inner_h: f32) -> Option<(f32, f32)> {
         if std::env::var_os("WORDHUNTER_NATIVE_NO_PREFERRED_MONITOR").is_some() {
             return None;
         }
         let needles = match std::env::var("WORDHUNTER_NATIVE_MONITOR") {
             Ok(v) if !v.trim().is_empty() => vec![v.trim().to_lowercase()],
-            // Default (user preference, 2026-12-18): Dell, EDID code `DEL`.
-            _ => vec!["del".to_string(), "dell".to_string()],
+            _ => return None,
         };
         let mut search = Search {
             needles,
@@ -556,42 +608,103 @@ mod preferred_monitor {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+fn load_window_icon() -> Option<Arc<egui::IconData>> {
+    let bytes = include_bytes!("../../src/assets/icon-256.png");
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(Arc::new(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    }))
+}
+
+#[cfg(not(target_os = "android"))]
+fn probe_wgpu_available(power_preference: wgpu::PowerPreference) -> bool {
+    let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL);
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        flags: wgpu::InstanceFlags::from_build_config().with_env(),
+        backend_options: wgpu::BackendOptions::from_env_or_default(),
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+        display: None,
+    });
+    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    if adapters.is_empty() {
+        return false;
+    }
+    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .is_ok()
+}
+
 /// Desktop entry point (called by the thin binary in `main.rs`).
 pub fn run_desktop() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1440.0, 900.0])
+        .with_inner_size([1240.0, 820.0])
         .with_min_inner_size([380.0, 520.0])
         .with_title("Word Hunter");
+    #[cfg(not(target_os = "android"))]
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     #[cfg(windows)]
-    if let Some((x, y)) = preferred_monitor::position(1440.0, 900.0) {
+    if let Some((x, y)) = preferred_monitor::position(1240.0, 820.0) {
         viewport = viewport.with_position(egui::pos2(x, y));
     }
     #[cfg(not(target_os = "android"))]
-    let renderer = match std::env::var("WORDHUNTER_NATIVE_RENDERER")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "glow" | "gl" | "opengl" => eframe::Renderer::Glow,
-        _ => eframe::Renderer::Wgpu,
+    let (renderer, power_preference) = {
+        let local_meta = store::load_local_meta();
+        let requested = std::env::var("WORDHUNTER_NATIVE_RENDERER")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(local_meta.graphics_renderer);
+        let pref = wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
+        let r = match requested.trim().to_ascii_lowercase().as_str() {
+            "glow" | "gl" | "opengl" => eframe::Renderer::Glow,
+            _ => {
+                if probe_wgpu_available(pref) {
+                    eframe::Renderer::Wgpu
+                } else {
+                    eprintln!("wgpu adapter unavailable; falling back to OpenGL (Glow)");
+                    eframe::Renderer::Glow
+                }
+            }
+        };
+        (r, pref)
     };
     #[cfg(target_os = "android")]
     let renderer = eframe::Renderer::Glow;
-    let options = eframe::NativeOptions {
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions {
         viewport,
         renderer,
         ..Default::default()
     };
+    #[cfg(not(target_os = "android"))]
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) =
+        options.wgpu_options.wgpu_setup
+    {
+        setup.power_preference = power_preference;
+        setup.instance_descriptor.backends =
+            wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL);
+    }
     eframe::run_native(
-        "Word Hunter",
+        "com.wordhunter.native",
         options,
         Box::new(|cc| {
             #[cfg(not(target_os = "android"))]
             if let Some(rs) = cc.wgpu_render_state.as_ref() {
                 let info = rs.adapter.get_info();
                 profiler::set_gpu_info(format!(
-                    "Wgpu/{:?} | adapter={} | type={:?} | driver={} ({})",
+                    "Wgpu/{:?} | {} | {:?} | {} ({})",
                     info.backend, info.name, info.device_type, info.driver, info.driver_info
                 ));
             }
@@ -602,7 +715,7 @@ pub fn run_desktop() -> eframe::Result {
                     let renderer = unsafe { gl.get_parameter_string(eframe::glow::RENDERER) };
                     let version = unsafe { gl.get_parameter_string(eframe::glow::VERSION) };
                     profiler::set_gpu_info(format!(
-                        "Glow/OpenGL | vendor={vendor} | renderer={renderer} | version={version}"
+                        "Glow/OpenGL | {vendor} | {renderer} | {version}"
                     ));
                 }
             }
@@ -621,16 +734,12 @@ pub fn run_desktop() -> eframe::Result {
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
-    // Point the store at the app-private internal data directory before the
-    // app is constructed (WordHunterApp::new() reads WORDHUNTER_NATIVE_DATA).
-    // Done here, from the AndroidApp we own: in eframe 0.38.1 `CreationContext`
-    // has no `android_app` field (it lives on `NativeOptions`, which the
-    // `create_native` path ignores in favour of the event loop passed in).
+    // Pass app-private paths via thread-safe OnceLocks (never mutate process
+    // environ with set_var once JVM/ART threads are running).
     if let Some(p) = app.internal_data_path() {
-        std::env::set_var("WORDHUNTER_NATIVE_DATA", p.join("state.yaml"));
         let tmp = p.join("tmp");
         let _ = std::fs::create_dir_all(&tmp);
-        std::env::set_var("TMPDIR", &tmp);
+        store::set_android_paths(p.join("state.yaml"), tmp);
     }
     // Seed the JNI bridge (ACTION_VIEW intents + PdfRenderer).
     android_jni::init(app.vm_as_ptr() as usize, app.activity_as_ptr() as usize);
@@ -642,7 +751,6 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         .expect("failed to create winit event loop on Android");
 
     // NativeOptions::default(): glow renderer is the compiled-in default.
-    // `simulated_physical_width` is left at its default on Android for now.
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         ..Default::default()
@@ -658,7 +766,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
                 let renderer = unsafe { gl.get_parameter_string(eframe::glow::RENDERER) };
                 let version = unsafe { gl.get_parameter_string(eframe::glow::VERSION) };
                 profiler::set_gpu_info(format!(
-                    "Glow/OpenGL | vendor={vendor} | renderer={renderer} | version={version}"
+                    "Glow/OpenGL | {vendor} | {renderer} | {version}"
                 ));
             }
             install_system_fonts(&cc.egui_ctx);
@@ -666,5 +774,8 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         }),
         &event_loop,
     );
-    let _ = event_loop.run_app(&mut winit_app);
+    if let Err(err) = event_loop.run_app(&mut winit_app) {
+        android_jni::jlog(6, format!("WordHunter event loop exited with error: {err}"));
+    }
+    android_jni::shutdown();
 }

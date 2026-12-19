@@ -60,15 +60,15 @@ pub struct StrippedFormat {
 /// bold+italic edits resolve first-rule-wins. Implemented as a
 /// manual scan (the regex crate has no lookaround).
 pub fn strip_format_markers(text: &str) -> StrippedFormat {
-    let chars: Vec<char> = text.chars().collect();
-    let identity: Vec<usize> = (0..chars.len()).collect();
     if !text.contains('*') {
+        let n = text.chars().count();
         return StrippedFormat {
             plain: text.to_string(),
             spans: Vec::new(),
-            char_map: identity,
+            char_map: (0..n).collect(),
         };
     }
+    let chars: Vec<char> = text.chars().collect();
     #[derive(Clone, Copy)]
     struct Edit {
         start: usize,
@@ -150,7 +150,7 @@ pub fn strip_format_markers(text: &str) -> StrippedFormat {
         return StrippedFormat {
             plain: text.to_string(),
             spans: Vec::new(),
-            char_map: identity,
+            char_map: (0..chars.len()).collect(),
         };
     }
     edits.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));

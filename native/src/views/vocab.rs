@@ -21,7 +21,6 @@ use std::sync::{Mutex, OnceLock};
 
 /// Max rows rendered in the list scroll area; the rest is hidden behind a
 /// "refine search" hint to keep the frame cheap on huge vocabularies.
-const MAX_RENDERED_ROWS: usize = 500;
 
 /// Maximum column widths for the manual table rows (production
 /// proportions); `vocab_columns` derives the actual widths from the
@@ -61,6 +60,8 @@ struct VocabUiState {
     cached_total: usize,
     cached_source_titles: Vec<String>,
     cached_rows: Vec<VocabRow>,
+    last_lang: String,
+    last_reset_epoch: u64,
 }
 
 impl Default for VocabUiState {
@@ -84,6 +85,8 @@ impl Default for VocabUiState {
             cached_total: 0,
             cached_source_titles: Vec::new(),
             cached_rows: Vec::new(),
+            last_lang: String::new(),
+            last_reset_epoch: 0,
         }
     }
 }
@@ -269,14 +272,16 @@ fn build_visible_txt(rows: &[VocabRow]) -> String {
 }
 
 fn build_visible_anki_tsv(rows: &[VocabRow]) -> String {
-    let mut out =
-        String::from("#separator:tab\n#html:false\n#columns:Word\tTranslation\tExample\n");
+    let mut out = String::from(
+        "#separator:tab\n#html:false\n#columns:Word\tTranslation\tExample\tStatus\n",
+    );
     for r in rows {
         out.push_str(&format!(
-            "{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\n",
             clean_tsv_cell(&r.word),
             clean_tsv_cell(&r.translation),
-            clean_tsv_cell(&r.example)
+            clean_tsv_cell(&r.example),
+            r.status.as_str()
         ));
     }
     out
@@ -297,8 +302,10 @@ fn vocab_search_field(
                 .strong()
                 .color(tokens.muted),
         );
+        let search_id = ui.make_persistent_id("vocab-search-input");
         let resp = ui.add(
             egui::TextEdit::singleline(&mut state.search)
+                .id(search_id)
                 .hint_text(app.t("vocab.searchPlaceholder"))
                 .margin(egui::Margin {
                     left: 8,
@@ -308,6 +315,17 @@ fn vocab_search_field(
                 })
                 .desired_width(width),
         );
+        if !state.editor_open
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|i| {
+                i.key_pressed(egui::Key::Slash)
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.command
+                    && !i.modifiers.alt
+            })
+        {
+            resp.request_focus();
+        }
         crate::app::paint_search_slash_badge(ui, resp.rect, tokens);
     });
 }
@@ -425,6 +443,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // Page title/eyebrow come from the app shell header.
 
     let lang = app.current_lang();
+    if state.last_lang != lang || state.last_reset_epoch != app.reset_epoch {
+        state.last_lang = lang.clone();
+        state.last_reset_epoch = app.reset_epoch;
+        state.source_filter = None;
+        state.cached_sig = None;
+    }
     let cache_sig = (
         lang.clone(),
         app.data_rev,
@@ -449,15 +473,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
             None => ([0usize; 4], 0),
         };
-        let mut source_titles: Vec<String> = Vec::new();
+        let mut source_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         if let Some(profile) = app.data.profile() {
             for entry in profile.vocab.values() {
-                if !entry.source_title.is_empty() && !source_titles.contains(&entry.source_title) {
-                    source_titles.push(entry.source_title.clone());
+                if !entry.source_title.is_empty() {
+                    source_set.insert(entry.source_title.clone());
                 }
             }
         }
-        source_titles.sort();
+        let source_titles: Vec<String> = source_set.into_iter().collect();
 
         let variants: Vec<String> = tokenizer::normalize_search_variants(&state.search)
             .into_iter()
@@ -910,13 +934,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
             ui.add_space(4.0);
 
-            // Manual rows: fixed cells + flexible example + icon actions (viewport-culled).
-            let footer_reserve = if total_filtered > MAX_RENDERED_ROWS {
-                28.0
-            } else {
-                0.0
-            };
-            let list_max_h = (ui.available_height() - footer_reserve).max(160.0);
+            // Manual rows: fixed cells + flexible example + icon actions (viewport-culled, no hard cap).
+            let list_max_h = ui.available_height().max(160.0);
             let mut next_armed_delete = state.armed_delete_key.clone();
             let rows_slice: &[VocabRow] = &state.cached_rows;
             egui::ScrollArea::vertical()
@@ -932,7 +951,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let total_row_w = ui.available_width();
                     let min_row_h = if cols.btn >= 30.0 { 72.0 } else { 40.0 };
                     let mut cursor_y = 0.0_f32;
-                    for (row_idx, row) in rows_slice.iter().take(MAX_RENDERED_ROWS).enumerate() {
+                    for (row_idx, row) in rows_slice.iter().enumerate() {
                         let example_w = cols.example;
                         let lines = estimated_lines(&row.translation, cols.translation, 7.0).max(
                             if example_w > 0.0 {
@@ -1331,12 +1350,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         .on_hover_text("Dictionary")
                                         .clicked()
                                         {
-                                            dictionary_url_to_open = Some(
+                                            let url = if dictionary_template.trim().is_empty() {
+                                                format!(
+                                                    "https://{}.wiktionary.org/wiki/{}",
+                                                    percent_encode(&lang),
+                                                    percent_encode(&row.word)
+                                                )
+                                            } else {
                                                 dictionary_template.replace(
                                                     "{{word}}",
                                                     &percent_encode(&row.word),
-                                                ),
-                                            );
+                                                )
+                                            };
+                                            dictionary_url_to_open = Some(url);
                                         }
                                         if armed {
                                             if ui
@@ -1368,11 +1394,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
             state.armed_delete_key = next_armed_delete;
-            if total_filtered > MAX_RENDERED_ROWS {
-                ui.label(format!(
-                    "Too many results ({total_filtered}) — refine the search (showing first {MAX_RENDERED_ROWS})."
-                ));
-            }
+            let _ = total_filtered;
         });
 
     if let Some(key) = clicked_key {
@@ -1404,11 +1426,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
         #[cfg(target_os = "android")]
         {
-            let _ = crate::android_jni::create_document_picker_for(
+            if !crate::android_jni::create_document_picker_for(
                 "vocab-export-txt",
-                "text/plain",
                 "vocabulary.txt",
-            );
+                "text/plain",
+            ) {
+                app.set_status("Could not open the save dialog.");
+            }
         }
     }
     if export_anki_clicked {
@@ -1427,11 +1451,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
         #[cfg(target_os = "android")]
         {
-            let _ = crate::android_jni::create_document_picker_for(
+            if !crate::android_jni::create_document_picker_for(
                 "vocab-export-anki",
-                "text/tab-separated-values",
                 "vocabulary-anki.tsv",
-            );
+                "text/tab-separated-values",
+            ) {
+                app.set_status("Could not open the save dialog.");
+            }
         }
     }
     if let Some((q_key, q_status)) = quick_status_request {
@@ -1461,16 +1487,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     if let Some((word, speak_lang)) = speak_request {
         #[cfg(not(target_os = "android"))]
         {
-            let rate = crate::tts::tts_rate_percent(&app.data.prefs.tts_rate).to_string();
-            let use_edge = app.data.prefs.use_edge_tts;
-            std::thread::spawn(move || {
-                if let Ok(bytes) = crate::tts::synthesize(&word, &speak_lang, &rate, use_edge) {
-                    let mut player = crate::tts::TtsPlayer::new();
-                    if let Ok(duration) = player.play(bytes) {
-                        std::thread::sleep(std::time::Duration::from_secs_f32(duration + 1.0));
-                    }
-                }
-            });
+            if app.data.prefs.use_edge_tts && app.data.prefs.online_auto_allowed() {
+                let rate = crate::tts::tts_rate_percent(&app.data.prefs.tts_rate).to_string();
+                crate::tts::speak_word_async(word, speak_lang, rate, true);
+            } else {
+                app.set_status("Online Edge TTS is disabled or offline mode is active.");
+            }
         }
         #[cfg(target_os = "android")]
         {
@@ -1556,7 +1578,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .default_width(440.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ui.ctx(), |ui| {
-                ui.set_width((ui.ctx().content_rect().width() - 48.0).clamp(260.0, 420.0));
+                let screen = ui.ctx().content_rect();
+                ui.set_width((screen.width() - 48.0).clamp(260.0, 420.0));
+                egui::ScrollArea::vertical()
+                    .id_salt("vocab-editor-modal-scroll")
+                    .max_height((screen.height() - 96.0).max(200.0))
+                    .show(ui, |ui| {
                 let edit_entry = if state.adding {
                     None
                 } else {
@@ -1684,6 +1711,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     });
                 }
+                    });
             });
     }
     if !modal_open {
@@ -1715,6 +1743,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             state.last_synced_key = None;
             state.clear_editor();
             app.selected_word_key = Some(key);
+            app.set_status(format!("Already in vocabulary: {word} (opened for editing)."));
             return;
         }
         let now = now_iso();

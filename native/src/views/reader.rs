@@ -178,15 +178,44 @@ pub struct ReaderState {
     pub image_picker_receiver: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
     /// Cached Tier 1 (tokenized) + Tier 2 (vocab/stats overlay) document.
     doc_cache: Option<Arc<CachedReaderDoc>>,
-    /// Cached Tier 3 per-page laid-out paragraph galleys & visual map.
-    page_layout_cache: Option<Arc<CachedPageLayout>>,
+    /// Virtualized per-paragraph layout cache powering both paged and continuous modes.
+    para_layout_cache: Option<ParagraphLayoutCache>,
     next_doc_rev: u64,
-    next_layout_rev: u64,
-    applied_visual_layout_rev: u64,
+    /// Last word key rendered in the word panel (resets panel scroll on change).
+    last_word_panel_key: Option<String>,
+    /// One-shot vertical scroll offset override for continuous-mode jumps / PageUp / PageDown.
+    pending_scroll_offset: Option<f32>,
+    /// Pending relative scroll delta (PageUp/PageDown in continuous mode).
+    pending_scroll_delta: f32,
+    /// Last viewport height observed in the reader scroll area.
+    last_viewport_height: f32,
     /// Whether the desktop right-column keyboard shortcuts card is expanded.
     pub shortcuts_expanded: bool,
     /// Guard for optional `WORDHUNTER_NATIVE_SELECT_FIRST_WORD=1` screenshot helper.
     auto_selected_initial: bool,
+}
+
+impl ReaderState {
+    pub fn clear_selection_and_caches(&mut self) {
+        self.doc_cache = None;
+        self.para_layout_cache = None;
+        self.visual_positions.clear();
+        self.visual_text_id = None;
+        self.find_matches.clear();
+        self.find_current = 0;
+        self.find_text_id = None;
+        self.pending_delete_key = None;
+        self.review_revealed_for = None;
+        self.review_completed_for = None;
+        self.ai_note_choice = None;
+        self.scroll_restored_for = None;
+        self.last_scrolled_para = None;
+        self.last_word_panel_key = None;
+        self.pending_scroll_offset = None;
+        self.pending_scroll_delta = 0.0;
+        self.page_text_id = None;
+        self.pdf_page_override = None;
+    }
 }
 
 /// Word-panel text fields addressable by keyboard focus shortcuts.
@@ -301,10 +330,12 @@ impl Default for ReaderState {
             image_picker_error: false,
             image_picker_receiver: None,
             doc_cache: None,
-            page_layout_cache: None,
+            para_layout_cache: None,
             next_doc_rev: 1,
-            next_layout_rev: 1,
-            applied_visual_layout_rev: 0,
+            last_word_panel_key: None,
+            pending_scroll_offset: None,
+            pending_scroll_delta: 0.0,
+            last_viewport_height: 500.0,
             shortcuts_expanded: false,
             auto_selected_initial: false,
         }
@@ -362,11 +393,15 @@ struct CachedReaderDoc {
     total_tokens: usize,
 }
 
+const PARA_LRU_CAPACITY: usize = 160;
+const PARA_OVERSCAN_PX: f32 = 450.0;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PageLayoutKey {
+struct ParaStyleKey {
     text_id: String,
     doc_rev: u64,
     vocab_rev: u64,
+    continuous_mode: bool,
     page: usize,
     words_per_page: i64,
     wrap_width_q: i32,
@@ -379,9 +414,6 @@ struct PageLayoutKey {
     highlight_new: bool,
     highlight_tokens: bool,
     token_colors_sig: u64,
-    selected_key: Option<String>,
-    phrase_range: Option<(usize, usize)>,
-    playback_ordinal: Option<usize>,
     tts_word_highlight: bool,
     find_sig: u64,
     pdf_segment_range: Option<(usize, usize)>,
@@ -403,23 +435,77 @@ enum CachedParaSegment {
 }
 
 struct CachedParaEntry {
-    p_idx: usize,
     segments: Vec<CachedParaSegment>,
+    height: f32,
 }
 
-struct CachedPageLayout {
-    key: PageLayoutKey,
-    entries: Vec<CachedParaEntry>,
-    visual_positions: Vec<Option<VisualPos>>,
-    layout_rev: u64,
+struct ParagraphLayoutCache {
+    style_key: ParaStyleKey,
+    /// `(p_idx, lo, hi)` for every visible paragraph in reading order.
+    slots: Vec<(usize, usize, usize)>,
+    para_to_slot: std::collections::HashMap<usize, usize>,
+    heights: Vec<f32>,
+    measured: Vec<bool>,
+    y_offsets: Vec<f32>,
+    para_gap: f32,
+    total_height: f32,
+    lru: std::collections::HashMap<usize, (u64, CachedParaEntry)>,
+    tick: u64,
+    last_selected_key: Option<String>,
+    last_phrase_range: Option<(usize, usize)>,
+    last_playback_ordinal: Option<usize>,
 }
 
-impl std::fmt::Debug for CachedPageLayout {
+impl std::fmt::Debug for ParagraphLayoutCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CachedPageLayout")
-            .field("layout_rev", &self.layout_rev)
-            .field("entries", &self.entries.len())
+        f.debug_struct("ParagraphLayoutCache")
+            .field("slots", &self.slots.len())
+            .field("cached", &self.lru.len())
+            .field("total_height", &self.total_height)
             .finish()
+    }
+}
+
+impl ParagraphLayoutCache {
+    fn rebuild_offsets_from(&mut self, start_slot: usize) {
+        let mut y = if start_slot == 0 {
+            0.0
+        } else {
+            self.y_offsets[start_slot - 1] + self.heights[start_slot - 1] + self.para_gap
+        };
+        for i in start_slot..self.slots.len() {
+            self.y_offsets[i] = y;
+            y += self.heights[i] + self.para_gap;
+        }
+        self.total_height = y;
+    }
+
+    fn slot_at_y(&self, y: f32) -> usize {
+        if self.slots.is_empty() {
+            return 0;
+        }
+        match self.y_offsets.binary_search_by(|off| {
+            off.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
+        }) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        }
+    }
+
+    fn insert_lru(&mut self, slot: usize, entry: CachedParaEntry) {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        self.lru.insert(slot, (t, entry));
+        if self.lru.len() > PARA_LRU_CAPACITY {
+            if let Some(evict) = self
+                .lru
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| *k)
+            {
+                self.lru.remove(&evict);
+            }
+        }
     }
 }
 
@@ -2509,7 +2595,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             doc_rev,
         );
         app.reader.doc_cache = Some(Arc::new(built));
-        app.reader.page_layout_cache = None;
+        app.reader.para_layout_cache = None;
     }
     if let Some(t0) = _prof_tok_t0 {
         crate::profiler::add_tokenize(t0.elapsed().as_micros() as u64);
@@ -2654,28 +2740,39 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         })
         .unwrap_or_default();
 
-    // Word pagination (production `computeTotalPages` +
-    // `computeIndexedPageSlice`): pages slice the flat token stream
-    // by word count. The page is re-derived from the saved position
-    // when the text changes; a wordsPerPage change resets to page 1
-    // (production settings-handler semantics).
+    // Word pagination (disabled in continuous dynamic-loading mode unless in PDF overlay).
+    let pdf_overlay_active = is_pdf_source && app.reader.pdf_view_mode != "text";
+    let continuous_mode = !pdf_overlay_active
+        && (app.data.prefs.reader_continuous_scroll || app.data.prefs.words_per_page >= 999_999);
     let words_per_page = crate::model::effective_words_per_page(app.data.prefs.words_per_page);
     let wpp_usize = words_per_page.max(1) as usize;
-    let total_pages = word_positions.len().div_ceil(wpp_usize).max(1);
+    let total_pages = if continuous_mode {
+        1
+    } else {
+        word_positions.len().div_ceil(wpp_usize).max(1)
+    };
     if app.reader.page_text_id.as_deref() != Some(text_id.as_str()) {
         let ordinal =
             ordinal_for_char_offset(tokenized, paragraph_char_offsets, saved_position).unwrap_or(0);
-        app.reader.page = ordinal / wpp_usize + 1;
+        app.reader.page = if continuous_mode {
+            1
+        } else {
+            ordinal / wpp_usize + 1
+        };
         app.reader.page_text_id = Some(text_id.clone());
         app.reader.page_wpp = words_per_page;
-    } else if app.reader.page_wpp != words_per_page {
+    } else if !continuous_mode && app.reader.page_wpp != words_per_page {
         app.reader.page = 1;
         app.reader.page_wpp = words_per_page;
     }
     app.reader.page = app.reader.page.clamp(1, total_pages);
     let current_page = app.reader.page;
-    let start_word = (current_page - 1) * wpp_usize;
-    let page_start_token = if start_word == 0 {
+    let start_word = if continuous_mode {
+        0
+    } else {
+        (current_page - 1) * wpp_usize
+    };
+    let page_start_token = if continuous_mode || start_word == 0 {
         0
     } else {
         word_token_global
@@ -2683,10 +2780,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .copied()
             .unwrap_or(total_tokens)
     };
-    let page_end_token = word_token_global
-        .get(start_word + wpp_usize)
-        .copied()
-        .unwrap_or(total_tokens);
+    let page_end_token = if continuous_mode {
+        total_tokens
+    } else {
+        word_token_global
+            .get(start_word + wpp_usize)
+            .copied()
+            .unwrap_or(total_tokens)
+    };
 
     // Find matches belong to one text; switching texts invalidates them
     // (the bar/query stay, matches recompute on the next step/typing).
@@ -2964,25 +3065,33 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let count = word_positions.len();
         if count > 0 {
             if keys.page_up {
-                let next = app.reader.page.saturating_sub(1);
-                apply_reader_page(
-                    app,
-                    &text_id,
-                    &word_positions,
-                    &tokenized,
-                    &paragraph_char_offsets,
-                    next,
-                );
+                if continuous_mode {
+                    app.reader.pending_scroll_delta -= (app.reader.last_viewport_height * 0.85).max(180.0);
+                } else {
+                    let next = app.reader.page.saturating_sub(1);
+                    apply_reader_page(
+                        app,
+                        &text_id,
+                        &word_positions,
+                        &tokenized,
+                        &paragraph_char_offsets,
+                        next,
+                    );
+                }
             } else if keys.page_down {
-                let next = app.reader.page + 1;
-                apply_reader_page(
-                    app,
-                    &text_id,
-                    &word_positions,
-                    &tokenized,
-                    &paragraph_char_offsets,
-                    next,
-                );
+                if continuous_mode {
+                    app.reader.pending_scroll_delta += (app.reader.last_viewport_height * 0.85).max(180.0);
+                } else {
+                    let next = app.reader.page + 1;
+                    apply_reader_page(
+                        app,
+                        &text_id,
+                        &word_positions,
+                        &tokenized,
+                        &paragraph_char_offsets,
+                        next,
+                    );
+                }
             }
             if keys.ctrl_home || keys.ctrl_end {
                 app.reader.phrase_anchor = None;
@@ -4122,6 +4231,26 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         app.data.prefs.highlight_new = !app.data.prefs.highlight_new;
                         app.save();
                     }
+                    if !is_pdf_source
+                        && pill_toggle(
+                            ui,
+                            "Continuous",
+                            app.data.prefs.reader_continuous_scroll
+                                || app.data.prefs.words_per_page >= 999_999,
+                        )
+                        .on_hover_text("Disable pagination and dynamically load paragraphs while scrolling")
+                        .clicked()
+                    {
+                        let next = !(app.data.prefs.reader_continuous_scroll
+                            || app.data.prefs.words_per_page >= 999_999);
+                        app.data.prefs.reader_continuous_scroll = next;
+                        if !next && app.data.prefs.words_per_page >= 999_999 {
+                            app.data.prefs.words_per_page = 1000;
+                        }
+                        app.reader.scroll_restored_for = None;
+                        app.reader.para_layout_cache = None;
+                        app.save_without_vocab_rev();
+                    }
                     if pill_toggle(ui, "In-text review (r)", app.data.prefs.in_text_review)
                         .clicked()
                     {
@@ -4748,12 +4877,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 theme_tokens.line,
                             );
                             ui.add_space(4.0);
-                            egui::ScrollArea::vertical()
-                                .id_salt("reader-word-panel-scroll")
-                                .max_height(sheet_max_h)
-                                .show(ui, |ui| {
-                                    show_word_panel(app, ui, &lang, &word_positions, &tokenized);
-                                });
+                            show_word_panel_with_sticky_header(
+                                app,
+                                ui,
+                                &lang,
+                                &word_positions,
+                                &tokenized,
+                                sheet_max_h,
+                                "reader-word-panel-scroll",
+                            );
                         });
                 });
         }
@@ -5135,10 +5267,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 } else {
                                     0
                                 };
-                                let layout_key = PageLayoutKey {
+                                let style_key = ParaStyleKey {
                                     text_id: text_id.clone(),
                                     doc_rev: doc_arc.doc_rev,
                                     vocab_rev: doc_arc.vocab_rev,
+                                    continuous_mode,
                                     page: current_page,
                                     words_per_page,
                                     wrap_width_q: (content_col_w * 2.0).round() as i32,
@@ -5151,29 +5284,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     highlight_new,
                                     highlight_tokens,
                                     token_colors_sig,
-                                    selected_key: selected_key.clone(),
-                                    phrase_range,
-                                    playback_ordinal: app.reader.playback_ordinal,
                                     tts_word_highlight: app.data.prefs.tts_word_highlight,
                                     find_sig,
                                     pdf_segment_range,
                                     ppp_bits: ui.ctx().pixels_per_point().to_bits(),
                                 };
-                                let need_layout_rebuild = app
+                                let para_gap = font_size * 0.35;
+                                let need_style_reset = app
                                     .reader
-                                    .page_layout_cache
+                                    .para_layout_cache
                                     .as_ref()
-                                    .is_none_or(|c| c.key != layout_key);
-                                if need_layout_rebuild {
-                                    let _prof_layout_t0 = if crate::profiler::enabled() {
-                                        Some(Instant::now())
-                                    } else {
-                                        None
-                                    };
-                                    let mut entries: Vec<CachedParaEntry> = Vec::new();
-                                    let mut visual_positions: Vec<Option<VisualPos>> =
-                                        vec![None; word_positions.len()];
-                                    let sel_bg = ui.visuals().selection.bg_fill;
+                                    .is_none_or(|c| c.style_key != style_key);
+                                if need_style_reset {
+                                    let mut slots: Vec<(usize, usize, usize)> = Vec::new();
+                                    let mut para_to_slot: std::collections::HashMap<usize, usize> =
+                                        std::collections::HashMap::new();
+                                    let mut heights: Vec<f32> = Vec::new();
+                                    let approx_cpl = (content_col_w / (font_size * 0.56).max(4.0))
+                                        .max(12.0);
                                     for (p_idx, paragraph) in paragraphs.iter().enumerate() {
                                         let tokens = &tokenized[p_idx];
                                         let para_start = para_token_starts[p_idx];
@@ -5183,10 +5311,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         let hi = page_end_token
                                             .saturating_sub(para_start)
                                             .min(tokens.len());
-                                        let visible_tokens = &tokens[lo..hi];
+                                        let visible_len = hi.saturating_sub(lo);
                                         let para_visible = !(paragraph.chars().count() > 0
                                             && paragraph.chars().all(|c| c == '\u{C}'))
-                                            && (!visible_tokens.is_empty()
+                                            && (visible_len > 0
                                                 || (tokens.is_empty()
                                                     && ((para_start >= page_start_token
                                                         && para_start < page_end_token)
@@ -5205,126 +5333,349 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         if !para_visible {
                                             continue;
                                         }
-                                        let mut segs: Vec<CachedParaSegment> = Vec::new();
-                                        let mut seg_start = 0usize;
-                                        let push_text_seg =
-                                            |s_lo: usize,
-                                             s_hi: usize,
-                                             segs: &mut Vec<CachedParaSegment>,
-                                             visual_positions: &mut [Option<VisualPos>]| {
-                                                let abs_lo = lo + s_lo;
-                                                let abs_hi = lo + s_hi;
-                                                let seg_tokens = &tokens[abs_lo..abs_hi];
-                                                let seg_start_char = seg_tokens
-                                                    .first()
-                                                    .map(|t| t.plain_char_start)
-                                                    .unwrap_or(0);
-                                                let mut job = LayoutJob {
-                                                    justify: justify_text,
-                                                    ..Default::default()
-                                                };
-                                                job.wrap.max_width = content_col_w;
-                                                if seg_tokens.is_empty() {
-                                                    job.append(
-                                                        " ",
-                                                        0.0,
-                                                        TextFormat {
-                                                            font_id: egui::FontId::new(
-                                                                font_size,
-                                                                reader_font_family.clone(),
-                                                            ),
-                                                            color: default_color,
-                                                            background: egui::Color32::TRANSPARENT,
-                                                            line_height: Some(
-                                                                font_size * line_height_factor,
-                                                            ),
-                                                            ..Default::default()
-                                                        },
-                                                    );
-                                                } else {
-                                                    for token in seg_tokens {
-                                                        let in_phrase = phrase_range.map_or(
-                                                            false,
-                                                            |(p_lo, p_hi)| {
-                                                                token.ordinal.map_or(false, |o| {
-                                                                    o >= p_lo && o <= p_hi
-                                                                })
-                                                            },
-                                                        );
-                                                        let is_playback_token = token
-                                                            .ordinal
-                                                            .is_some()
-                                                            && app.reader.playback_ordinal
-                                                                == token.ordinal;
-                                                        let find_state = match token.ordinal {
-                                                            Some(ordinal)
-                                                                if Some(ordinal)
-                                                                    == find_current_ordinal =>
-                                                            {
-                                                                FindState::Current
-                                                            }
-                                                            Some(ordinal)
-                                                                if find_match_set
-                                                                    .contains(&ordinal) =>
-                                                            {
-                                                                FindState::Match
-                                                            }
-                                                            _ => FindState::None,
-                                                        };
-                                                        let format = token_format(
-                                                            token,
-                                                            font_size,
-                                                            reader_font_family.clone(),
-                                                            token.bold,
-                                                            token.italic,
-                                                            default_color,
-                                                            hide_known_ignored,
-                                                            highlight_new,
-                                                            highlight_tokens,
-                                                            selected_key.as_deref(),
-                                                            sel_bg,
-                                                            in_phrase
-                                                                || (is_playback_token
-                                                                    && app
-                                                                        .data
-                                                                        .prefs
-                                                                        .tts_word_highlight),
-                                                            find_state,
-                                                            &theme_tokens,
-                                                            &token_colors,
-                                                            line_height_factor,
-                                                        );
-                                                        job.append(&token.display, 0.0, format);
+                                        let slot = slots.len();
+                                        slots.push((p_idx, lo, hi));
+                                        para_to_slot.insert(p_idx, slot);
+                                        let est_chars = if visible_len == 0 {
+                                            1.0
+                                        } else {
+                                            tokens[lo..hi]
+                                                .iter()
+                                                .map(|t| t.display.len())
+                                                .sum::<usize>()
+                                                .max(1) as f32
+                                        };
+                                        let est_lines = (est_chars / approx_cpl).ceil().max(1.0);
+                                        heights.push(est_lines * font_size * line_height_factor);
+                                    }
+                                    let n = slots.len();
+                                    let mut cache = ParagraphLayoutCache {
+                                        style_key,
+                                        slots,
+                                        para_to_slot,
+                                        heights,
+                                        measured: vec![false; n],
+                                        y_offsets: vec![0.0; n],
+                                        para_gap,
+                                        total_height: 0.0,
+                                        lru: std::collections::HashMap::new(),
+                                        tick: 0,
+                                        last_selected_key: selected_key.clone(),
+                                        last_phrase_range: phrase_range,
+                                        last_playback_ordinal: app.reader.playback_ordinal,
+                                    };
+                                    cache.rebuild_offsets_from(0);
+                                    app.reader.para_layout_cache = Some(cache);
+                                    if app.reader.visual_text_id.as_deref() != Some(text_id.as_str())
+                                        || app.reader.visual_positions.len() != word_positions.len()
+                                    {
+                                        app.reader.visual_positions =
+                                            vec![None; word_positions.len()];
+                                        app.reader.visual_text_id = Some(text_id.clone());
+                                    }
+                                } else if let Some(cache) = app.reader.para_layout_cache.as_mut() {
+                                    // Surgical invalidation: evict ONLY cached paragraphs touching
+                                    // old/new selected word, phrase range, or playback token (< 0.15 ms!).
+                                    let sel_changed = cache.last_selected_key != selected_key;
+                                    let phrase_changed = cache.last_phrase_range != phrase_range;
+                                    let pb_changed =
+                                        cache.last_playback_ordinal != app.reader.playback_ordinal;
+                                    if sel_changed || phrase_changed || pb_changed {
+                                        let old_sel = cache.last_selected_key.clone();
+                                        let new_sel = selected_key.clone();
+                                        let old_phr = cache.last_phrase_range;
+                                        let new_phr = phrase_range;
+                                        let old_pb = cache.last_playback_ordinal;
+                                        let new_pb = app.reader.playback_ordinal;
+                                        let mut to_evict: Vec<usize> = Vec::new();
+                                        for &slot in cache.lru.keys() {
+                                            let (p_idx, lo, hi) = cache.slots[slot];
+                                            let slice = &tokenized[p_idx][lo..hi];
+                                            let dirty = slice.iter().any(|t| {
+                                                if sel_changed {
+                                                    if let Some(k) = t.key.as_deref() {
+                                                        if old_sel.as_deref() == Some(k)
+                                                            || new_sel.as_deref() == Some(k)
+                                                        {
+                                                            return true;
+                                                        }
                                                     }
                                                 }
-                                                let galley =
-                                                    ui.ctx().fonts_mut(|f| f.layout_job(job));
-                                                record_visual_positions(
-                                                    &galley,
-                                                    seg_tokens,
-                                                    p_idx,
-                                                    visual_positions,
-                                                    seg_start_char,
+                                                if let Some(ord) = t.ordinal {
+                                                    if phrase_changed {
+                                                        if old_phr.is_some_and(|(a, b)| {
+                                                            ord >= a && ord <= b
+                                                        }) || new_phr.is_some_and(|(a, b)| {
+                                                            ord >= a && ord <= b
+                                                        }) {
+                                                            return true;
+                                                        }
+                                                    }
+                                                    if pb_changed
+                                                        && (old_pb == Some(ord)
+                                                            || new_pb == Some(ord))
+                                                    {
+                                                        return true;
+                                                    }
+                                                }
+                                                false
+                                            });
+                                            if dirty {
+                                                to_evict.push(slot);
+                                            }
+                                        }
+                                        for slot in to_evict {
+                                            cache.lru.remove(&slot);
+                                        }
+                                        cache.last_selected_key = new_sel;
+                                        cache.last_phrase_range = new_phr;
+                                        cache.last_playback_ordinal = new_pb;
+                                    }
+                                }
+
+                                let reserve_footer_h = if total_pages > 1 || continuous_mode {
+                                    44.0
+                                } else {
+                                    0.0
+                                };
+                                let max_scroll_h = if reserve_footer_h > 0.0 {
+                                    (ui.available_height() - reserve_footer_h).max(120.0)
+                                } else {
+                                    f32::INFINITY
+                                };
+
+                                // Resolve scroll jump target before creating ScrollArea.
+                                let mut jump_scroll_y: Option<f32> =
+                                    app.reader.pending_scroll_offset.take();
+                                if let Some(target_p) = restore_paragraph {
+                                    if app.reader.scroll_restored_for.as_deref()
+                                        != Some(text_id.as_str())
+                                    {
+                                        if let Some(cache) = app.reader.para_layout_cache.as_ref() {
+                                            if let Some(&slot) = cache.para_to_slot.get(&target_p) {
+                                                jump_scroll_y = Some(cache.y_offsets[slot]);
+                                                app.reader.scroll_restored_for =
+                                                    Some(text_id.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                if jump_scroll_y.is_none() {
+                                    if let Some(target_p) = nav_scroll_para {
+                                        if let Some(cache) = app.reader.para_layout_cache.as_ref() {
+                                            if let Some(&slot) = cache.para_to_slot.get(&target_p) {
+                                                let vp_h =
+                                                    app.reader.last_viewport_height.max(200.0);
+                                                jump_scroll_y = Some(
+                                                    (cache.y_offsets[slot] - vp_h * 0.35).max(0.0),
                                                 );
-                                                let size = galley.size();
-                                                segs.push(CachedParaSegment::Text {
+                                                nav_scroll_para = None;
+                                            }
+                                        }
+                                    }
+                                }
+                                let pending_delta = app.reader.pending_scroll_delta;
+                                app.reader.pending_scroll_delta = 0.0;
+
+                                let mut scroll_area = egui::ScrollArea::vertical()
+                                    .id_salt("reader-text-scroll")
+                                    .auto_shrink([false, false])
+                                    .max_height(max_scroll_h);
+                                if let Some(bench_off) =
+                                    crate::profiler::next_bench_scroll_offset(ui.ctx())
+                                {
+                                    scroll_area = scroll_area.vertical_scroll_offset(bench_off);
+                                } else if let Some(target_y) = jump_scroll_y {
+                                    scroll_area = scroll_area.vertical_scroll_offset(target_y);
+                                } else if pending_delta.abs() > 0.5 {
+                                    let prev_y = ui.ctx().data(|d| {
+                                        d.get_temp::<f32>(egui::Id::unique("reader-scroll-y"))
+                                            .unwrap_or(0.0)
+                                    });
+                                    let max_y = app
+                                        .reader
+                                        .para_layout_cache
+                                        .as_ref()
+                                        .map(|c| {
+                                            (c.total_height - app.reader.last_viewport_height)
+                                                .max(0.0)
+                                        })
+                                        .unwrap_or(0.0);
+                                    scroll_area = scroll_area.vertical_scroll_offset(
+                                        (prev_y + pending_delta).clamp(0.0, max_y),
+                                    );
+                                }
+
+                                let sel_bg = ui.visuals().selection.bg_fill;
+                                let mut progress_pct: f32 = 0.0;
+                                let mut cur_slot_display: usize = 0;
+                                let total_slots_display: usize = app
+                                    .reader
+                                    .para_layout_cache
+                                    .as_ref()
+                                    .map(|c| c.slots.len())
+                                    .unwrap_or(0);
+
+                                scroll_area.show_viewport(ui, |ui, viewport| {
+                                    app.reader.last_viewport_height = viewport.height();
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(
+                                            egui::Id::unique("reader-scroll-y"),
+                                            viewport.min.y,
+                                        );
+                                    });
+                                    let cache = app.reader.para_layout_cache.as_mut().unwrap();
+                                    let n_slots = cache.slots.len();
+                                    if n_slots == 0 {
+                                        return;
+                                    }
+                                    let vis_min = (viewport.min.y - PARA_OVERSCAN_PX).max(0.0);
+                                    let vis_max = viewport.max.y + PARA_OVERSCAN_PX;
+                                    let first_vis = cache.slot_at_y(vis_min);
+                                    let last_vis =
+                                        cache.slot_at_y(vis_max).min(n_slots.saturating_sub(1));
+                                    let top_vis_slot = cache.slot_at_y(viewport.min.y + 8.0);
+                                    cur_slot_display = top_vis_slot + 1;
+                                    let denom = (cache.total_height - viewport.height()).max(1.0);
+                                    progress_pct = if cache.total_height <= viewport.height() {
+                                        100.0
+                                    } else {
+                                        (viewport.min.y / denom * 100.0).clamp(0.0, 100.0)
+                                    };
+
+                                    // Lay out ONLY missing paragraphs in [first_vis..=last_vis].
+                                    let mut first_changed_slot: Option<usize> = None;
+                                    let mut layout_t0: Option<Instant> = None;
+                                    for slot in first_vis..=last_vis {
+                                        if cache.lru.contains_key(&slot) {
+                                            cache.tick = cache.tick.wrapping_add(1);
+                                            let t = cache.tick;
+                                            if let Some(entry) = cache.lru.get_mut(&slot) {
+                                                entry.0 = t;
+                                            }
+                                            continue;
+                                        }
+                                        if layout_t0.is_none() && crate::profiler::enabled() {
+                                            layout_t0 = Some(Instant::now());
+                                        }
+                                        let (p_idx, lo, hi) = cache.slots[slot];
+                                        let tokens = &tokenized[p_idx];
+                                        let visible_tokens = &tokens[lo..hi];
+                                        let mut segs: Vec<CachedParaSegment> = Vec::new();
+                                        let mut para_h = 0.0_f32;
+                                        let mut seg_start = 0usize;
+                                        let mut build_text_seg = |s_lo: usize, s_hi: usize| -> (CachedParaSegment, f32) {
+                                            let abs_lo = lo + s_lo;
+                                            let abs_hi = lo + s_hi;
+                                            let seg_tokens = &tokens[abs_lo..abs_hi];
+                                            let seg_start_char = seg_tokens
+                                                .first()
+                                                .map(|t| t.plain_char_start)
+                                                .unwrap_or(0);
+                                            let mut job = LayoutJob {
+                                                justify: justify_text,
+                                                ..Default::default()
+                                            };
+                                            job.wrap.max_width = content_col_w;
+                                            if seg_tokens.is_empty() {
+                                                job.append(
+                                                    " ",
+                                                    0.0,
+                                                    TextFormat {
+                                                        font_id: egui::FontId::new(
+                                                            font_size,
+                                                            reader_font_family.clone(),
+                                                        ),
+                                                        color: default_color,
+                                                        background: egui::Color32::TRANSPARENT,
+                                                        line_height: Some(
+                                                            font_size * line_height_factor,
+                                                        ),
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                            } else {
+                                                for token in seg_tokens {
+                                                    let in_phrase = phrase_range.is_some_and(
+                                                        |(p_lo, p_hi)| {
+                                                            token
+                                                                .ordinal
+                                                                .is_some_and(|o| o >= p_lo && o <= p_hi)
+                                                        },
+                                                    );
+                                                    let is_playback_token = token
+                                                        .ordinal
+                                                        .is_some()
+                                                        && app.reader.playback_ordinal
+                                                            == token.ordinal;
+                                                    let find_state = match token.ordinal {
+                                                        Some(ordinal)
+                                                            if Some(ordinal)
+                                                                == find_current_ordinal =>
+                                                        {
+                                                            FindState::Current
+                                                        }
+                                                        Some(ordinal)
+                                                            if find_match_set.contains(&ordinal) =>
+                                                        {
+                                                            FindState::Match
+                                                        }
+                                                        _ => FindState::None,
+                                                    };
+                                                    let format = token_format(
+                                                        token,
+                                                        font_size,
+                                                        reader_font_family.clone(),
+                                                        token.bold,
+                                                        token.italic,
+                                                        default_color,
+                                                        hide_known_ignored,
+                                                        highlight_new,
+                                                        highlight_tokens,
+                                                        selected_key.as_deref(),
+                                                        sel_bg,
+                                                        in_phrase
+                                                            || (is_playback_token
+                                                                && app
+                                                                    .data
+                                                                    .prefs
+                                                                    .tts_word_highlight),
+                                                        find_state,
+                                                        &theme_tokens,
+                                                        &token_colors,
+                                                        line_height_factor,
+                                                    );
+                                                    job.append(&token.display, 0.0, format);
+                                                }
+                                            }
+                                            let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+                                            record_visual_positions(
+                                                &galley,
+                                                seg_tokens,
+                                                p_idx,
+                                                &mut app.reader.visual_positions,
+                                                seg_start_char,
+                                            );
+                                            let size = galley.size();
+                                            (
+                                                CachedParaSegment::Text {
                                                     lo: abs_lo,
                                                     hi: abs_hi,
                                                     seg_start_char,
                                                     galley,
                                                     size,
-                                                });
-                                            };
+                                                },
+                                                size.y,
+                                            )
+                                        };
                                         for (i, t) in visible_tokens.iter().enumerate() {
                                             if t.kind == TokenKind::Image {
                                                 if i > seg_start {
-                                                    push_text_seg(
-                                                        seg_start,
-                                                        i,
-                                                        &mut segs,
-                                                        &mut visual_positions,
-                                                    );
+                                                    let (seg, h) = build_text_seg(seg_start, i);
+                                                    para_h += h;
+                                                    segs.push(seg);
                                                 }
+                                                para_h += 180.0;
                                                 segs.push(CachedParaSegment::Image {
                                                     token_idx: lo + i,
                                                     image_name: t.text.clone(),
@@ -5333,69 +5684,60 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             }
                                         }
                                         if seg_start < visible_tokens.len() {
-                                            push_text_seg(
-                                                seg_start,
-                                                visible_tokens.len(),
-                                                &mut segs,
-                                                &mut visual_positions,
-                                            );
+                                            let (seg, h) =
+                                                build_text_seg(seg_start, visible_tokens.len());
+                                            para_h += h;
+                                            segs.push(seg);
                                         }
                                         if visible_tokens.is_empty() {
-                                            push_text_seg(0, 0, &mut segs, &mut visual_positions);
+                                            let (seg, h) = build_text_seg(0, 0);
+                                            para_h += h;
+                                            segs.push(seg);
                                         }
-                                        entries.push(CachedParaEntry {
-                                            p_idx,
-                                            segments: segs,
-                                        });
+                                        let prev_h = cache.heights[slot];
+                                        if !cache.measured[slot] || (para_h - prev_h).abs() > 0.5 {
+                                            cache.heights[slot] = para_h;
+                                            cache.measured[slot] = true;
+                                            first_changed_slot = Some(
+                                                first_changed_slot
+                                                    .map_or(slot, |cur| cur.min(slot)),
+                                            );
+                                        }
+                                        cache.insert_lru(
+                                            slot,
+                                            CachedParaEntry {
+                                                segments: segs,
+                                                height: para_h,
+                                            },
+                                        );
                                     }
-                                    let layout_rev = app.reader.next_layout_rev;
-                                    app.reader.next_layout_rev =
-                                        app.reader.next_layout_rev.wrapping_add(1).max(1);
-                                    app.reader.page_layout_cache = Some(Arc::new(CachedPageLayout {
-                                        key: layout_key,
-                                        entries,
-                                        visual_positions,
-                                        layout_rev,
-                                    }));
-                                    if let Some(t0) = _prof_layout_t0 {
+                                    if let Some(t0) = layout_t0 {
                                         crate::profiler::add_layout(t0.elapsed().as_micros() as u64);
                                     }
-                                }
-                                let page_layout =
-                                    app.reader.page_layout_cache.as_ref().unwrap().clone();
-                                if app.reader.applied_visual_layout_rev != page_layout.layout_rev {
-                                    app.reader.visual_positions =
-                                        page_layout.visual_positions.clone();
-                                    app.reader.visual_text_id = Some(text_id.clone());
-                                    app.reader.applied_visual_layout_rev = page_layout.layout_rev;
-                                }
+                                    if let Some(start) = first_changed_slot {
+                                        cache.rebuild_offsets_from(start);
+                                    }
 
-                                let mut scroll_area = egui::ScrollArea::vertical()
-                                    .id_salt("reader-text-scroll")
-                                    .auto_shrink([false, false])
-                                    // Reserve room for the pagination
-                                    // controls below the scroll area.
-                                    .max_height(if total_pages > 1 {
-                                        (ui.available_height() - 48.0).max(120.0)
-                                    } else {
-                                        f32::INFINITY
-                                    });
-                                if let Some(bench_off) =
-                                    crate::profiler::next_bench_scroll_offset(ui.ctx())
-                                {
-                                    scroll_area = scroll_area.vertical_scroll_offset(bench_off);
-                                }
-                                scroll_area.show(ui, |ui| {
-                                    let scroll_clip = ui.clip_rect();
-                                    let mut first_visible_para: Option<usize> = None;
+                                    let top_spacer = cache.y_offsets[first_vis];
+                                    let last_bottom =
+                                        cache.y_offsets[last_vis] + cache.heights[last_vis] + cache.para_gap;
+                                    let bottom_spacer = (cache.total_height - last_bottom).max(0.0);
+                                    let first_visible_para = Some(cache.slots[top_vis_slot].0);
+
                                     ui.horizontal(|ui| {
                                         if side_pad > 0.0 {
                                             ui.add_space(side_pad);
                                         }
                                         ui.vertical(|ui| {
                                             ui.set_width(content_col_w);
-                                            for entry in &page_layout.entries {
-                                                let p_idx = entry.p_idx;
+                                            if top_spacer > 0.0 {
+                                                ui.add_space(top_spacer);
+                                            }
+                                            for slot in first_vis..=last_vis {
+                                                let (p_idx, _, _) = cache.slots[slot];
+                                                let Some((_, entry)) = cache.lru.get(&slot) else {
+                                                    continue;
+                                                };
                                                 let paragraph = paragraphs[p_idx];
                                                 let tokens = &tokenized[p_idx];
                                                 for segment in &entry.segments {
@@ -5470,9 +5812,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                             highlight_new,
                                                                             highlight_tokens,
                                                                             selected_key.as_deref(),
-                                                                            ui.visuals()
-                                                                                .selection
-                                                                                .bg_fill,
+                                                                            sel_bg,
                                                                             false,
                                                                             FindState::None,
                                                                             &theme_tokens,
@@ -5635,36 +5975,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                 );
                                                             }
 
-                                                            if restore_paragraph == Some(p_idx)
-                                                                && app
-                                                                    .reader
-                                                                    .scroll_restored_for
-                                                                    .as_deref()
-                                                                    != Some(text_id.as_str())
-                                                            {
-                                                                ui.scroll_to_rect(
-                                                                    response.rect,
-                                                                    Some(egui::Align::Min),
-                                                                );
-                                                                app.reader.scroll_restored_for =
-                                                                    Some(text_id.clone());
-                                                            }
-
-                                                            if nav_scroll_para == Some(p_idx) {
-                                                                ui.scroll_to_rect(
-                                                                    response.rect,
-                                                                    Some(egui::Align::Center),
-                                                                );
-                                                                nav_scroll_para = None;
-                                                            }
-
-                                                            if first_visible_para.is_none()
-                                                                && response.rect.bottom()
-                                                                    > scroll_clip.top() + 8.0
-                                                            {
-                                                                first_visible_para = Some(p_idx);
-                                                            }
-
                                                             if response.clicked() {
                                                                 if let Some(pos) =
                                                                     response.interact_pointer_pos()
@@ -5769,7 +6079,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         }
                                                     }
                                                 }
-                                                ui.add_space(font_size * 0.35);
+                                                ui.add_space(cache.para_gap);
+                                            }
+                                            if bottom_spacer > 0.0 {
+                                                ui.add_space(bottom_spacer);
                                             }
                                         });
                                     });
@@ -5779,9 +6092,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     {
                                         app.reader.scroll_restored_for = Some(text_id.clone());
                                     }
-                                    // Persist scroll position (debounced) when the user scrolls
-                                    // to a different paragraph on long texts / Wikipedia articles
-                                    // (discussion #59 pt 2).
                                     if app.reader.scroll_restored_for.as_deref()
                                         == Some(text_id.as_str())
                                         && nav_scroll_para.is_none()
@@ -5820,15 +6130,50 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     let now = Instant::now();
                                     if now >= due {
                                         app.reader.scroll_save_due = None;
-                                        app.save();
+                                        app.save_without_vocab_rev();
                                     } else {
                                         ui.ctx().request_repaint_after(due.saturating_duration_since(now));
                                     }
                                 }
-                                // Word-pagination controls (production
-                                // `paginationHtml`, shown only when the
-                                // text spans more than one page).
-                                if total_pages > 1 {
+                                if continuous_mode {
+                                    ui.add_space(4.0);
+                                    ui.separator();
+                                    ui.add_space(2.0);
+                                    ui.horizontal(|ui| {
+                                        let bar_w = (ui.available_width() - 180.0).max(80.0);
+                                        let (bar_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(bar_w, 5.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            bar_rect,
+                                            egui::CornerRadius::same(3),
+                                            theme_tokens.line,
+                                        );
+                                        let fill_w = bar_rect.width() * (progress_pct / 100.0);
+                                        if fill_w > 0.5 {
+                                            ui.painter().rect_filled(
+                                                egui::Rect::from_min_size(
+                                                    bar_rect.min,
+                                                    egui::vec2(fill_w, bar_rect.height()),
+                                                ),
+                                                egui::CornerRadius::same(3),
+                                                theme_tokens.accent,
+                                            );
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{:.0}% · ¶ {}/{}",
+                                                progress_pct, cur_slot_display, total_slots_display
+                                            ))
+                                            .small()
+                                            .color(theme_tokens.muted),
+                                        );
+                                        if ui.small_button("Top").clicked() {
+                                            app.reader.pending_scroll_offset = Some(0.0);
+                                        }
+                                    });
+                                } else if total_pages > 1 {
                                     ui.add_space(10.0);
                                     let mut page_num = current_page as i64;
                                     let mut goto_page: Option<usize> = None;
@@ -5937,19 +6282,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     ui.set_width((effective_panel_w - 30.0).max(220.0));
                                     ui.set_min_height(inner_panel_h);
                                     ui.set_max_height(inner_panel_h);
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("reader-word-panel-scroll-right")
-                                        .max_height(inner_panel_h)
-                                        .auto_shrink([false, false])
-                                        .show(ui, |ui| {
-                                            show_word_panel(
-                                                app,
-                                                ui,
-                                                &lang,
-                                                word_positions,
-                                                tokenized,
-                                            );
-                                        });
+                                    show_word_panel_with_sticky_header(
+                                        app,
+                                        ui,
+                                        &lang,
+                                        word_positions,
+                                        tokenized,
+                                        inner_panel_h,
+                                        "reader-word-panel-scroll-right",
+                                    );
                                 });
                             },
                         );
@@ -6197,6 +6538,17 @@ fn token_format(
                 background = selection_bg;
                 underline = egui::Stroke::new(2.5, tokens.accent);
             }
+        }
+        // Guarantee high contrast when a dimmed Known/Ignored word sits on a selection fill.
+        if background == selection_bg {
+            let lum = 0.299 * selection_bg.r() as f32
+                + 0.587 * selection_bg.g() as f32
+                + 0.114 * selection_bg.b() as f32;
+            color = if lum > 140.0 {
+                egui::Color32::from_rgb(9, 19, 29)
+            } else {
+                egui::Color32::WHITE
+            };
         }
     }
     // Format-marker faces: bold companions exist for every reader
@@ -6937,36 +7289,33 @@ fn select_word(
     // `show()` poll on this/next frame.
     queue_auto_translate(app, lang, &key);
 
-    // Auto-TTS on focus (production `autoTtsOnWordFocus`). Production
-    // speaks unconditionally on keyboard navigation even with the
-    // pref off; native gates every path on the pref — the pref is
-    // the user's mute switch.
+    // Auto-TTS on focus via shared cancellable worker (respects privacy gate).
     if let Some(headword) = auto_tts_headword {
-        #[cfg(not(target_os = "android"))]
-        {
-            let speak_lang = lang.to_string();
-            let rate = crate::tts::tts_rate_percent(&app.data.prefs.tts_rate).to_string();
-            let use_edge = app.data.prefs.use_edge_tts;
-            stop_tts(app);
-            std::thread::spawn(move || {
-                if let Ok(bytes) = crate::tts::synthesize(&headword, &speak_lang, &rate, use_edge) {
-                    let mut player = crate::tts::TtsPlayer::new();
-                    if let Ok(duration) = player.play(bytes) {
-                        std::thread::sleep(std::time::Duration::from_secs_f32(duration + 1.0));
-                    }
-                }
-            });
+        if app.data.prefs.use_edge_tts && app.data.prefs.online_auto_allowed() {
+            #[cfg(not(target_os = "android"))]
+            {
+                let rate = crate::tts::tts_rate_percent(&app.data.prefs.tts_rate);
+                stop_tts(app);
+                crate::tts::speak_word_async(headword, lang.to_string(), rate.to_string(), true);
+            }
         }
         #[cfg(target_os = "android")]
         {
-            stop_tts(app);
-            let _ = crate::tts::speak_android(&headword, lang, &app.data.prefs.tts_rate);
+            if app.data.prefs.online_auto_allowed() || !app.data.prefs.use_edge_tts {
+                stop_tts(app);
+                let _ = crate::tts::speak_android(&headword, lang, &app.data.prefs.tts_rate);
+            }
         }
     }
 
     app.data
         .update_text_position(text_id, click.paragraph_char_offset);
-    app.save();
+    if fresh_entry {
+        app.save();
+    } else {
+        app.reader.scroll_save_due =
+            Some(Instant::now() + std::time::Duration::from_millis(1200));
+    }
     app.set_status(format!("Selected: {}", click.token));
 }
 
@@ -7100,6 +7449,108 @@ fn panel_action_button(
     response
 }
 
+fn show_word_panel_with_sticky_header(
+    app: &mut WordHunterApp,
+    ui: &mut egui::Ui,
+    lang: &str,
+    word_positions: &[(usize, usize)],
+    tokenized: &[Vec<TokenInfo>],
+    max_total_h: f32,
+    scroll_salt: &str,
+) {
+    let tokens = crate::app::tokens_for(&app.data.prefs.theme);
+    let key_changed = app.reader.last_word_panel_key != app.selected_word_key;
+    if key_changed {
+        app.reader.last_word_panel_key = app.selected_word_key.clone();
+    }
+    let Some(key) = app.selected_word_key.clone() else {
+        show_word_panel(app, ui, lang, word_positions, tokenized);
+        return;
+    };
+    let header_snap = app
+        .data
+        .profiles
+        .get(lang)
+        .and_then(|p| p.vocab.get(&key))
+        .map(|e| {
+            (
+                e.status.as_str().to_string(),
+                crate::views::flashcards::format_headword(&e.word, &e.article),
+                e.source_title.clone(),
+            )
+        });
+    let mut header_h = 0.0_f32;
+    if let Some((status_str, headword, source_title)) = header_snap {
+        let top_y = ui.cursor().top();
+        let mut close_panel_word = false;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(status_str.to_uppercase())
+                        .small()
+                        .strong()
+                        .color(tokens.muted),
+                );
+                ui.label(
+                    egui::RichText::new(headword)
+                        .size(26.0)
+                        .strong()
+                        .font(crate::app::heading_font(26.0, &app.data.prefs.theme))
+                        .color(tokens.ink),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                let close_resp = ui
+                    .add(
+                        egui::Button::new("")
+                            .corner_radius(egui::CornerRadius::same(16))
+                            .min_size(egui::vec2(30.0, 30.0))
+                            .fill(tokens.panel_strong)
+                            .stroke(egui::Stroke::new(1.0, tokens.line)),
+                    )
+                    .on_hover_text("Close word panel");
+                crate::svg_assets::paint_icon_at(
+                    ui.ctx(),
+                    ui.painter(),
+                    close_resp.rect.center(),
+                    14.0,
+                    crate::svg_assets::UiIcon::X,
+                    tokens.ink,
+                );
+                if close_resp.clicked() {
+                    close_panel_word = true;
+                }
+            });
+        });
+        if close_panel_word {
+            app.selected_word_key = None;
+            return;
+        }
+        if !source_title.trim().is_empty() {
+            ui.label(
+                egui::RichText::new(format!("{status_str} · {source_title}"))
+                    .small()
+                    .color(tokens.muted),
+            );
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(6.0);
+        header_h = (ui.cursor().top() - top_y).max(0.0);
+    }
+    let body_max_h = (max_total_h - header_h).max(100.0);
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt(scroll_salt)
+        .max_height(body_max_h)
+        .auto_shrink([false, false]);
+    if key_changed {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    scroll.show(ui, |ui| {
+        show_word_panel(app, ui, lang, word_positions, tokenized);
+    });
+}
+
 fn show_word_panel(
     app: &mut WordHunterApp,
     ui: &mut egui::Ui,
@@ -7225,68 +7676,6 @@ fn show_word_panel(
             ui.label("This word is not in the vocabulary yet.");
             return;
         };
-
-        // Eyebrow (current status) + circular × close button + big word heading.
-        let mut close_panel_word = false;
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(entry.status.as_str().to_uppercase())
-                        .small()
-                        .strong()
-                        .color(tokens.muted),
-                );
-                ui.label(
-                    egui::RichText::new(crate::views::flashcards::format_headword(
-                        &entry.word,
-                        &entry.article,
-                    ))
-                    .size(28.0)
-                    .strong()
-                    .font(crate::app::heading_font(28.0, &app.data.prefs.theme))
-                    .color(tokens.ink),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                let close_resp = ui
-                    .add(
-                        egui::Button::new("")
-                            .corner_radius(egui::CornerRadius::same(16))
-                            .min_size(egui::vec2(30.0, 30.0))
-                            .fill(tokens.panel_strong)
-                            .stroke(egui::Stroke::new(1.0, tokens.line)),
-                    )
-                    .on_hover_text("Close word panel");
-                crate::svg_assets::paint_icon_at(
-                    ui.ctx(),
-                    ui.painter(),
-                    close_resp.rect.center(),
-                    14.0,
-                    crate::svg_assets::UiIcon::X,
-                    tokens.ink,
-                );
-                if close_resp.clicked() {
-                    close_panel_word = true;
-                }
-            });
-        });
-        if close_panel_word {
-            let _ = do_save;
-            app.selected_word_key = None;
-            return;
-        }
-        if !entry.source_title.trim().is_empty() {
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} · {}",
-                    entry.status.as_str(),
-                    entry.source_title
-                ))
-                .small()
-                .color(tokens.muted),
-            );
-        }
-        ui.add_space(6.0);
 
         // AI auto-trigger (production `aiExplanationAutoTrigger`):
         // when enabled, opening a word whose note has no AI block yet

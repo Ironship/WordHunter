@@ -19,6 +19,7 @@ pub struct Schedule {
 
 /// Days of history the per-day review counter keeps (about two years).
 const REVIEW_DAYS_KEPT: i64 = 730;
+const MAX_INTERVAL_DAYS: i64 = 36_500;
 const SM2_DEFAULT_EFACTOR: f64 = 2.5;
 const FSRS_DEFAULT_DIFFICULTY: f64 = 5.0;
 const FSRS_DESIRED_RETENTION: f64 = 0.9;
@@ -76,8 +77,8 @@ fn elapsed_days_since_last_review(entry: &WordEntry) -> i64 {
 /// `efactor` (non-finite falls back to 2.5).
 pub fn calculate_sm2(quality: i32, prev: &WordEntry) -> Schedule {
     let q = normalize_quality(quality) as f64;
-    let repetition = prev.repetition;
-    let interval = prev.interval;
+    let repetition = prev.repetition.max(0);
+    let interval = prev.interval.max(0);
     let efactor = if prev.efactor.is_finite() {
         prev.efactor
     } else {
@@ -90,9 +91,9 @@ pub fn calculate_sm2(quality: i32, prev: &WordEntry) -> Schedule {
         } else if repetition == 1 {
             6
         } else {
-            (interval as f64 * efactor).round() as i64
+            ((interval.max(1) as f64) * efactor).round() as i64
         };
-        (next_interval, repetition + 1)
+        (next_interval.clamp(1, MAX_INTERVAL_DAYS), repetition + 1)
     } else {
         (1, 0)
     };
@@ -164,17 +165,23 @@ pub fn calculate_fsrs(quality: i32, prev: &WordEntry) -> Schedule {
         FsrsRating::Easy => -0.65,
     };
     let next_difficulty = (difficulty + difficulty_delta).clamp(1.0, 10.0);
+    next_stability = if next_stability.is_finite() {
+        next_stability.clamp(0.1, MAX_INTERVAL_DAYS as f64)
+    } else {
+        1.0
+    };
     let interval = if rating == FsrsRating::Again {
         1
     } else {
-        ((next_stability * (FSRS_DESIRED_RETENTION / 0.9)).round() as i64).max(1)
+        ((next_stability * (FSRS_DESIRED_RETENTION / 0.9)).round() as i64)
+            .clamp(1, MAX_INTERVAL_DAYS)
     };
 
     Schedule {
         repetition: if rating == FsrsRating::Again {
             0
         } else {
-            repetition + 1
+            repetition.max(0) + 1
         },
         interval,
         efactor: None,
@@ -239,12 +246,17 @@ pub fn simulate_next_review(entry: &WordEntry, quality: i32, algorithm: &str) ->
     } else {
         calculate_sm2(quality, entry)
     };
-    // TS `simulateNextReview` adds the interval directly (no >= 0 clamp).
-    (schedule.interval, add_days_iso(schedule.interval))
+    let interval = schedule.interval.clamp(0, MAX_INTERVAL_DAYS);
+    (interval, add_days_iso(interval))
+}
+
+pub fn is_due_on(entry: &WordEntry, today: &str) -> bool {
+    let date_part = entry.next_date.split('T').next().unwrap_or("");
+    date_part.is_empty() || date_part <= today
 }
 
 pub fn is_due(entry: &WordEntry) -> bool {
-    entry.next_date.is_empty() || entry.next_date.as_str() <= today_iso().as_str()
+    is_due_on(entry, &today_iso())
 }
 
 pub fn is_in_review_queue(entry: &WordEntry, auto_add_learning_only: bool) -> bool {

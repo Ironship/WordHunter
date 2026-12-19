@@ -5,7 +5,7 @@ use crate::model::TextDoc;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const STARTER_BOOKS_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/starter-books.zip"));
 
@@ -59,41 +59,41 @@ pub fn find(id: &str) -> Option<&'static StarterBookMeta> {
     catalog().iter().find(|b| b.id == id)
 }
 
-pub fn text_for(id: &str) -> Option<String> {
-    static TEXT_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+pub fn text_for(id: &str) -> Option<Arc<str>> {
+    static TEXT_CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<str>>>>> = OnceLock::new();
     let cache_lock = TEXT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
         let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = cache.get(id) {
-            return Some(hit.clone());
+            return hit.clone();
         }
     }
-    let meta = find(id)?;
-    let bytes = read_zip_entry(&meta.local_path)?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let loaded = find(id)
+        .and_then(|meta| read_zip_entry(&meta.local_path))
+        .map(|bytes| Arc::<str>::from(String::from_utf8_lossy(&bytes).into_owned()));
     let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-    cache.insert(id.to_string(), text.clone());
-    Some(text)
+    cache.insert(id.to_string(), loaded.clone());
+    loaded
 }
 
-pub fn cover_svg_bytes(cover_path: &str) -> Option<Vec<u8>> {
-    static COVER_CACHE: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
+pub fn cover_svg_bytes(cover_path: &str) -> Option<Arc<[u8]>> {
+    static COVER_CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<[u8]>>>>> = OnceLock::new();
     let cache_lock = COVER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
         let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = cache.get(cover_path) {
-            return Some(hit.clone());
+            return hit.clone();
         }
     }
-    let bytes = read_zip_entry(cover_path)?;
+    let loaded = read_zip_entry(cover_path).map(Arc::<[u8]>::from);
     let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-    cache.insert(cover_path.to_string(), bytes.clone());
-    Some(bytes)
+    cache.insert(cover_path.to_string(), loaded.clone());
+    loaded
 }
 
 pub fn as_text_doc(id: &str, position_chars: usize) -> Option<TextDoc> {
     let meta = find(id)?;
-    let content = text_for(id)?;
+    let content = text_for(id)?.to_string();
     let cover_url = if meta.cover_path.trim().is_empty() {
         String::new()
     } else {

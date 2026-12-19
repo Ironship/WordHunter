@@ -3,7 +3,7 @@
 
 use eframe::egui;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 const FLAG_EN: &[u8] = include_bytes!("../../src/web/flags/en.svg");
 const FLAG_DE: &[u8] = include_bytes!("../../src/web/flags/de.svg");
@@ -59,6 +59,17 @@ fn shared_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
         .clone()
 }
 
+fn empty_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
+    static EMPTY: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    EMPTY
+        .get_or_init(|| Arc::new(resvg::usvg::fontdb::Database::new()))
+        .clone()
+}
+
+fn svg_has_text(svg_bytes: &[u8]) -> bool {
+    svg_bytes.windows(5).any(|w| w.eq_ignore_ascii_case(b"<text"))
+}
+
 /// Rasterize an SVG document into an egui `ColorImage` (premultiplied RGBA).
 /// When `cover_crop` is true the image fills `(width_px, height_px)` centered,
 /// cropping any excess aspect-ratio margin; otherwise it fits inside.
@@ -72,7 +83,11 @@ pub fn rasterize_svg(
         return None;
     }
     let opts = resvg::usvg::Options {
-        fontdb: shared_fontdb(),
+        fontdb: if svg_has_text(svg_bytes) {
+            shared_fontdb()
+        } else {
+            empty_fontdb()
+        },
         ..Default::default()
     };
     let tree = resvg::usvg::Tree::from_data(svg_bytes, &opts).ok()?;
@@ -96,19 +111,18 @@ pub fn rasterize_svg(
     ))
 }
 
-fn flag_cache() -> &'static Mutex<HashMap<String, Option<egui::TextureHandle>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<egui::TextureHandle>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Clone, Default)]
+struct SvgTextureCache {
+    flags: HashMap<String, Option<egui::TextureHandle>>,
+    icons: HashMap<UiIcon, Option<egui::TextureHandle>>,
+    covers: HashMap<String, (u64, Option<egui::TextureHandle>)>,
+    tick: u64,
 }
 
-fn cover_cache() -> &'static Mutex<HashMap<String, Option<egui::TextureHandle>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<egui::TextureHandle>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
+const MAX_COVER_TEXTURES: usize = 48;
 
-fn icon_cache() -> &'static Mutex<HashMap<UiIcon, Option<egui::TextureHandle>>> {
-    static CACHE: OnceLock<Mutex<HashMap<UiIcon, Option<egui::TextureHandle>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn svg_cache_id() -> egui::Id {
+    egui::Id::unique("wh-svg-texture-cache")
 }
 
 /// 1:1 Lucide-style UI icons copied verbatim from `src/web/index.html` and
@@ -239,9 +253,12 @@ pub fn theme_icon(theme: &str) -> UiIcon {
 }
 
 fn load_icon_texture(ctx: &egui::Context, icon: UiIcon) -> Option<egui::TextureHandle> {
-    let mut cache = icon_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = cache.get(&icon) {
-        return entry.clone();
+    let cached = ctx.data(|d| {
+        d.get_temp::<SvgTextureCache>(svg_cache_id())
+            .and_then(|c| c.icons.get(&icon).cloned())
+    });
+    if let Some(entry) = cached {
+        return entry;
     }
     let handle = rasterize_svg(icon.svg_bytes(), 64, 64, false).map(|img| {
         ctx.load_texture(
@@ -250,7 +267,10 @@ fn load_icon_texture(ctx: &egui::Context, icon: UiIcon) -> Option<egui::TextureH
             egui::TextureOptions::LINEAR,
         )
     });
-    cache.insert(icon, handle.clone());
+    ctx.data_mut(|d| {
+        let cache = d.get_temp_mut_or_default::<SvgTextureCache>(svg_cache_id());
+        cache.icons.insert(icon, handle.clone());
+    });
     handle
 }
 
@@ -300,11 +320,13 @@ pub fn inline_icon(
 /// once at HiDPI resolution (`66×45` px) and cached as a GPU texture.
 pub fn paint_svg_flag(ctx: &egui::Context, painter: &egui::Painter, rect: egui::Rect, code: &str) {
     let (norm_code, svg_bytes) = flag_svg_bytes(code);
-    let texture = {
-        let mut cache = flag_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = cache.get(norm_code) {
-            entry.clone()
-        } else {
+    let cached = ctx.data(|d| {
+        d.get_temp::<SvgTextureCache>(svg_cache_id())
+            .and_then(|c| c.flags.get(norm_code).cloned())
+    });
+    let texture = match cached {
+        Some(entry) => entry,
+        None => {
             // `en.svg` is 2:1, most others are 3:2 or 1:1; cover-crop fills the
             // flag frame cleanly with no empty bars.
             let handle = rasterize_svg(svg_bytes, 66, 45, true).map(|img| {
@@ -314,7 +336,10 @@ pub fn paint_svg_flag(ctx: &egui::Context, painter: &egui::Painter, rect: egui::
                     egui::TextureOptions::LINEAR,
                 )
             });
-            cache.insert(norm_code.to_string(), handle.clone());
+            ctx.data_mut(|d| {
+                let cache = d.get_temp_mut_or_default::<SvgTextureCache>(svg_cache_id());
+                cache.flags.insert(norm_code.to_string(), handle.clone());
+            });
             handle
         }
     };
@@ -335,27 +360,52 @@ pub fn paint_svg_flag(ctx: &egui::Context, painter: &egui::Painter, rect: egui::
 
 /// Paint an embedded starter-book SVG cover into `rect` (`240×360` px cached).
 /// Returns `true` if a texture was painted.
-#[allow(dead_code)] // Used by Phase 2 starter book cards
-pub fn paint_svg_cover(
+pub fn paint_svg_cover_lazy(
     ctx: &egui::Context,
     painter: &egui::Painter,
     rect: egui::Rect,
     cache_key: &str,
-    svg_bytes: &[u8],
+    load_bytes: impl FnOnce() -> Option<Arc<[u8]>>,
 ) -> bool {
-    let texture = {
-        let mut cache = cover_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = cache.get(cache_key) {
-            entry.clone()
-        } else {
-            let handle = rasterize_svg(svg_bytes, 240, 360, true).map(|img| {
-                ctx.load_texture(
-                    format!("wh-cover-{cache_key}"),
-                    img,
-                    egui::TextureOptions::LINEAR,
-                )
+    let cached = ctx.data_mut(|d| {
+        let cache = d.get_temp_mut_or_default::<SvgTextureCache>(svg_cache_id());
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        cache.covers.get_mut(cache_key).map(|entry| {
+            entry.0 = tick;
+            entry.1.clone()
+        })
+    });
+    let texture = match cached {
+        Some(entry) => entry,
+        None => {
+            let handle = load_bytes()
+                .and_then(|bytes| rasterize_svg(&bytes, 240, 360, true))
+                .map(|img| {
+                    ctx.load_texture(
+                        format!("wh-cover-{cache_key}"),
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+            ctx.data_mut(|d| {
+                let cache = d.get_temp_mut_or_default::<SvgTextureCache>(svg_cache_id());
+                if cache.covers.len() >= MAX_COVER_TEXTURES {
+                    if let Some(evict) = cache
+                        .covers
+                        .iter()
+                        .min_by_key(|(_, (t, _))| *t)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.covers.remove(&evict);
+                    }
+                }
+                cache.tick = cache.tick.wrapping_add(1);
+                let tick = cache.tick;
+                cache
+                    .covers
+                    .insert(cache_key.to_string(), (tick, handle.clone()));
             });
-            cache.insert(cache_key.to_string(), handle.clone());
             handle
         }
     };
@@ -374,6 +424,17 @@ pub fn paint_svg_cover(
     } else {
         false
     }
+}
+
+#[allow(dead_code)]
+pub fn paint_svg_cover(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    cache_key: &str,
+    svg_bytes: &[u8],
+) -> bool {
+    paint_svg_cover_lazy(ctx, painter, rect, cache_key, || Some(Arc::from(svg_bytes)))
 }
 
 /// Clipped, corrected geometric fallback if SVG rasterization ever fails.

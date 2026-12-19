@@ -207,7 +207,7 @@ pub fn tokens_for(theme: &str) -> ThemeTokens {
             dark: true,
             name: "",
         },
-        "classic-light" => ThemeTokens {
+        "classic-light" | "classic-auto" => ThemeTokens {
             bg: c(0xf7f9f6),
             panel: c(0xffffff),
             panel_strong: c(0xf0f3ef),
@@ -388,9 +388,14 @@ pub struct WordHunterApp {
     /// First-run language onboarding (Android/Pocket only, production
     /// `showLanguageOnboardingIfNeeded`): true until dismissed once.
     show_onboarding: bool,
-    /// Theme string the bundled app fonts were last installed for
-    /// (`crate::set_app_fonts`); reinstalled only when it changes.
-    last_font_theme: Option<String>,
+    onboarding_locale_draft: String,
+    onboarding_lang_draft: String,
+    /// Non-empty when `store.load()` failed; blocks destructive saves until user acts.
+    pub load_error: Option<String>,
+    /// Bumped whenever profile switches, data reloads/imports, or resets occur.
+    pub reset_epoch: u64,
+    /// Whether pixel font is currently installed (`install_system_fonts` starts false).
+    last_pixel_font: bool,
     /// Last applied `uiScale` percent; the egui zoom factor is
     /// reapplied only when the pref changes.
     last_ui_scale: f64,
@@ -665,8 +670,16 @@ fn is_newer(latest: &str, current: &str) -> bool {
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/Ironship/WordHunter/releases/latest";
 const RELEASES_URL: &str = "https://github.com/Ironship/WordHunter/releases";
 
+fn normalize_release_version(tag: &str) -> String {
+    let t = tag.trim();
+    t.strip_prefix('v')
+        .or_else(|| t.strip_prefix('V'))
+        .unwrap_or(t)
+        .to_string()
+}
+
 /// Runs on a background thread: GET the latest GitHub release and
-/// return its `tag_name` (native has no `/__update/check` backend).
+/// return its normalized `tag_name` (strips leading `v`/`V` to match Tauri).
 fn fetch_latest_release_tag() -> Result<String, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(10))
@@ -683,10 +696,10 @@ fn fetch_latest_release_tag() -> Result<String, String> {
     let tag = value
         .get("tag_name")
         .and_then(|v| v.as_str())
-        .map(str::trim)
+        .map(normalize_release_version)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing release version".to_string())?;
-    Ok(tag.to_string())
+    Ok(tag)
 }
 
 /// One message from an AI-explain worker: cumulative partial text while
@@ -727,14 +740,50 @@ pub(crate) fn normalize_ai_chat_endpoint(endpoint: &str) -> String {
 }
 
 /// Allowlist external URLs passed to OS handlers on desktop (issue #93):
-/// reject empty strings, control characters, and non-`http(s)` schemes.
+/// reject empty strings, whitespace/shell-sensitive chars, control chars, and non-`http(s)` schemes.
 pub(crate) fn is_allowed_external_url(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '<' | '>'))
+    {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty()
+}
+
+pub(crate) fn is_loopback_http_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    if authority.starts_with("[::1]") {
+        return true;
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    matches!(host, "localhost" | "127.0.0.1")
+}
+
+pub(crate) fn is_safe_ai_endpoint(url: &str) -> bool {
+    if !is_allowed_external_url(url) {
+        return false;
+    }
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || is_loopback_http_url(&lower)
 }
 
 pub(crate) fn ai_explain_worker(
@@ -746,10 +795,16 @@ pub(crate) fn ai_explain_worker(
     user: &str,
     tx: &std::sync::mpsc::Sender<Result<AiStreamMsg, String>>,
 ) {
-    use std::io::BufRead as _;
+    use std::io::{BufRead as _, Read as _};
+    const MAX_AI_BYTES: usize = 256 * 1024;
     let run = || -> Result<String, String> {
+        let normalized = normalize_ai_chat_endpoint(endpoint);
+        if !is_safe_ai_endpoint(&normalized) {
+            return Err("AI endpoint must use https:// (or http:// on localhost/127.0.0.1/[::1]).".to_string());
+        }
         let agent = ureq::AgentBuilder::new()
             .timeout(std::time::Duration::from_secs(90))
+            .redirects(0)
             .build();
         let mut body = serde_json::json!({
             "model": model,
@@ -761,25 +816,24 @@ pub(crate) fn ai_explain_worker(
             "max_tokens": 1500,
             "stream": true,
         });
-        // Production forwards a validated reasoning-effort level only
-        // when one is picked (ai_explainer.rs prepare_request).
         let effort = effort.trim();
         if ["minimal", "low", "medium", "high", "max"].contains(&effort) {
             body["reasoning_effort"] = serde_json::json!(effort);
         }
         let body = body.to_string();
-        let normalized = normalize_ai_chat_endpoint(endpoint);
         let mut request = agent
             .post(&normalized)
             .set("Content-Type", "application/json");
-        if !api_key.is_empty() {
-            request = request.set("Authorization", &format!("Bearer {api_key}"));
+        let trimmed_key = api_key.trim();
+        if !trimmed_key.is_empty() {
+            request = request.set("Authorization", &format!("Bearer {trimmed_key}"));
         }
         let response = request.send_string(&body).map_err(|e| e.to_string())?;
         let content_type = response.content_type().to_string();
         if content_type.contains("text/event-stream") {
-            let reader = std::io::BufReader::new(response.into_reader());
+            let reader = std::io::BufReader::new(response.into_reader().take(MAX_AI_BYTES as u64));
             let mut full = String::new();
+            let mut last_emit = std::time::Instant::now();
             for line in reader.lines() {
                 let line = line.map_err(|e| e.to_string())?;
                 let Some(data) = line.strip_prefix("data:") else {
@@ -797,14 +851,25 @@ pub(crate) fn ai_explain_worker(
                         .pointer("/choices/0/delta/content")
                         .and_then(|c| c.as_str())
                     {
+                        if full.len() + delta.len() > MAX_AI_BYTES {
+                            break;
+                        }
                         full.push_str(delta);
-                        let _ = tx.send(Ok(AiStreamMsg::Partial(full.clone())));
+                        if last_emit.elapsed().as_millis() >= 60 {
+                            last_emit = std::time::Instant::now();
+                            let _ = tx.send(Ok(AiStreamMsg::Partial(full.clone())));
+                        }
                     }
                 }
             }
             return Ok(full);
         }
-        let text = response.into_string().map_err(|e| e.to_string())?;
+        let mut text = String::new();
+        response
+            .into_reader()
+            .take(MAX_AI_BYTES as u64)
+            .read_to_string(&mut text)
+            .map_err(|e| e.to_string())?;
         let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         value
             .pointer("/choices/0/message/content")
@@ -837,33 +902,57 @@ pub enum AiNotePersist {
     NotFound,
 }
 
+pub fn resolve_selected_text_for_lang(data: &AppData, lang: &str) -> Option<String> {
+    if let Some(last_id) = data.prefs.last_read_text_ids.get(lang) {
+        let exists = data.text(last_id).is_some() || AppData::is_builtin_text(last_id);
+        if exists {
+            return Some(last_id.clone());
+        }
+    }
+    data.texts
+        .iter()
+        .find(|t| t.language.trim().is_empty() || t.language == lang)
+        .map(|t| t.id.clone())
+        .or_else(|| {
+            crate::starter_books::for_lang(lang)
+                .first()
+                .map(|b| b.id.clone())
+        })
+}
+
 impl WordHunterApp {
     pub fn new() -> Self {
         let store = Store::new();
-        let data = store.load().unwrap_or_else(|e| {
-            eprintln!("failed to load native store: {e}");
-            crate::model::seed_data()
-        });
+        let (data, load_error) = match store.load() {
+            Ok(d) => (d, None),
+            Err(e) => {
+                eprintln!("failed to load native store: {e}");
+                (crate::model::seed_data(), Some(e))
+            }
+        };
         let strings = load_strings(&data.prefs.locale);
         let show_onboarding = cfg!(target_os = "android") && !data.prefs.language_onboarding_done;
-        let selected_text_id = data.texts.first().map(|t| t.id.clone()).or_else(|| {
-            crate::starter_books::for_lang(&data.current_lang())
-                .first()
-                .map(|b| b.id.clone())
-        });
+        let onboarding_locale_draft = data.prefs.locale.clone();
+        let onboarding_lang_draft = data.prefs.learning_language.clone();
+        let lang = data.current_lang();
+        let selected_text_id = resolve_selected_text_for_lang(&data, &lang);
         let mut app = WordHunterApp {
             data,
             store,
             view: View::Library,
             selected_text_id,
             selected_word_key: None,
-            status: None,
-            status_at: None,
+            status: load_error.as_ref().map(|e| format!("Load failed (read-only): {e}")),
+            status_at: load_error.as_ref().map(|_| std::time::Instant::now()),
             reader: ReaderState::default(),
             flashcards: FlashcardState::default(),
             sidebar_open: false,
             show_onboarding,
-            last_font_theme: None,
+            onboarding_locale_draft,
+            onboarding_lang_draft,
+            load_error,
+            reset_epoch: 1,
+            last_pixel_font: false,
             last_ui_scale: 0.0,
             data_rev: 1,
             last_applied_theme: None,
@@ -1086,11 +1175,12 @@ impl WordHunterApp {
                 let manual = self.update_check_manual;
                 self.update_check_manual = false;
                 let current = env!("CARGO_PKG_VERSION");
+                let skipped_norm = normalize_release_version(&self.data.prefs.skipped_version);
                 if !is_newer(&latest, current) {
                     if manual {
                         self.set_status(self.t("update.upToDate").replace("{current}", current));
                     }
-                } else if !manual && self.data.prefs.skipped_version == latest {
+                } else if !manual && !skipped_norm.is_empty() && skipped_norm == latest {
                     // Production: `if (!manual && skipped === latest) return`.
                 } else {
                     self.update_available = Some(latest);
@@ -1106,7 +1196,7 @@ impl WordHunterApp {
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 self.pending_update_check = Some(rx);
-                ctx.request_repaint();
+                ctx.request_repaint_after_secs(0.2);
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 let manual = self.update_check_manual;
@@ -1198,19 +1288,21 @@ impl WordHunterApp {
     fn show_onboarding_window(&mut self, ctx: &egui::Context) {
         let tokens = tokens_for(&self.data.prefs.theme);
         let mut confirmed = false;
-        let mut locale_draft = self.data.prefs.locale.clone();
-        let mut lang_draft = self.data.prefs.learning_language.clone();
-        let mut profile_codes: Vec<String> = self.data.profiles.keys().cloned().collect();
-        profile_codes.sort();
-        if !profile_codes.iter().any(|c| c == &lang_draft) {
-            profile_codes.push(lang_draft.clone());
+        let mut profile_codes: Vec<String> =
+            LEARNING_LANGUAGES.iter().map(|s| s.to_string()).collect();
+        for extra in self.data.profiles.keys() {
+            if !profile_codes.iter().any(|c| c == extra) {
+                profile_codes.push(extra.clone());
+            }
         }
+        let max_w = (ctx.content_rect().width() - 28.0).clamp(240.0, 340.0);
         egui::Window::new(self.t("onboarding.languageHeading"))
             .collapsible(false)
             .resizable(false)
-            .default_width(340.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(max_w)
             .show(ctx, |ui| {
-                ui.set_width(320.0);
+                ui.set_width((max_w - 20.0).max(220.0));
                 ui.label(
                     egui::RichText::new(self.t("onboarding.languageEyebrow"))
                         .small()
@@ -1232,12 +1324,16 @@ impl WordHunterApp {
                         .small()
                         .color(tokens.muted),
                 );
+                let cur_locale = self.onboarding_locale_draft.clone();
                 egui::ComboBox::from_id_salt("onboarding-locale")
-                    .selected_text(locale_draft.clone())
+                    .selected_text(locale_display_name(&cur_locale))
                     .show_ui(ui, |ui| {
                         for code in SUPPORTED_LOCALES {
-                            if ui.selectable_label(locale_draft == *code, *code).clicked() {
-                                locale_draft = code.to_string();
+                            if ui
+                                .selectable_label(cur_locale == *code, locale_display_name(code))
+                                .clicked()
+                            {
+                                self.onboarding_locale_draft = (*code).to_string();
                             }
                         }
                     });
@@ -1247,15 +1343,16 @@ impl WordHunterApp {
                         .small()
                         .color(tokens.muted),
                 );
+                let cur_lang = self.onboarding_lang_draft.clone();
                 egui::ComboBox::from_id_salt("onboarding-lang")
-                    .selected_text(lang_draft.clone())
+                    .selected_text(locale_display_name(&cur_lang))
                     .show_ui(ui, |ui| {
                         for code in &profile_codes {
                             if ui
-                                .selectable_label(&lang_draft == code, code.clone())
+                                .selectable_label(&cur_lang == code, locale_display_name(code))
                                 .clicked()
                             {
-                                lang_draft = code.clone();
+                                self.onboarding_lang_draft = code.clone();
                             }
                         }
                     });
@@ -1276,16 +1373,17 @@ impl WordHunterApp {
                 }
             });
         if confirmed {
-            self.data.prefs.locale = locale_draft;
+            self.data.prefs.locale = self.onboarding_locale_draft.clone();
             self.reload_locale();
-            let code = lang_draft.trim().to_lowercase();
+            let code = self.onboarding_lang_draft.trim().to_lowercase();
             if !code.is_empty() {
-                self.data.ensure_profile(&code, &code);
-                self.data.prefs.learning_language = code;
+                self.data.ensure_profile(&code, locale_display_name(&code));
+                self.data.prefs.learning_language = code.clone();
+                self.selected_text_id = resolve_selected_text_for_lang(&self.data, &code);
             }
             self.data.prefs.language_onboarding_done = true;
             self.show_onboarding = false;
-            self.bump_data_rev();
+            self.notify_data_replaced();
             self.save();
         }
     }
@@ -1298,8 +1396,32 @@ impl WordHunterApp {
         self.data_rev = self.data_rev.wrapping_add(1).max(1);
     }
 
-    pub fn save(&mut self) {
+    pub fn notify_data_replaced(&mut self) {
+        self.reset_epoch = self.reset_epoch.wrapping_add(1).max(1);
         self.bump_data_rev();
+        self.selected_word_key = None;
+        self.reader.clear_selection_and_caches();
+        self.flashcards = FlashcardState::default();
+        self.topbar_counts_cache = None;
+        let lang = self.current_lang();
+        self.selected_text_id = resolve_selected_text_for_lang(&self.data, &lang);
+    }
+
+    pub fn save(&mut self) {
+        if self.load_error.is_some() {
+            return;
+        }
+        self.bump_data_rev();
+        match self.store.save(&self.data) {
+            Ok(()) => {}
+            Err(e) => self.set_status(format!("Save failed: {e}")),
+        }
+    }
+
+    pub fn save_without_vocab_rev(&mut self) {
+        if self.load_error.is_some() {
+            return;
+        }
         match self.store.save(&self.data) {
             Ok(()) => {}
             Err(e) => self.set_status(format!("Save failed: {e}")),
@@ -1326,25 +1448,45 @@ impl WordHunterApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let pressed = |key: egui::Key| ctx.input(|i| i.modifiers.alt && i.key_pressed(key));
-        if pressed(egui::Key::B) {
-            self.view = View::Library;
-        } else if pressed(egui::Key::R) {
-            self.view = View::Reader;
-        } else if pressed(egui::Key::V) {
-            self.view = View::Vocabulary;
-        } else if pressed(egui::Key::F) {
-            self.view = View::Flashcards;
-        } else if pressed(egui::Key::G) {
-            self.view = View::Graphs;
-        } else if pressed(egui::Key::T) {
-            self.view = View::Translator;
-        } else if pressed(egui::Key::D) {
-            self.view = View::Discover;
-        } else if pressed(egui::Key::Y) {
-            self.view = View::Export;
-        } else if pressed(egui::Key::S) {
-            self.view = View::Settings;
+        // Ignore AltGr (Ctrl+Alt on European keyboards, e.g. Polish `ś` = AltGr+S)
+        // and avoid stealing keys while typing in text inputs.
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let (target_view, help_pressed) = ctx.input(|i| {
+            let pure_alt = i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.mac_cmd && !i.modifiers.command;
+            let help = pure_alt
+                && (i.key_pressed(egui::Key::Questionmark)
+                    || (i.modifiers.shift && i.key_pressed(egui::Key::Slash)));
+            let v = if !pure_alt {
+                None
+            } else if i.key_pressed(egui::Key::B) {
+                Some(View::Library)
+            } else if i.key_pressed(egui::Key::R) {
+                Some(View::Reader)
+            } else if i.key_pressed(egui::Key::V) {
+                Some(View::Vocabulary)
+            } else if i.key_pressed(egui::Key::F) {
+                Some(View::Flashcards)
+            } else if i.key_pressed(egui::Key::G) {
+                Some(View::Graphs)
+            } else if i.key_pressed(egui::Key::T) {
+                Some(View::Translator)
+            } else if i.key_pressed(egui::Key::D) {
+                Some(View::Discover)
+            } else if i.key_pressed(egui::Key::Y) {
+                Some(View::Export)
+            } else if i.key_pressed(egui::Key::S) {
+                Some(View::Settings)
+            } else {
+                None
+            };
+            (v, help)
+        });
+        if help_pressed {
+            self.view = View::Help;
+        } else if let Some(v) = target_view {
+            self.view = v;
         }
     }
 
@@ -1470,9 +1612,7 @@ impl WordHunterApp {
                     if code != lang {
                         self.data.ensure_profile(&code, locale_display_name(&code));
                         self.data.prefs.learning_language = code.clone();
-                        self.selected_text_id =
-                            self.data.prefs.last_read_text_ids.get(&code).cloned();
-                        self.selected_word_key = None;
+                        self.notify_data_replaced();
                         self.save();
                     }
                 }
@@ -1588,13 +1728,18 @@ pub(crate) fn paint_flag(painter: &egui::Painter, rect: egui::Rect, code: &str) 
 }
 
 impl eframe::App for WordHunterApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.store.flush();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         crate::profiler::begin_frame();
         let ctx = ui.ctx().clone();
         let theme = self.data.prefs.theme.clone();
-        if self.last_font_theme.as_deref() != Some(theme.as_str()) {
-            crate::set_app_fonts(&ctx, theme == "pixel");
-            self.last_font_theme = Some(theme.clone());
+        let want_pixel = theme == "pixel";
+        if want_pixel != self.last_pixel_font {
+            crate::set_app_fonts(&ctx, want_pixel);
+            self.last_pixel_font = want_pixel;
         }
         let touch_flag = self.data.prefs.touch_controls && !cfg!(target_os = "android");
         let need_theme = self
@@ -1608,23 +1753,16 @@ impl eframe::App for WordHunterApp {
             self.last_applied_theme = Some((theme.clone(), touch_flag));
         }
         let tokens = tokens_for(&theme);
-        // Interface scale (production `uiScale`, percent): apply the
-        // egui zoom factor only when the pref changes.
-        let ui_scale = self.data.prefs.ui_scale;
+        // Interface scale (production `uiScale`, percent): sanitize before zoom factor.
+        let raw_scale = self.data.prefs.ui_scale;
+        let ui_scale = if !raw_scale.is_finite() || raw_scale <= 0.0 {
+            100.0
+        } else {
+            raw_scale.clamp(80.0, 150.0)
+        };
         if (ui_scale - self.last_ui_scale).abs() > 0.01 {
             ctx.set_zoom_factor((ui_scale / 100.0) as f32);
             self.last_ui_scale = ui_scale;
-        }
-        // Track the last-read text per language (production
-        // `lastReadTextIds`); saves once per change.
-        if let Some(id) = self.selected_text_id.clone() {
-            let lang = self.data.text_language_hint(&id);
-            if let Some(lang) = lang {
-                if self.data.prefs.last_read_text_ids.get(&lang) != Some(&id) {
-                    self.data.prefs.last_read_text_ids.insert(lang, id);
-                    self.save();
-                }
-            }
         }
         self.poll_update_check(&ctx);
         crate::tts::set_status_sound_volume(self.data.prefs.status_sound_volume);
@@ -1824,11 +1962,18 @@ impl eframe::App for WordHunterApp {
                                 16.0,
                                 "Reload data",
                             ) {
-                                if let Ok(data) = self.store.load() {
-                                    self.data = data;
-                                    self.bump_data_rev();
-                                    self.reload_locale();
-                                    self.set_status("Data reloaded");
+                                self.store.flush();
+                                match self.store.load() {
+                                    Ok(data) => {
+                                        self.data = data;
+                                        self.load_error = None;
+                                        self.reload_locale();
+                                        self.notify_data_replaced();
+                                        self.set_status("Data reloaded");
+                                    }
+                                    Err(e) => {
+                                        self.set_status(format!("Reload failed: {e}"));
+                                    }
                                 }
                             }
                             if circle_icon_btn(ui, active_theme_icon, 17.0, "Theme") {
@@ -1867,11 +2012,18 @@ impl eframe::App for WordHunterApp {
                                         16.0,
                                         "Reload data",
                                     ) {
-                                        if let Ok(data) = self.store.load() {
-                                            self.data = data;
-                                            self.bump_data_rev();
-                                            self.reload_locale();
-                                            self.set_status("Data reloaded");
+                                        self.store.flush();
+                                        match self.store.load() {
+                                            Ok(data) => {
+                                                self.data = data;
+                                                self.load_error = None;
+                                                self.reload_locale();
+                                                self.notify_data_replaced();
+                                                self.set_status("Data reloaded");
+                                            }
+                                            Err(e) => {
+                                                self.set_status(format!("Reload failed: {e}"));
+                                            }
                                         }
                                     }
                                     ui.add_space(8.0);
@@ -1919,6 +2071,52 @@ impl eframe::App for WordHunterApp {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(10.0);
+                }
+
+                // Read-only recovery banner if store.load() failed (blocks destructive saves).
+                if let Some(err) = self.load_error.clone() {
+                    let mut retry = false;
+                    let mut unlock = false;
+                    egui::Frame::new()
+                        .fill(tokens.panel_strong)
+                        .stroke(egui::Stroke::new(1.5, tokens.red))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("Could not load saved data (saves paused to protect your files): {err}"))
+                                    .color(tokens.red)
+                                    .strong(),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Retry reload").clicked() {
+                                    retry = true;
+                                }
+                                if ui.button("Start fresh anyway").clicked() {
+                                    unlock = true;
+                                }
+                            });
+                        });
+                    ui.add_space(10.0);
+                    if retry {
+                        match self.store.load() {
+                            Ok(data) => {
+                                self.data = data;
+                                self.load_error = None;
+                                self.reload_locale();
+                                self.notify_data_replaced();
+                                self.set_status("Data reloaded");
+                            }
+                            Err(e) => {
+                                self.load_error = Some(e.clone());
+                                self.set_status(format!("Reload failed: {e}"));
+                            }
+                        }
+                    } else if unlock {
+                        self.load_error = None;
+                        self.set_status("Unlocked saving for current session.");
+                    }
                 }
 
                 // First-run privacy & network transparency banner (production D4).
@@ -2029,6 +2227,7 @@ impl eframe::App for WordHunterApp {
                             self.data.prefs.use_edge_tts = false;
                             self.data.prefs.auto_tts_on_word_focus = false;
                             self.data.prefs.auto_tts_on_flashcard_open = false;
+                            self.data.prefs.ai_explanation_auto_trigger = false;
                             self.data.prefs.disable_update_check = true;
                             self.data.prefs.privacy_choice_made = true;
                             self.save();

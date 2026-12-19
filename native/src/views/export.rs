@@ -42,6 +42,8 @@ struct ExportState {
     pending_profiles: usize,
     /// True when the pending package is a production transfer ZIP.
     pending_production: bool,
+    /// Staged directory holding extracted book images until import confirmation.
+    pending_staged_dir: Option<std::path::PathBuf>,
     /// Target status assigned to newly created entries during Anki TSV import
     /// (discussion #279: allows importing core vocabulary lists directly as Known).
     anki_import_status: VocabStatus,
@@ -139,6 +141,10 @@ fn build_transfer_zip(data: &AppData) -> Result<Vec<u8>, String> {
 }
 
 fn read_app_data_from_zip(bytes: Vec<u8>) -> Result<AppData, String> {
+    const MAX_STATE_YAML_BYTES: u64 = 64 * 1024 * 1024;
+    if bytes.len() as u64 > 256 * 1024 * 1024 {
+        return Err("ZIP package exceeds the 256 MiB limit.".to_string());
+    }
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let mut state_name: Option<String> = None;
     for i in 0..archive.len() {
@@ -150,9 +156,15 @@ fn read_app_data_from_zip(bytes: Vec<u8>) -> Result<AppData, String> {
         }
     }
     let state_name = state_name.ok_or_else(|| "state.yaml not found in ZIP".to_string())?;
-    let mut file = archive.by_name(&state_name).map_err(|e| e.to_string())?;
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(|e| e.to_string())?;
+    let file = archive.by_name(&state_name).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    file.take(MAX_STATE_YAML_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() as u64 > MAX_STATE_YAML_BYTES {
+        return Err("state.yaml exceeds the 64 MiB uncompressed limit.".to_string());
+    }
+    let text = String::from_utf8(raw).map_err(|e| format!("Invalid UTF-8 in state.yaml: {e}"))?;
     serde_yaml_ng::from_str(&text).map_err(|e| format!("Invalid state.yaml: {e}"))
 }
 
@@ -426,15 +438,15 @@ fn poll_android_pickers(app: &mut WordHunterApp) {
         match outcome {
             Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
                 Ok(path) => {
-                    let result = crate::store::import_production_zip(&path);
+                    let result = crate::store::import_production_zip_staged(&path);
                     let _ = std::fs::remove_file(&path);
                     match result {
-                        Ok((data, report)) => {
+                        Ok((data, report, staged_dir)) => {
                             let name = path
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| "package.zip".to_string());
-                            {
+                            let old_staged = {
                                 let mut st = state_lock();
                                 st.pending = Some(data);
                                 st.pending_texts = report.texts;
@@ -443,6 +455,10 @@ fn poll_android_pickers(app: &mut WordHunterApp) {
                                 st.pending_name = name.clone();
                                 st.pending_production = true;
                                 st.armed = true;
+                                std::mem::replace(&mut st.pending_staged_dir, staged_dir)
+                            };
+                            if let Some(dir) = old_staged {
+                                let _ = std::fs::remove_dir_all(dir);
                             }
                             app.set_status(format!(
                                 "Loaded {name} ({} profiles · {} texts · {} words). Confirm to replace current data.",
@@ -450,11 +466,16 @@ fn poll_android_pickers(app: &mut WordHunterApp) {
                             ));
                         }
                         Err(e) => {
-                            let mut st = state_lock();
-                            st.pending = None;
-                            st.pending_production = false;
-                            st.armed = false;
-                            drop(st);
+                            let old_staged = {
+                                let mut st = state_lock();
+                                st.pending = None;
+                                st.pending_production = false;
+                                st.armed = false;
+                                st.pending_staged_dir.take()
+                            };
+                            if let Some(dir) = old_staged {
+                                let _ = std::fs::remove_dir_all(dir);
+                            }
                             app.set_status(format!("Could not import production ZIP: {e}"));
                         }
                     }
@@ -527,17 +548,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut import_zip_clicked = false;
     card_frame(tokens).show(ui, |ui| {
         full_width_spacer(ui);
-        section_heading(ui, tokens, "Transfer package (native format)");
+        section_heading(ui, tokens, "Snapshot backup (single-file ZIP)");
         ui.label(
             egui::RichText::new(
-                "Native format — not compatible with the desktop ZIP transfer yet. \
-                 The package contains state.yaml (the whole native state) plus manifest.json.",
+                "Compact single-file backup containing state.yaml and manifest.json. \
+                 For cross-device transfers with the desktop/Android app, use the \
+                 desktop-compatible package below.",
             )
             .size(13.0)
             .color(tokens.muted),
         );
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add(
                     egui::Button::new(
@@ -603,7 +625,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         "{name}: {texts} texts · {words} words. Importing replaces all current native data."
                     ));
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add(
                             egui::Button::new(
@@ -713,37 +735,38 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
 
     if confirm_clicked {
-        let (pending, production) = {
+        let (pending, production, staged_dir) = {
             let mut st = state_lock();
             st.armed = false;
-            (st.pending.take(), st.pending_production)
+            st.pending_production = false;
+            (st.pending.take(), st.pending_production, st.pending_staged_dir.take())
         };
+        let _ = production;
+        if let Some(dir) = staged_dir {
+            crate::store::commit_staged_zip_images(&dir);
+        }
         if let Some(data) = pending {
             let texts = data.texts.len();
             let words = total_words(&data);
             let profiles = data.profiles.len();
             app.data = data;
-            app.selected_text_id = app.data.texts.first().map(|t| t.id.clone());
-            app.reload_locale();
+            app.notify_data_replaced();
             app.save();
-            if production {
-                app.set_status(format!(
-                    "Production package imported: {profiles} profiles · {texts} texts · \
-                     {words} words. Previous data replaced."
-                ));
-            } else {
-                app.set_status(format!(
-                    "Native transfer imported: {texts} texts · {words} words. Previous data replaced."
-                ));
-            }
+            app.set_status(format!(
+                "Package imported: {profiles} profiles · {texts} texts · {words} words. Previous data replaced."
+            ));
         }
     }
     if cancel_clicked {
-        {
+        let staged_dir = {
             let mut st = state_lock();
             st.pending = None;
             st.pending_production = false;
             st.armed = false;
+            st.pending_staged_dir.take()
+        };
+        if let Some(dir) = staged_dir {
+            let _ = std::fs::remove_dir_all(dir);
         }
         app.set_status(tr(app, "toast.importCancelled", "Import cancelled."));
     }
@@ -768,7 +791,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .color(tokens.muted),
         );
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add(
                     egui::Button::new(
@@ -859,13 +882,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         #[cfg(not(target_os = "android"))]
         {
             if let Some(path) = open_zip_path() {
-                match crate::store::import_production_zip(&path) {
-                    Ok((data, report)) => {
+                match crate::store::import_production_zip_staged(&path) {
+                    Ok((data, report, staged_dir)) => {
                         let name = path
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "package.zip".to_string());
-                        {
+                        let old_staged = {
                             let mut st = state_lock();
                             st.pending = Some(data);
                             st.pending_texts = report.texts;
@@ -874,6 +897,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             st.pending_name = name.clone();
                             st.pending_production = true;
                             st.armed = true;
+                            std::mem::replace(&mut st.pending_staged_dir, staged_dir)
+                        };
+                        if let Some(dir) = old_staged {
+                            let _ = std::fs::remove_dir_all(dir);
                         }
                         app.set_status(format!(
                             "Loaded {name} ({} profiles · {} texts · {} words). \
@@ -882,11 +909,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         ));
                     }
                     Err(e) => {
-                        {
+                        let old_staged = {
                             let mut st = state_lock();
                             st.pending = None;
                             st.pending_production = false;
                             st.armed = false;
+                            st.pending_staged_dir.take()
+                        };
+                        if let Some(dir) = old_staged {
+                            let _ = std::fs::remove_dir_all(dir);
                         }
                         app.set_status(format!("Could not import production ZIP: {e}"));
                     }

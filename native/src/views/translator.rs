@@ -19,6 +19,8 @@ struct TranslatorState {
     output: String,
     from_lang: Option<String>,
     to_lang: Option<String>,
+    last_profile_lang: String,
+    last_reset_epoch: u64,
     receiver: Option<mpsc::Receiver<Result<String, String>>>,
     loading: bool,
 }
@@ -135,7 +137,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                     Err(mpsc::TryRecvError::Empty) => {
                         drop(st);
-                        ui.ctx().request_repaint();
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(100));
                         return show_panels(app, ui, &tokens);
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -150,6 +153,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 }
 
 fn show_panels(app: &mut WordHunterApp, ui: &mut egui::Ui, tokens: &crate::app::ThemeTokens) {
+    egui::ScrollArea::vertical()
+        .id_salt("translator-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            show_panels_inner(app, ui, tokens);
+        });
+}
+
+fn show_panels_inner(
+    app: &mut WordHunterApp,
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+) {
     let avail_w = ui.available_width();
     let col_w = avail_w.min(1240.0);
     let pad = ((avail_w - col_w) / 2.0).max(0.0);
@@ -171,12 +187,21 @@ fn show_panels(app: &mut WordHunterApp, ui: &mut egui::Ui, tokens: &crate::app::
                 .inner_margin(egui::Margin::same(18))
                 .show(ui, |ui| {
                     // Language controls row (production translator-controls).
+                    let current_lang = app.current_lang();
                     let (mut from_lang, mut to_lang, loading) = {
                         let mut st = state_lock();
+                        if st.last_profile_lang != current_lang
+                            || st.last_reset_epoch != app.reset_epoch
+                        {
+                            st.last_profile_lang = current_lang.clone();
+                            st.last_reset_epoch = app.reset_epoch;
+                            st.from_lang = None;
+                            st.to_lang = None;
+                        }
                         if st.from_lang.is_none() {
                             st.from_lang =
                                 Some(if app.data.prefs.translation_source_language.is_empty() {
-                                    app.current_lang()
+                                    current_lang.clone()
                                 } else {
                                     app.data.prefs.translation_source_language.clone()
                                 });
@@ -238,7 +263,7 @@ fn show_panels(app: &mut WordHunterApp, ui: &mut egui::Ui, tokens: &crate::app::
                     let stacked = ui.available_width() < 700.0;
                     let cell_w = ((ui.available_width() - 16.0) / 2.0).max(180.0);
                     let mut input_text;
-                    let mut output_text;
+                    let output_text;
                     {
                         let st = state_lock();
                         input_text = st.input.clone();
@@ -272,6 +297,26 @@ fn show_panels(app: &mut WordHunterApp, ui: &mut egui::Ui, tokens: &crate::app::
                             ui.add(edit);
                         });
                     };
+                    let output_ro = |ui: &mut egui::Ui, value: &str| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("TRANSLATION")
+                                    .small()
+                                    .strong()
+                                    .color(tokens.muted),
+                            );
+                            let mut read_only = value;
+                            ui.add(
+                                egui::TextEdit::multiline(&mut read_only)
+                                    .desired_width(if stacked {
+                                        ui.available_width()
+                                    } else {
+                                        cell_w
+                                    })
+                                    .desired_rows(rows),
+                            );
+                        });
+                    };
                     if stacked {
                         field(
                             ui,
@@ -281,7 +326,7 @@ fn show_panels(app: &mut WordHunterApp, ui: &mut egui::Ui, tokens: &crate::app::
                             true,
                         );
                         ui.add_space(10.0);
-                        field(ui, "TRANSLATION", &mut output_text, String::new(), false);
+                        output_ro(ui, &output_text);
                     } else {
                         // Single 16px horizontal gap (no double item_spacing + add_space overflow).
                         let field_h = (rows as f32 * 22.0 + 44.0).max(220.0);
@@ -304,13 +349,7 @@ fn show_panels(app: &mut WordHunterApp, ui: &mut egui::Ui, tokens: &crate::app::
                                 egui::vec2(cell_w, field_h),
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
-                                    field(
-                                        ui,
-                                        "TRANSLATION",
-                                        &mut output_text,
-                                        String::new(),
-                                        false,
-                                    );
+                                    output_ro(ui, &output_text);
                                 },
                             );
                         });
@@ -386,16 +425,31 @@ fn show_panels(app: &mut WordHunterApp, ui: &mut egui::Ui, tokens: &crate::app::
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
+                                !output_text.trim().is_empty(),
+                                egui::Button::new("Copy translation").fill(tokens.panel_strong),
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(output_text.clone());
+                            app.set_status("Copied translation to clipboard.");
+                        }
+                        if ui
+                            .add_enabled(
                                 !trimmed.is_empty(),
                                 egui::Button::new("Open dictionary").fill(tokens.panel_strong),
                             )
                             .clicked()
                         {
-                            let url = app
-                                .data
-                                .prefs
-                                .dictionary_url
-                                .replace("{{word}}", &percent_encode(&trimmed));
+                            let raw_tmpl = app.data.prefs.dictionary_url.trim();
+                            let url = if raw_tmpl.is_empty() {
+                                format!(
+                                    "https://{}.wiktionary.org/wiki/{}",
+                                    percent_encode(&from_lang),
+                                    percent_encode(&trimmed)
+                                )
+                            } else {
+                                raw_tmpl.replace("{{word}}", &percent_encode(&trimmed))
+                            };
                             if open_url(&url) {
                                 app.set_status("Opened dictionary in browser.");
                             } else {
@@ -412,8 +466,8 @@ fn show_panels(app: &mut WordHunterApp, ui: &mut egui::Ui, tokens: &crate::app::
                         {
                             let url = format!(
                                 "https://translate.google.com/?sl={}&tl={}&text={}",
-                                from_lang,
-                                to_lang,
+                                percent_encode(&from_lang),
+                                percent_encode(&to_lang),
                                 percent_encode(&trimmed)
                             );
                             if open_url(&url) {

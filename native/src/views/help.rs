@@ -57,6 +57,59 @@ fn para(ui: &mut egui::Ui, tokens: &ThemeTokens, app: &WordHunterApp, key: &str)
     ui.add_space(8.0);
 }
 
+fn open_url(url: &str) -> bool {
+    let url = url.trim();
+    if !crate::app::is_allowed_external_url(url) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("rundll32")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(url)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn().is_ok()
+    }
+    #[cfg(target_os = "android")]
+    {
+        crate::android_jni::open_url_android(url)
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = url;
+        false
+    }
+}
+
+fn link_bullet(
+    ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
+    label: &str,
+    url: &str,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(format!("•  {label}")).size(13.5).color(tokens.ink));
+        if ui
+            .link(egui::RichText::new(url).size(13.5).color(tokens.accent))
+            .clicked()
+        {
+            let _ = open_url(url);
+        }
+    });
+    ui.add_space(2.0);
+}
+
 fn bullets(ui: &mut egui::Ui, tokens: &ThemeTokens, app: &WordHunterApp, keys: &[&str]) {
     for key in keys {
         ui.label(
@@ -99,6 +152,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 para(ui, &tokens, app, "help.pocketControlsBody");
                                 subheading(ui, &tokens, app, "help.pocketTransferTitle");
                                 para(ui, &tokens, app, "help.pocketTransferBody");
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Note: importing a backup ZIP replaces the current library and vocabulary.",
+                                    )
+                                    .size(13.0)
+                                    .color(tokens.muted),
+                                );
+                                ui.add_space(6.0);
                                 subheading(ui, &tokens, app, "help.pocketLimitsTitle");
                                 para(ui, &tokens, app, "help.pocketLimitsBody");
                             },
@@ -286,12 +347,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     "help.creditSrs",
                                     "help.creditSqlite",
                                     "help.creditOfflineTranslator",
-                                    "help.creditPyside",
                                     "help.creditInter",
                                     "help.creditFonts",
                                     "help.creditNotices",
                                 ],
                             );
+                            ui.label(
+                                egui::RichText::new(
+                                    "•  Built natively in Rust with eframe / egui, wgpu / Glow, and resvg (no WebView2/Chromium runtime).",
+                                )
+                                .size(13.5)
+                                .color(tokens.ink),
+                            );
+                            ui.add_space(2.0);
                         },
                     );
 
@@ -302,16 +370,36 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         "help.contactEyebrow",
                         "help.contactTitle",
                         |ui| {
+                            link_bullet(
+                                ui,
+                                &tokens,
+                                "GitHub:",
+                                "https://github.com/Ironship/WordHunter",
+                            );
+                            link_bullet(
+                                ui,
+                                &tokens,
+                                "Discussions:",
+                                "https://github.com/Ironship/WordHunter/discussions",
+                            );
+                            link_bullet(
+                                ui,
+                                &tokens,
+                                "Issues:",
+                                "https://github.com/Ironship/WordHunter/issues",
+                            );
+                            link_bullet(
+                                ui,
+                                &tokens,
+                                "License (MIT):",
+                                "https://github.com/Ironship/WordHunter/blob/main/LICENSE",
+                            );
                             bullets(
                                 ui,
                                 &tokens,
                                 app,
                                 &[
-                                    "help.contactGithub",
-                                    "help.contactDiscussions",
-                                    "help.contactIssues",
                                     "help.contactAuthor",
-                                    "help.contactLicense",
                                     "help.whatsNew",
                                     "help.version",
                                 ],

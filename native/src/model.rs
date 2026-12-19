@@ -14,7 +14,8 @@ pub fn today_iso() -> String {
 }
 
 pub fn add_days_iso(days: i64) -> String {
-    days_to_iso(days_since_epoch() + days)
+    let clamped = days.clamp(-365_000, 365_000);
+    days_to_iso(days_since_epoch().saturating_add(clamped))
 }
 
 pub fn days_since_epoch() -> i64 {
@@ -27,7 +28,7 @@ pub fn days_since_epoch() -> i64 {
 
 /// Howard Hinnant's civil-from-days algorithm (public domain formula).
 pub fn days_to_iso(z_in: i64) -> String {
-    let z = z_in + 719_468;
+    let z = z_in.clamp(-719_162, 2_932_896).saturating_add(719_468);
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -46,7 +47,11 @@ pub fn iso_to_days(iso: &str) -> Option<i64> {
     let y: i64 = parts.next()?.parse().ok()?;
     let m: i64 = parts.next()?.parse().ok()?;
     let d: i64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if parts.next().is_some()
+        || !(1..=9999).contains(&y)
+        || !(1..=12).contains(&m)
+        || !(1..=31).contains(&d)
+    {
         return None;
     }
     let y_adj = if m <= 2 { y - 1 } else { y };
@@ -55,7 +60,12 @@ pub fn iso_to_days(iso: &str) -> Option<i64> {
     let mp = if m > 2 { m - 3 } else { m + 9 };
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
+    let days = era * 146_097 + doe - 719_468;
+    if days_to_iso(days) == format!("{y:04}-{m:02}-{d:02}") {
+        Some(days)
+    } else {
+        None
+    }
 }
 
 /// Current UTC timestamp as `YYYY-MM-DDTHH:MM:SSZ` (second precision).
@@ -131,10 +141,19 @@ pub struct WordEntry {
     pub note: String,
     #[serde(default)]
     pub example: String,
+    /// Additional example sentences (`examples[1..]`) preserved across live Tauri sync.
+    #[serde(default)]
+    pub extra_examples: Vec<String>,
     #[serde(default)]
     pub context: String,
     #[serde(default)]
     pub source_title: String,
+    /// Timestamp when the word was marked Known (Tauri `knownAt`).
+    #[serde(default)]
+    pub known_at: String,
+    /// Timestamp when the word's status last changed (Tauri `statusUpdatedAt`).
+    #[serde(default)]
+    pub status_updated_at: String,
     /// German article (der/die/das) when known (production `article`).
     #[serde(default)]
     pub article: String,
@@ -195,8 +214,11 @@ impl Default for WordEntry {
             translation: String::new(),
             note: String::new(),
             example: String::new(),
+            extra_examples: Vec::new(),
             context: String::new(),
             source_title: String::new(),
+            known_at: String::new(),
+            status_updated_at: String::new(),
             article: String::new(),
             image_url: String::new(),
             translation_source: String::new(),
@@ -669,6 +691,13 @@ pub struct Profile {
     /// `profile.hiddenBuiltInBooks`).
     #[serde(default)]
     pub hidden_built_in_books: Vec<String>,
+    /// Per-profile dictionary/translation preferences preserved across live Tauri sync.
+    #[serde(default)]
+    pub dictionary_url: String,
+    #[serde(default)]
+    pub dictionary_mode: String,
+    #[serde(default)]
+    pub translation_source_language: String,
 }
 
 impl Profile {
@@ -680,6 +709,9 @@ impl Profile {
             reviews_by_day: BTreeMap::new(),
             archived_book_ids: Vec::new(),
             hidden_built_in_books: Vec::new(),
+            dictionary_url: String::new(),
+            dictionary_mode: String::new(),
+            translation_source_language: String::new(),
         }
     }
 }
@@ -798,11 +830,14 @@ fn default_bookmark_page() -> usize {
 /// `bookmark-<base36>-<rand>`); native has no uuid dependency, so
 /// mint from the clock plus the char offset.
 pub fn new_bookmark_id(offset: usize) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("bookmark-{nanos:x}-{offset:x}")
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("bookmark-{nanos:x}-{seq:x}-{offset:x}")
 }
 
 impl BookmarkItem {
@@ -1196,6 +1231,9 @@ pub struct Prefs {
     /// `argosAsDict`, default off). Preserved; native has no Argos UI.
     #[serde(default)]
     pub argos_as_dict: bool,
+    /// Disable word pagination in favor of virtualized continuous scrolling.
+    #[serde(default)]
+    pub reader_continuous_scroll: bool,
     /// Saved reading position (char offset) per built-in starter book id,
     /// avoiding duplicating bundled book text into `state.yaml`.
     #[serde(default)]
@@ -1282,14 +1320,23 @@ pub fn normalize_word_panel_items(items: &[WordPanelItemSetting]) -> Vec<WordPan
     normalized
 }
 
-/// Whether the given panel item is visible in `items` (after
-/// normalization, so a missing id falls back to its default).
+/// Whether the given panel item is visible in `items` without allocating.
 pub fn word_panel_item_visible(items: &[WordPanelItemSetting], id: &str) -> bool {
-    normalize_word_panel_items(items)
-        .iter()
-        .find(|item| item.id == id)
-        .map(|item| item.visible)
-        .unwrap_or(false)
+    if let Some(found) = items.iter().find(|item| item.id == id) {
+        return found.visible;
+    }
+    matches!(
+        id,
+        "status"
+            | "dictionary"
+            | "speech"
+            | "youglish"
+            | "remove"
+            | "suggestion"
+            | "translation"
+            | "context"
+            | "edit"
+    )
 }
 
 fn default_anki_statuses() -> Vec<String> {
@@ -1545,6 +1592,7 @@ impl Default for Prefs {
             words_per_page: default_words_per_page(),
             offline_translator: false,
             argos_as_dict: false,
+            reader_continuous_scroll: false,
             builtin_positions: BTreeMap::new(),
         }
     }
@@ -1560,6 +1608,11 @@ impl Prefs {
     pub fn ai_explanations_configured(&self) -> bool {
         self.ai_explanations_enabled && !self.ai_endpoint.trim().is_empty()
     }
+
+    /// True once the user has responded to the first-run privacy banner.
+    pub fn online_auto_allowed(&self) -> bool {
+        self.privacy_choice_made
+    }
 }
 
 /// One persisted AI-explanation block: `"<marker>:\n<trimmed text>"`
@@ -1573,11 +1626,12 @@ pub fn ai_note_block(marker: &str, text: &str) -> String {
 /// by the text (production's dedupe regex, which also survives UI-language
 /// switches and user text appended after the block).
 pub fn note_has_ai_block(note: &str, trimmed_text: &str) -> bool {
-    if trimmed_text.is_empty() {
+    let norm_text = trimmed_text.replace("\r\n", "\n");
+    if norm_text.is_empty() {
         return false;
     }
     let lines: Vec<&str> = note.lines().collect();
-    let text_lines = trimmed_text.lines().count();
+    let text_lines = norm_text.lines().count();
     for i in 0..lines.len() {
         if !lines[i].ends_with(':') {
             continue;
@@ -1585,7 +1639,7 @@ pub fn note_has_ai_block(note: &str, trimmed_text: &str) -> bool {
         if i + 1 + text_lines > lines.len() {
             continue;
         }
-        if lines[i + 1..=i + text_lines].join("\n") == trimmed_text {
+        if lines[i + 1..=i + text_lines].join("\n") == norm_text {
             return true;
         }
     }
@@ -1667,6 +1721,11 @@ impl AppData {
 
     pub fn remove_text(&mut self, id: &str) {
         self.texts.retain(|t| t.id != id);
+        self.prefs.reader_bookmarks.remove(id);
+        self.prefs.last_read_text_ids.retain(|_, v| v != id);
+        for profile in self.profiles.values_mut() {
+            profile.archived_book_ids.retain(|aid| aid != id);
+        }
     }
 
     pub fn is_builtin_text(id: &str) -> bool {

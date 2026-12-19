@@ -125,6 +125,14 @@ impl DiscoverSort {
         }
     }
 
+    fn mediawiki_sort(self) -> &'static str {
+        match self {
+            DiscoverSort::Descending => "newest",
+            DiscoverSort::Ascending => "oldest",
+            _ => "relevance",
+        }
+    }
+
     /// Gutendex `sort` param (production `apiSort`): author-year sorts
     /// request `popular` and reorder the page client-side instead.
     fn gutendex_api_sort(self) -> &'static str {
@@ -250,6 +258,7 @@ enum DownloadOutcome {
     Gutendex {
         book: GutendexBook,
         content: String,
+        learning_language: String,
     },
     MediaWiki {
         book: MediaWikiBook,
@@ -296,15 +305,17 @@ struct DiscoverState {
     bulk_queue: VecDeque<BulkDownload>,
     bulk_total: usize,
     bulk_added: usize,
+    bulk_failed: usize,
     /// A bulk download failed; the next `show()` frame advances the
     /// queue (poll runs under an immutable borrow).
     bulk_failed_pending: bool,
+    last_lang: String,
 }
 
-/// One queued bulk-add download (book snapshot + MW learning lang).
+/// One queued bulk-add download (book snapshot + learning lang).
 #[derive(Clone)]
 enum BulkDownload {
-    Gutendex(GutendexBook),
+    Gutendex(GutendexBook, String),
     MediaWiki(MediaWikiBook, String),
 }
 
@@ -634,15 +645,17 @@ const MEDIAWIKI_ALLOWED_HOSTS: &[&str] = &["wikipedia.org", "wikinews.org", "wik
 
 fn url_host_allowed(url: &str, allowed_suffixes: &[&str]) -> bool {
     let trimmed = url.trim();
+    if trimmed.contains(['\\', '\r', '\n', '\0']) {
+        return false;
+    }
     let lower = trimmed.to_ascii_lowercase();
-    let rest = if let Some(r) = lower.strip_prefix("https://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("http://") {
-        r
-    } else {
+    let Some(rest) = lower.strip_prefix("https://") else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
     let host = if authority.starts_with('[') {
         authority
     } else {
@@ -658,12 +671,18 @@ fn url_host_allowed(url: &str, allowed_suffixes: &[&str]) -> bool {
 
 fn resolve_redirect_url(current: &str, location: &str) -> Option<String> {
     let loc = location.trim();
-    if loc.is_empty() {
+    if loc.is_empty() || loc.contains(['\\', '\r', '\n', '\0']) {
         return None;
     }
+    if loc.starts_with("//") {
+        return Some(format!("https:{loc}"));
+    }
     let loc_lower = loc.to_ascii_lowercase();
-    if loc_lower.starts_with("http://") || loc_lower.starts_with("https://") {
+    if loc_lower.starts_with("https://") {
         return Some(loc.to_string());
+    }
+    if loc_lower.starts_with("http://") {
+        return Some(format!("https://{}", &loc["http://".len()..]));
     }
     let (scheme, rest) = current.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
@@ -697,7 +716,11 @@ fn discover_http_get(url: &str, allowed_suffixes: &[&str]) -> Result<ureq::Respo
         if !url_host_allowed(&current, allowed_suffixes) {
             return Err("Blocked redirect to disallowed host.".to_string());
         }
-        let resp = agent.get(&current).call().map_err(|e| e.to_string())?;
+        let resp = agent
+            .get(&current)
+            .set("User-Agent", "WordHunter-Native/1.2")
+            .call()
+            .map_err(|e| e.to_string())?;
         let status = resp.status();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let loc = resp
@@ -803,7 +826,7 @@ fn fetch_mediawiki_search(
     let count = results.len();
     // A full page may have a next page, except the empty-query recentchanges
     // branch which additionally needs its continuation token to advance.
-    let uses_recentchanges = query_empty && sort.as_str() == "newest";
+    let uses_recentchanges = query_empty && sort.mediawiki_sort() == "newest";
     let has_more =
         count >= MEDIAWIKI_PAGE_SIZE && (!uses_recentchanges || continue_token.is_some());
     Ok(SearchOutcome::MediaWiki {
@@ -816,7 +839,11 @@ fn fetch_mediawiki_search(
 
 /// Runs on a background thread: download a book's plain text (capped).
 /// `into_reader` + `take` bounds the read instead of loading unbounded text.
-fn fetch_book_text(book: GutendexBook, url: String) -> Result<DownloadOutcome, String> {
+fn fetch_book_text(
+    book: GutendexBook,
+    url: String,
+    learning_language: String,
+) -> Result<DownloadOutcome, String> {
     let resp = discover_http_get(&url, GUTENBERG_ALLOWED_HOSTS)?;
     let reader = resp.into_reader();
     let mut bytes = Vec::new();
@@ -832,7 +859,11 @@ fn fetch_book_text(book: GutendexBook, url: String) -> Result<DownloadOutcome, S
     if content.trim().is_empty() {
         return Err("Downloaded text is empty.".to_string());
     }
-    Ok(DownloadOutcome::Gutendex { book, content })
+    Ok(DownloadOutcome::Gutendex {
+        book,
+        content,
+        learning_language,
+    })
 }
 
 /// Runs on a background thread: fetch one article's plain text via the
@@ -923,7 +954,7 @@ fn start_mediawiki_search(
         &api_lang,
         &query,
         page,
-        sort.as_str(),
+        sort.mediawiki_sort(),
         continue_token.as_deref(),
     );
     let query_empty = query.trim().is_empty();
@@ -953,12 +984,12 @@ fn start_mediawiki_search(
     st.status.clear();
 }
 
-fn start_download(book: GutendexBook) {
+fn start_download(book: GutendexBook, learning_language: String) {
     let url = pick_text_url(&book);
     let downloading_id = book.id;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(fetch_book_text(book, url));
+        let _ = tx.send(fetch_book_text(book, url, learning_language));
     });
     let mut st = state_lock();
     st.pending_download = Some(rx);
@@ -982,7 +1013,7 @@ fn start_mediawiki_download(book: MediaWikiBook, learning_language: String) {
 /// Stored text id for a queued bulk item (dedupe check).
 fn bulk_item_book_id(item: &BulkDownload) -> String {
     match item {
-        BulkDownload::Gutendex(book) => format!("gutendex-{}", book.id),
+        BulkDownload::Gutendex(book, _) => format!("gutendex-{}", book.id),
         BulkDownload::MediaWiki(book, learning_language) => {
             mediawiki_book_id(book.source, &book.api_lang, &book.mw_id, learning_language)
         }
@@ -1019,7 +1050,10 @@ fn start_bulk(app: &mut WordHunterApp) {
         if let Some(id) = key.strip_prefix("gut:") {
             if let Ok(n) = id.parse::<i64>() {
                 if let Some(book) = results.iter().find(|b| b.id == n) {
-                    queue.push_back(BulkDownload::Gutendex(book.clone()));
+                    queue.push_back(BulkDownload::Gutendex(
+                        book.clone(),
+                        learning_language.clone(),
+                    ));
                 }
             }
         } else if let Some(id) = key.strip_prefix("mw:") {
@@ -1036,6 +1070,7 @@ fn start_bulk(app: &mut WordHunterApp) {
         st.bulk_queue = queue;
         st.bulk_total = selected.len();
         st.bulk_added = 0;
+        st.bulk_failed = 0;
         st.bulk_failed_pending = false;
     }
     process_next_bulk(app);
@@ -1056,7 +1091,9 @@ fn process_next_bulk(app: &mut WordHunterApp) {
             continue;
         }
         match item {
-            BulkDownload::Gutendex(book) => start_download(book),
+            BulkDownload::Gutendex(book, learning_language) => {
+                start_download(book, learning_language)
+            }
             BulkDownload::MediaWiki(book, learning_language) => {
                 start_mediawiki_download(book, learning_language)
             }
@@ -1066,19 +1103,24 @@ fn process_next_bulk(app: &mut WordHunterApp) {
 }
 
 fn finish_bulk(app: &mut WordHunterApp) {
-    let (total, added) = {
+    let (total, added, failed) = {
         let mut st = state_lock();
-        let totals = (st.bulk_total, st.bulk_added);
+        let totals = (st.bulk_total, st.bulk_added, st.bulk_failed);
         st.bulk_total = 0;
         st.bulk_added = 0;
+        st.bulk_failed = 0;
         totals
     };
     if total == 0 {
         return;
     }
-    let skipped = total.saturating_sub(added);
-    let message = if added == 0 {
+    let skipped = total.saturating_sub(added).saturating_sub(failed);
+    let message = if added == 0 && failed > 0 {
+        format!("Failed to add {failed} book(s).")
+    } else if added == 0 {
         tr(app, "toast.addedNone", "No new books selected.")
+    } else if failed > 0 {
+        format!("Added {added} book(s). Failed: {failed}. Skipped (already in library): {skipped}.")
     } else if skipped == 0 {
         tr(app, "toast.addedMany", "Added {n} books.").replace("{n}", &added.to_string())
     } else {
@@ -1226,8 +1268,7 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
                 st.downloading_id = None;
                 st.mw_downloading_id = None;
                 if st.bulk_total > 0 {
-                    // Bulk run: count as skipped (total-added at
-                    // finish) and let show() advance the queue.
+                    st.bulk_failed += 1;
                     st.bulk_failed_pending = true;
                 } else {
                     st.status = format!("Download failed: {e}");
@@ -1241,6 +1282,7 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
                 st.downloading_id = None;
                 st.mw_downloading_id = None;
                 if st.bulk_total > 0 {
+                    st.bulk_failed += 1;
                     st.bulk_failed_pending = true;
                 } else {
                     st.status = "Download failed: worker stopped.".to_string();
@@ -1256,6 +1298,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let tokens = tokens_for(&app.data.prefs.theme);
     let language = gutendex_language(app);
     let wiki_api_lang = mediawiki_lang(&language);
+    {
+        let mut st = state_lock();
+        if st.last_lang != language {
+            st.last_lang = language.clone();
+            st.selected.clear();
+        }
+    }
 
     // Production `syncDiscoverSources`: a wiki source with no edition for
     // the learning language falls back to Gutenberg.
@@ -1282,9 +1331,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut bulk_sel_key: Option<String> = None;
     if let Some(outcome) = poll_pending(app) {
         match outcome {
-            DownloadOutcome::Gutendex { book, content } => {
+            DownloadOutcome::Gutendex {
+                book,
+                content,
+                learning_language,
+            } => {
                 bulk_sel_key = Some(bulk_selection_key_gut(book.id));
-                let lang = app.current_lang();
+                let lang = learning_language;
                 let book_id = format!("gutendex-{}", book.id);
                 if app.data.texts.iter().any(|t| t.id == book_id) {
                     state_lock().status = tr(app, "discover.added", "In library");
@@ -1408,7 +1461,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         (st.pending_search.is_some(), st.pending_download.is_some())
     };
     if is_searching || is_downloading {
-        ui.ctx().request_repaint();
+        ui.ctx().request_repaint_after_secs(0.1);
     }
 
     // --- Top card: intro, Gutendex note, search row ---------------------------
@@ -1543,21 +1596,46 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     .strong()
                                     .color(tokens.muted),
                             );
-                            let (key, fallback) = current_sort.label();
+                            let sort_label = if active_source == DiscoverSource::Wikinews {
+                                match current_sort {
+                                    DiscoverSort::Descending => "Newest",
+                                    DiscoverSort::Ascending => "Oldest",
+                                    _ => "Relevance",
+                                }
+                                .to_string()
+                            } else {
+                                let (key, fallback) = current_sort.label();
+                                tr(app, key, fallback)
+                            };
                             egui::ComboBox::from_id_salt("discover-sort")
-                                .selected_text(tr(app, key, fallback))
+                                .selected_text(sort_label)
                                 .width(116.0)
                                 .show_ui(ui, |ui| {
-                                    for option in DiscoverSort::ALL {
-                                        let (opt_key, opt_fallback) = option.label();
-                                        if ui
-                                            .selectable_label(
-                                                current_sort == option,
-                                                tr(app, opt_key, opt_fallback),
-                                            )
-                                            .clicked()
-                                        {
-                                            picked_sort.set(Some(option));
+                                    if active_source == DiscoverSource::Wikinews {
+                                        for (opt, lbl) in [
+                                            (DiscoverSort::Popular, "Relevance"),
+                                            (DiscoverSort::Descending, "Newest"),
+                                            (DiscoverSort::Ascending, "Oldest"),
+                                        ] {
+                                            if ui
+                                                .selectable_label(current_sort == opt, lbl)
+                                                .clicked()
+                                            {
+                                                picked_sort.set(Some(opt));
+                                            }
+                                        }
+                                    } else {
+                                        for option in DiscoverSort::ALL {
+                                            let (opt_key, opt_fallback) = option.label();
+                                            if ui
+                                                .selectable_label(
+                                                    current_sort == option,
+                                                    tr(app, opt_key, opt_fallback),
+                                                )
+                                                .clicked()
+                                            {
+                                                picked_sort.set(Some(option));
+                                            }
                                         }
                                     }
                                 });
@@ -1607,6 +1685,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         {
                             let mut st = state_lock();
                             st.source = source;
+                            st.selected.clear();
                             reset_paging(&mut st);
                         }
                         search_clicked = true;
@@ -1702,8 +1781,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .x;
                     let btn_w = (stw + 46.0).max(96.0);
                     let input_width = (ui.available_width() - btn_w - 8.0).max(160.0);
+                    let search_id = ui.make_persistent_id("discover-search-input");
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut st.query)
+                            .id(search_id)
                             .hint_text(tr(
                                 app,
                                 "discover.queryPlaceholder",
@@ -1717,6 +1798,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             })
                             .desired_width(input_width),
                     );
+                    if !ui.ctx().egui_wants_keyboard_input()
+                        && ui.input(|i| {
+                            i.key_pressed(egui::Key::Slash)
+                                && !i.modifiers.ctrl
+                                && !i.modifiers.command
+                                && !i.modifiers.alt
+                        })
+                    {
+                        resp.request_focus();
+                    }
                     crate::app::paint_search_slash_badge(ui, resp.rect, &tokens);
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         search_clicked = true;
@@ -2005,26 +2096,35 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 );
                                 ui.add_space(6.0);
                                 ui.vertical(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(if book.title.trim().is_empty() {
-                                            "—".to_string()
-                                        } else {
-                                            book.title.clone()
-                                        })
-                                        .strong()
-                                        .font(crate::app::heading_font(16.0, &app.data.prefs.theme))
-                                        .size(16.0)
-                                        .color(tokens.ink),
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(if book.title.trim().is_empty() {
+                                                "—".to_string()
+                                            } else {
+                                                book.title.clone()
+                                            })
+                                            .strong()
+                                            .font(crate::app::heading_font(
+                                                16.0,
+                                                &app.data.prefs.theme,
+                                            ))
+                                            .size(16.0)
+                                            .color(tokens.ink),
+                                        )
+                                        .wrap(),
                                     );
                                     let meta = format!("{source_name} · {}", book.api_lang);
                                     ui.label(
                                         egui::RichText::new(meta).small().color(tokens.muted),
                                     );
                                     if !book.summary.is_empty() {
-                                        ui.label(
-                                            egui::RichText::new(book.summary.clone())
-                                                .small()
-                                                .color(tokens.muted),
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(book.summary.clone())
+                                                    .small()
+                                                    .color(tokens.muted),
+                                            )
+                                            .wrap(),
                                         );
                                     }
                                     ui.add_space(6.0);
@@ -2168,29 +2268,33 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             );
                             ui.add_space(6.0);
                             ui.vertical(|ui| {
-                                ui.label(
-                                    egui::RichText::new(if book.title.trim().is_empty() {
-                                        "—".to_string()
-                                    } else {
-                                        book.title.clone()
-                                    })
-                                    .strong()
-                                    .font(crate::app::heading_font(16.0, &app.data.prefs.theme))
-                                    .size(16.0)
-                                    .color(tokens.ink),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(if book.title.trim().is_empty() {
+                                            "—".to_string()
+                                        } else {
+                                            book.title.clone()
+                                        })
+                                        .strong()
+                                        .font(crate::app::heading_font(16.0, &app.data.prefs.theme))
+                                        .size(16.0)
+                                        .color(tokens.ink),
+                                    )
+                                    .wrap(),
                                 );
-                                ui.label(
-                                    egui::RichText::new(if authors.is_empty() {
-                                        "—".to_string()
-                                    } else {
-                                        authors
-                                    })
-                                    .size(13.0)
-                                    .color(tokens.muted),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(if authors.is_empty() {
+                                            "—".to_string()
+                                        } else {
+                                            authors
+                                        })
+                                        .size(13.0)
+                                        .color(tokens.muted),
+                                    )
+                                    .wrap(),
                                 );
-                                let gutenberg_tag =
-                                    tr(app, "discover.sourceGutenberg", "Gutenberg #{id}")
-                                        .replace("{id}", &book.id.to_string());
+                                let gutenberg_tag = format!("Gutenberg #{}", book.id);
                                 let mut meta = format!("{downloads_text} · {gutenberg_tag}");
                                 if !languages.is_empty() {
                                     meta = format!("{meta} · {languages}");
@@ -2316,7 +2420,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     }
     if let Some(book) = download_request {
-        start_download(book);
+        start_download(book, learning_language_now.clone());
     }
     if let Some((book, learning_language)) = mw_download_request {
         start_mediawiki_download(book, learning_language);

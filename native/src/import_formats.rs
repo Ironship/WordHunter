@@ -55,8 +55,14 @@ pub fn epub_text_and_cover(path: &Path) -> Result<(String, Option<String>, Strin
     };
 
     let mut chapters = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut seen_entries = 0usize;
     for name in &ordered {
-        if let Some(bytes) = read_zip_entry(&mut archive, name) {
+        seen_entries += 1;
+        if seen_entries > EPUB_MAX_ENTRIES {
+            break;
+        }
+        if let Some(bytes) = read_zip_entry_capped(&mut archive, name, &mut total_bytes) {
             let markup = String::from_utf8_lossy(&bytes);
             let text = extract_xhtml_text(&markup);
             if !text.is_empty() {
@@ -73,7 +79,11 @@ pub fn epub_text_and_cover(path: &Path) -> Result<(String, Option<String>, Strin
             .filter(|name| !spine.contains(name))
             .collect();
         for name in &ordered {
-            if let Some(bytes) = read_zip_entry(&mut archive, name) {
+            seen_entries += 1;
+            if seen_entries > EPUB_MAX_ENTRIES {
+                break;
+            }
+            if let Some(bytes) = read_zip_entry_capped(&mut archive, name, &mut total_bytes) {
                 let markup = String::from_utf8_lossy(&bytes);
                 let text = extract_xhtml_text(&markup);
                 if !text.is_empty() {
@@ -315,11 +325,41 @@ fn natural_key(name: &str) -> String {
     key
 }
 
-fn read_zip_entry(archive: &mut ZipArchive<File>, name: &str) -> Option<Vec<u8>> {
+const EPUB_MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const EPUB_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const EPUB_MAX_ENTRIES: usize = 2000;
+const PDF_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const SUBTITLE_MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(not(target_os = "android"))]
+const MAX_OCR_PAGES: usize = 200;
+
+fn read_zip_entry_capped(
+    archive: &mut ZipArchive<File>,
+    name: &str,
+    total_bytes: &mut u64,
+) -> Option<Vec<u8>> {
+    if *total_bytes >= EPUB_MAX_TOTAL_BYTES {
+        return None;
+    }
+    let remaining = EPUB_MAX_TOTAL_BYTES - *total_bytes;
+    let limit = EPUB_MAX_ENTRY_BYTES.min(remaining);
     let mut entry = archive.by_name(name).ok()?;
     let mut bytes = Vec::new();
-    entry.read_to_end(&mut bytes).ok()?;
+    entry
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
     Some(bytes)
+}
+
+fn read_zip_entry(archive: &mut ZipArchive<File>, name: &str) -> Option<Vec<u8>> {
+    let mut total = 0u64;
+    read_zip_entry_capped(archive, name, &mut total)
 }
 
 fn read_zip_text(archive: &mut ZipArchive<File>, name: &str) -> Option<String> {
@@ -755,7 +795,15 @@ pub const PDF_PAGE_SEPARATOR: &str = "\n\u{C}\n";
 /// desktop. Pages (including empty ones, so page numbers stay aligned with
 /// the PDF) are joined with [`PDF_PAGE_SEPARATOR`].
 pub fn pdf_text(path: &Path) -> Result<String, String> {
-    let pages = pdf_extract::extract_text_by_pages(path).map_err(|e| e.to_string())?;
+    let meta = std::fs::metadata(path).map_err(|e| format!("Could not read PDF metadata: {e}"))?;
+    if meta.len() > PDF_MAX_FILE_BYTES {
+        return Err("PDF file exceeds the 128 MiB limit.".to_string());
+    }
+    let pages = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_extract::extract_text_by_pages(path)
+    }))
+    .map_err(|_| "PDF parser panicked while reading this file.".to_string())?
+    .map_err(|e| e.to_string())?;
     if pages.iter().all(|page| page.trim().is_empty()) {
         return Err(no_text_layer_error());
     }
@@ -799,6 +847,18 @@ const TL_MAX_CHARS: usize = 2_000_000;
 /// in points, plain page text, and word/line boxes with
 /// `boundsVersion = "text-glyph-v2"` (production naming).
 pub fn pdf_text_layer_pages(path: &Path) -> Option<Vec<PdfOcrPage>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > PDF_MAX_FILE_BYTES {
+        return None;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_text_layer_pages_inner(path)
+    }))
+    .ok()
+    .flatten()
+}
+
+fn pdf_text_layer_pages_inner(path: &Path) -> Option<Vec<PdfOcrPage>> {
     use pdf_extract::PlainTextOutput;
     let data = std::fs::read(path).ok()?;
     let mut document = pdf_extract::Document::load_mem(&data).ok()?;
@@ -1715,10 +1775,8 @@ pub fn render_pdf_page_png(pdf_path: &str, page_1based: u32, dpi: u32) -> Result
     if !pdftoppm_available() {
         return Err(OCR_TOOLS_NOT_FOUND.to_string());
     }
-    let tmp = make_temp_dir("pdf-page")?;
-    let result = render_pdf_page_png_inner(pdf_path, page_1based, dpi, &tmp);
-    let _ = std::fs::remove_dir_all(&tmp);
-    result
+    let tmp = TempDir::new("pdf-page")?;
+    render_pdf_page_png_inner(pdf_path, page_1based, dpi, tmp.path())
 }
 
 /// Android page rendering via the platform `PdfRenderer` (JNI
@@ -1745,19 +1803,19 @@ fn render_pdf_page_png_inner(
         .arg(page_1based.to_string())
         .arg("-l")
         .arg(page_1based.to_string())
+        .arg("--")
         .arg(pdf_path)
-        .arg(&prefix)
-        .stdin(Stdio::null());
-    no_window(&mut command);
-    let output = match command.output() {
-        Ok(output) => output,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(OCR_TOOLS_NOT_FOUND.to_string());
-        }
-        Err(e) => return Err(format!("Could not start pdftoppm: {e}")),
-    };
-    if !output.status.success() {
-        return Err(tool_failure("pdftoppm", &output));
+        .arg(&prefix);
+    let output = run_command_with_timeout(&mut command, "pdftoppm", 60, 4 * 1024 * 1024)
+        .map_err(|(not_found, msg)| {
+            if not_found {
+                OCR_TOOLS_NOT_FOUND.to_string()
+            } else {
+                msg
+            }
+        })?;
+    if output.status != 0 {
+        return Err(tool_failure_buf("pdftoppm", &output));
     }
     // pdftoppm zero-pads the page number to the document's page-count
     // width, so scan for the single rendered PNG instead of guessing.
@@ -1834,37 +1892,143 @@ fn excerpt(text: &str) -> String {
     if text.chars().count() <= 600 {
         return text.to_string();
     }
-    let skip = text.len() - text.char_indices().nth_back(600).map_or(0, |(i, _)| i);
-    format!("...{}", &text[skip..])
+    let start = text.char_indices().nth_back(599).map_or(0, |(i, _)| i);
+    format!("...{}", &text[start..])
 }
 
 #[cfg(not(target_os = "android"))]
-fn tool_failure(tool: &str, output: &std::process::Output) -> String {
+struct CmdOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    status: i32,
+}
+
+#[cfg(not(target_os = "android"))]
+fn read_pipe_capped<R: Read>(mut pipe: R, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < cap {
+                    let take = n.min(cap - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Run a child process with timeout and capped stdout/stderr buffers so hung
+/// external helpers cannot freeze a worker thread or exhaust memory.
+#[cfg(not(target_os = "android"))]
+fn run_command_with_timeout(
+    command: &mut Command,
+    tool: &str,
+    budget_secs: u64,
+    max_output_bytes: usize,
+) -> Result<CmdOutput, (bool, String)> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    no_window(command);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err((true, format!("{tool} not found")));
+        }
+        Err(e) => return Err((false, format!("Could not start {tool}: {e}"))),
+    };
+    let out_pipe = child.stdout.take().expect("stdout piped");
+    let err_pipe = child.stderr.take().expect("stderr piped");
+    let err_cap = (max_output_bytes / 4).max(256 * 1024).min(max_output_bytes);
+    let out_thread = std::thread::spawn(move || read_pipe_capped(out_pipe, max_output_bytes));
+    let err_thread = std::thread::spawn(move || read_pipe_capped(err_pipe, err_cap));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(budget_secs);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err((
+                        false,
+                        format!("{tool} timed out after {budget_secs} seconds"),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err((false, format!("{tool} failed to run: {e}")));
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(CmdOutput {
+        stdout,
+        stderr,
+        status: status.code().unwrap_or(-1),
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+fn tool_failure_buf(tool: &str, output: &CmdOutput) -> String {
     let mut message = String::from_utf8_lossy(&output.stderr).into_owned();
     if message.trim().is_empty() {
         message = String::from_utf8_lossy(&output.stdout).into_owned();
     }
-    let code = output
-        .status
-        .code()
-        .map(|code| code.to_string())
-        .unwrap_or_else(|| output.status.to_string());
     if message.trim().is_empty() {
-        format!("{tool} failed with exit code {code}")
+        format!("{tool} failed with exit code {}", output.status)
     } else {
-        format!("{tool} failed with exit code {code}: {}", excerpt(&message))
+        format!(
+            "{tool} failed with exit code {}: {}",
+            output.status,
+            excerpt(&message)
+        )
     }
 }
 
 #[cfg(not(target_os = "android"))]
-fn make_temp_dir(tag: &str) -> Result<PathBuf, String> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("wordhunter-{tag}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir)
+struct TempDir(PathBuf);
+
+#[cfg(not(target_os = "android"))]
+impl TempDir {
+    fn new(tag: &str) -> Result<Self, String> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "wordhunter-{tag}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok(TempDir(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// A failed tesseract attempt; `language_load_failure` marks the
@@ -1904,24 +2068,22 @@ fn tesseract_once(
     if let Some(code) = lang_code {
         command.arg("-l").arg(code);
     }
-    command.stdin(Stdio::null());
-    no_window(&mut command);
-    let output = match command.output() {
+    let output = match run_command_with_timeout(&mut command, "tesseract", 120, 16 * 1024 * 1024) {
         Ok(output) => output,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err((true, _)) => {
             return Err(TesseractFailure {
                 message: OCR_TOOLS_NOT_FOUND.to_string(),
                 language_load_failure: false,
             });
         }
-        Err(e) => {
+        Err((false, msg)) => {
             return Err(TesseractFailure {
-                message: format!("Could not start tesseract: {e}"),
+                message: msg,
                 language_load_failure: false,
             });
         }
     };
-    if !output.status.success() {
+    if output.status != 0 {
         let combined = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stderr),
@@ -1931,7 +2093,7 @@ fn tesseract_once(
             || combined.contains("Error opening data file")
             || combined.contains("specified language");
         return Err(TesseractFailure {
-            message: tool_failure("tesseract", &output),
+            message: tool_failure_buf("tesseract", &output),
             language_load_failure,
         });
     }
@@ -1947,10 +2109,8 @@ fn tesseract_once(
 
 #[cfg(not(target_os = "android"))]
 fn tesseract_pdf_pages(path: &Path, lang: &str) -> Result<Vec<PdfOcrPage>, String> {
-    let tmp = make_temp_dir("ocr-pdf")?;
-    let result = tesseract_pdf_pages_inner(path, &tmp, lang);
-    let _ = std::fs::remove_dir_all(&tmp);
-    result
+    let tmp = TempDir::new("ocr-pdf")?;
+    tesseract_pdf_pages_inner(path, tmp.path(), lang)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1965,19 +2125,21 @@ fn tesseract_pdf_pages_inner(
         .arg("-png")
         .arg("-r")
         .arg("200")
+        .arg("-l")
+        .arg(MAX_OCR_PAGES.to_string())
+        .arg("--")
         .arg(path)
-        .arg(&prefix)
-        .stdin(Stdio::null());
-    no_window(&mut command);
-    let output = match command.output() {
-        Ok(output) => output,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(OCR_TOOLS_NOT_FOUND.to_string());
-        }
-        Err(e) => return Err(format!("Could not start pdftoppm: {e}")),
-    };
-    if !output.status.success() {
-        return Err(tool_failure("pdftoppm", &output));
+        .arg(&prefix);
+    let output = run_command_with_timeout(&mut command, "pdftoppm", 180, 4 * 1024 * 1024)
+        .map_err(|(not_found, msg)| {
+            if not_found {
+                OCR_TOOLS_NOT_FOUND.to_string()
+            } else {
+                msg
+            }
+        })?;
+    if output.status != 0 {
+        return Err(tool_failure_buf("pdftoppm", &output));
     }
 
     let mut pages: Vec<PathBuf> = std::fs::read_dir(tmp)
@@ -2062,24 +2224,22 @@ fn tesseract_tsv_once(
     if let Some(code) = lang_code {
         command.arg("-l").arg(code);
     }
-    command.stdin(Stdio::null());
-    no_window(&mut command);
-    let output = match command.output() {
+    let output = match run_command_with_timeout(&mut command, "tesseract", 120, 16 * 1024 * 1024) {
         Ok(output) => output,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err((true, _)) => {
             return Err(TesseractFailure {
                 message: OCR_TOOLS_NOT_FOUND.to_string(),
                 language_load_failure: false,
             });
         }
-        Err(e) => {
+        Err((false, msg)) => {
             return Err(TesseractFailure {
-                message: format!("Could not start tesseract: {e}"),
+                message: msg,
                 language_load_failure: false,
             });
         }
     };
-    if !output.status.success() {
+    if output.status != 0 {
         let combined = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stderr),
@@ -2089,7 +2249,7 @@ fn tesseract_tsv_once(
             || combined.contains("Error opening data file")
             || combined.contains("specified language");
         return Err(TesseractFailure {
-            message: tool_failure("tesseract", &output),
+            message: tool_failure_buf("tesseract", &output),
             language_load_failure,
         });
     }
@@ -2120,16 +2280,10 @@ fn tesseract_tsv_once(
     Ok(words)
 }
 
-/// `(width, height)` from a PNG file's IHDR chunk; `None` otherwise.
+/// `(width, height)` from an image file header via `image::image_dimensions`.
 #[cfg(not(target_os = "android"))]
 fn png_size(path: &Path) -> Option<(f64, f64)> {
-    let mut header = [0u8; 24];
-    File::open(path).ok()?.read_exact(&mut header).ok()?;
-    if header[..8] != [137, 80, 78, 71, 13, 10, 26, 10] || &header[12..16] != b"IHDR" {
-        return None;
-    }
-    let width = u32::from_be_bytes(header[16..20].try_into().ok()?);
-    let height = u32::from_be_bytes(header[20..24].try_into().ok()?);
+    let (width, height) = image::image_dimensions(path).ok()?;
     (width > 0 && height > 0).then_some((f64::from(width), f64::from(height)))
 }
 
@@ -2169,10 +2323,15 @@ fn ocr_lang_base(lang: &str) -> String {
 /// empty->`en` fallback.
 #[cfg(not(target_os = "android"))]
 fn paddle_runner_lang(base: &str) -> String {
-    if base.is_empty() {
+    let cleaned: String = base
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_' || *c == '-')
+        .take(16)
+        .collect();
+    if cleaned.is_empty() {
         "en".to_string()
     } else {
-        base.to_string()
+        cleaned
     }
 }
 
@@ -2232,23 +2391,26 @@ fn find_paddle_runner() -> Option<PathBuf> {
             candidates.push(dir.join("ocr-runtime").join(name));
         }
     }
-    candidates.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("src-tauri")
-            .join("ocr-runtime")
-            .join("bin")
-            .join(name),
-    );
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors() {
-            candidates.push(
-                ancestor
-                    .join("src-tauri")
-                    .join("ocr-runtime")
-                    .join("bin")
-                    .join(name),
-            );
+    #[cfg(debug_assertions)]
+    {
+        candidates.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("src-tauri")
+                .join("ocr-runtime")
+                .join("bin")
+                .join(name),
+        );
+        if let Ok(cwd) = std::env::current_dir() {
+            for ancestor in cwd.ancestors() {
+                candidates.push(
+                    ancestor
+                        .join("src-tauri")
+                        .join("ocr-runtime")
+                        .join("bin")
+                        .join(name),
+                );
+            }
         }
     }
     candidates.into_iter().find(|path| path.is_file())
@@ -2280,10 +2442,13 @@ fn run_paddle_runner(
     max_pages: u64,
     lang: &str,
 ) -> Result<Vec<PdfOcrPage>, String> {
-    let tmp = make_temp_dir("paddleocr")?;
-    let result = run_paddle_runner_inner(runner, input, max_pages, lang, &tmp);
-    let _ = std::fs::remove_dir_all(&tmp);
-    result
+    let tmp = TempDir::new("paddleocr")?;
+    let capped_pages = if max_pages == 0 {
+        MAX_OCR_PAGES as u64
+    } else {
+        max_pages.min(MAX_OCR_PAGES as u64)
+    };
+    run_paddle_runner_inner(runner, input, capped_pages, lang, tmp.path())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -2322,26 +2487,29 @@ fn run_paddle_runner_inner(
             .arg("--max-pages")
             .arg(max_pages.to_string())
             .arg("--device")
-            .arg(device)
-            .stdin(Stdio::null());
+            .arg(device);
         if let Some(models_dir) = &models_dir {
             command.arg("--models-dir").arg(models_dir);
         }
         if let Some(parent) = runner.parent() {
             command.current_dir(parent);
         }
-        no_window(&mut command);
-        let output = match command.output() {
+        let output = match run_command_with_timeout(
+            &mut command,
+            "PaddleOCR runner",
+            300,
+            16 * 1024 * 1024,
+        ) {
             Ok(output) => output,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err((true, _)) => {
                 return Err(format!("PaddleOCR runner not found: {}", runner.display()));
             }
-            Err(e) => return Err(format!("Could not start PaddleOCR runner: {e}")),
+            Err((false, msg)) => return Err(msg),
         };
-        if !output.status.success() {
+        if output.status != 0 {
             let error = format!(
                 "PaddleOCR runner failed (device {device}): {}",
-                tool_failure("runner", &output)
+                tool_failure_buf("runner", &output)
             );
             if device == "auto" {
                 accelerated_error = Some(error);
@@ -2506,10 +2674,8 @@ pub fn mobi_text(path: &Path) -> Result<String, String> {
 /// MOBI/AZW cover and metadata into the EPUB).
 #[cfg(not(target_os = "android"))]
 pub fn mobi_text_and_cover(path: &Path) -> Result<(String, Option<String>, String), String> {
-    let tmp = make_temp_dir("mobi")?;
-    let result = mobi_text_inner(path, &tmp);
-    let _ = std::fs::remove_dir_all(&tmp);
-    result
+    let tmp = TempDir::new("mobi")?;
+    mobi_text_inner(path, tmp.path())
 }
 
 /// MOBI/AZW conversion needs a Calibre subprocess the Android build has no
@@ -2556,15 +2722,15 @@ fn mobi_text_inner(path: &Path, tmp: &Path) -> Result<(String, Option<String>, S
     let target = tmp.join("converted.epub");
     for bin in ebook_convert_candidates() {
         let mut command = Command::new(&bin);
-        command.arg(path).arg(&target).stdin(Stdio::null());
-        no_window(&mut command);
-        let output = match command.output() {
-            Ok(output) => output,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("Could not start ebook-convert: {e}")),
-        };
-        if !output.status.success() {
-            return Err(tool_failure("ebook-convert", &output));
+        command.arg("--").arg(path).arg(&target);
+        let output =
+            match run_command_with_timeout(&mut command, "ebook-convert", 180, 4 * 1024 * 1024) {
+                Ok(output) => output,
+                Err((true, _)) => continue,
+                Err((false, msg)) => return Err(msg),
+            };
+        if output.status != 0 {
+            return Err(tool_failure_buf("ebook-convert", &output));
         }
         return epub_text_and_cover(&target);
     }
@@ -2584,6 +2750,10 @@ fn mobi_text_inner(path: &Path, tmp: &Path) -> Result<(String, Option<String>, S
 /// `subtitles::parse_vtt` normalization (tag/ASS/bracket stripping,
 /// duplicate collapsing) with cue-level joining.
 pub fn subtitle_text(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > SUBTITLE_MAX_FILE_BYTES {
+        return Err("Subtitle file exceeds the 32 MiB limit.".to_string());
+    }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let raw = String::from_utf8_lossy(&bytes).into_owned();
     let text = parse_subtitle_text(&raw);
@@ -2773,59 +2943,21 @@ fn run_ytdlp(
     args: &[String],
     budget_secs: u64,
 ) -> Result<(Vec<u8>, Vec<u8>, i32), String> {
-    use std::io::Read as _;
     let mut command = Command::new(bin);
-    command
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err("yt-dlp not found — install yt-dlp or set WORDHUNTER_YTDLP".to_string());
+    command.args(args);
+    match run_command_with_timeout(&mut command, "yt-dlp", budget_secs, 32 * 1024 * 1024) {
+        Ok(out) => Ok((out.stdout, out.stderr, out.status)),
+        Err((true, _)) => {
+            Err("yt-dlp not found — install yt-dlp or set WORDHUNTER_YTDLP".to_string())
         }
-        Err(e) => return Err(format!("Could not start yt-dlp: {e}")),
-    };
-    let mut out_pipe = child.stdout.take().expect("stdout piped");
-    let out_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let mut err_pipe = child.stderr.take().expect("stderr piped");
-    let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(budget_secs);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_thread.join();
-                    let _ = err_thread.join();
-                    return Err(format!(
-                        "yt-dlp timed out after {budget_secs} seconds — check the URL and your connection."
-                    ));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+        Err((false, msg)) => {
+            if msg.contains("timed out") {
+                Err(format!("{msg} — check the URL and your connection."))
+            } else {
+                Err(msg)
             }
-            Err(e) => return Err(format!("yt-dlp failed to run: {e}")),
         }
-    };
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
-    Ok((stdout, stderr, status.code().unwrap_or(-1)))
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -3212,10 +3344,47 @@ fn yt_caption_body_to_text(raw: &str) -> String {
     parse_subtitle_text(raw)
 }
 
+#[cfg(not(target_os = "android"))]
+fn is_safe_yt_caption_url(url: &str) -> bool {
+    let Some(rest) = url.trim().strip_prefix("https://") else {
+        return false;
+    };
+    if rest.contains(['\\', '\r', '\n', '\0']) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "youtube-nocookie.com"
+        || host.ends_with(".youtube-nocookie.com")
+        || host.ends_with(".googlevideo.com")
+        || host.ends_with(".ytimg.com")
+}
+
+#[cfg(not(target_os = "android"))]
+fn is_safe_yt_track_lang(lang: &str) -> bool {
+    !lang.is_empty()
+        && lang.len() <= 24
+        && lang
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Direct caption download for a scraped track (production
 /// `download_caption_text_direct`).
 #[cfg(not(target_os = "android"))]
 fn yt_download_caption_direct(base_url: &str) -> Result<String, String> {
+    if !is_safe_yt_caption_url(base_url) {
+        return Err("Rejected unexpected YouTube caption URL host.".to_string());
+    }
     let raw = yt_fetch_text(&yt_format_caption_url(base_url), YT_MAX_CAPTION_BODY)?;
     Ok(yt_caption_body_to_text(&raw))
 }
@@ -3230,19 +3399,15 @@ pub fn youtube_video_tracks(url: &str) -> Result<YtVideoInfo, String> {
     if url.is_empty() {
         return Err("Paste a YouTube URL first.".to_string());
     }
-    let strict_id = yt_video_id_strict(url);
-    let (page, page_error): (Option<YtVideoInfo>, String) = match &strict_id {
-        Ok(id) => match yt_scrape_video_info(id) {
-            Ok(info) if !info.tracks.is_empty() => return Ok(info),
-            Ok(info) => (Some(info), "the watch page lists no captions".to_string()),
-            Err(error) => (None, error),
-        },
-        Err(_) => (None, "could not parse a YouTube video id".to_string()),
+    let video_id = yt_video_id_strict(url)
+        .map_err(|_| "Enter a valid YouTube video URL or 11-character video ID.".to_string())?;
+    let canonical_url = yt_watch_url(&video_id);
+    let (page, page_error): (Option<YtVideoInfo>, String) = match yt_scrape_video_info(&video_id) {
+        Ok(info) if !info.tracks.is_empty() => return Ok(info),
+        Ok(info) => (Some(info), "the watch page lists no captions".to_string()),
+        Err(error) => (None, error),
     };
-    match (
-        ytdlp_video_tracks(url, strict_id.as_ref().ok().map(|s| s.as_str())),
-        page,
-    ) {
+    match (ytdlp_video_tracks(&canonical_url, Some(&video_id)), page) {
         (Ok(Some(found)), _) => Ok(found),
         // The page was read and lists no captions, and there is no
         // yt-dlp to ask: the video has none.
@@ -3263,6 +3428,7 @@ fn ytdlp_video_tracks(url: &str, strict_id: Option<&str>) -> Result<Option<YtVid
         "--skip-download",
         "--no-playlist",
         "--no-warnings",
+        "--",
         url,
     ]
     .iter()
@@ -3339,15 +3505,15 @@ fn youtube_captions_for_track_via_ytdlp(url: &str, track: &YtTrack) -> Result<St
     if url.is_empty() {
         return Err("Paste a YouTube URL first.".to_string());
     }
+    let video_id = yt_video_id_strict(url)
+        .map_err(|_| "Enter a valid YouTube video URL or 11-character video ID.".to_string())?;
+    if !is_safe_yt_track_lang(&track.language) {
+        return Err("Invalid caption language code.".to_string());
+    }
+    let canonical_url = yt_watch_url(&video_id);
     let bin = yt_dlp_bin();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let tmp = std::env::temp_dir().join(format!("wordhunter-yt-{}-{stamp}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    let template = tmp.join("cap.%(ext)s");
+    let tmp = TempDir::new("yt")?;
+    let template = tmp.path().join("cap.%(ext)s");
     let write_flag = if track.auto {
         "--write-auto-subs"
     } else {
@@ -3365,10 +3531,11 @@ fn youtube_captions_for_track_via_ytdlp(url: &str, track: &YtTrack) -> Result<St
         "--no-warnings".to_string(),
         "-o".to_string(),
         template.to_string_lossy().to_string(),
-        url.to_string(),
+        "--".to_string(),
+        canonical_url,
     ]
     .to_vec();
-    let result = run_ytdlp(&bin, &args, 110)
+    run_ytdlp(&bin, &args, 110)
         .and_then(|(_stdout, stderr, code)| {
             if code != 0 {
                 Err(ytdlp_error_message(&stderr, code))
@@ -3377,7 +3544,7 @@ fn youtube_captions_for_track_via_ytdlp(url: &str, track: &YtTrack) -> Result<St
             }
         })
         .and_then(|()| {
-            let mut vtt_files: Vec<std::path::PathBuf> = std::fs::read_dir(&tmp)
+            let mut vtt_files: Vec<std::path::PathBuf> = std::fs::read_dir(tmp.path())
                 .map_err(|e| e.to_string())?
                 .filter_map(|entry| entry.ok().map(|entry| entry.path()))
                 .filter(|path| {
@@ -3395,9 +3562,7 @@ fn youtube_captions_for_track_via_ytdlp(url: &str, track: &YtTrack) -> Result<St
                 return Err("no captions found".to_string());
             }
             Ok(text)
-        });
-    let _ = std::fs::remove_dir_all(&tmp);
-    result
+        })
 }
 
 /// YouTube captions need a yt-dlp subprocess, which the Android build has

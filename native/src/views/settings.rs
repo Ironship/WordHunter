@@ -46,10 +46,26 @@ fn ai_models_url(endpoint: &str) -> String {
     format!("{trimmed}/v1/models")
 }
 
+fn ai_host(url: &str) -> Option<String> {
+    let (_, rest) = url.trim().split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = if let Some(inner) = host_port.strip_prefix('[') {
+        inner.split(']').next()?
+    } else {
+        host_port.split(':').next()?
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
 fn fetch_ai_models(endpoint: &str, api_key: &str) -> Result<Vec<String>, String> {
     let url = ai_models_url(endpoint);
+    if !crate::app::is_safe_ai_endpoint(&url) {
+        return Err("Rejected unsafe AI endpoint URL (use https:// or localhost).".to_string());
+    }
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(15))
+        .redirects(0)
         .build();
     let mut req = agent.get(&url);
     if !api_key.trim().is_empty() {
@@ -58,11 +74,17 @@ fn fetch_ai_models(endpoint: &str, api_key: &str) -> Result<Vec<String>, String>
     let resp = req
         .call()
         .map_err(|e| format!("Failed to fetch models from {url}: {e}"))?;
-    let body = resp
-        .into_string()
-        .map_err(|e| format!("Invalid response body: {e}"))?;
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(resp.into_reader(), 2 * 1024 * 1024 + 1),
+        &mut raw,
+    )
+    .map_err(|e| format!("Invalid response body: {e}"))?;
+    if raw.len() > 2 * 1024 * 1024 {
+        return Err("Models response exceeded 2 MiB limit.".to_string());
+    }
     let json: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("Invalid JSON response: {e}"))?;
+        serde_json::from_slice(&raw).map_err(|e| format!("Invalid JSON response: {e}"))?;
     let mut ids: Vec<String> = json
         .get("data")
         .and_then(|d| d.as_array())
@@ -155,6 +177,25 @@ fn production_dir_draft() -> &'static Mutex<Option<String>> {
 /// as a different path — the field is editable for that case.
 fn default_production_dir() -> std::path::PathBuf {
     crate::store::default_production_dir()
+}
+
+fn clear_all_drafts() {
+    *learning_lang_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *dictionary_url_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *ai_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *ai_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *deepl_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *lmstudio_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *lmstudio_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn is_valid_profile_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 16
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 /// One production-style settings card: panel fill, hairline border (red-tinted
@@ -287,9 +328,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     .step_by(5.0)
                                     .show_value(false),
                             );
-                            if response.changed() {
+                            if response.drag_stopped() || (response.changed() && !response.dragged())
+                            {
                                 app.data.prefs.ui_scale = scale;
                                 app.save();
+                            } else if response.changed() {
+                                app.data.prefs.ui_scale = scale;
                             }
                         },
                     );
@@ -377,6 +421,53 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     });
                     muted_note(ui, tokens, app.t("settings.coversHint"));
+                    // Graphics renderer (GPU acceleration via wgpu DX12/Vulkan/Metal/GLES or Glow).
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        ui.add_space(6.0);
+                        let gpu = crate::profiler::gpu_info();
+                        label_row(ui, tokens, "Graphics renderer", |ui| {
+                            let current = app.store.graphics_renderer();
+                            let label = match current.as_str() {
+                                "glow" => "OpenGL (Glow compatibility)",
+                                _ => "Auto (GPU - DX12/Vulkan/Metal)",
+                            };
+                            let mut chosen: Option<&str> = None;
+                            egui::ComboBox::from_id_salt("settings-graphics-renderer")
+                                .selected_text(label)
+                                .show_ui(ui, |ui| {
+                                    for (code, text) in [
+                                        ("auto", "Auto (GPU - DX12/Vulkan/Metal)"),
+                                        ("glow", "OpenGL (Glow compatibility)"),
+                                    ] {
+                                        if ui.selectable_label(current == code, text).clicked() {
+                                            chosen = Some(code);
+                                        }
+                                    }
+                                });
+                            if let Some(code) = chosen {
+                                if code != current {
+                                    match app.store.set_graphics_renderer(code) {
+                                        Ok(()) => app.set_status(
+                                            "Renderer preference saved — takes effect on next launch.",
+                                        ),
+                                        Err(e) => app.set_status(format!(
+                                            "Could not save renderer preference: {e}"
+                                        )),
+                                    }
+                                }
+                            }
+                        });
+                        if !gpu.trim().is_empty() {
+                            muted_note(ui, tokens, format!("Active adapter: {gpu}"));
+                        }
+                        muted_note(
+                            ui,
+                            tokens,
+                            "Takes effect on next launch. Switch to OpenGL (Glow) only if your GPU driver has artifacts."
+                                .to_string(),
+                        );
+                    }
                 },
             );
 
@@ -412,6 +503,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         if code != app.data.prefs.learning_language {
                             app.data.ensure_profile(&code, locale_display_name(&code));
                             app.data.prefs.learning_language = code.clone();
+                            app.notify_data_replaced();
+                            clear_all_drafts();
                             app.save();
                             app.set_status(format!("Learning language: {code}"));
                         }
@@ -433,9 +526,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         drop(draft);
                         if ui.button("Add / switch profile").clicked() {
                             let code = typed.trim().to_lowercase();
-                            if !code.is_empty() {
+                            if !is_valid_profile_code(&code) {
+                                app.set_status(
+                                    "Profile code must be 1–16 chars: lowercase letters, digits, '_' or '-'.",
+                                );
+                            } else {
                                 app.data.ensure_profile(&code, &code);
                                 app.data.prefs.learning_language = code.clone();
+                                app.notify_data_replaced();
+                                clear_all_drafts();
                                 app.save();
                                 app.set_status(format!("Learning language: {code}"));
                             }
@@ -493,10 +592,28 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         egui::Slider::new(&mut app.data.prefs.reader_font_size, 12.0..=32.0)
                             .text(size_label),
                     );
-                    if resp.changed() {
+                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                         app.save();
                     }
                 });
+                label_row(
+                    ui,
+                    tokens,
+                    "Disable pagination (continuous dynamic loading)",
+                    |ui| {
+                        let mut enabled = app.data.prefs.reader_continuous_scroll;
+                        if ui.checkbox(&mut enabled, "").changed() {
+                            app.data.prefs.reader_continuous_scroll = enabled;
+                            app.save();
+                        }
+                    },
+                );
+                muted_note(
+                    ui,
+                    tokens,
+                    "Streams the whole book in a virtualized viewport — only visible paragraphs are laid out."
+                        .to_string(),
+                );
                 // In-text review while reading (production `inTextReview`,
                 // default on; the reader toolbar checkbox and plain 'r' toggle
                 // the same pref).
@@ -668,10 +785,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 label_row(ui, tokens, &app.t("reader.resizeWordPanel"), |ui| {
                     let width_label = format!("{}px", app.data.prefs.reader_sidebar_width);
                     let resp = ui.add(
-                        egui::Slider::new(&mut app.data.prefs.reader_sidebar_width, 300..=720)
+                        egui::Slider::new(&mut app.data.prefs.reader_sidebar_width, 340..=720)
                             .text(width_label),
                     );
-                    if resp.changed() {
+                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                         app.save();
                     }
                 });
@@ -681,7 +798,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         egui::Slider::new(&mut app.data.prefs.library_sidebar_width, 280..=600)
                             .text(width_label),
                     );
-                    if resp.changed() {
+                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                         app.save();
                     }
                 });
@@ -762,7 +879,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         let current = app.data.prefs.srs_algorithm.clone();
                         let mut chosen: Option<String> = None;
                         egui::ComboBox::from_id_salt("settings-srs")
-                            .selected_text(current.clone())
+                            .selected_text(match current.as_str() {
+                                "fsrs" => "FSRS",
+                                _ => "SM-2",
+                            })
                             .show_ui(ui, |ui| {
                                 for (code, label) in [("sm2", "SM-2"), ("fsrs", "FSRS")] {
                                     if ui.selectable_label(current == code, label).clicked() {
@@ -998,6 +1118,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             }
                         }
                     });
+                    #[cfg(not(target_os = "android"))]
                     label_row(
                         ui,
                         tokens,
@@ -1017,14 +1138,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             );
                             if response.changed() {
                                 // Production slider steps by 5% and previews the
-                                // "new" motif on change while sounds are enabled.
+                                // "new" motif only when the 5% step actually changes.
                                 let stepped = (volume * 20.0).round() / 20.0;
+                                let changed_step =
+                                    (stepped - app.data.prefs.status_sound_volume).abs() > 0.001;
                                 app.data.prefs.status_sound_volume = stepped;
                                 crate::tts::set_status_sound_volume(stepped);
-                                app.save();
-                                if enabled && stepped > 0.0 {
+                                if changed_step && enabled && stepped > 0.0 {
                                     crate::tts::play_status_sound(VocabStatus::New);
                                 }
+                            }
+                            if response.drag_stopped() || (response.changed() && !response.dragged())
+                            {
+                                app.save();
                             }
                         },
                     );
@@ -1063,14 +1189,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             }
                         }
                     });
-                    // Edge Neural TTS (production `useEdgeTts`).
-                    label_row(ui, tokens, &app.t("settings.useEdgeTts"), |ui| {
-                        let r = ui.checkbox(&mut app.data.prefs.use_edge_tts, "");
-                        if r.changed() {
-                            app.save();
-                        }
-                    });
-                    muted_note(ui, tokens, app.t("settings.useEdgeTtsHint"));
+                    // Edge Neural TTS (desktop only; Android uses system TTS).
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        label_row(ui, tokens, &app.t("settings.useEdgeTts"), |ui| {
+                            let r = ui.checkbox(&mut app.data.prefs.use_edge_tts, "");
+                            if r.changed() {
+                                app.save();
+                            }
+                        });
+                        muted_note(ui, tokens, app.t("settings.useEdgeTtsHint"));
+                    }
                     // Auto-read focused word (production
                     // `autoTtsOnWordFocus`).
                     label_row(ui, tokens, &app.t("settings.autoTtsOnWordFocus"), |ui| {
@@ -1173,9 +1302,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     let buf = draft.get_or_insert_with(|| app.data.prefs.dictionary_url.clone());
+                    let field_w = ui.available_width().min(320.0);
                     ui.add(
                         egui::TextEdit::singleline(buf)
-                            .desired_width(320.0)
+                            .desired_width(field_w)
                             .hint_text("https://…/{{word}}"),
                     );
                     let typed = buf.clone();
@@ -1246,9 +1376,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         let buf = draft.get_or_insert_with(|| app.data.prefs.ai_endpoint.clone());
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
+                                let field_w = (ui.available_width() - 72.0).clamp(160.0, 320.0);
                                 ui.add(
                                     egui::TextEdit::singleline(buf)
-                                        .desired_width(320.0)
+                                        .desired_width(field_w)
                                         .hint_text("https://api.openai.com/v1/chat/completions"),
                                 );
                                 if ui
@@ -1325,21 +1456,36 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             .clicked()
                         {
                             let ep = endpoint_typed.trim().to_string();
-                            let key = app.data.prefs.ai_api_key.clone();
-                            let (tx, rx) = mpsc::channel();
-                            {
-                                let mut st =
-                                    ai_models_state().lock().unwrap_or_else(|e| e.into_inner());
-                                st.for_endpoint = ep.clone();
-                                st.loading = true;
-                                st.error = None;
-                                st.models.clear();
-                                st.rx = Some(rx);
+                            let draft_key = ai_api_key_draft()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let same_host = ai_host(&ep)
+                                .zip(ai_host(&app.data.prefs.ai_endpoint))
+                                .is_some_and(|(a, b)| a == b);
+                            let key = match draft_key {
+                                Some(typed) if typed != app.data.prefs.ai_api_key => typed,
+                                _ if same_host => app.data.prefs.ai_api_key.clone(),
+                                _ => String::new(),
+                            };
+                            if !crate::app::is_safe_ai_endpoint(&ai_models_url(&ep)) {
+                                app.set_status("Rejected unsafe AI endpoint URL.");
+                            } else {
+                                let (tx, rx) = mpsc::channel();
+                                {
+                                    let mut st =
+                                        ai_models_state().lock().unwrap_or_else(|e| e.into_inner());
+                                    st.for_endpoint = ep.clone();
+                                    st.loading = true;
+                                    st.error = None;
+                                    st.models.clear();
+                                    st.rx = Some(rx);
+                                }
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(fetch_ai_models(&ep, &key));
+                                });
+                                ui.ctx().request_repaint_after_secs(0.2);
                             }
-                            std::thread::spawn(move || {
-                                let _ = tx.send(fetch_ai_models(&ep, &key));
-                            });
-                            ui.ctx().request_repaint_after_secs(0.2);
                         }
                         if !models_for_cur.is_empty() {
                             let mut picked: Option<String> = None;
@@ -1355,7 +1501,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             if let Some(m) = picked {
                                 *buf = m.clone();
                                 model_typed = m.clone();
+                                app.data.prefs.ai_endpoint = endpoint_typed.clone();
                                 app.data.prefs.ai_model = m;
+                                if let Some(k) = ai_api_key_draft()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone()
+                                {
+                                    app.data.prefs.ai_api_key = k;
+                                }
                                 app.save();
                             }
                         }
@@ -1368,9 +1522,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         let mut draft =
                             ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner());
                         let buf = draft.get_or_insert_with(|| app.data.prefs.ai_api_key.clone());
+                        let field_w = ui.available_width().min(320.0);
                         ui.add(
                             egui::TextEdit::singleline(buf)
-                                .desired_width(320.0)
+                                .desired_width(field_w)
                                 .password(true)
                                 .hint_text("sk-…"),
                         );
@@ -1457,7 +1612,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 ("google", "Google"),
                                 ("deepl", "DeepL"),
                                 ("lmstudio", "LM Studio"),
-                                ("offline", "Offline (Argos)"),
+                                ("offline", "Offline (Argos — unavailable in native)"),
                             ] {
                                 if ui.selectable_label(current == code, label).clicked() {
                                     chosen = Some(code.to_string());
@@ -1622,7 +1777,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
             });
 
-            // --- Production data import ----------------------------------------------
+            // --- Production data import (desktop only) -------------------------------
+            #[cfg(not(target_os = "android"))]
             section_card(ui, tokens, "Production data", false, |ui| {
                 let mut path_str = String::new();
                 label_row(ui, tokens, "Production data directory", |ui| {
@@ -1631,9 +1787,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .unwrap_or_else(|e| e.into_inner());
                     let buf =
                         draft.get_or_insert_with(|| default_production_dir().display().to_string());
+                    let field_w = ui.available_width().min(320.0);
                     ui.add(
                         egui::TextEdit::singleline(buf)
-                            .desired_width(320.0)
+                            .desired_width(field_w)
                             .hint_text("Production data directory"),
                     );
                     path_str = buf.clone();
@@ -1642,9 +1799,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 muted_note(
                     ui,
                     tokens,
-                    "Desktop uses the shared WordHunter records/v1 store by default \
-             (set WORDHUNTER_NATIVE_RECORDS_DIR=none to isolate). Use this button \
-             to manually re-import from any records/v1 directory."
+                    "Desktop uses the shared WordHunter records/v1 store by default. \
+                     Use this button to manually re-import from any records/v1 directory."
                         .to_string(),
                 );
                 ui.add_space(6.0);
@@ -1678,29 +1834,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 }
                             }
                             app.data = data;
+                            app.notify_data_replaced();
                             app.save();
-                            app.reload_locale();
-                            app.selected_text_id = app.data.texts.first().map(|t| t.id.clone());
-                            *learning_lang_draft()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = None;
-                            *dictionary_url_draft()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = None;
-                            *ai_endpoint_draft()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = None;
-                            *ai_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
-                            *ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
-                            *deepl_api_key_draft()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = None;
-                            *lmstudio_endpoint_draft()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = None;
-                            *lmstudio_model_draft()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = None;
+                            clear_all_drafts();
                             app.set_status(format!(
                                 "Imported {} texts, {} words ({} profiles).",
                                 report.texts, report.vocab_words, report.profiles
@@ -1733,30 +1869,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     *armed = false;
                     drop(armed);
                     app.data = crate::model::seed_data();
-                    app.selected_text_id = app.data.texts.first().map(|t| t.id.clone());
+                    app.notify_data_replaced();
                     app.save();
-                    app.reload_locale();
                     app.set_status("App data reset to defaults.");
-                    *learning_lang_draft()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
-                    *dictionary_url_draft()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
-                    *ai_endpoint_draft()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
-                    *ai_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    *ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    *deepl_api_key_draft()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
-                    *lmstudio_endpoint_draft()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
-                    *lmstudio_model_draft()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    clear_all_drafts();
                 }
             });
                 });
