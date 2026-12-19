@@ -229,28 +229,7 @@ fn paint_speaker_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Co
     );
 }
 
-/// Button with an optional inline shortcut badge painted inside its right edge.
-fn action_btn_with_kbd(
-    ui: &mut egui::Ui,
-    tokens: &crate::app::ThemeTokens,
-    label: &str,
-    kbd: Option<&str>,
-    accent_border: bool,
-    enabled: bool,
-    min_width: f32,
-) -> egui::Response {
-    action_btn_with_icon_kbd(
-        ui,
-        tokens,
-        None,
-        label,
-        kbd,
-        accent_border,
-        enabled,
-        min_width,
-    )
-}
-
+/// Button with an optional icon and inline shortcut badge inside its right edge.
 #[allow(clippy::too_many_arguments)]
 fn action_btn_with_icon_kbd(
     ui: &mut egui::Ui,
