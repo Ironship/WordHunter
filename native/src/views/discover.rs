@@ -581,7 +581,13 @@ fn author_names(book: &GutendexBook) -> String {
 
 /// Cover tile (64×88): renders a real cover image only when covers are enabled
 /// and a URL is present (no fake colored initial placeholders).
-fn draw_cover_tile(ui: &mut egui::Ui, _seed: &str, _title: &str, cover_url: &str, show_covers: bool) {
+fn draw_cover_tile(
+    ui: &mut egui::Ui,
+    _seed: &str,
+    _title: &str,
+    cover_url: &str,
+    show_covers: bool,
+) {
     if !show_covers || cover_url.trim().is_empty() {
         return;
     }

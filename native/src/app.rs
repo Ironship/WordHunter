@@ -1635,35 +1635,37 @@ impl eframe::App for WordHunterApp {
                         }
                         None => (0, 0, 0),
                     };
-                    let circle_icon_btn =
-                        |ui: &mut egui::Ui, icon: crate::svg_assets::UiIcon, size: f32, hover: &str| {
-                            let resp = ui
-                                .add(
-                                    egui::Button::new("")
-                                        .corner_radius(egui::CornerRadius::same(16))
-                                        .min_size(egui::vec2(32.0, 32.0))
-                                        .fill(tokens.panel_strong)
-                                        .stroke(egui::Stroke::new(1.0, tokens.line)),
-                                )
-                                .on_hover_text(hover);
-                            crate::svg_assets::paint_icon_at(
-                                ui.ctx(),
-                                ui.painter(),
-                                resp.rect.center(),
-                                size,
-                                icon,
-                                tokens.ink,
-                            );
-                            resp.clicked()
-                        };
+                    let circle_icon_btn = |ui: &mut egui::Ui,
+                                           icon: crate::svg_assets::UiIcon,
+                                           size: f32,
+                                           hover: &str| {
+                        let resp = ui
+                            .add(
+                                egui::Button::new("")
+                                    .corner_radius(egui::CornerRadius::same(16))
+                                    .min_size(egui::vec2(32.0, 32.0))
+                                    .fill(tokens.panel_strong)
+                                    .stroke(egui::Stroke::new(1.0, tokens.line)),
+                            )
+                            .on_hover_text(hover);
+                        crate::svg_assets::paint_icon_at(
+                            ui.ctx(),
+                            ui.painter(),
+                            resp.rect.center(),
+                            size,
+                            icon,
+                            tokens.ink,
+                        );
+                        resp.clicked()
+                    };
                     let active_theme_icon = crate::svg_assets::theme_icon(&theme);
                     if compact {
                         // Pocket header: hamburger + title on row 1, counts +
                         // circular refresh/theme buttons on row 2 (matching
                         // docs/screenshots/pocket-library.png).
                         ui.horizontal(|ui| {
-                            let (rect, response) =
-                                ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
+                            let (rect, response) = ui
+                                .allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
                             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                             let p = ui.painter().clone();
                             p.rect_filled(rect, egui::CornerRadius::same(6), tokens.accent);
@@ -1795,8 +1797,7 @@ impl eframe::App for WordHunterApp {
                                     );
                                     ui.add_space(12.0);
                                     ui.label(
-                                        egui::RichText::new(format!("{known}"))
-                                            .color(tokens.green),
+                                        egui::RichText::new(format!("{known}")).color(tokens.green),
                                     );
                                     crate::svg_assets::inline_icon(
                                         ui,
@@ -1859,7 +1860,8 @@ impl eframe::App for WordHunterApp {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new(&settings_label).color(tokens.muted),
+                                            egui::RichText::new(&settings_label)
+                                                .color(tokens.muted),
                                         )
                                         .fill(egui::Color32::TRANSPARENT)
                                         .stroke(egui::Stroke::new(1.0, tokens.line))

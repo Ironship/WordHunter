@@ -1642,9 +1642,13 @@ fn library_filter_row(
             } else {
                 st.sort_key.clone()
             };
-            if let Some(v) =
-                filter_combo(ui, "library-sort", &sort_options, &sort_current, Some(102.0))
-            {
+            if let Some(v) = filter_combo(
+                ui,
+                "library-sort",
+                &sort_options,
+                &sort_current,
+                Some(102.0),
+            ) {
                 st.sort_key = v;
             }
         });
