@@ -24,8 +24,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct FlashcardState {
     pub current_key: Option<String>,
     pub revealed: bool,
-    /// Optional shuffled order of queue keys (empty = queue order).
+    /// Optional shuffled order of queue keys (session-stable across midnight rollover).
     pub order: Vec<String>,
+    /// Learning-language profile the current `order` session belongs to.
+    pub session_profile: Option<String>,
     /// Wikipedia image picker ("Add image", production `renderImageSearch`):
     /// the worker resolves up to 3 thumbnail URLs into `candidates`; the
     /// key/lang/word snapshot keeps a late reply aimed at the right entry.
@@ -81,8 +83,8 @@ fn chars_equal_ignore_case(a: char, b: char) -> bool {
 
 /// Replace case-insensitive occurrences of `word` in `sentence` with `_____`,
 /// mirroring `maskWordInSentence` in the web app (word-boundary aware for
-/// alphabetic scripts). Deliberately simple: no separable-verb handling.
-fn mask_headword(sentence: &str, word: &str) -> String {
+/// alphabetic scripts).
+fn mask_word_in_sentence(sentence: &str, word: &str) -> String {
     let needle: Vec<char> = word.trim().chars().collect();
     if sentence.is_empty() || needle.is_empty() {
         return sentence.to_string();
@@ -110,6 +112,98 @@ fn mask_headword(sentence: &str, word: &str) -> String {
         i += 1;
     }
     out
+}
+
+/// German separable verb prefixes (mirrored from `src/web/js/tokenizer_v2.ts`).
+const GERMAN_SEPARABLE_PREFIXES: &[&str] = &[
+    "ab", "an", "auf", "aus", "bei", "ein", "fest", "her", "herein", "hin", "hinaus", "los", "mit",
+    "nach", "vor", "vorbei", "weg", "weiter", "zu", "zurück", "zusammen", "dran", "drauf", "raus",
+    "rein", "rüber", "runter",
+];
+
+/// Mask German separable verbs stored as a two-part headword (e.g. `"sieht aus"`
+/// in `"Sofort sieht alles wärmer aus."` -> `"Sofort _____ alles wärmer _____."`,
+/// issue #278). Keeps the intervening words visible.
+fn mask_separable_verb(sentence: &str, word: &str) -> String {
+    let parts: Vec<&str> = word.split_whitespace().collect();
+    if sentence.is_empty() || parts.len() != 2 {
+        return sentence.to_string();
+    }
+    let stem: Vec<char> = parts[0].chars().collect();
+    let prefix_lower = parts[1].to_lowercase();
+    if !GERMAN_SEPARABLE_PREFIXES.contains(&prefix_lower.as_str()) {
+        return sentence.to_string();
+    }
+    let prefix: Vec<char> = parts[1].chars().collect();
+    let haystack: Vec<char> = sentence.chars().collect();
+    let mut out = String::with_capacity(sentence.len());
+    let mut i = 0usize;
+    while i < haystack.len() {
+        let stem_match_end = i + stem.len();
+        let before_ok = i == 0 || !haystack[i - 1].is_alphabetic();
+        let stem_matches = before_ok
+            && stem_match_end <= haystack.len()
+            && stem
+                .iter()
+                .zip(haystack[i..stem_match_end].iter())
+                .all(|(n, h)| chars_equal_ignore_case(*n, *h));
+        if stem_matches {
+            let mut stem_end = stem_match_end;
+            while stem_end < haystack.len() && haystack[stem_end].is_alphabetic() {
+                stem_end += 1;
+            }
+            let max_search = (stem_end + 81).min(haystack.len());
+            let mut found: Option<(usize, usize)> = None;
+            let mut j = stem_end;
+            while j < max_search {
+                if haystack[j].is_whitespace() {
+                    let pref_start = j + 1;
+                    let pref_end = pref_start + prefix.len();
+                    if pref_end <= haystack.len()
+                        && prefix
+                            .iter()
+                            .zip(haystack[pref_start..pref_end].iter())
+                            .all(|(n, h)| chars_equal_ignore_case(*n, *h))
+                    {
+                        let after_ok =
+                            pref_end >= haystack.len() || !haystack[pref_end].is_alphabetic();
+                        if after_ok {
+                            found = Some((pref_start, pref_end));
+                            break;
+                        }
+                    }
+                }
+                j += 1;
+            }
+            if let Some((pref_start, pref_end)) = found {
+                out.push_str("_____");
+                for &ch in &haystack[stem_end..pref_start] {
+                    out.push(ch);
+                }
+                out.push_str("_____");
+                i = pref_end;
+                continue;
+            }
+        }
+        out.push(haystack[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Mirror production `maskHeadwordInSentence`: mask `format_headword(word, article)`,
+/// `word`, trimmed `article`, and German separable-verb pairs (issue #278).
+fn mask_headword(sentence: &str, word: &str, article: &str) -> String {
+    let with_article = format_headword(word, article);
+    let masked = mask_word_in_sentence(sentence, &with_article);
+    let masked = mask_word_in_sentence(&masked, word);
+    let trimmed_article = article.trim();
+    let masked = if trimmed_article.is_empty() {
+        masked
+    } else {
+        mask_word_in_sentence(&masked, trimmed_article)
+    };
+    mask_separable_verb(&masked, word)
 }
 
 /// Production `formatHeadword` (`vocabulary/article.ts`): the article
@@ -1152,9 +1246,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let tokens = crate::app::tokens_for(&app.data.prefs.theme);
     // Page title/eyebrow come from the app shell header.
 
-    // Build the due queue snapshot: (next_date, key) sorted ascending.
+    // Build the due queue snapshot and maintain a session-stable shuffled order
+    // (discussion #59 pt 4: same-day cards are shuffled instead of alphabetical;
+    // issue #296: active card stays put across local midnight while newly due
+    // cards are shuffled and appended to the end, and answer visibility resets
+    // whenever the active card changes).
+    let lang = app.current_lang();
     let auto_add_learning_only = app.data.prefs.auto_add_learning_only;
-    let (mut queue_pairs, total_vocab, known_count) = match app.data.profile() {
+    let (due_keys, total_vocab, known_count) = match app.data.profile() {
         Some(profile) => {
             let total = profile.vocab.len();
             let known = profile
@@ -1162,20 +1261,49 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 .values()
                 .filter(|e| e.status.as_str() == "known")
                 .count();
-            let pairs: Vec<(String, String)> = profile
+            let keys: Vec<String> = profile
                 .vocab
                 .iter()
                 .filter(|(_, e)| {
                     srs::is_in_review_queue(e, auto_add_learning_only) && srs::is_due(e)
                 })
-                .map(|(key, e)| (e.next_date.clone(), key.clone()))
+                .map(|(key, _)| key.clone())
                 .collect();
-            (pairs, total, known)
+            (keys, total, known)
         }
         None => (Vec::new(), 0, 0),
     };
-    queue_pairs.sort();
-    let queue: Vec<String> = queue_pairs.into_iter().map(|(_, key)| key).collect();
+    let due_set: HashSet<&str> = due_keys.iter().map(String::as_str).collect();
+    if app.flashcards.session_profile.as_deref() != Some(lang.as_str())
+        || app.flashcards.order.is_empty()
+    {
+        app.flashcards.session_profile = Some(lang);
+        app.flashcards.order = shuffled(&due_keys);
+        app.flashcards.current_key = app.flashcards.order.first().cloned();
+        app.flashcards.revealed = false;
+    } else {
+        app.flashcards
+            .order
+            .retain(|key| due_set.contains(key.as_str()));
+        let queued: HashSet<String> = app.flashcards.order.iter().cloned().collect();
+        let newly_due: Vec<String> = due_keys
+            .into_iter()
+            .filter(|key| !queued.contains(key))
+            .collect();
+        if !newly_due.is_empty() {
+            app.flashcards.order.extend(shuffled(&newly_due));
+        }
+        let active_valid = app
+            .flashcards
+            .current_key
+            .as_deref()
+            .is_some_and(|key| app.flashcards.order.iter().any(|k| k == key));
+        if !active_valid {
+            app.flashcards.current_key = app.flashcards.order.first().cloned();
+            app.flashcards.revealed = false;
+        }
+    }
+    let session_queue: Vec<String> = app.flashcards.order.clone();
 
     // One outer scrolling panel card containing the whole view.
     egui::ScrollArea::vertical()
@@ -1188,7 +1316,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 .corner_radius(egui::CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(20))
                 .show(ui, |ui| {
-                    show_column(app, ui, tokens, &queue, total_vocab, known_count);
+                    show_column(app, ui, tokens, &session_queue, total_vocab, known_count);
                 });
         });
 }
@@ -1425,6 +1553,7 @@ fn show_column(
     };
     if app.flashcards.current_key.as_deref() != Some(current_key.as_str()) {
         app.flashcards.current_key = Some(current_key.clone());
+        app.flashcards.revealed = false;
     }
     let position = queue.iter().position(|k| k == &current_key).unwrap_or(0) + 1;
 
@@ -1641,7 +1770,7 @@ fn show_column(
                                     };
                                     if !context_text.is_empty() {
                                         let shown = if reverse {
-                                            mask_headword(&context_text, &word)
+                                            mask_headword(&context_text, &word, &entry.article)
                                         } else {
                                             context_text.clone()
                                         };
@@ -2191,7 +2320,7 @@ fn show_column(
                     }
                     if shuffle_clicked {
                         app.flashcards.order = shuffled(queue);
-                        app.flashcards.current_key = None;
+                        app.flashcards.current_key = app.flashcards.order.first().cloned();
                         app.flashcards.revealed = false;
                     }
 
