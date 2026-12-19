@@ -244,6 +244,76 @@ fn paint_speaker_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Co
     line(egui::vec2(8.0, 3.0), egui::vec2(5.0, 6.0));
 }
 
+#[derive(Clone, Copy)]
+enum BtnIcon {
+    Dict,
+    Video,
+    Eye,
+}
+
+fn paint_book_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let c = rect.center();
+    let s = egui::Stroke::new(1.4, color);
+    // Open book outline: left and right curved/slanted pages around a spine.
+    painter.line_segment([c + egui::vec2(0.0, -5.0), c + egui::vec2(0.0, 6.0)], s);
+    painter.add(egui::Shape::line(
+        vec![
+            c + egui::vec2(0.0, -5.0),
+            c + egui::vec2(-6.5, -6.0),
+            c + egui::vec2(-6.5, 4.5),
+            c + egui::vec2(0.0, 6.0),
+        ],
+        s,
+    ));
+    painter.add(egui::Shape::line(
+        vec![
+            c + egui::vec2(0.0, -5.0),
+            c + egui::vec2(6.5, -6.0),
+            c + egui::vec2(6.5, 4.5),
+            c + egui::vec2(0.0, 6.0),
+        ],
+        s,
+    ));
+}
+
+fn paint_video_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let c = rect.center();
+    let s = egui::Stroke::new(1.4, color);
+    let body = egui::Rect::from_min_max(c + egui::vec2(-7.0, -4.5), c + egui::vec2(2.0, 4.5));
+    painter.rect_stroke(
+        body,
+        egui::CornerRadius::same(2),
+        s,
+        egui::StrokeKind::Inside,
+    );
+    painter.add(egui::Shape::closed_line(
+        vec![
+            c + egui::vec2(2.0, -1.5),
+            c + egui::vec2(7.0, -4.5),
+            c + egui::vec2(7.0, 4.5),
+            c + egui::vec2(2.0, 1.5),
+        ],
+        s,
+    ));
+}
+
+fn paint_eye_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let c = rect.center();
+    let s = egui::Stroke::new(1.4, color);
+    let mut top = Vec::with_capacity(9);
+    let mut bot = Vec::with_capacity(9);
+    for i in 0..=8 {
+        let t = i as f32 / 8.0;
+        let x = -7.5 + 15.0 * t;
+        let y = (t * std::f32::consts::PI).sin() * 4.8;
+        top.push(c + egui::vec2(x, -y));
+        bot.push(c + egui::vec2(x, y));
+    }
+    painter.add(egui::Shape::line(top, s));
+    painter.add(egui::Shape::line(bot, s));
+    painter.circle_filled(c, 2.2, color);
+}
+
 /// Button with an optional inline shortcut badge painted inside its right edge.
 fn action_btn_with_kbd(
     ui: &mut egui::Ui,
@@ -254,12 +324,45 @@ fn action_btn_with_kbd(
     enabled: bool,
     min_width: f32,
 ) -> egui::Response {
+    action_btn_with_icon_kbd(
+        ui,
+        tokens,
+        None,
+        label,
+        kbd,
+        accent_border,
+        enabled,
+        min_width,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn action_btn_with_icon_kbd(
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+    icon: Option<BtnIcon>,
+    label: &str,
+    kbd: Option<&str>,
+    accent_border: bool,
+    enabled: bool,
+    min_width: f32,
+) -> egui::Response {
     let font = egui::FontId::proportional(13.5);
-    let label_w = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), tokens.ink)
-        .size()
-        .x;
+    let icon_w = if icon.is_some() { 16.0 } else { 0.0 };
+    let icon_gap = if icon.is_some() && !label.is_empty() {
+        6.0
+    } else {
+        0.0
+    };
+    let label_w = if label.is_empty() {
+        0.0
+    } else {
+        ui.painter()
+            .layout_no_wrap(label.to_string(), font.clone(), tokens.ink)
+            .size()
+            .x
+    };
+    let content_w = icon_w + icon_gap + label_w;
     let badge_w = kbd.map_or(0.0, |k| {
         ui.painter()
             .layout_no_wrap(
@@ -271,7 +374,7 @@ fn action_btn_with_kbd(
             .x
             + 12.0
     });
-    let width = (label_w + badge_w + if badge_w > 0.0 { 28.0 } else { 24.0 }).max(min_width);
+    let width = (content_w + badge_w + if badge_w > 0.0 { 28.0 } else { 24.0 }).max(min_width);
     let stroke_color = if accent_border {
         tokens.accent
     } else {
@@ -288,18 +391,31 @@ fn action_btn_with_kbd(
             .min_size(egui::vec2(width, 36.0)),
     );
     let fg = if enabled { tokens.ink } else { tokens.muted };
-    let text_x = if badge_w > 0.0 {
+    let start_x = if badge_w > 0.0 {
         resp.rect.left() + 12.0
     } else {
-        resp.rect.center().x - label_w * 0.5
+        resp.rect.center().x - content_w * 0.5
     };
-    ui.painter().text(
-        egui::pos2(text_x, resp.rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        font,
-        fg,
-    );
+    if let Some(kind) = icon {
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(start_x + icon_w * 0.5, resp.rect.center().y),
+            egui::vec2(16.0, 16.0),
+        );
+        match kind {
+            BtnIcon::Dict => paint_book_icon(ui.painter(), icon_rect, fg),
+            BtnIcon::Video => paint_video_icon(ui.painter(), icon_rect, fg),
+            BtnIcon::Eye => paint_eye_icon(ui.painter(), icon_rect, fg),
+        }
+    }
+    if !label.is_empty() {
+        ui.painter().text(
+            egui::pos2(start_x + icon_w + icon_gap, resp.rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font,
+            fg,
+        );
+    }
     if let Some(k) = kbd {
         let br = egui::Rect::from_min_max(
             egui::pos2(
@@ -1766,13 +1882,31 @@ fn show_column(
                     if compact_fc {
                         let half = ((ui.available_width() - 8.0) / 2.0).max(100.0);
                         ui.horizontal(|ui| {
-                            if action_btn_with_kbd(ui, &tokens, "📖 Dict", None, false, true, half)
-                                .clicked()
+                            if action_btn_with_icon_kbd(
+                                ui,
+                                &tokens,
+                                Some(BtnIcon::Dict),
+                                "Dict",
+                                None,
+                                false,
+                                true,
+                                half,
+                            )
+                            .clicked()
                             {
                                 dict_clicked = true;
                             }
-                            if action_btn_with_kbd(ui, &tokens, "🎥 Video", None, false, true, half)
-                                .clicked()
+                            if action_btn_with_icon_kbd(
+                                ui,
+                                &tokens,
+                                Some(BtnIcon::Video),
+                                "Video",
+                                None,
+                                false,
+                                true,
+                                half,
+                            )
+                            .clicked()
                             {
                                 youglish_clicked = true;
                             }
@@ -1791,10 +1925,11 @@ fn show_column(
                             {
                                 ai_explain_clicked = true;
                             }
-                            if action_btn_with_kbd(
+                            if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
-                                &format!("👁 {toggle_label}"),
+                                Some(BtnIcon::Eye),
+                                &toggle_label,
                                 None,
                                 true,
                                 true,
@@ -1836,10 +1971,11 @@ fn show_column(
                     } else {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            if action_btn_with_kbd(
+                            if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
-                                "📖",
+                                Some(BtnIcon::Dict),
+                                "",
                                 Some("M"),
                                 false,
                                 true,
@@ -1850,10 +1986,11 @@ fn show_column(
                             {
                                 dict_clicked = true;
                             }
-                            if action_btn_with_kbd(
+                            if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
-                                "🎥",
+                                Some(BtnIcon::Video),
+                                "",
                                 Some("Y"),
                                 false,
                                 true,
@@ -1877,10 +2014,11 @@ fn show_column(
                             {
                                 ai_explain_clicked = true;
                             }
-                            if action_btn_with_kbd(
+                            if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
-                                &format!("👁 {toggle_label}"),
+                                Some(BtnIcon::Eye),
+                                &toggle_label,
                                 Some("Enter"),
                                 true,
                                 true,

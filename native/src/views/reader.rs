@@ -3350,34 +3350,32 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .fill(theme_tokens.panel_strong)
                         .stroke(egui::Stroke::new(1.0, theme_tokens.line))
                         .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .inner_margin(egui::Margin::symmetric(10, 0))
                         .show(ui, |ui| {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(108.0, 22.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(
-                                                &mut app.data.prefs.reader_font_size,
-                                                10.0..=36.0,
-                                            )
-                                            .show_value(false),
+                            ui.set_height(32.0);
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().slider_width = 88.0;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut app.data.prefs.reader_font_size,
+                                            10.0..=36.0,
                                         )
-                                        .changed()
-                                    {
-                                        font_changed = true;
-                                    }
-                                },
-                            );
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{:.0}px",
-                                    app.data.prefs.reader_font_size
-                                ))
-                                .small()
-                                .color(theme_tokens.ink),
-                            );
+                                        .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    font_changed = true;
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:.0}px",
+                                        app.data.prefs.reader_font_size
+                                    ))
+                                    .small()
+                                    .color(theme_tokens.ink),
+                                );
+                            });
                         });
                     if font_changed {
                         app.save();
@@ -3678,6 +3676,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let pct = |frac: f32| (frac * 100.0).round() as i32;
                     let eyebrow = if text_kind.trim().is_empty() {
                         "TEXT".to_string()
+                    } else if text_kind.trim().eq_ignore_ascii_case("builtin") {
+                        "BOOK".to_string()
                     } else {
                         text_kind.trim().to_uppercase()
                     };
@@ -5019,15 +5019,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     egui::vec2(word_panel_width, row_height),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        let shortcuts_h = if row_height > 560.0 { 196.0 } else { 0.0 };
-                        let panel_h = (row_height - shortcuts_h - if shortcuts_h > 0.0 { 8.0 } else { 0.0 }).max(200.0);
+                        let shortcuts_h = if row_height > 420.0 { 184.0 } else { 0.0 };
+                        let panel_h = (row_height - shortcuts_h).max(200.0);
+                        // Outer margin (10 top + 10 bottom) + inner margin (16 top + 16 bottom) = 52 px.
+                        let inner_panel_h = (panel_h - 52.0).max(120.0);
                         ui.allocate_ui_with_layout(
                             egui::vec2(word_panel_width, panel_h),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 word_panel_frame().show(ui, |ui| {
+                                    ui.set_min_height(inner_panel_h);
+                                    ui.set_max_height(inner_panel_h);
                                     egui::ScrollArea::vertical()
                                         .id_salt("reader-word-panel-scroll-right")
+                                        .max_height(inner_panel_h)
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             show_word_panel(
@@ -5046,18 +5051,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .fill(theme_tokens.panel)
                                 .stroke(egui::Stroke::new(1.0, theme_tokens.line))
                                 .corner_radius(egui::CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(14, 10))
+                                .inner_margin(egui::Margin::symmetric(12, 8))
                                 .outer_margin(egui::Margin::symmetric(10, 0))
                                 .show(ui, |ui| {
-                                    ui.set_width((word_panel_width - 48.0).max(160.0));
+                                    ui.set_width((word_panel_width - 44.0).max(160.0));
+                                    ui.spacing_mut().item_spacing.y = 2.0;
                                     let hint_row = |ui: &mut egui::Ui, keys: &[&str], desc: &str| {
                                         ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            ui.spacing_mut().item_spacing.x = 3.0;
                                             for (i, k) in keys.iter().enumerate() {
                                                 if i > 0 {
                                                     ui.label(
                                                         egui::RichText::new("+")
-                                                            .size(10.0)
+                                                            .size(9.5)
                                                             .color(theme_tokens.muted),
                                                     );
                                                 }
@@ -5065,7 +5071,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             }
                                             ui.label(
                                                 egui::RichText::new(desc)
-                                                    .size(11.0)
+                                                    .size(10.5)
                                                     .color(theme_tokens.muted),
                                             );
                                         });

@@ -1506,6 +1506,7 @@ fn filter_combo(
     salt: &str,
     options: &[(String, String)],
     current: &str,
+    width: Option<f32>,
 ) -> Option<String> {
     let current_label = options
         .iter()
@@ -1513,18 +1514,20 @@ fn filter_combo(
         .map(|(_, label)| label.clone())
         .unwrap_or_else(|| current.to_string());
     let mut picked = None;
-    egui::ComboBox::from_id_salt(salt)
-        .selected_text(current_label)
-        .show_ui(ui, |ui| {
-            for (value, label) in options {
-                if ui
-                    .selectable_label(current == value.as_str(), label.clone())
-                    .clicked()
-                {
-                    picked = Some(value.clone());
-                }
+    let mut combo = egui::ComboBox::from_id_salt(salt).selected_text(current_label);
+    if let Some(w) = width {
+        combo = combo.width(w);
+    }
+    combo.show_ui(ui, |ui| {
+        for (value, label) in options {
+            if ui
+                .selectable_label(current == value.as_str(), label.clone())
+                .clicked()
+            {
+                picked = Some(value.clone());
             }
-        });
+        }
+    });
     picked
 }
 
@@ -1562,10 +1565,10 @@ fn library_filter_row(
         } else {
             st.level_filter.clone()
         };
-        if let Some(v) = filter_combo(ui, "library-level", &level_options, &level_current) {
+        if let Some(v) = filter_combo(ui, "library-level", &level_options, &level_current, None) {
             st.level_filter = v;
         }
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         field_label(ui, tr(app, "library.archiveFilter", "Status"));
         let archive_options: Vec<(String, String)> = vec![
             (
@@ -1583,10 +1586,16 @@ fn library_filter_row(
         } else {
             st.archive_filter.clone()
         };
-        if let Some(v) = filter_combo(ui, "library-archive", &archive_options, &archive_current) {
+        if let Some(v) = filter_combo(
+            ui,
+            "library-archive",
+            &archive_options,
+            &archive_current,
+            None,
+        ) {
             st.archive_filter = v;
         }
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         field_label(ui, tr(app, "library.sort", "Sort"));
         let sort_options: Vec<(String, String)> = vec![
             (
@@ -1621,7 +1630,7 @@ fn library_filter_row(
         } else {
             st.sort_key.clone()
         };
-        if let Some(v) = filter_combo(ui, "library-sort", &sort_options, &sort_current) {
+        if let Some(v) = filter_combo(ui, "library-sort", &sort_options, &sort_current, None) {
             st.sort_key = v;
         }
         let reverse_button = ui
@@ -1631,6 +1640,154 @@ fn library_filter_row(
                 } else {
                     tokens.ink
                 }))
+                .fill(if st.sort_reverse {
+                    tokens.accent
+                } else {
+                    tokens.panel_strong
+                })
+                .stroke(egui::Stroke::new(1.0, tokens.line)),
+            )
+            .on_hover_text(tr(app, "library.sortReverse", "Reverse sort"));
+        if reverse_button.clicked() {
+            st.sort_reverse = !st.sort_reverse;
+        }
+    });
+}
+
+/// Desktop single-row filter controls with labels stacked above each control
+/// so Search, Level, Status, Sort, and the reverse toggle share one baseline.
+fn library_filter_row_desktop(
+    ui: &mut egui::Ui,
+    app: &WordHunterApp,
+    tokens: &crate::app::ThemeTokens,
+    st: &mut LibraryState,
+) {
+    let field_label = |ui: &mut egui::Ui, text: String| {
+        ui.label(
+            egui::RichText::new(text)
+                .small()
+                .strong()
+                .color(tokens.muted),
+        );
+    };
+    ui.spacing_mut().item_spacing.x = 10.0;
+    ui.vertical(|ui| {
+        field_label(ui, tr(app, "library.search", "Search"));
+        ui.add(
+            egui::TextEdit::singleline(&mut st.search)
+                .hint_text(tr(app, "library.searchPlaceholder", "Kafka, Goethe, B1…"))
+                .desired_width(136.0),
+        );
+    });
+    ui.vertical(|ui| {
+        field_label(ui, tr(app, "library.level", "Level"));
+        let level_options: Vec<(String, String)> = vec![
+            ("all".to_string(), tr(app, "library.levelAll", "All")),
+            ("A1".to_string(), "A1".to_string()),
+            ("A2".to_string(), "A2".to_string()),
+            ("B1".to_string(), "B1".to_string()),
+            ("B2".to_string(), "B2".to_string()),
+            ("C1".to_string(), "C1".to_string()),
+            ("C2".to_string(), "C2".to_string()),
+        ];
+        let level_current = if st.level_filter.is_empty() {
+            "all".to_string()
+        } else {
+            st.level_filter.clone()
+        };
+        if let Some(v) = filter_combo(
+            ui,
+            "library-level",
+            &level_options,
+            &level_current,
+            Some(76.0),
+        ) {
+            st.level_filter = v;
+        }
+    });
+    ui.vertical(|ui| {
+        field_label(ui, tr(app, "library.archiveFilter", "Status"));
+        let archive_options: Vec<(String, String)> = vec![
+            (
+                "active".to_string(),
+                tr(app, "library.archiveActive", "Active"),
+            ),
+            (
+                "archived".to_string(),
+                tr(app, "library.archiveArchived", "Archive"),
+            ),
+            ("all".to_string(), tr(app, "library.archiveAll", "All")),
+        ];
+        let archive_current = if st.archive_filter.is_empty() {
+            "active".to_string()
+        } else {
+            st.archive_filter.clone()
+        };
+        if let Some(v) = filter_combo(
+            ui,
+            "library-archive",
+            &archive_options,
+            &archive_current,
+            Some(88.0),
+        ) {
+            st.archive_filter = v;
+        }
+    });
+    ui.vertical(|ui| {
+        field_label(ui, tr(app, "library.sort", "Sort"));
+        let sort_options: Vec<(String, String)> = vec![
+            (
+                "title".to_string(),
+                tr(app, "library.sortByTitle", "By title"),
+            ),
+            (
+                "author".to_string(),
+                tr(app, "library.sortByAuthor", "By author"),
+            ),
+            (
+                "length".to_string(),
+                tr(app, "library.sortByLength", "By length"),
+            ),
+            (
+                "known".to_string(),
+                tr(app, "library.sortByKnown", "Known words"),
+            ),
+            ("new".to_string(), tr(app, "library.sortByNew", "New words")),
+            (
+                "learning".to_string(),
+                tr(app, "library.sortByLearning", "Learning words"),
+            ),
+            (
+                "progress".to_string(),
+                tr(app, "library.sortByProgress", "By progress"),
+            ),
+            ("year".to_string(), tr(app, "library.sortByYear", "By date")),
+        ];
+        let sort_current = if st.sort_key.is_empty() {
+            "title".to_string()
+        } else {
+            st.sort_key.clone()
+        };
+        if let Some(v) = filter_combo(
+            ui,
+            "library-sort",
+            &sort_options,
+            &sort_current,
+            Some(104.0),
+        ) {
+            st.sort_key = v;
+        }
+    });
+    ui.vertical(|ui| {
+        ui.add_space(17.0);
+        let reverse_button = ui
+            .add(
+                egui::Button::new(egui::RichText::new("⇅").color(if st.sort_reverse {
+                    tokens.accent_ink
+                } else {
+                    tokens.ink
+                }))
+                .min_size(egui::vec2(28.0, 22.0))
                 .fill(if st.sort_reverse {
                     tokens.accent
                 } else {
@@ -2789,26 +2946,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     } else {
                         ui.horizontal(|ui| {
                             title_block(ui);
-                            ui.add_space(14.0);
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    egui::RichText::new(tr(app, "library.search", "Search"))
-                                        .small()
-                                        .strong()
-                                        .color(tokens.muted),
-                                );
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut st.search)
-                                        .hint_text(tr(
-                                            app,
-                                            "library.searchPlaceholder",
-                                            "Kafka, Goethe, B1…",
-                                        ))
-                                        .desired_width(150.0),
-                                );
-                            });
-                            ui.add_space(6.0);
-                            library_filter_row(ui, app, &tokens, &mut st);
+                            ui.add_space(16.0);
+                            library_filter_row_desktop(ui, app, &tokens, &mut st);
                         });
                     }
                 }
