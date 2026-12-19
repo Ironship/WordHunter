@@ -3278,13 +3278,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             ui.vertical(|ui| {
                 // Row A: text switcher + font controls (compacted on mobile since
                 // the Pocket bottom bar owns navigation, hide, TTS, and bookmarks).
-                ui.horizontal_wrapped(|ui| {
-                    if compact_reader {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let combo_w = (ui.available_width() - 78.0).max(110.0);
+                if compact_reader {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let btn_w = 40.0;
+                        let combo_w = (ui.available_width() - 2.0 * btn_w - 14.0).max(110.0);
                         egui::ComboBox::from_id_salt("reader-text-select")
                             .selected_text(current_title.clone())
                             .width(combo_w)
+                            .wrap_mode(egui::TextWrapMode::Truncate)
                             .show_ui(ui, |ui| {
                                 for (option_id, option_title) in &text_options {
                                     if ui
@@ -3304,7 +3306,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 egui::Button::new(
                                     egui::RichText::new("A-").small().color(theme_tokens.ink),
                                 )
-                                .min_size(egui::vec2(32.0, 30.0))
+                                .min_size(egui::vec2(btn_w, 34.0))
                                 .fill(theme_tokens.panel_strong)
                                 .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
                             )
@@ -3320,7 +3322,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 egui::Button::new(
                                     egui::RichText::new("A+").small().color(theme_tokens.ink),
                                 )
-                                .min_size(egui::vec2(32.0, 30.0))
+                                .min_size(egui::vec2(btn_w, 34.0))
                                 .fill(theme_tokens.panel_strong)
                                 .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
                             )
@@ -3331,7 +3333,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 (app.data.prefs.reader_font_size + 1.0).clamp(10.0, 36.0);
                             app.save();
                         }
-                    } else {
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -3535,8 +3539,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             app.data.prefs.hide_known_ignored = !hide_active;
                             app.save();
                         }
-                    }
-                });
+                    });
+                }
                 ui.add_space(4.0);
                 // Row B: bookmark icon (with count badge), find icon, >>/<< panel toggle,
                 // plus compact pills for Highlight new and In-text review.
