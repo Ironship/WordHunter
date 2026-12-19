@@ -1755,6 +1755,21 @@ fn vocab_export_payload(map_key: &str, entry: &WordEntry) -> Value {
     if !entry.image_url.is_empty() {
         payload.insert("imageUrl".into(), entry.image_url.clone().into());
     }
+    if !entry.translation_source.is_empty() {
+        payload.insert(
+            "translationSource".into(),
+            entry.translation_source.clone().into(),
+        );
+    }
+    if !entry.translation_language.is_empty() {
+        payload.insert(
+            "translationLanguage".into(),
+            entry.translation_language.clone().into(),
+        );
+    }
+    if entry.translation_auto_rejected {
+        payload.insert("translationAutoRejected".into(), true.into());
+    }
     Value::Mapping(payload)
 }
 
@@ -3023,6 +3038,13 @@ fn map_word_entry(data: &Value, identity_fallback: &str) -> WordEntry {
     entry.source_title = first_nonempty(data, &["sourceTitle", "source_title", "textTitle"]);
     entry.article = ystr(data, "article");
     entry.image_url = first_nonempty(data, &["imageUrl", "image_url"]);
+    entry.translation_source = first_nonempty(data, &["translationSource", "translation_source"]);
+    entry.translation_language =
+        first_nonempty(data, &["translationLanguage", "translation_language"]);
+    entry.translation_auto_rejected = yget(data, "translationAutoRejected")
+        .or_else(|| yget(data, "translation_auto_rejected"))
+        .and_then(ybool)
+        .unwrap_or(false);
     if let Some(v) = yget(data, "repetition").and_then(yi64) {
         entry.repetition = v;
     }

@@ -141,6 +141,17 @@ pub struct WordEntry {
     /// Remote image URL attached to the word (production `imageUrl`).
     #[serde(default)]
     pub image_url: String,
+    /// Engine name that produced an automatic translation (`""` for manual/imported;
+    /// issue #289: automatic translations re-translate on native language switch).
+    #[serde(default)]
+    pub translation_source: String,
+    /// Target language code of an automatic translation (issue #289).
+    #[serde(default)]
+    pub translation_language: String,
+    /// True after a user manually clears an automatic translation so it is not
+    /// silently refilled.
+    #[serde(default)]
+    pub translation_auto_rejected: bool,
     // SRS scheduling fields (mirror sm2.ts SrsEntry).
     #[serde(default)]
     pub repetition: i64,
@@ -188,6 +199,9 @@ impl Default for WordEntry {
             source_title: String::new(),
             article: String::new(),
             image_url: String::new(),
+            translation_source: String::new(),
+            translation_language: String::new(),
+            translation_auto_rejected: false,
             repetition: 0,
             interval: 0,
             efactor: 2.5,

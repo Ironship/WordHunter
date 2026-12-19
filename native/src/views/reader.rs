@@ -106,6 +106,8 @@ pub struct ReaderState {
     pub translate_loading: bool,
     pub translate_for_key: Option<String>,
     pub translate_for_lang: Option<String>,
+    pub translate_for_target: Option<String>,
+    pub translate_for_provider: Option<String>,
     pub translate_overwrite: bool,
     /// Auto-translate queued by `select_word` (new/empty translation);
     /// consumed by the `show()` poll near the AI poll, which spawns the
@@ -251,6 +253,8 @@ impl Default for ReaderState {
             translate_loading: false,
             translate_for_key: None,
             translate_for_lang: None,
+            translate_for_target: None,
+            translate_for_provider: None,
             translate_overwrite: false,
             translate_pending_for: None,
 
@@ -902,6 +906,31 @@ fn translate_lmstudio(
 /// are filled here. DeepL without a key is not queued (production's
 /// `canUseTranslationProvider` gate) — the manual button still surfaces
 /// the "set a key" error.
+fn effective_translation_target(prefs: &crate::model::Prefs) -> String {
+    let raw = if !prefs.translation_target_language.trim().is_empty() {
+        prefs.translation_target_language.trim()
+    } else {
+        prefs.locale.trim()
+    };
+    let base = raw.split(['-', '_']).next().unwrap_or("").trim();
+    if base.is_empty() {
+        "en".to_string()
+    } else {
+        base.to_ascii_lowercase()
+    }
+}
+
+fn needs_auto_translation(entry: &WordEntry, to_code: &str) -> bool {
+    if entry.translation_auto_rejected {
+        return false;
+    }
+    if entry.translation.trim().is_empty() {
+        return true;
+    }
+    !entry.translation_source.is_empty()
+        && !entry.translation_language.eq_ignore_ascii_case(to_code)
+}
+
 fn queue_auto_translate(app: &mut WordHunterApp, lang: &str, key: &str) {
     if !app.data.prefs.auto_translate_words {
         return;
@@ -916,12 +945,13 @@ fn queue_auto_translate(app: &mut WordHunterApp, lang: &str, key: &str) {
     {
         return;
     }
+    let target = effective_translation_target(&app.data.prefs);
     let needs = app
         .data
         .profiles
         .get(lang)
         .and_then(|profile| profile.vocab.get(key))
-        .map_or(false, |entry| entry.translation.trim().is_empty());
+        .is_some_and(|entry| needs_auto_translation(entry, &target));
     if needs {
         app.reader.translate_pending_for = Some(key.to_string());
     }
@@ -938,18 +968,15 @@ fn spawn_translate(app: &mut WordHunterApp, lang: &str, key: &str, word: &str, o
         return;
     }
     let provider = app.data.prefs.translation_provider.clone();
+    let provider_label = if provider.trim().is_empty() {
+        "google".to_string()
+    } else {
+        provider.trim().to_ascii_lowercase()
+    };
     let deepl_key = app.data.prefs.deepl_api_key.clone();
     let lm_endpoint = app.data.prefs.lmstudio_endpoint.clone();
     let lm_model = app.data.prefs.lmstudio_model.clone();
-    let target = {
-        let locale = app.data.prefs.locale.trim();
-        let base = locale.split(['-', '_']).next().unwrap_or("");
-        if base.is_empty() {
-            "en".to_string()
-        } else {
-            base.to_string()
-        }
-    };
+    let target = effective_translation_target(&app.data.prefs);
     let src = lang
         .split(['-', '_'])
         .next()
@@ -959,6 +986,8 @@ fn spawn_translate(app: &mut WordHunterApp, lang: &str, key: &str, word: &str, o
     app.reader.translate_loading = true;
     app.reader.translate_for_key = Some(key.to_string());
     app.reader.translate_for_lang = Some(lang.to_string());
+    app.reader.translate_for_target = Some(target.clone());
+    app.reader.translate_for_provider = Some(provider_label);
     app.reader.translate_overwrite = overwrite;
     if app.reader.translate_pending_for.as_deref() == Some(key) {
         app.reader.translate_pending_for = None;
@@ -3126,29 +3155,43 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 app.reader.translate_loading = false;
                 let for_key = app.reader.translate_for_key.take();
                 let for_lang = app.reader.translate_for_lang.take();
+                let for_target = app.reader.translate_for_target.take();
+                let for_provider = app.reader.translate_for_provider.take();
                 let overwrite = app.reader.translate_overwrite;
                 app.reader.translate_overwrite = false;
+                let current_target = effective_translation_target(&app.data.prefs);
+                // Discard results produced for a native/target language the user switched away from.
+                let target_matches = for_target
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(&current_target));
                 if let (Some(for_key), Some(for_lang)) = (for_key, for_lang) {
-                    let still_selected = app.selected_word_key.as_deref() == Some(for_key.as_str());
-                    let mut word_label: Option<String> = None;
-                    {
-                        let profile = app
-                            .data
-                            .profiles
-                            .entry(for_lang.clone())
-                            .or_insert_with(|| Profile::new(&for_lang, &for_lang));
-                        if let Some(entry) = profile.vocab.get_mut(&for_key) {
-                            if overwrite || entry.translation.trim().is_empty() {
-                                entry.translation = translated;
-                                entry.updated_at = crate::model::now_iso();
-                                word_label = Some(entry.word.clone());
+                    if target_matches {
+                        let still_selected =
+                            app.selected_word_key.as_deref() == Some(for_key.as_str());
+                        let mut word_label: Option<String> = None;
+                        {
+                            let profile = app
+                                .data
+                                .profiles
+                                .entry(for_lang.clone())
+                                .or_insert_with(|| Profile::new(&for_lang, &for_lang));
+                            if let Some(entry) = profile.vocab.get_mut(&for_key) {
+                                if overwrite || needs_auto_translation(entry, &current_target) {
+                                    entry.translation = translated;
+                                    entry.translation_source =
+                                        for_provider.unwrap_or_else(|| "google".to_string());
+                                    entry.translation_language = current_target.clone();
+                                    entry.translation_auto_rejected = false;
+                                    entry.updated_at = crate::model::now_iso();
+                                    word_label = Some(entry.word.clone());
+                                }
                             }
                         }
-                    }
-                    if let Some(word_label) = word_label {
-                        app.save();
-                        if still_selected {
-                            app.set_status(format!("Translated: {word_label}"));
+                        if let Some(word_label) = word_label {
+                            app.save();
+                            if still_selected {
+                                app.set_status(format!("Translated: {word_label}"));
+                            }
                         }
                     }
                 }
@@ -3157,6 +3200,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 app.reader.translate_loading = false;
                 app.reader.translate_for_key = None;
                 app.reader.translate_for_lang = None;
+                app.reader.translate_for_target = None;
+                app.reader.translate_for_provider = None;
                 app.reader.translate_overwrite = false;
                 app.set_status(format!("Translation failed: {error}"));
             }
@@ -3168,6 +3213,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 app.reader.translate_loading = false;
                 app.reader.translate_for_key = None;
                 app.reader.translate_for_lang = None;
+                app.reader.translate_for_target = None;
+                app.reader.translate_for_provider = None;
                 app.reader.translate_overwrite = false;
             }
         }
@@ -3207,8 +3254,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let pending_key = app.reader.translate_pending_for.take();
         if let Some(pending_key) = pending_key {
             if app.selected_word_key.as_deref() == Some(pending_key.as_str()) {
+                let target = effective_translation_target(&app.data.prefs);
                 if let Some(entry) = selected_entry_snapshot(app, &lang) {
-                    if entry.translation.trim().is_empty() {
+                    if needs_auto_translation(&entry, &target) {
                         spawn_translate(app, &lang, &pending_key, &entry.word, false);
                     }
                 }
@@ -6863,12 +6911,21 @@ fn show_word_panel(
                             .color(tokens.ink),
                         );
                     } else {
+                        let before_translation = entry.translation.clone();
                         let translation_response = ui.add(
                             egui::TextEdit::singleline(&mut entry.translation)
                                 .id(word_panel_edit_id(WordPanelField::Translation))
                                 .hint_text("e.g. transformation")
                                 .desired_width(ui.available_width()),
                         );
+                        if translation_response.changed() && entry.translation != before_translation
+                        {
+                            let cleared_auto = entry.translation.trim().is_empty()
+                                && !before_translation.trim().is_empty();
+                            entry.translation_source.clear();
+                            entry.translation_language.clear();
+                            entry.translation_auto_rejected = cleared_auto;
+                        }
                         if focus_field == Some(WordPanelField::Translation) {
                             translation_response.request_focus();
                         }

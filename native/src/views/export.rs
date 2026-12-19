@@ -313,6 +313,9 @@ fn import_anki_tsv(app: &mut WordHunterApp, path: &Path) {
             });
         if !row.translation.is_empty() && entry.translation != row.translation {
             entry.translation = row.translation.clone();
+            entry.translation_source.clear();
+            entry.translation_language.clear();
+            entry.translation_auto_rejected = false;
         }
         if !row.article.is_empty() {
             entry.article = row.article.clone();

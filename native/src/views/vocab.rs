@@ -1704,6 +1704,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let image_url = state.editor_image_url.trim().to_string();
         let profile = app.data.profile_mut();
         if let Some(target) = profile.vocab.get_mut(&key) {
+            if target.translation != translation {
+                let cleared_auto =
+                    translation.trim().is_empty() && !target.translation.trim().is_empty();
+                target.translation_source.clear();
+                target.translation_language.clear();
+                target.translation_auto_rejected = cleared_auto;
+            }
             target.article = article;
             target.translation = translation;
             target.note = note;
