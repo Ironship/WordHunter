@@ -1339,7 +1339,7 @@ impl WordHunterApp {
                     ui.set_min_width(190.0);
                     egui::ScrollArea::vertical()
                         .id_salt("sidebar-learning-langs")
-                        .max_height(360.0)
+                        .max_height(520.0)
                         .show(ui, |ui| {
                             for code in &learn_codes {
                                 let is_cur = &lang == code;

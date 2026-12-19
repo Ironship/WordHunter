@@ -3355,6 +3355,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             ui.set_height(32.0);
                             ui.horizontal_centered(|ui| {
                                 ui.spacing_mut().slider_width = 88.0;
+                                ui.visuals_mut().widgets.inactive.bg_fill = theme_tokens.line;
+                                ui.visuals_mut().widgets.hovered.bg_fill = theme_tokens.line;
                                 if ui
                                     .add(
                                         egui::Slider::new(
