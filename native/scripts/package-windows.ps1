@@ -121,14 +121,14 @@ if (-not $sevenZip) {
     $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
 }
 if ($sevenZip) {
-    $listing = & $sevenZip.Source l $setupOut 2>&1
+    $listing = & $sevenZip.Source l -ba $setupOut 2>&1
     if ($LASTEXITCODE -ne 0) {
         throw "7z failed to inspect NSIS installer: $setupOut"
     }
-    $listingText = ($listing | Out-String)
+    $entries = @($listing | ForEach-Object { ([string]$_).TrimEnd("`r", "`n") })
     foreach ($req in $requiredFiles) {
-        $pattern = '(?im)(?:^|[\\\s/])' + [regex]::Escape($req) + '$'
-        if ($listingText -notmatch $pattern) {
+        $pattern = '(?:^|[\\\s/])' + [regex]::Escape($req) + '$'
+        if (-not ($entries | Where-Object { $_ -imatch $pattern })) {
             throw "NSIS installer is missing required file: $req"
         }
     }

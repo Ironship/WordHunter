@@ -81,7 +81,7 @@ Section: education
 Priority: optional
 Architecture: amd64
 Maintainer: Word Hunter maintainers <maintainers@wordhunter.app>
-Depends: libc6, libgcc-s1, libasound2, libxkbcommon0, libgl1, libfontconfig1
+Depends: libc6, libgcc-s1, libasound2, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, libwayland-cursor0, libwayland-egl1, libgl1, libfontconfig1
 Installed-Size: ${INSTALLED_SIZE}
 Homepage: https://github.com/Ironship/WordHunter
 Description: Word Hunter native desktop app (beta)
