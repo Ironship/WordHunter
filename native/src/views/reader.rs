@@ -3261,31 +3261,29 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // with a text-switch row, a toggles row, the stats row, and the find
     // bar. Rows use horizontal_wrapped so Pocket widths wrap
     // deterministically.
+    let compact_reader = ui.available_width() < 700.0;
     egui::Panel::top("reader-toolbar")
         .frame(
             egui::Frame::new()
                 .fill(theme_tokens.panel)
                 .stroke(egui::Stroke::new(1.0, theme_tokens.line))
                 .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(14)),
+                .inner_margin(if compact_reader {
+                    egui::Margin::symmetric(10, 8)
+                } else {
+                    egui::Margin::same(14)
+                }),
         )
         .show(ui, |ui| {
             ui.vertical(|ui| {
-                // Row A: text switcher (with Ctrl+B chip) + compact icon toolbar (pc-reader.png).
+                // Row A: text switcher + font controls (compacted on mobile since
+                // the Pocket bottom bar owns navigation, hide, TTS, and bookmarks).
                 ui.horizontal_wrapped(|ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(
-                                egui::RichText::new("Text")
-                                    .small()
-                                    .color(theme_tokens.muted),
-                            );
-                            paint_keycap(ui, &theme_tokens, "Ctrl+B");
-                        });
+                    if compact_reader {
+                        let combo_w = (ui.available_width() - 88.0).max(120.0);
                         egui::ComboBox::from_id_salt("reader-text-select")
                             .selected_text(current_title.clone())
-                            .width(220.0)
+                            .width(combo_w)
                             .show_ui(ui, |ui| {
                                 for (option_id, option_title) in &text_options {
                                     if ui
@@ -3300,275 +3298,345 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     }
                                 }
                             });
-                    });
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("‹").size(18.0).color(theme_tokens.ink),
-                            )
-                            .corner_radius(egui::CornerRadius::same(18))
-                            .min_size(egui::vec2(34.0, 34.0))
-                            .fill(theme_tokens.panel_strong)
-                            .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
-                        )
-                        .on_hover_text("Previous word")
-                        .clicked()
-                    {
-                        nav_step_action.set(Some(-1));
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("›").size(18.0).color(theme_tokens.ink),
-                            )
-                            .corner_radius(egui::CornerRadius::same(18))
-                            .min_size(egui::vec2(34.0, 34.0))
-                            .fill(theme_tokens.panel_strong)
-                            .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
-                        )
-                        .on_hover_text("Next word")
-                        .clicked()
-                    {
-                        nav_step_action.set(Some(1));
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(egui::RichText::new("A-").color(theme_tokens.ink))
-                                .min_size(egui::vec2(36.0, 34.0))
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("A-").small().color(theme_tokens.ink),
+                                )
+                                .min_size(egui::vec2(32.0, 30.0))
                                 .fill(theme_tokens.panel_strong)
                                 .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
-                        )
-                        .on_hover_text("Decrease font size")
-                        .clicked()
-                    {
-                        app.data.prefs.reader_font_size =
-                            (app.data.prefs.reader_font_size - 1.0).clamp(10.0, 36.0);
-                        app.save();
-                    }
-                    let mut font_changed = false;
-                    egui::Frame::new()
-                        .fill(theme_tokens.panel_strong)
-                        .stroke(egui::Stroke::new(1.0, theme_tokens.line))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(10, 0))
-                        .show(ui, |ui| {
-                            ui.set_height(32.0);
-                            ui.horizontal_centered(|ui| {
-                                ui.spacing_mut().slider_width = 88.0;
-                                ui.visuals_mut().widgets.inactive.bg_fill = theme_tokens.line;
-                                ui.visuals_mut().widgets.hovered.bg_fill = theme_tokens.line;
-                                if ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut app.data.prefs.reader_font_size,
-                                            10.0..=36.0,
-                                        )
-                                        .show_value(false),
-                                    )
-                                    .changed()
-                                {
-                                    font_changed = true;
-                                }
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{:.0}px",
-                                        app.data.prefs.reader_font_size
-                                    ))
-                                    .small()
-                                    .color(theme_tokens.ink),
-                                );
-                            });
-                        });
-                    if font_changed {
-                        app.save();
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(egui::RichText::new("A+").color(theme_tokens.ink))
-                                .min_size(egui::vec2(36.0, 34.0))
+                            )
+                            .on_hover_text("Decrease font size")
+                            .clicked()
+                        {
+                            app.data.prefs.reader_font_size =
+                                (app.data.prefs.reader_font_size - 1.0).clamp(10.0, 36.0);
+                            app.save();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("A+").small().color(theme_tokens.ink),
+                                )
+                                .min_size(egui::vec2(32.0, 30.0))
                                 .fill(theme_tokens.panel_strong)
                                 .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
-                        )
-                        .on_hover_text("Increase font size")
-                        .clicked()
-                    {
-                        app.data.prefs.reader_font_size =
-                            (app.data.prefs.reader_font_size + 1.0).clamp(10.0, 36.0);
-                        app.save();
-                    }
-                    let tts_label = if tts_busy(app) { "■" } else { "▶" };
-                    let tts_hover = if tts_busy(app) {
-                        "Stop reading"
+                            )
+                            .on_hover_text("Increase font size")
+                            .clicked()
+                        {
+                            app.data.prefs.reader_font_size =
+                                (app.data.prefs.reader_font_size + 1.0).clamp(10.0, 36.0);
+                            app.save();
+                        }
                     } else {
-                        "Read aloud (Space)"
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(tts_label)
-                                    .size(14.0)
-                                    .color(theme_tokens.ink),
-                            )
-                            .corner_radius(egui::CornerRadius::same(18))
-                            .min_size(egui::vec2(34.0, 34.0))
-                            .fill(theme_tokens.panel_strong)
-                            .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
-                        )
-                        .on_hover_text(tts_hover)
-                        .clicked()
-                    {
-                        toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
-                    }
-                    // Hide known/ignored icon button (eye-off).
-                    let hide_active = app.data.prefs.hide_known_ignored;
-                    let hide_resp = ui
-                        .add(
-                            egui::Button::new("")
-                                .corner_radius(egui::CornerRadius::same(17))
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    egui::RichText::new("Text")
+                                        .small()
+                                        .color(theme_tokens.muted),
+                                );
+                                paint_keycap(ui, &theme_tokens, "Ctrl+B");
+                            });
+                            egui::ComboBox::from_id_salt("reader-text-select")
+                                .selected_text(current_title.clone())
+                                .width(220.0)
+                                .show_ui(ui, |ui| {
+                                    for (option_id, option_title) in &text_options {
+                                        if ui
+                                            .selectable_label(
+                                                option_id == &text_id,
+                                                option_title.clone(),
+                                            )
+                                            .clicked()
+                                            && option_id != &text_id
+                                        {
+                                            text_switch_to.set(Some(option_id.clone()));
+                                        }
+                                    }
+                                });
+                        });
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("‹").size(18.0).color(theme_tokens.ink),
+                                )
+                                .corner_radius(egui::CornerRadius::same(18))
                                 .min_size(egui::vec2(34.0, 34.0))
-                                .fill(if hide_active {
-                                    theme_tokens.accent.gamma_multiply(0.18)
-                                } else {
-                                    theme_tokens.panel_strong
-                                })
-                                .stroke(egui::Stroke::new(
-                                    1.0,
-                                    if hide_active {
-                                        theme_tokens.accent
-                                    } else {
-                                        theme_tokens.line
-                                    },
-                                )),
-                        )
-                        .on_hover_text("Hide known/ignored");
-                    paint_toolbar_icon(
-                        ui.painter(),
-                        hide_resp.rect,
-                        ToolbarIcon::EyeOff,
-                        if hide_active {
-                            theme_tokens.accent
+                                .fill(theme_tokens.panel_strong)
+                                .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                            )
+                            .on_hover_text("Previous word")
+                            .clicked()
+                        {
+                            nav_step_action.set(Some(-1));
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("›").size(18.0).color(theme_tokens.ink),
+                                )
+                                .corner_radius(egui::CornerRadius::same(18))
+                                .min_size(egui::vec2(34.0, 34.0))
+                                .fill(theme_tokens.panel_strong)
+                                .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                            )
+                            .on_hover_text("Next word")
+                            .clicked()
+                        {
+                            nav_step_action.set(Some(1));
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("A-").color(theme_tokens.ink),
+                                )
+                                .min_size(egui::vec2(36.0, 34.0))
+                                .fill(theme_tokens.panel_strong)
+                                .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                            )
+                            .on_hover_text("Decrease font size")
+                            .clicked()
+                        {
+                            app.data.prefs.reader_font_size =
+                                (app.data.prefs.reader_font_size - 1.0).clamp(10.0, 36.0);
+                            app.save();
+                        }
+                        let mut font_changed = false;
+                        egui::Frame::new()
+                            .fill(theme_tokens.panel_strong)
+                            .stroke(egui::Stroke::new(1.0, theme_tokens.line))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 0))
+                            .show(ui, |ui| {
+                                ui.set_height(32.0);
+                                ui.horizontal_centered(|ui| {
+                                    ui.spacing_mut().slider_width = 88.0;
+                                    ui.visuals_mut().widgets.inactive.bg_fill = theme_tokens.line;
+                                    ui.visuals_mut().widgets.hovered.bg_fill = theme_tokens.line;
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut app.data.prefs.reader_font_size,
+                                                10.0..=36.0,
+                                            )
+                                            .show_value(false),
+                                        )
+                                        .changed()
+                                    {
+                                        font_changed = true;
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{:.0}px",
+                                            app.data.prefs.reader_font_size
+                                        ))
+                                        .small()
+                                        .color(theme_tokens.ink),
+                                    );
+                                });
+                            });
+                        if font_changed {
+                            app.save();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("A+").color(theme_tokens.ink),
+                                )
+                                .min_size(egui::vec2(36.0, 34.0))
+                                .fill(theme_tokens.panel_strong)
+                                .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                            )
+                            .on_hover_text("Increase font size")
+                            .clicked()
+                        {
+                            app.data.prefs.reader_font_size =
+                                (app.data.prefs.reader_font_size + 1.0).clamp(10.0, 36.0);
+                            app.save();
+                        }
+                        let tts_label = if tts_busy(app) { "■" } else { "▶" };
+                        let tts_hover = if tts_busy(app) {
+                            "Stop reading"
                         } else {
-                            theme_tokens.ink
-                        },
-                    );
-                    if hide_resp.clicked() {
-                        app.data.prefs.hide_known_ignored = !hide_active;
-                        app.save();
+                            "Read aloud (Space)"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(tts_label)
+                                        .size(14.0)
+                                        .color(theme_tokens.ink),
+                                )
+                                .corner_radius(egui::CornerRadius::same(18))
+                                .min_size(egui::vec2(34.0, 34.0))
+                                .fill(theme_tokens.panel_strong)
+                                .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                            )
+                            .on_hover_text(tts_hover)
+                            .clicked()
+                        {
+                            toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
+                        }
+                        // Hide known/ignored icon button (eye-off).
+                        let hide_active = app.data.prefs.hide_known_ignored;
+                        let hide_resp = ui
+                            .add(
+                                egui::Button::new("")
+                                    .corner_radius(egui::CornerRadius::same(17))
+                                    .min_size(egui::vec2(34.0, 34.0))
+                                    .fill(if hide_active {
+                                        theme_tokens.accent.gamma_multiply(0.18)
+                                    } else {
+                                        theme_tokens.panel_strong
+                                    })
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        if hide_active {
+                                            theme_tokens.accent
+                                        } else {
+                                            theme_tokens.line
+                                        },
+                                    )),
+                            )
+                            .on_hover_text("Hide known/ignored");
+                        paint_toolbar_icon(
+                            ui.painter(),
+                            hide_resp.rect,
+                            ToolbarIcon::EyeOff,
+                            if hide_active {
+                                theme_tokens.accent
+                            } else {
+                                theme_tokens.ink
+                            },
+                        );
+                        if hide_resp.clicked() {
+                            app.data.prefs.hide_known_ignored = !hide_active;
+                            app.save();
+                        }
                     }
                 });
                 ui.add_space(4.0);
                 // Row B: bookmark icon (with count badge), find icon, >>/<< panel toggle,
                 // plus compact pills for Highlight new and In-text review.
                 ui.horizontal_wrapped(|ui| {
-                    let bookmark_count = app
-                        .data
-                        .prefs
-                        .reader_bookmarks
-                        .get(&text_id)
-                        .map_or(0, |items| items.len());
-                    let bookmark_offsets: Vec<usize> = app
-                        .data
-                        .prefs
-                        .reader_bookmarks
-                        .get(&text_id)
-                        .map_or_else(Vec::new, |items| {
-                            items.iter().map(|item| item.offset).collect()
-                        });
-                    let bm_btn = ui
-                        .add(
-                            egui::Button::new("")
-                                .min_size(egui::vec2(34.0, 32.0))
-                                .fill(theme_tokens.panel_strong)
-                                .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
-                        )
-                        .on_hover_text(format!("Bookmarks ({bookmark_count})"));
-                    paint_toolbar_icon(
-                        ui.painter(),
-                        bm_btn.rect,
-                        ToolbarIcon::Bookmark,
-                        theme_tokens.ink,
-                    );
-                    if bookmark_count > 0 {
-                        let badge_pos =
-                            egui::pos2(bm_btn.rect.right() - 6.0, bm_btn.rect.top() + 6.0);
-                        ui.painter()
-                            .circle_filled(badge_pos, 7.5, theme_tokens.accent);
-                        ui.painter().text(
-                            badge_pos,
-                            egui::Align2::CENTER_CENTER,
-                            bookmark_count.to_string(),
-                            egui::FontId::proportional(9.5),
-                            theme_tokens.accent_ink,
-                        );
-                    }
-                    egui::Popup::menu(&bm_btn).show(|ui| {
-                        ui.set_min_width(240.0);
-                        if bookmark_offsets.is_empty() {
-                            ui.label("No bookmarks in this text yet (B on a word adds one).");
-                        }
-                        for (index, &offset) in bookmark_offsets.iter().enumerate() {
-                            let snippet = bookmark_snippet(&content, offset);
-                            ui.horizontal(|ui| {
-                                let mut cycle_color: Option<String> = None;
-                                let mut label_committed = false;
-                                {
-                                    let tokens = crate::app::tokens_for(&app.data.prefs.theme);
-                                    let items = app.data.prefs.reader_bookmarks.get_mut(&text_id);
-                                    if let Some(item) = items.and_then(|items| items.get_mut(index))
-                                    {
-                                        let dot = egui::RichText::new("●")
-                                            .color(bookmark_dot_color(&tokens, &item.color));
-                                        if ui
-                                            .button(dot)
-                                            .on_hover_text(format!(
-                                                "Bookmark color: {} (click to change)",
-                                                clean_bookmark_color(&item.color)
-                                            ))
-                                            .clicked()
-                                        {
-                                            cycle_color = Some(next_bookmark_color(&item.color));
-                                        }
-                                        let response = ui.add(
-                                            egui::TextEdit::singleline(&mut item.label)
-                                                .desired_width(140.0)
-                                                .hint_text(snippet.clone()),
-                                        );
-                                        let enter = response.has_focus()
-                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                        if response.lost_focus() || enter {
-                                            item.label = clean_bookmark_label(&item.label);
-                                            label_committed = true;
-                                        }
-                                    }
-                                }
-                                if let Some(color) = cycle_color {
-                                    if let Some(item) = app
-                                        .data
-                                        .prefs
-                                        .reader_bookmarks
-                                        .get_mut(&text_id)
-                                        .and_then(|items| items.get_mut(index))
-                                    {
-                                        item.color = color;
-                                    }
-                                    app.save();
-                                }
-                                if label_committed {
-                                    app.save();
-                                }
-                                if ui
-                                    .button(snippet)
-                                    .on_hover_text(format!("Go to offset {offset}"))
-                                    .clicked()
-                                {
-                                    bookmark_jump_offset.set(Some(offset));
-                                }
-                                if ui.button("×").on_hover_text("Delete bookmark").clicked() {
-                                    bookmark_delete_offset.set(Some(offset));
-                                }
+                    if !compact_reader {
+                        let bookmark_count = app
+                            .data
+                            .prefs
+                            .reader_bookmarks
+                            .get(&text_id)
+                            .map_or(0, |items| items.len());
+                        let bookmark_offsets: Vec<usize> = app
+                            .data
+                            .prefs
+                            .reader_bookmarks
+                            .get(&text_id)
+                            .map_or_else(Vec::new, |items| {
+                                items.iter().map(|item| item.offset).collect()
                             });
+                        let bm_btn = ui
+                            .add(
+                                egui::Button::new("")
+                                    .min_size(egui::vec2(34.0, 32.0))
+                                    .fill(theme_tokens.panel_strong)
+                                    .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                            )
+                            .on_hover_text(format!("Bookmarks ({bookmark_count})"));
+                        paint_toolbar_icon(
+                            ui.painter(),
+                            bm_btn.rect,
+                            ToolbarIcon::Bookmark,
+                            theme_tokens.ink,
+                        );
+                        if bookmark_count > 0 {
+                            let badge_pos =
+                                egui::pos2(bm_btn.rect.right() - 6.0, bm_btn.rect.top() + 6.0);
+                            ui.painter()
+                                .circle_filled(badge_pos, 7.5, theme_tokens.accent);
+                            ui.painter().text(
+                                badge_pos,
+                                egui::Align2::CENTER_CENTER,
+                                bookmark_count.to_string(),
+                                egui::FontId::proportional(9.5),
+                                theme_tokens.accent_ink,
+                            );
                         }
-                    });
+                        egui::Popup::menu(&bm_btn).show(|ui| {
+                            ui.set_min_width(240.0);
+                            if bookmark_offsets.is_empty() {
+                                ui.label("No bookmarks in this text yet (B on a word adds one).");
+                            }
+                            for (index, &offset) in bookmark_offsets.iter().enumerate() {
+                                let snippet = bookmark_snippet(&content, offset);
+                                ui.horizontal(|ui| {
+                                    let mut cycle_color: Option<String> = None;
+                                    let mut label_committed = false;
+                                    {
+                                        let tokens = crate::app::tokens_for(&app.data.prefs.theme);
+                                        let items =
+                                            app.data.prefs.reader_bookmarks.get_mut(&text_id);
+                                        if let Some(item) =
+                                            items.and_then(|items| items.get_mut(index))
+                                        {
+                                            let dot = egui::RichText::new("●")
+                                                .color(bookmark_dot_color(&tokens, &item.color));
+                                            if ui
+                                                .button(dot)
+                                                .on_hover_text(format!(
+                                                    "Bookmark color: {} (click to change)",
+                                                    clean_bookmark_color(&item.color)
+                                                ))
+                                                .clicked()
+                                            {
+                                                cycle_color =
+                                                    Some(next_bookmark_color(&item.color));
+                                            }
+                                            let response = ui.add(
+                                                egui::TextEdit::singleline(&mut item.label)
+                                                    .desired_width(140.0)
+                                                    .hint_text(snippet.clone()),
+                                            );
+                                            let enter = response.has_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                            if response.lost_focus() || enter {
+                                                item.label = clean_bookmark_label(&item.label);
+                                                label_committed = true;
+                                            }
+                                        }
+                                    }
+                                    if let Some(color) = cycle_color {
+                                        if let Some(item) = app
+                                            .data
+                                            .prefs
+                                            .reader_bookmarks
+                                            .get_mut(&text_id)
+                                            .and_then(|items| items.get_mut(index))
+                                        {
+                                            item.color = color;
+                                        }
+                                        app.save();
+                                    }
+                                    if label_committed {
+                                        app.save();
+                                    }
+                                    if ui
+                                        .button(snippet)
+                                        .on_hover_text(format!("Go to offset {offset}"))
+                                        .clicked()
+                                    {
+                                        bookmark_jump_offset.set(Some(offset));
+                                    }
+                                    if ui.button("×").on_hover_text("Delete bookmark").clicked() {
+                                        bookmark_delete_offset.set(Some(offset));
+                                    }
+                                });
+                            }
+                        });
+                    }
                     let find_resp = ui
                         .add(
                             egui::Button::new("")
@@ -3717,7 +3785,37 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     // its 300px. The cap in the wide branch keeps
                     // longer titles wrapping in their own column.
                     let wide_stats_width = 600.0;
-                    if ui.available_width() < wide_stats_width + 300.0 {
+                    if compact_reader {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                egui::RichText::new(format!("{}%", pct(known_frac)))
+                                    .small()
+                                    .strong()
+                                    .color(theme_tokens.green),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("{}%", pct(learning_frac)))
+                                    .small()
+                                    .strong()
+                                    .color(theme_tokens.blue),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("{}%", pct(new_frac)))
+                                    .small()
+                                    .strong()
+                                    .color(theme_tokens.amber),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    app.t("reader.uniqueSummary")
+                                        .replace("{n}", &unique_total.to_string()),
+                                )
+                                .small()
+                                .color(theme_tokens.muted),
+                            );
+                        });
+                    } else if ui.available_width() < wide_stats_width + 300.0 {
                         // Compact (Pocket): the right-aligned stats group is
                         // wider than the space next to the title and used to
                         // overflow leftwards over it. Stack the stats under
@@ -4048,98 +4146,170 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .inner_margin(egui::Margin::same(16))
             .outer_margin(egui::Margin::same(10))
     };
-    let compact_reader = ui.available_width() < 700.0;
     let desktop_panel = app.reader.show_word_panel && !compact_reader;
     if compact_reader {
-        // Pocket bottom action bar (matching docs/screenshots/pocket-reader.png).
-        egui::Panel::bottom("pocket-reader-bar")
-            .exact_size(48.0)
-            .frame(egui::Frame::new().fill(theme_tokens.accent))
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let count = 6.0;
-                    let slot_w = (ui.available_width() / count).max(40.0);
-                    let bar_btn = |ui: &mut egui::Ui, label: &str, hover: &str| -> bool {
-                        ui.add(
-                            egui::Button::new(
-                                egui::RichText::new(label)
-                                    .size(18.0)
-                                    .color(theme_tokens.accent_ink),
-                            )
-                            .fill(egui::Color32::TRANSPARENT)
-                            .stroke(egui::Stroke::NONE)
-                            .min_size(egui::vec2(slot_w, 42.0)),
-                        )
-                        .on_hover_text(hover)
-                        .clicked()
-                    };
-                    if bar_btn(ui, "☰", "Navigation") {
-                        app.sidebar_open = !app.sidebar_open;
-                    }
-                    if bar_btn(
-                        ui,
-                        if app.data.prefs.hide_known_ignored {
-                            "⊘"
-                        } else {
-                            "◉"
-                        },
-                        "Toggle known/ignored",
-                    ) {
-                        app.data.prefs.hide_known_ignored = !app.data.prefs.hide_known_ignored;
-                        app.save();
-                    }
-                    if bar_btn(ui, if tts_busy(app) { "■" } else { "▶" }, "Read aloud") {
-                        toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
-                    }
-                    if bar_btn(ui, "‹", "Previous word") {
-                        nav_step_action.set(Some(-1));
-                    }
-                    if bar_btn(ui, "›", "Next word") {
-                        nav_step_action.set(Some(1));
-                    }
-                    if bar_btn(ui, "⚑", "Add/toggle bookmark") {
-                        if let Some(ord) = app.reader.nav_ordinal {
-                            if let Some(&(p_idx, t_idx)) = word_positions.get(ord) {
-                                let off = paragraph_char_offsets[p_idx]
-                                    + tokenized[p_idx][t_idx].char_start;
-                                let list = app
-                                    .data
-                                    .prefs
-                                    .reader_bookmarks
-                                    .entry(text_id.clone())
-                                    .or_default();
-                                if let Some(pos) = list.iter().position(|b| b.offset == off) {
-                                    list.remove(pos);
-                                } else {
-                                    list.push(crate::model::BookmarkItem::new(off));
-                                }
+        let content_rect = ui.ctx().content_rect();
+        // Pocket floating bottom action bar (root Area so it always renders
+        // above the CentralPanel content on Android and narrow desktop windows).
+        egui::Area::new(egui::Id::unique("pocket-reader-bar"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(theme_tokens.accent)
+                    .inner_margin(egui::Margin::symmetric(0, 3))
+                    .show(ui, |ui| {
+                        let bar_w = content_rect.width().max(240.0);
+                        ui.set_width(bar_w);
+                        ui.set_height(42.0);
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let slot_w = bar_w / 6.0;
+                            let fg = theme_tokens.accent_ink;
+                            let bar_slot = |ui: &mut egui::Ui, hover: &str| {
+                                ui.add(
+                                    egui::Button::new("")
+                                        .fill(egui::Color32::TRANSPARENT)
+                                        .stroke(egui::Stroke::NONE)
+                                        .min_size(egui::vec2(slot_w, 42.0)),
+                                )
+                                .on_hover_text(hover)
+                            };
+                            // 1. Navigation hamburger
+                            let nav_r = bar_slot(ui, "Navigation");
+                            let c = nav_r.rect.center();
+                            for dy in [-5.5, 0.0, 5.5] {
+                                ui.painter().line_segment(
+                                    [c + egui::vec2(-8.0, dy), c + egui::vec2(8.0, dy)],
+                                    egui::Stroke::new(2.0, fg),
+                                );
+                            }
+                            if nav_r.clicked() {
+                                app.sidebar_open = !app.sidebar_open;
+                            }
+                            // 2. Toggle known/ignored (eye-off / eye)
+                            let hide_r = bar_slot(ui, "Toggle known/ignored");
+                            paint_toolbar_icon(ui.painter(), hide_r.rect, ToolbarIcon::EyeOff, fg);
+                            if !app.data.prefs.hide_known_ignored {
+                                let hc = hide_r.rect.center();
+                                ui.painter().circle_filled(hc, 2.0, fg);
+                            }
+                            if hide_r.clicked() {
+                                app.data.prefs.hide_known_ignored =
+                                    !app.data.prefs.hide_known_ignored;
                                 app.save();
                             }
-                        }
-                    }
-                });
+                            // 3. Read aloud (play triangle / stop square)
+                            let tts_r = bar_slot(ui, "Read aloud");
+                            let tc = tts_r.rect.center();
+                            if tts_busy(app) {
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_center_size(tc, egui::vec2(12.0, 12.0)),
+                                    egui::CornerRadius::same(2),
+                                    fg,
+                                );
+                            } else {
+                                ui.painter().add(egui::Shape::convex_polygon(
+                                    vec![
+                                        tc + egui::vec2(-5.5, -7.0),
+                                        tc + egui::vec2(7.0, 0.0),
+                                        tc + egui::vec2(-5.5, 7.0),
+                                    ],
+                                    fg,
+                                    egui::Stroke::NONE,
+                                ));
+                            }
+                            if tts_r.clicked() {
+                                toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
+                            }
+                            // 4. Previous word chevron
+                            let prev_r = bar_slot(ui, "Previous word");
+                            let pc = prev_r.rect.center();
+                            ui.painter().add(egui::Shape::line(
+                                vec![
+                                    pc + egui::vec2(3.5, -6.5),
+                                    pc + egui::vec2(-3.5, 0.0),
+                                    pc + egui::vec2(3.5, 6.5),
+                                ],
+                                egui::Stroke::new(2.0, fg),
+                            ));
+                            if prev_r.clicked() {
+                                nav_step_action.set(Some(-1));
+                            }
+                            // 5. Next word chevron
+                            let next_r = bar_slot(ui, "Next word");
+                            let nc = next_r.rect.center();
+                            ui.painter().add(egui::Shape::line(
+                                vec![
+                                    nc + egui::vec2(-3.5, -6.5),
+                                    nc + egui::vec2(3.5, 0.0),
+                                    nc + egui::vec2(-3.5, 6.5),
+                                ],
+                                egui::Stroke::new(2.0, fg),
+                            ));
+                            if next_r.clicked() {
+                                nav_step_action.set(Some(1));
+                            }
+                            // 6. Bookmark ribbon
+                            let bm_r = bar_slot(ui, "Add/toggle bookmark");
+                            paint_toolbar_icon(ui.painter(), bm_r.rect, ToolbarIcon::Bookmark, fg);
+                            if bm_r.clicked() {
+                                if let Some(ord) = app.reader.nav_ordinal {
+                                    if let Some(&(p_idx, t_idx)) = word_positions.get(ord) {
+                                        let off = paragraph_char_offsets[p_idx]
+                                            + tokenized[p_idx][t_idx].char_start;
+                                        let list = app
+                                            .data
+                                            .prefs
+                                            .reader_bookmarks
+                                            .entry(text_id.clone())
+                                            .or_default();
+                                        if let Some(pos) = list.iter().position(|b| b.offset == off)
+                                        {
+                                            list.remove(pos);
+                                        } else {
+                                            list.push(crate::model::BookmarkItem::new(off));
+                                        }
+                                        app.save();
+                                    }
+                                }
+                            }
+                        });
+                    });
             });
-        // Pocket word-panel bottom sheet: only opens when a word IS selected.
+        // Pocket floating word-panel bottom sheet: only opens when a word IS selected.
         if app.selected_word_key.is_some() && app.reader.show_word_panel {
-            egui::Panel::bottom("reader-word-panel")
-                .default_size(390.0)
-                .min_size(220.0)
-                .resizable(true)
-                .frame(word_panel_frame())
-                .show(ui, |ui| {
-                    // Sheet grab handle.
-                    let (handle_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 10.0),
-                        egui::Sense::hover(),
-                    );
-                    let pill =
-                        egui::Rect::from_center_size(handle_rect.center(), egui::vec2(44.0, 4.0));
-                    ui.painter()
-                        .rect_filled(pill, egui::CornerRadius::same(2), theme_tokens.line);
-                    egui::ScrollArea::vertical()
-                        .id_salt("reader-word-panel-scroll")
+            let sheet_w = (content_rect.width() - 12.0).clamp(260.0, 520.0);
+            let sheet_max_h = (content_rect.height() * 0.52).clamp(220.0, 420.0);
+            egui::Area::new(egui::Id::unique("pocket-word-sheet"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -54.0))
+                .show(ui.ctx(), |ui| {
+                    word_panel_frame()
+                        .outer_margin(egui::Margin::ZERO)
                         .show(ui, |ui| {
-                            show_word_panel(app, ui, &lang, &word_positions, &tokenized);
+                            ui.set_width((sheet_w - 32.0).max(220.0));
+                            // Sheet grab handle pill.
+                            let (handle_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 10.0),
+                                egui::Sense::hover(),
+                            );
+                            let pill = egui::Rect::from_center_size(
+                                handle_rect.center(),
+                                egui::vec2(44.0, 4.0),
+                            );
+                            ui.painter().rect_filled(
+                                pill,
+                                egui::CornerRadius::same(2),
+                                theme_tokens.line,
+                            );
+                            ui.add_space(4.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("reader-word-panel-scroll")
+                                .max_height(sheet_max_h)
+                                .show(ui, |ui| {
+                                    show_word_panel(app, ui, &lang, &word_positions, &tokenized);
+                                });
                         });
                 });
         }
@@ -4315,7 +4485,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         &bookmark_ordinals,
     );
     let mut overlay_word_click: Option<usize> = None;
-    let row_height = ui.available_height();
+    let bottom_bar_h = if compact_reader { 50.0 } else { 0.0 };
+    let row_height = (ui.available_height() - bottom_bar_h).max(120.0);
     let (clicked, dblclicked, header_page) = ui
         .horizontal(|ui| {
             let doc_width_raw = if desktop_panel {
@@ -5021,7 +5192,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     egui::vec2(word_panel_width, row_height),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        let shortcuts_h = if row_height > 420.0 { 184.0 } else { 0.0 };
+                        let shortcuts_h = if row_height > 440.0 { 204.0 } else { 0.0 };
                         let panel_h = (row_height - shortcuts_h).max(200.0);
                         // Outer margin (10 top + 10 bottom) + inner margin (16 top + 16 bottom) = 52 px.
                         let inner_panel_h = (panel_h - 52.0).max(120.0);

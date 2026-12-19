@@ -1684,6 +1684,52 @@ impl eframe::App for WordHunterApp {
                         .on_hover_text(hover)
                         .clicked()
                     };
+                    let circle_refresh_btn = |ui: &mut egui::Ui, hover: &str| {
+                        let resp = ui
+                            .add(
+                                egui::Button::new("")
+                                    .corner_radius(egui::CornerRadius::same(16))
+                                    .min_size(egui::vec2(32.0, 32.0))
+                                    .fill(tokens.panel_strong)
+                                    .stroke(egui::Stroke::new(1.0, tokens.line)),
+                            )
+                            .on_hover_text(hover);
+                        let c = resp.rect.center();
+                        let r = 6.5;
+                        let s = egui::Stroke::new(1.6, tokens.ink);
+                        let mut arc = Vec::with_capacity(13);
+                        let start = -0.35_f32;
+                        let end = std::f32::consts::TAU - 1.15;
+                        for i in 0..=12 {
+                            let a = start + (end - start) * (i as f32 / 12.0);
+                            arc.push(c + egui::vec2(a.cos() * r, a.sin() * r));
+                        }
+                        ui.painter().add(egui::Shape::line(arc, s));
+                        let tip = c + egui::vec2(start.cos() * r, start.sin() * r);
+                        ui.painter()
+                            .line_segment([tip, tip + egui::vec2(-3.8, -1.6)], s);
+                        ui.painter()
+                            .line_segment([tip, tip + egui::vec2(0.8, -3.8)], s);
+                        resp.clicked()
+                    };
+                    let paint_mini_pencil = |ui: &mut egui::Ui, color: egui::Color32| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                        let c = rect.center();
+                        let s = egui::Stroke::new(1.4, color);
+                        ui.painter().line_segment(
+                            [c + egui::vec2(-3.8, 3.8), c + egui::vec2(3.6, -3.6)],
+                            s,
+                        );
+                        ui.painter().line_segment(
+                            [c + egui::vec2(-3.8, 3.8), c + egui::vec2(-4.8, 4.8)],
+                            s,
+                        );
+                        ui.painter().line_segment(
+                            [c + egui::vec2(2.0, -5.2), c + egui::vec2(5.2, -2.0)],
+                            s,
+                        );
+                    };
                     if compact {
                         // Pocket header: hamburger + title on row 1, counts +
                         // circular refresh/theme buttons on row 2 (matching
@@ -1722,11 +1768,15 @@ impl eframe::App for WordHunterApp {
                                     .small()
                                     .color(tokens.green),
                             );
-                            ui.label(
-                                egui::RichText::new(format!("✎ {learning}"))
-                                    .small()
-                                    .color(tokens.blue),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                paint_mini_pencil(ui, tokens.blue);
+                                ui.label(
+                                    egui::RichText::new(format!("{learning}"))
+                                        .small()
+                                        .color(tokens.blue),
+                                );
+                            });
                             ui.label(
                                 egui::RichText::new(format!("★ {new_words}"))
                                     .small()
@@ -1738,7 +1788,7 @@ impl eframe::App for WordHunterApp {
                                     .strong()
                                     .color(tokens.ink),
                             );
-                            if circle_btn(ui, "↻", "Reload data") {
+                            if circle_refresh_btn(ui, "Reload data") {
                                 if let Ok(data) = self.store.load() {
                                     self.data = data;
                                     self.reload_locale();
@@ -1775,7 +1825,7 @@ impl eframe::App for WordHunterApp {
                                     if circle_btn(ui, "◐", "Theme") {
                                         self.cycle_theme();
                                     }
-                                    if circle_btn(ui, "↻", "Reload data") {
+                                    if circle_refresh_btn(ui, "Reload data") {
                                         if let Ok(data) = self.store.load() {
                                             self.data = data;
                                             self.reload_locale();
@@ -1795,9 +1845,10 @@ impl eframe::App for WordHunterApp {
                                     );
                                     ui.add_space(12.0);
                                     ui.label(
-                                        egui::RichText::new(format!("✎ {learning}"))
+                                        egui::RichText::new(format!("{learning}"))
                                             .color(tokens.blue),
                                     );
+                                    paint_mini_pencil(ui, tokens.blue);
                                     ui.add_space(12.0);
                                     ui.label(
                                         egui::RichText::new(format!("✓ {known}"))

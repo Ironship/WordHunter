@@ -2895,20 +2895,27 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             {
                                 st.mobile_import_open = true;
                             }
-                            let chevron = if st.mobile_filters_open { "⌃" } else { "⌄" };
-                            if ui
+                            let chevron_resp = ui
                                 .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(chevron).size(16.0).color(tokens.ink),
-                                    )
-                                    .corner_radius(egui::CornerRadius::same(17))
-                                    .min_size(egui::vec2(34.0, 34.0))
-                                    .fill(egui::Color32::TRANSPARENT)
-                                    .stroke(egui::Stroke::new(1.0, tokens.line)),
+                                    egui::Button::new("")
+                                        .corner_radius(egui::CornerRadius::same(17))
+                                        .min_size(egui::vec2(34.0, 34.0))
+                                        .fill(egui::Color32::TRANSPARENT)
+                                        .stroke(egui::Stroke::new(1.0, tokens.line)),
                                 )
-                                .on_hover_text("Filters")
-                                .clicked()
-                            {
+                                .on_hover_text("Filters");
+                            let cc = chevron_resp.rect.center();
+                            let dy = if st.mobile_filters_open { -2.5 } else { 2.5 };
+                            let s = egui::Stroke::new(1.8, tokens.ink);
+                            ui.painter().add(egui::Shape::line(
+                                vec![
+                                    cc + egui::vec2(-5.5, -dy),
+                                    cc + egui::vec2(0.0, dy),
+                                    cc + egui::vec2(5.5, -dy),
+                                ],
+                                s,
+                            ));
+                            if chevron_resp.clicked() {
                                 st.mobile_filters_open = !st.mobile_filters_open;
                             }
                         });
