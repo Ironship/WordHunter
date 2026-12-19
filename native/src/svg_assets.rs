@@ -114,6 +114,7 @@ fn icon_cache() -> &'static Mutex<HashMap<UiIcon, Option<egui::TextureHandle>>> 
 /// 1:1 Lucide-style UI icons copied verbatim from `src/web/index.html` and
 /// `src/web/js/icons.ts` (`currentColor` replaced with `#ffffff` for GPU tinting).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
 pub enum UiIcon {
     // Sidebar navigation (src/web/index.html)
     NavLibrary,

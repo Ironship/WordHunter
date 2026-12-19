@@ -217,101 +217,16 @@ fn grade_label_text(full: &str) -> String {
     }
 }
 
-/// Speaker: box + cone trapezoid and two sound arcs (as in vocab.rs).
+/// Speaker icon (1:1 production SVG via `resvg`).
 fn paint_speaker_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let c = rect.center();
-    let s = egui::Stroke::new(1.5, color);
-    painter.rect_filled(
-        egui::Rect::from_min_max(c + egui::vec2(-9.0, -3.0), c + egui::vec2(-4.0, 3.0)),
-        egui::CornerRadius::ZERO,
+    crate::svg_assets::paint_icon_at(
+        painter.ctx(),
+        painter,
+        rect.center(),
+        15.0,
+        crate::svg_assets::UiIcon::Speaker,
         color,
     );
-    painter.add(egui::epaint::Shape::convex_polygon(
-        vec![
-            c + egui::vec2(-4.0, -3.0),
-            c + egui::vec2(3.0, -8.0),
-            c + egui::vec2(3.0, 8.0),
-            c + egui::vec2(-4.0, 3.0),
-        ],
-        color,
-        egui::Stroke::NONE,
-    ));
-    let line = |a: egui::Vec2, b: egui::Vec2| {
-        painter.line_segment([c + a, c + b], s);
-    };
-    line(egui::vec2(5.0, -6.0), egui::vec2(8.0, -3.0));
-    line(egui::vec2(8.0, -3.0), egui::vec2(8.0, 3.0));
-    line(egui::vec2(8.0, 3.0), egui::vec2(5.0, 6.0));
-}
-
-#[derive(Clone, Copy)]
-enum BtnIcon {
-    Dict,
-    Video,
-    Eye,
-}
-
-fn paint_book_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let c = rect.center();
-    let s = egui::Stroke::new(1.4, color);
-    // Open book outline: left and right curved/slanted pages around a spine.
-    painter.line_segment([c + egui::vec2(0.0, -5.0), c + egui::vec2(0.0, 6.0)], s);
-    painter.add(egui::Shape::line(
-        vec![
-            c + egui::vec2(0.0, -5.0),
-            c + egui::vec2(-6.5, -6.0),
-            c + egui::vec2(-6.5, 4.5),
-            c + egui::vec2(0.0, 6.0),
-        ],
-        s,
-    ));
-    painter.add(egui::Shape::line(
-        vec![
-            c + egui::vec2(0.0, -5.0),
-            c + egui::vec2(6.5, -6.0),
-            c + egui::vec2(6.5, 4.5),
-            c + egui::vec2(0.0, 6.0),
-        ],
-        s,
-    ));
-}
-
-fn paint_video_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let c = rect.center();
-    let s = egui::Stroke::new(1.4, color);
-    let body = egui::Rect::from_min_max(c + egui::vec2(-7.0, -4.5), c + egui::vec2(2.0, 4.5));
-    painter.rect_stroke(
-        body,
-        egui::CornerRadius::same(2),
-        s,
-        egui::StrokeKind::Inside,
-    );
-    painter.add(egui::Shape::closed_line(
-        vec![
-            c + egui::vec2(2.0, -1.5),
-            c + egui::vec2(7.0, -4.5),
-            c + egui::vec2(7.0, 4.5),
-            c + egui::vec2(2.0, 1.5),
-        ],
-        s,
-    ));
-}
-
-fn paint_eye_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let c = rect.center();
-    let s = egui::Stroke::new(1.4, color);
-    let mut top = Vec::with_capacity(9);
-    let mut bot = Vec::with_capacity(9);
-    for i in 0..=8 {
-        let t = i as f32 / 8.0;
-        let x = -7.5 + 15.0 * t;
-        let y = (t * std::f32::consts::PI).sin() * 4.8;
-        top.push(c + egui::vec2(x, -y));
-        bot.push(c + egui::vec2(x, y));
-    }
-    painter.add(egui::Shape::line(top, s));
-    painter.add(egui::Shape::line(bot, s));
-    painter.circle_filled(c, 2.2, color);
 }
 
 /// Button with an optional inline shortcut badge painted inside its right edge.
@@ -340,7 +255,7 @@ fn action_btn_with_kbd(
 fn action_btn_with_icon_kbd(
     ui: &mut egui::Ui,
     tokens: &crate::app::ThemeTokens,
-    icon: Option<BtnIcon>,
+    icon: Option<crate::svg_assets::UiIcon>,
     label: &str,
     kbd: Option<&str>,
     accent_border: bool,
@@ -396,16 +311,15 @@ fn action_btn_with_icon_kbd(
     } else {
         resp.rect.center().x - content_w * 0.5
     };
-    if let Some(kind) = icon {
-        let icon_rect = egui::Rect::from_center_size(
+    if let Some(svg_icon) = icon {
+        crate::svg_assets::paint_icon_at(
+            ui.ctx(),
+            ui.painter(),
             egui::pos2(start_x + icon_w * 0.5, resp.rect.center().y),
-            egui::vec2(16.0, 16.0),
+            16.0,
+            svg_icon,
+            fg,
         );
-        match kind {
-            BtnIcon::Dict => paint_book_icon(ui.painter(), icon_rect, fg),
-            BtnIcon::Video => paint_video_icon(ui.painter(), icon_rect, fg),
-            BtnIcon::Eye => paint_eye_icon(ui.painter(), icon_rect, fg),
-        }
     }
     if !label.is_empty() {
         ui.painter().text(
@@ -1434,32 +1348,62 @@ fn show_column(
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let direction_label = if app.data.prefs.review_reverse {
-                "↻  Native → Foreign"
+                "Native → Foreign"
             } else {
-                "↻  Foreign → Native"
+                "Foreign → Native"
             };
+            let dir_font = egui::FontId::proportional(14.0);
+            let dir_tw = ui
+                .painter()
+                .layout_no_wrap(direction_label.to_string(), dir_font.clone(), tokens.ink)
+                .size()
+                .x;
             let direction_resp = ui
                 .add(
-                    egui::Button::new(egui::RichText::new(direction_label).color(tokens.ink))
+                    egui::Button::new("")
                         .fill(tokens.panel_strong)
-                        .stroke(egui::Stroke::new(1.0, tokens.line)),
+                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                        .min_size(egui::vec2(dir_tw + 44.0, 32.0)),
                 )
                 .on_hover_text(app.t("vocab.reverseTooltip"));
+            let dstart = direction_resp.rect.center().x - (14.0 + 7.0 + dir_tw) * 0.5;
+            crate::svg_assets::paint_icon_at(
+                ui.ctx(),
+                ui.painter(),
+                egui::pos2(dstart + 7.0, direction_resp.rect.center().y),
+                14.0,
+                crate::svg_assets::UiIcon::Reload,
+                tokens.ink,
+            );
+            ui.painter().text(
+                egui::pos2(dstart + 21.0, direction_resp.rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                direction_label,
+                dir_font,
+                tokens.ink,
+            );
             if direction_resp.clicked() {
                 app.data.prefs.review_reverse = !app.data.prefs.review_reverse;
                 app.save();
                 app.flashcards.revealed = false;
             }
-            if ui
+            let shuf_resp = ui
                 .add(
-                    egui::Button::new(egui::RichText::new("⇄").size(16.0).color(tokens.ink))
+                    egui::Button::new("")
                         .min_size(egui::vec2(36.0, 32.0))
                         .fill(tokens.panel_strong)
                         .stroke(egui::Stroke::new(1.0, tokens.line)),
                 )
-                .on_hover_text("Shuffle")
-                .clicked()
-            {
+                .on_hover_text("Shuffle");
+            crate::svg_assets::paint_icon_at(
+                ui.ctx(),
+                ui.painter(),
+                shuf_resp.rect.center(),
+                15.0,
+                crate::svg_assets::UiIcon::Swap,
+                tokens.ink,
+            );
+            if shuf_resp.clicked() {
                 shuffle_clicked = true;
             }
         });
@@ -1762,15 +1706,16 @@ fn show_column(
                                     if entry.image_url.is_empty() {
                                         ui.add_space(8.0);
                                         let add_label = tr(app, "vocab.addImage", "Add image");
-                                        if action_btn_with_kbd(
+                                        if action_btn_with_icon_kbd(
                                             ui,
                                             &tokens,
+                                            Some(crate::svg_assets::UiIcon::Image),
                                             &add_label,
                                             if compact_fc { None } else { Some("I") },
                                             false,
                                             !app.flashcards.image_picker_loading
                                                 && !app.flashcards.image_picker_open,
-                                            110.0,
+                                            120.0,
                                         )
                                         .clicked()
                                         {
@@ -1879,13 +1824,18 @@ fn show_column(
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .loading;
                     let ai_label = tr(app, "reader.aiExplain", "Explain with AI");
+                    let toggle_icon = if app.flashcards.revealed {
+                        crate::svg_assets::UiIcon::EyeOff
+                    } else {
+                        crate::svg_assets::UiIcon::Eye
+                    };
                     if compact_fc {
                         let half = ((ui.available_width() - 8.0) / 2.0).max(100.0);
                         ui.horizontal(|ui| {
                             if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
-                                Some(BtnIcon::Dict),
+                                Some(crate::svg_assets::UiIcon::Book),
                                 "Dict",
                                 None,
                                 false,
@@ -1899,7 +1849,7 @@ fn show_column(
                             if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
-                                Some(BtnIcon::Video),
+                                Some(crate::svg_assets::UiIcon::Video),
                                 "Video",
                                 None,
                                 false,
@@ -1912,10 +1862,11 @@ fn show_column(
                             }
                         });
                         ui.horizontal(|ui| {
-                            if action_btn_with_kbd(
+                            if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
-                                &format!("✦ {ai_label}"),
+                                Some(crate::svg_assets::UiIcon::Sparkles),
+                                &ai_label,
                                 None,
                                 false,
                                 ai_configured && !ai_loading_now,
@@ -1928,7 +1879,7 @@ fn show_column(
                             if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
-                                Some(BtnIcon::Eye),
+                                Some(toggle_icon),
                                 &toggle_label,
                                 None,
                                 true,
@@ -1941,10 +1892,11 @@ fn show_column(
                             }
                         });
                         ui.horizontal(|ui| {
-                            if action_btn_with_kbd(
+                            if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
-                                "‹ Previous",
+                                Some(crate::svg_assets::UiIcon::ChevronLeft),
+                                "Previous",
                                 None,
                                 false,
                                 nav_enabled,
@@ -1954,10 +1906,11 @@ fn show_column(
                             {
                                 prev_clicked = true;
                             }
-                            if action_btn_with_kbd(
+                            if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
-                                "Next ›",
+                                Some(crate::svg_assets::UiIcon::ChevronRight),
+                                "Next",
                                 None,
                                 false,
                                 nav_enabled,
@@ -1974,7 +1927,7 @@ fn show_column(
                             if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
-                                Some(BtnIcon::Dict),
+                                Some(crate::svg_assets::UiIcon::Book),
                                 "",
                                 Some("M"),
                                 false,
@@ -1989,7 +1942,7 @@ fn show_column(
                             if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
-                                Some(BtnIcon::Video),
+                                Some(crate::svg_assets::UiIcon::Video),
                                 "",
                                 Some("Y"),
                                 false,
@@ -2001,10 +1954,11 @@ fn show_column(
                             {
                                 youglish_clicked = true;
                             }
-                            if action_btn_with_kbd(
+                            if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
-                                &format!("✦ {ai_label}"),
+                                Some(crate::svg_assets::UiIcon::Sparkles),
+                                &ai_label,
                                 Some("Ctrl+E"),
                                 false,
                                 ai_configured && !ai_loading_now,
@@ -2017,7 +1971,7 @@ fn show_column(
                             if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
-                                Some(BtnIcon::Eye),
+                                Some(toggle_icon),
                                 &toggle_label,
                                 Some("Enter"),
                                 true,
@@ -2028,10 +1982,11 @@ fn show_column(
                             {
                                 toggle_clicked = true;
                             }
-                            if action_btn_with_kbd(
+                            if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
-                                "‹ Previous",
+                                Some(crate::svg_assets::UiIcon::ChevronLeft),
+                                "Previous",
                                 Some("←"),
                                 false,
                                 nav_enabled,
@@ -2041,9 +1996,10 @@ fn show_column(
                             {
                                 prev_clicked = true;
                             }
-                            if action_btn_with_kbd(
+                            if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
+                                Some(crate::svg_assets::UiIcon::ChevronRight),
                                 "Next",
                                 Some("→"),
                                 false,

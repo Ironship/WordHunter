@@ -3280,7 +3280,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 // the Pocket bottom bar owns navigation, hide, TTS, and bookmarks).
                 ui.horizontal_wrapped(|ui| {
                     if compact_reader {
-                        let combo_w = (ui.available_width() - 88.0).max(120.0);
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let combo_w = (ui.available_width() - 78.0).max(110.0);
                         egui::ComboBox::from_id_salt("reader-text-select")
                             .selected_text(current_title.clone())
                             .width(combo_w)
@@ -3359,34 +3360,44 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     }
                                 });
                         });
-                        if ui
+                        let prev_resp = ui
                             .add(
-                                egui::Button::new(
-                                    egui::RichText::new("‹").size(18.0).color(theme_tokens.ink),
-                                )
-                                .corner_radius(egui::CornerRadius::same(18))
-                                .min_size(egui::vec2(34.0, 34.0))
-                                .fill(theme_tokens.panel_strong)
-                                .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                                egui::Button::new("")
+                                    .corner_radius(egui::CornerRadius::same(18))
+                                    .min_size(egui::vec2(34.0, 34.0))
+                                    .fill(theme_tokens.panel_strong)
+                                    .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
                             )
-                            .on_hover_text("Previous word")
-                            .clicked()
-                        {
+                            .on_hover_text("Previous word");
+                        crate::svg_assets::paint_icon_at(
+                            ui.ctx(),
+                            ui.painter(),
+                            prev_resp.rect.center(),
+                            16.0,
+                            crate::svg_assets::UiIcon::ChevronLeft,
+                            theme_tokens.ink,
+                        );
+                        if prev_resp.clicked() {
                             nav_step_action.set(Some(-1));
                         }
-                        if ui
+                        let next_resp = ui
                             .add(
-                                egui::Button::new(
-                                    egui::RichText::new("›").size(18.0).color(theme_tokens.ink),
-                                )
-                                .corner_radius(egui::CornerRadius::same(18))
-                                .min_size(egui::vec2(34.0, 34.0))
-                                .fill(theme_tokens.panel_strong)
-                                .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                                egui::Button::new("")
+                                    .corner_radius(egui::CornerRadius::same(18))
+                                    .min_size(egui::vec2(34.0, 34.0))
+                                    .fill(theme_tokens.panel_strong)
+                                    .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
                             )
-                            .on_hover_text("Next word")
-                            .clicked()
-                        {
+                            .on_hover_text("Next word");
+                        crate::svg_assets::paint_icon_at(
+                            ui.ctx(),
+                            ui.painter(),
+                            next_resp.rect.center(),
+                            16.0,
+                            crate::svg_assets::UiIcon::ChevronRight,
+                            theme_tokens.ink,
+                        );
+                        if next_resp.clicked() {
                             nav_step_action.set(Some(1));
                         }
                         if ui
@@ -3458,27 +3469,34 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 (app.data.prefs.reader_font_size + 1.0).clamp(10.0, 36.0);
                             app.save();
                         }
-                        let tts_label = if tts_busy(app) { "■" } else { "▶" };
+                        let tts_icon = if tts_busy(app) {
+                            crate::svg_assets::UiIcon::Stop
+                        } else {
+                            crate::svg_assets::UiIcon::Play
+                        };
                         let tts_hover = if tts_busy(app) {
                             "Stop reading"
                         } else {
                             "Read aloud (Space)"
                         };
-                        if ui
+                        let tts_resp = ui
                             .add(
-                                egui::Button::new(
-                                    egui::RichText::new(tts_label)
-                                        .size(14.0)
-                                        .color(theme_tokens.ink),
-                                )
-                                .corner_radius(egui::CornerRadius::same(18))
-                                .min_size(egui::vec2(34.0, 34.0))
-                                .fill(theme_tokens.panel_strong)
-                                .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                                egui::Button::new("")
+                                    .corner_radius(egui::CornerRadius::same(18))
+                                    .min_size(egui::vec2(34.0, 34.0))
+                                    .fill(theme_tokens.panel_strong)
+                                    .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
                             )
-                            .on_hover_text(tts_hover)
-                            .clicked()
-                        {
+                            .on_hover_text(tts_hover);
+                        crate::svg_assets::paint_icon_at(
+                            ui.ctx(),
+                            ui.painter(),
+                            tts_resp.rect.center(),
+                            15.0,
+                            tts_icon,
+                            theme_tokens.ink,
+                        );
+                        if tts_resp.clicked() {
                             toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
                         }
                         // Hide known/ignored icon button (eye-off).
@@ -4177,82 +4195,89 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             };
                             // 1. Navigation hamburger
                             let nav_r = bar_slot(ui, "Navigation");
-                            let c = nav_r.rect.center();
-                            for dy in [-5.5, 0.0, 5.5] {
-                                ui.painter().line_segment(
-                                    [c + egui::vec2(-8.0, dy), c + egui::vec2(8.0, dy)],
-                                    egui::Stroke::new(2.0, fg),
-                                );
-                            }
+                            crate::svg_assets::paint_icon_at(
+                                ui.ctx(),
+                                ui.painter(),
+                                nav_r.rect.center(),
+                                20.0,
+                                crate::svg_assets::UiIcon::Menu,
+                                fg,
+                            );
                             if nav_r.clicked() {
                                 app.sidebar_open = !app.sidebar_open;
                             }
                             // 2. Toggle known/ignored (eye-off / eye)
                             let hide_r = bar_slot(ui, "Toggle known/ignored");
-                            paint_toolbar_icon(ui.painter(), hide_r.rect, ToolbarIcon::EyeOff, fg);
-                            if !app.data.prefs.hide_known_ignored {
-                                let hc = hide_r.rect.center();
-                                ui.painter().circle_filled(hc, 2.0, fg);
-                            }
+                            crate::svg_assets::paint_icon_at(
+                                ui.ctx(),
+                                ui.painter(),
+                                hide_r.rect.center(),
+                                19.0,
+                                if app.data.prefs.hide_known_ignored {
+                                    crate::svg_assets::UiIcon::EyeOff
+                                } else {
+                                    crate::svg_assets::UiIcon::Eye
+                                },
+                                fg,
+                            );
                             if hide_r.clicked() {
                                 app.data.prefs.hide_known_ignored =
                                     !app.data.prefs.hide_known_ignored;
                                 app.save();
                             }
-                            // 3. Read aloud (play triangle / stop square)
+                            // 3. Read aloud (play / stop)
                             let tts_r = bar_slot(ui, "Read aloud");
-                            let tc = tts_r.rect.center();
-                            if tts_busy(app) {
-                                ui.painter().rect_filled(
-                                    egui::Rect::from_center_size(tc, egui::vec2(12.0, 12.0)),
-                                    egui::CornerRadius::same(2),
-                                    fg,
-                                );
-                            } else {
-                                ui.painter().add(egui::Shape::convex_polygon(
-                                    vec![
-                                        tc + egui::vec2(-5.5, -7.0),
-                                        tc + egui::vec2(7.0, 0.0),
-                                        tc + egui::vec2(-5.5, 7.0),
-                                    ],
-                                    fg,
-                                    egui::Stroke::NONE,
-                                ));
-                            }
+                            crate::svg_assets::paint_icon_at(
+                                ui.ctx(),
+                                ui.painter(),
+                                tts_r.rect.center(),
+                                19.0,
+                                if tts_busy(app) {
+                                    crate::svg_assets::UiIcon::Stop
+                                } else {
+                                    crate::svg_assets::UiIcon::Play
+                                },
+                                fg,
+                            );
                             if tts_r.clicked() {
                                 toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
                             }
                             // 4. Previous word chevron
                             let prev_r = bar_slot(ui, "Previous word");
-                            let pc = prev_r.rect.center();
-                            ui.painter().add(egui::Shape::line(
-                                vec![
-                                    pc + egui::vec2(3.5, -6.5),
-                                    pc + egui::vec2(-3.5, 0.0),
-                                    pc + egui::vec2(3.5, 6.5),
-                                ],
-                                egui::Stroke::new(2.0, fg),
-                            ));
+                            crate::svg_assets::paint_icon_at(
+                                ui.ctx(),
+                                ui.painter(),
+                                prev_r.rect.center(),
+                                20.0,
+                                crate::svg_assets::UiIcon::ChevronLeft,
+                                fg,
+                            );
                             if prev_r.clicked() {
                                 nav_step_action.set(Some(-1));
                             }
                             // 5. Next word chevron
                             let next_r = bar_slot(ui, "Next word");
-                            let nc = next_r.rect.center();
-                            ui.painter().add(egui::Shape::line(
-                                vec![
-                                    nc + egui::vec2(-3.5, -6.5),
-                                    nc + egui::vec2(3.5, 0.0),
-                                    nc + egui::vec2(-3.5, 6.5),
-                                ],
-                                egui::Stroke::new(2.0, fg),
-                            ));
+                            crate::svg_assets::paint_icon_at(
+                                ui.ctx(),
+                                ui.painter(),
+                                next_r.rect.center(),
+                                20.0,
+                                crate::svg_assets::UiIcon::ChevronRight,
+                                fg,
+                            );
                             if next_r.clicked() {
                                 nav_step_action.set(Some(1));
                             }
                             // 6. Bookmark ribbon
                             let bm_r = bar_slot(ui, "Add/toggle bookmark");
-                            paint_toolbar_icon(ui.painter(), bm_r.rect, ToolbarIcon::Bookmark, fg);
+                            crate::svg_assets::paint_icon_at(
+                                ui.ctx(),
+                                ui.painter(),
+                                bm_r.rect.center(),
+                                19.0,
+                                crate::svg_assets::UiIcon::Bookmark,
+                                fg,
+                            );
                             if bm_r.clicked() {
                                 if let Some(ord) = app.reader.nav_ordinal {
                                     if let Some(&(p_idx, t_idx)) = word_positions.get(ord) {
@@ -5192,7 +5217,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     egui::vec2(word_panel_width, row_height),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        let shortcuts_h = if row_height > 440.0 { 204.0 } else { 0.0 };
+                        let shortcuts_h = if row_height > 440.0 { 216.0 } else { 0.0 };
                         let panel_h = (row_height - shortcuts_h).max(200.0);
                         // Outer margin (10 top + 10 bottom) + inner margin (16 top + 16 bottom) = 52 px.
                         let inner_panel_h = (panel_h - 52.0).max(120.0);
@@ -5224,11 +5249,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .fill(theme_tokens.panel)
                                 .stroke(egui::Stroke::new(1.0, theme_tokens.line))
                                 .corner_radius(egui::CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .inner_margin(egui::Margin::symmetric(12, 6))
                                 .outer_margin(egui::Margin::symmetric(10, 0))
                                 .show(ui, |ui| {
                                     ui.set_width((word_panel_width - 44.0).max(160.0));
-                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.spacing_mut().item_spacing.y = 1.5;
                                     let hint_row = |ui: &mut egui::Ui, keys: &[&str], desc: &str| {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 3.0;
@@ -6216,77 +6241,15 @@ fn paint_panel_action_icon(
     icon: PanelActionIcon,
     color: egui::Color32,
 ) {
-    let center = rect.center();
-    let stroke = egui::Stroke::new(1.6, color);
-    let r = egui::CornerRadius::same(2);
-    let line = |a: egui::Vec2, b: egui::Vec2| {
-        painter.line_segment([center + a, center + b], stroke);
+    let svg_icon = match icon {
+        PanelActionIcon::Dictionary => crate::svg_assets::UiIcon::Book,
+        PanelActionIcon::Speaker => crate::svg_assets::UiIcon::Speaker,
+        PanelActionIcon::Delete => crate::svg_assets::UiIcon::Trash,
+        PanelActionIcon::YouGlish => crate::svg_assets::UiIcon::Video,
+        PanelActionIcon::Copy => crate::svg_assets::UiIcon::Copy,
+        PanelActionIcon::Edit => crate::svg_assets::UiIcon::Edit,
     };
-    let stroke_rect = |x1: f32, y1: f32, x2: f32, y2: f32| {
-        painter.rect_stroke(
-            egui::Rect::from_min_max(center + egui::vec2(x1, y1), center + egui::vec2(x2, y2)),
-            r,
-            stroke,
-            egui::StrokeKind::Inside,
-        );
-    };
-    match icon {
-        PanelActionIcon::Dictionary => {
-            // Book with spine.
-            stroke_rect(-7.0, -9.0, 7.0, 9.0);
-            line(egui::vec2(-3.0, -9.0), egui::vec2(-3.0, 9.0));
-        }
-        PanelActionIcon::Speaker => {
-            // Speaker body + cone + two sound-wave strokes.
-            painter.rect_filled(
-                egui::Rect::from_min_max(
-                    center + egui::vec2(-9.0, -3.0),
-                    center + egui::vec2(-5.0, 3.0),
-                ),
-                r,
-                color,
-            );
-            line(egui::vec2(-5.0, -3.0), egui::vec2(3.0, -7.0));
-            line(egui::vec2(-5.0, 3.0), egui::vec2(3.0, 7.0));
-            line(egui::vec2(3.0, -7.0), egui::vec2(3.0, 7.0));
-            line(egui::vec2(6.0, -4.0), egui::vec2(9.0, -6.0));
-            line(egui::vec2(6.0, 0.0), egui::vec2(10.0, 0.0));
-            line(egui::vec2(6.0, 4.0), egui::vec2(9.0, 6.0));
-        }
-        PanelActionIcon::Delete => {
-            // Trash: lid, handle, body, inner slats.
-            line(egui::vec2(-7.0, -5.0), egui::vec2(7.0, -5.0));
-            line(egui::vec2(-3.0, -5.0), egui::vec2(-2.0, -8.0));
-            line(egui::vec2(-2.0, -8.0), egui::vec2(2.0, -8.0));
-            line(egui::vec2(2.0, -8.0), egui::vec2(3.0, -5.0));
-            line(egui::vec2(-5.0, -5.0), egui::vec2(-4.0, 8.0));
-            line(egui::vec2(-4.0, 8.0), egui::vec2(4.0, 8.0));
-            line(egui::vec2(4.0, 8.0), egui::vec2(5.0, -5.0));
-            line(egui::vec2(-1.8, -1.0), egui::vec2(-1.8, 5.0));
-            line(egui::vec2(1.8, -1.0), egui::vec2(1.8, 5.0));
-        }
-        PanelActionIcon::YouGlish => {
-            // Video frame with a play triangle.
-            stroke_rect(-9.0, -6.0, 9.0, 6.0);
-            line(egui::vec2(-2.0, -3.0), egui::vec2(4.0, 0.0));
-            line(egui::vec2(4.0, 0.0), egui::vec2(-2.0, 3.0));
-            line(egui::vec2(-2.0, 3.0), egui::vec2(-2.0, -3.0));
-        }
-        PanelActionIcon::Copy => {
-            // Two overlapping pages.
-            stroke_rect(-9.0, -9.0, 2.0, 3.0);
-            stroke_rect(-2.0, -3.0, 9.0, 9.0);
-        }
-        PanelActionIcon::Edit => {
-            // Pencil diagonal with tip and base strokes.
-            line(egui::vec2(-7.0, 5.0), egui::vec2(3.0, -5.0));
-            line(egui::vec2(-4.0, 8.0), egui::vec2(6.0, -2.0));
-            line(egui::vec2(6.0, -2.0), egui::vec2(3.0, -5.0));
-            line(egui::vec2(3.0, -5.0), egui::vec2(7.0, -7.0));
-            line(egui::vec2(7.0, -7.0), egui::vec2(6.0, -2.0));
-            line(egui::vec2(-7.0, 5.0), egui::vec2(-4.0, 8.0));
-        }
-    }
+    crate::svg_assets::paint_icon_at(painter.ctx(), painter, rect.center(), 17.0, svg_icon, color);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -6302,49 +6265,12 @@ fn paint_toolbar_icon(
     icon: ToolbarIcon,
     color: egui::Color32,
 ) {
-    let center = rect.center();
-    let stroke = egui::Stroke::new(1.5, color);
-    match icon {
-        ToolbarIcon::EyeOff => {
-            painter.circle_stroke(center, 4.5, stroke);
-            painter.line_segment(
-                [
-                    center + egui::vec2(-8.0, 0.0),
-                    center + egui::vec2(-4.5, 0.0),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [center + egui::vec2(4.5, 0.0), center + egui::vec2(8.0, 0.0)],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    center + egui::vec2(-6.5, -6.5),
-                    center + egui::vec2(6.5, 6.5),
-                ],
-                stroke,
-            );
-        }
-        ToolbarIcon::Bookmark => {
-            let pts = vec![
-                center + egui::vec2(-5.5, -7.0),
-                center + egui::vec2(5.5, -7.0),
-                center + egui::vec2(5.5, 7.0),
-                center + egui::vec2(0.0, 3.0),
-                center + egui::vec2(-5.5, 7.0),
-                center + egui::vec2(-5.5, -7.0),
-            ];
-            painter.add(egui::Shape::line(pts, stroke));
-        }
-        ToolbarIcon::Search => {
-            painter.circle_stroke(center + egui::vec2(-1.5, -1.5), 5.0, stroke);
-            painter.line_segment(
-                [center + egui::vec2(2.2, 2.2), center + egui::vec2(6.8, 6.8)],
-                stroke,
-            );
-        }
-    }
+    let svg_icon = match icon {
+        ToolbarIcon::EyeOff => crate::svg_assets::UiIcon::EyeOff,
+        ToolbarIcon::Bookmark => crate::svg_assets::UiIcon::Bookmark,
+        ToolbarIcon::Search => crate::svg_assets::UiIcon::Search,
+    };
+    crate::svg_assets::paint_icon_at(painter.ctx(), painter, rect.center(), 16.0, svg_icon, color);
 }
 
 fn paint_keycap(ui: &mut egui::Ui, tokens: &crate::app::ThemeTokens, label: &str) {
@@ -6573,17 +6499,24 @@ fn show_word_panel(
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if ui
+                let close_resp = ui
                     .add(
-                        egui::Button::new(egui::RichText::new("×").size(16.0).color(tokens.ink))
+                        egui::Button::new("")
                             .corner_radius(egui::CornerRadius::same(16))
                             .min_size(egui::vec2(30.0, 30.0))
                             .fill(tokens.panel_strong)
                             .stroke(egui::Stroke::new(1.0, tokens.line)),
                     )
-                    .on_hover_text("Close word panel")
-                    .clicked()
-                {
+                    .on_hover_text("Close word panel");
+                crate::svg_assets::paint_icon_at(
+                    ui.ctx(),
+                    ui.painter(),
+                    close_resp.rect.center(),
+                    14.0,
+                    crate::svg_assets::UiIcon::X,
+                    tokens.ink,
+                );
+                if close_resp.clicked() {
                     close_panel_word = true;
                 }
             });
