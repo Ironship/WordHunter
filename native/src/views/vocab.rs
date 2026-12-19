@@ -1502,7 +1502,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let win_title = if state.adding {
             app.t("vocab.addWordTitle")
         } else {
-            tr_fallback(app, "editBook.title", "Edit word")
+            tr_fallback(app, "vocab.editWordTitle", "Edit word")
         };
         egui::Window::new(win_title)
             .open(&mut modal_open)
