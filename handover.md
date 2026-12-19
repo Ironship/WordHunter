@@ -1,7 +1,7 @@
 # WordHunter — Native (Rust/egui) Migration Handover
 
 > Written 2026-12-18 (updated 2026-12-19) for a successor AI model taking over the migration.
-> Branch: `feat/egui-native-oneshot` (73 commits ahead of `main`, HEAD is the commit updating this file).
+> Branch: `feat/egui-native-oneshot` (83 commits ahead of `main`, HEAD is the commit updating this file).
 > The user speaks Polish — answer in Polish. This document is in English for the model.
 
 ## 0. TL;DR
@@ -36,6 +36,9 @@ Verify by running existing tests, cargo/clippy, and GUI runs instead.
 | `native/src/tts.rs` | TTS (desktop Edge; Android stub = silent error) |
 | `native/src/import_formats.rs` | Importers: PDF/OCR/text-layer, EPUB, YouTube captions, WoW `.lua`, Anki TSV |
 | `native/src/android_jni.rs` | Android JNI bridge: `ACTION_VIEW` URLs + `PdfRenderer` (§7) |
+| `native/build.rs` | Build-time packing of `src/web/books/index.json` + 60 starter `.txt` + 60 `.svg` covers into `OUT_DIR/starter-books.zip` (3,134,941 B) |
+| `native/src/starter_books.rs` | Lazy cached decompression of the 60 bundled "Word Hunter Originals" starter books and SVG covers |
+| `native/src/svg_assets.rs` | Embedded 13 `src/web/flags/*.svg` + shared `fontdb` + HiDPI `resvg` flag & book-cover rasterizer/cache |
 | `native/src/views/*.rs` | One file per view: `library`, `reader`, `vocab` (Vocabulary), `flashcards`, `graphs`, `discover`, `translator`, `export`, `settings`, `help` |
 | `docs/` | `architecture.md`, `performance.md` (+ JSON measurements), `platform-layout.md`, `support-matrix.md`, `release-validation.md` |
 
@@ -63,34 +66,50 @@ real GUI with screenshots and synthetic clicks, compare against the running Taur
 
 ## 3. What is implemented (parity checklist)
 
-**Shell & Library** — sidebar navigation (Alt+B/R/T/D/V/F/G/Y/S/?), Dell-first window placement
-(§8), Library cards with tokenizer-accurate stats (CJK-safe), Level/Status/Sort+reverse filters,
-archive/unarchive, card-stats mode + covers prefs, card menu with Edit-book dialog (title/author/
-tags/CEFR/cover upload 1.5 MB cap, text read-only for non-custom kinds, **B/I format buttons**,
-**words · chars counter**, and **clipboard paste-image authoring** via `Event::PasteImage` with
-desktop `eframe` `clipboard` feature — inserts `\n[IMG:<name>]\n` into Text with 16 MB cap and
-pastes as cover when no text field is focused; writes to both native data dir and live mirror),
-Delete two-step confirm.
+**Shell & Library** — clean `"Word Hunter"` chrome (no `"native experiment"` strings, no permanent
+bottom statusbar, no sidebar `Theme:` dev button; floating transient 4.5 s toast overlay), real
+SVG flags via `resvg` (`svg_assets.rs`) with clickable 10-locale / 13-learning-language sidebar
+flag popups (`app.rs`), **all 60 bundled "Word Hunter Originals" starter books** with SVG covers
+(`build.rs` → `starter-books.zip`, `starter_books.rs`, `hiddenBuiltInBooks` + Restore in Settings),
+sidebar navigation (Alt+B/R/T/D/V/F/G/Y/S/?), Dell-first window placement (§8), vector topbar icons
+(pencil + circular refresh arrow — zero Android `NO GLYPH` boxes), single-row desktop filter
+baseline (`Search`/`Level`/`Status`/`Sort`/`⇅`), on-demand mobile `Import` modal (header filter
+chevron + `Import` button, auto-close on add/import), `Move book…` dialog with SVG flags, Library
+cards with cached tokenizer-accurate stats (CJK-safe), archive/unarchive, card-stats mode + covers
+prefs, card menu with Edit-book dialog (title/author/tags/CEFR/cover upload 1.5 MB cap, text
+read-only for non-custom kinds, **B/I format buttons**, **words · chars counter**, and **clipboard
+paste-image authoring** via `Event::PasteImage` with desktop `eframe` `clipboard` feature — inserts
+`\n[IMG:<name>]\n` into Text with 16 MB cap and pastes as cover when no text field is focused;
+writes to both native data dir and live mirror), `Hide book` / Delete two-step confirms.
 
-**Reader** — word selection + customizable word panel (items/order via `selectedWordPanelItems`),
-status buttons, in-text review (production semantics: masked prompt, ≤3 completed guesses persisted
-in `inTextReviewCompletedGuesses`, Show answer, 1–5 grades, "Review recorded.", `r` toggle),
-AI explanations streaming via shared SSE worker (`app.rs::ai_explain_worker`, production prompts,
-Append/Replace/Cancel note dialog, auto-trigger pref, `Ctrl+E`), bookmarks (production shape incl.
-`wordIndex`/`anchorOffset`; inline ribbons painted on tokens, **scrollable colored bookmark tabs
-row** between toolbar and body with page badges/labels/jump incl. PDF page flip, and **OCR-overlay
-bookmark ribbons** painted directly over bookmarked OCR word boxes), Ctrl+F find, word pagination
-(`wordsPerPage`, PageUp/PageDown), format markers (**bold** true-bold fonts, *italic* Georgia
-Italic for serif), `[IMG:name]` inline images with async decode cache, PDF page images with
-zoom (150×zoom DPI, Ctrl+wheel) and overlay/text view modes, OCR word overlays (clickable,
+**Reader** — compact icon toolbar (`Ctrl+B` chip, visible font-size slider rail, painted eye-off/
+bookmark/search icons, `Highlight new`/`In-text review (r)` pills, `BOOK` eyebrow for starter books,
+compacted toolbar on mobile), draggable 8 px vertical word-panel resizer (`reader_sidebar_width`),
+keyboard shortcuts reference card beneath desktop word panel, Pocket floating accent bottom bar
+(`egui::Area`, 6 vector icons) + floating bottom word sheet above it, word selection + customizable
+word panel (circular `×`, inline `1–4`/`M`/`Space`/`Y`/`X` keycaps, items/order via
+`selectedWordPanelItems`), status buttons, in-text review (production semantics: masked prompt,
+≤3 completed guesses persisted in `inTextReviewCompletedGuesses`, Show answer, 1–5 grades, "Review
+recorded.", `r` toggle), AI explanations streaming via shared SSE worker (`app.rs::ai_explain_worker`,
+production prompts, Append/Replace/Cancel note dialog, auto-trigger pref, `Ctrl+E`), bookmarks
+(production shape incl. `wordIndex`/`anchorOffset`; inline ribbons painted on tokens, **scrollable
+colored bookmark tabs row** between toolbar and body with page badges/labels/jump incl. PDF page
+flip, and **OCR-overlay bookmark ribbons** painted directly over bookmarked OCR word boxes), Ctrl+F
+find, word pagination (`wordsPerPage`, PageUp/PageDown), format markers (**bold** true-bold fonts,
+*italic* Georgia Italic for serif), `[IMG:name]` inline images with async decode cache, PDF page
+images with zoom (150×zoom DPI, Ctrl+wheel) and overlay/text view modes, OCR word overlays (clickable,
 LCS-reconciled on correction, sentence-correction via button/double-click), TTS with word highlight
 and rate pref, keyboard parity (`m` dictionary, `y` YouGlish, `x` delete, space speak).
 
-**Vocabulary / Flashcards / Graphs** — full table with responsive columns (width-derived),
-status filter; flashcards with review chart types (heatmap/dueForecast/intervals/ease/repetitions),
-upcoming list with production remove semantics; Graphs: CEFR chart + 9 ported charts
-(due forecast, status donut with click-through to Vocabulary, interval histogram, ease factors,
-repetitions, added-over-time, day-of-week, mature-vs-young, FSRS scatter) + AI summary streaming.
+**Vocabulary / Flashcards / Graphs** — Vocabulary: header `TXT`/`Anki TSV` export icon buttons,
+full-height responsive table, modal `"Edit word"` / `"Add word"` dialog (`vocab.editWordTitle`),
+7 painted action icons in a 4+3 grid, status filter. Flashcards: stacked card depth effect, vector
+`Dict`/`Video`/`Eye` icons (no emoji tofu) with inline keycap chips, sentence-TTS button, tinted
+bordered 1–5 rating tiles with legends, `I`/`M`/`Y` shortcuts, review chart types
+(heatmap/dueForecast/intervals/ease/repetitions), upcoming list with production remove semantics.
+Graphs: CEFR chart + 9 ported charts (due forecast, status donut with click-through to Vocabulary,
+interval histogram, ease factors, repetitions, added-over-time, day-of-week, mature-vs-young, FSRS
+scatter) + AI summary streaming.
 
 **Discover** — Gutenberg (Gutendex, CEFR topic filter) + MediaWiki/Wikipedia search,
 single download, **bulk-add** (checkboxes, Select all/Clear/Add selected, sequential queue,
@@ -109,8 +128,10 @@ and export, production ZIP import/export (incl. `books/*/images/*`).
 
 **Settings** — essentially every production pref mapped both ways (§4) and wired: reader layout
 (line height/justify/max-width/focus mode), learning colors, TTS rate + `useEdgeTts` gate,
-dictionary mode, AI endpoint/model/key + `aiExplanationsEnabled` (one-shot migration marker;
-disabled hides rows but preserves credentials), `uiScale`, `wordDetectionAlgorithm`, etc.
+dictionary mode, AI endpoint/model/key + `/v1/models` auto-discovery (`Fetch models` + discovered
+dropdown) + `aiExplanationsEnabled` (one-shot migration marker; disabled hides rows but preserves
+credentials), `Restore hidden built-in books (N)` button in Data, `uiScale`,
+`wordDetectionAlgorithm`, etc.
 
 **Android** — full app runs (aarch64 APK via cargo-apk, minSdk 24). JNI bridge (`android_jni.rs`):
 `ACTION_VIEW` intents (scheme allowlist https/http/market/mailto); PDF page rasterization via
@@ -255,17 +276,19 @@ only *called* on Android). Seeded in `android_main` from `AndroidApp::vm_as_ptr(
 
 | | Native egui | Tauri original |
 |---|---|---|
-| Binary | 17,325,568 B (single exe; Android release APK 6,676,894 B) | portable 41,277,440 B; installed = 7 processes |
+| Binary | 22,274,560 B (~21.24 MB, incl. 60 starter books + SVG covers + `resvg`); Android release APK 10,658,206 B (~10.16 MB) | portable 41,277,440 B; installed = 7 processes |
 | Launch → window | 575/903/1217 ms (median 903) | launch→port 3301/4103 ms |
 | Idle memory | ~114 MB RSS, one process | ΣWorkingSet 676 MB / ΣPrivate 660 MB (main 169 + WebView2 tree) |
 | Idle CPU | 0.00 s per 10 s | — |
 
 Save round-trip at 1,017 records (Tauri release portable): 222 ms warm / 529 ms cold.
-Native release store at 1,017 vocab records + 5 texts (`state.yaml` 622,950 B,
-`docs/performance-native-1000.json`): `Store::save` (`state.yaml` only) **17.35 ms warm / 18.51 ms
-cold** (~13× faster warm, ~29× faster cold), `Store::load` **31.68 ms warm / 39.45 ms cold**;
-opt-in live mirror (`WORDHUNTER_NATIVE_RECORDS_DIR`) **1,169.95 ms initial / 7,252.25 ms warm**
-(rewrites all ~1,000+ hash-named YAML files every save).
+Native release store at 1,017 vocab records + 5 texts (`state.yaml` 623,028 B,
+`docs/performance-native-1000.json`): `Store::save` (`state.yaml` only) **17.32 ms warm / 17.61 ms
+cold** (~13× faster warm, ~30× faster cold vs Tauri), `Store::load` **31.97 ms warm / 38.43 ms cold**;
+opt-in live mirror (`WORDHUNTER_NATIVE_RECORDS_DIR`) with incremental `LiveMirrorCache` SHA-256
+dirty-record tracking: **1,208.86 ms initial** (1,094 files), **45.32 ms no-op (0 files written)**,
+**53.94 ms warm 1-word edit (1 file written)** — down from 7,252.25 ms (**~134× faster**!),
+and **53.73 ms 1-word delete** (1 tombstone).
 
 ## 10. Known blockers (exterior, not code)
 
@@ -278,13 +301,13 @@ opt-in live mirror (`WORDHUNTER_NATIVE_RECORDS_DIR`) **1,169.95 ms initial / 7,2
 
 1. **Retry Gutenberg live bulk-add E2E** when Gutendex recovers from timeouts/503s (Wikipedia
    live bulk-add E2E is already verified: `Added 9 books. Skipped 1 (already in library).`).
-2. **Optimize live-mirror saves** (`write_live_records_tree`): dirty-record tracking instead of
-   rewriting all ~1,000+ YAML files per save (~7.25 s warm vs 17.35 ms `state.yaml`-only).
+2. ~~Optimize live-mirror saves~~ **Done** (`5fd96d4`, `LiveMirrorCache` dirty-record SHA-256 tracking: 7,252.25 ms → 53.94 ms warm 1-word edit, ~134× faster; 45.32 ms / 0 writes on no-op).
 3. ~~Paste-image authoring + live-mirror book images~~ **Done** (`610c870`).
 4. ~~Bookmarks tabs row + OCR-overlay bookmark ribbons~~ **Done** (`3998e07`).
 5. ~~Android SAF pickers (all sites) + Android native TTS + `TMPDIR` fix~~ **Done** (`7e190fb`).
 6. ~~Native save timing at 1,017 records~~ **Done** (`0c8c1ee`, `docs/performance-native-1000.json`).
-7. Keep clippy at baseline (46 warnings) and `cargo fmt` clean; commit per feature, push branch.
+7. ~~Real SVG flags (`resvg`), 60 starter books, experiment chrome removal, mobile Import modal, Library/Reader/Vocab/Flashcards polish, Android vector icons, AI `/v1/models` discovery~~ **Done** (`73e072d`..`5d64b27`).
+8. Keep clippy at baseline (46 warnings) and `cargo fmt` clean; commit per feature, push branch.
 
 ## 12. Working style expected by the user
 
@@ -295,9 +318,19 @@ opt-in live mirror (`WORDHUNTER_NATIVE_RECORDS_DIR`) **1,169.95 ms initial / 7,2
 - Branch workflow: `feat/egui-native-oneshot`, descriptive commit messages, push after committing.
 - Never add unit tests (project rule, `AGENTS.md`). Scratch probes belong in `%TEMP%`, not the repo.
 
-## 13. Commit highlights (newest first, see `git log` for all 66)
+## 13. Commit highlights (newest first, see `git log` for all 83)
 
-- `50d5161` Android JNI bridge (links + PdfRenderer) — this handover's starting point.
+- `5d64b27` Android vector icons (fix `NO GLYPH` for `✎`/`↻`/`⌄`/`⌃`), Pocket Reader root-`Area`
+  accent bottom bar + floating word sheet + compact mobile toolbar, shortcuts panel height.
+- `1919197` Fix Vocabulary edit modal title i18n key (`vocab.editWordTitle`).
+- `807a6ff` Increase learning-language popup height (`520 px`) and brighten Reader slider rail.
+- `8551c1f` Flashcards vector icons, Reader shortcuts panel constraints, single-row Library filter baseline.
+- `5fd96d4` Incremental dirty-record live-mirror cache (`LiveMirrorCache`, ~134× faster warm saves).
+- `dacddde` AI `/v1/models` auto-discovery and restore hidden built-in books in Settings.
+- `d37cf77` Reader, Vocabulary, and Flashcards visual polish.
+- `46316c6` 60 bundled starter books + SVG covers, move-book dialog, on-demand mobile Import modal.
+- `73e072d` Real SVG flags via `resvg`, clickable 10/13 sidebar language pickers, remove experiment chrome.
+- `50d5161` Android JNI bridge (links + PdfRenderer) — earlier handover baseline.
 - `331b640`/`3e5e4f1` inline bookmark ribbons; `763a576` Discover bulk-add;
   `f9c3e62` `[IMG:]` rendering + ZIP images; `6e6971d` format markers + DeepL/LM Studio parity;
   `85ad95a` PDF zoom/view modes; `ac1398f` reader pagination; `3f0616a` book editing + tags;
