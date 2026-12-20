@@ -1106,6 +1106,14 @@ impl Store {
         Err("Book image not found.".to_string())
     }
 
+    pub fn device_id(&self) -> String {
+        self.local_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .device_id
+            .clone()
+    }
+
     /// Persist one book inline image (`[IMG:<img_name>]`) under the native
     /// data dir and, when the live production-records mirror is enabled,
     /// mirror it to `<live_data_dir>/books/<id>/images/<img_name>`.
@@ -1118,36 +1126,15 @@ impl Store {
         let Some(native_data_dir) = self.path.parent() else {
             return Err("Native data directory is unavailable.".to_string());
         };
-        let Some(dest) = book_image_path(native_data_dir, book_id, img_name) else {
-            return Err("Invalid book image path.".to_string());
-        };
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        write_bytes_atomic(&dest, bytes)?;
-        let hash_hex = fnv1a_64_hex(bytes);
-        let device_id = self
-            .local_meta
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .device_id
-            .clone();
-        if let Some(records_dir) = &self.records_dir {
-            let live_data_dir = live_data_dir_from_records_dir(records_dir);
-            if live_data_dir != native_data_dir {
-                if let Some(mirror_dest) = book_image_path(&live_data_dir, book_id, img_name) {
-                    write_bytes_atomic(&mirror_dest, bytes)?;
-                }
-            }
-            let _ = update_media_manifest(
-                &live_records_root(records_dir),
-                book_id,
-                img_name,
-                Some((&hash_hex, bytes.len() as u64)),
-                &device_id,
-            );
-        }
-        Ok(dest)
+        let device_id = self.device_id();
+        write_book_image_detached(
+            native_data_dir,
+            self.records_dir.as_deref(),
+            &device_id,
+            book_id,
+            img_name,
+            bytes,
+        )
     }
 
     /// Delete stored media images for `book_id` and record tombstones in `media-manifest.yaml`.
@@ -3934,6 +3921,42 @@ pub fn book_image_path(data_dir: &Path, book: &str, img: &str) -> Option<PathBuf
     let book = sanitize_book_asset_id(book)?;
     let img = sanitize_book_asset_id(img)?;
     Some(data_dir.join("books").join(book).join("images").join(img))
+}
+
+/// Write a book inline image atomically (plus live mirror & `media-manifest.yaml`
+/// when `records_dir` is set) without borrowing `&Store` — safe from background threads.
+pub(crate) fn write_book_image_detached(
+    native_data_dir: &Path,
+    records_dir: Option<&Path>,
+    device_id: &str,
+    book_id: &str,
+    img_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let Some(dest) = book_image_path(native_data_dir, book_id, img_name) else {
+        return Err("Invalid book image path.".to_string());
+    };
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    write_bytes_atomic(&dest, bytes)?;
+    let hash_hex = fnv1a_64_hex(bytes);
+    if let Some(records_dir) = records_dir {
+        let live_data_dir = live_data_dir_from_records_dir(records_dir);
+        if live_data_dir != native_data_dir {
+            if let Some(mirror_dest) = book_image_path(&live_data_dir, book_id, img_name) {
+                write_bytes_atomic(&mirror_dest, bytes)?;
+            }
+        }
+        let _ = update_media_manifest(
+            &live_records_root(records_dir),
+            book_id,
+            img_name,
+            Some((&hash_hex, bytes.len() as u64)),
+            device_id,
+        );
+    }
+    Ok(dest)
 }
 
 /// Derive the production data root (parent of `records/v1` and `books/`)

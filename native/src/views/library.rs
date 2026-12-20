@@ -183,8 +183,9 @@ fn add_text(
     let now = now_iso();
     let mut ocr_pages = pdf_ocr_pages;
     let mut final_cover = cover_url.to_string();
-    // Persist OCR page PNGs (image imports directly; PDF pages via renderer up to 24 pages inline
-    // so library add stays snappy, with cover fallback from page 1 when none set).
+    let mut stored_source_path = source_path.to_string();
+    // Persist OCR page PNGs (image imports directly into page-001.png, then clear
+    // source_path; PDF page 1 eagerly for cover + remaining pages in background).
     if !ocr_pages.is_empty() && !source_path.trim().is_empty() {
         let lower_src = source_path.to_ascii_lowercase();
         let is_img_src = lower_src.ends_with(".png")
@@ -211,10 +212,13 @@ fn add_text(
                             crate::import_formats::base64_encode(bytes_to_store)
                         );
                     }
+                    stored_source_path.clear();
                 }
             }
+            #[cfg(target_os = "android")]
+            let _ = std::fs::remove_file(source_path);
         } else if lower_src.ends_with(".pdf") && !cfg!(target_os = "android") {
-            let max_eager = ocr_pages.len().min(24);
+            let max_eager = ocr_pages.len().min(1);
             for idx in 0..max_eager {
                 if !ocr_pages[idx].image_name.trim().is_empty() {
                     continue;
@@ -234,6 +238,42 @@ fn add_text(
                     }
                 }
             }
+            // Persist remaining PDF OCR page PNGs off the UI thread so import stays instant
+            // while keeping live-mirror and media-manifest.yaml in sync.
+            let total_pages = ocr_pages.len();
+            if total_pages > 1 {
+                let bg_src = source_path.to_string();
+                let bg_id = id.clone();
+                let bg_native_dir = app.store.path().parent().map(std::path::Path::to_path_buf);
+                let bg_records_dir = app.store.records_dir().map(std::path::Path::to_path_buf);
+                let bg_device_id = app.store.device_id();
+                std::thread::spawn(move || {
+                    if let Some(native_dir) = bg_native_dir {
+                        for idx in 1..total_pages {
+                            let img_name = format!("page-{:03}.png", idx + 1);
+                            if crate::store::book_image_path(&native_dir, &bg_id, &img_name)
+                                .is_some_and(|p| p.is_file())
+                            {
+                                continue;
+                            }
+                            if let Ok(png) = crate::import_formats::render_pdf_page_png(
+                                &bg_src,
+                                (idx + 1) as u32,
+                                120,
+                            ) {
+                                let _ = crate::store::write_book_image_detached(
+                                    &native_dir,
+                                    bg_records_dir.as_deref(),
+                                    &bg_device_id,
+                                    &bg_id,
+                                    &img_name,
+                                    &png,
+                                );
+                            }
+                        }
+                    }
+                });
+            }
         }
     }
     app.data.ensure_profile(&lang, &lang);
@@ -246,7 +286,7 @@ fn add_text(
         tags: Vec::new(),
         cover_url: final_cover,
         content: content.to_string(),
-        source_path: source_path.to_string(),
+        source_path: stored_source_path,
         source_url: String::new(),
         page_url: String::new(),
         blurb: String::new(),
@@ -2155,11 +2195,19 @@ fn poll_bg_file_import(app: &mut WordHunterApp) -> bool {
                 st.file_import_cancel
                     .swap(false, std::sync::atomic::Ordering::Relaxed)
             };
+            let keep_ext = matches!(
+                outcome.extension.as_str(),
+                "pdf" | "png" | "jpg" | "jpeg" | "webp"
+            );
             #[cfg(target_os = "android")]
-            if outcome.extension != "pdf" && !outcome.source_path.is_empty() {
+            if !keep_ext && !outcome.source_path.is_empty() {
                 let _ = std::fs::remove_file(&outcome.source_path);
             }
             if cancelled {
+                #[cfg(target_os = "android")]
+                if keep_ext && outcome.extension != "pdf" && !outcome.source_path.is_empty() {
+                    let _ = std::fs::remove_file(&outcome.source_path);
+                }
                 app.set_status(tr(app, "import.ocrCancelled", "Import cancelled."));
                 return false;
             }
@@ -2168,7 +2216,7 @@ fn poll_bg_file_import(app: &mut WordHunterApp) -> bool {
                     app.set_status("Imported file is empty.");
                 }
                 Ok((content, cover, author, ocr_pages, ocr_engine)) => {
-                    let keep_source_path = if outcome.extension == "pdf" {
+                    let keep_source_path = if keep_ext {
                         outcome.source_path.as_str()
                     } else {
                         ""
@@ -2747,7 +2795,7 @@ fn show_import_card(
             if choose_resp.clicked() {
                 #[cfg(not(target_os = "android"))]
                 {
-                    if let Some(path) = rfd::FileDialog::new()
+                    if let Some(paths) = rfd::FileDialog::new()
                         .add_filter("Text", &["txt", "md", "markdown"])
                         .add_filter("EPUB", &["epub"])
                         .add_filter("PDF", &["pdf"])
@@ -2755,9 +2803,11 @@ fn show_import_card(
                         .add_filter("Images (OCR)", &["jpg", "jpeg", "png", "webp"])
                         .add_filter("Ebooks", &["mobi", "azw", "azw3"])
                         .add_filter("WordHunterWoW SavedVariables", &["lua"])
-                        .pick_file()
+                        .pick_files()
                     {
-                        import_picked_file(app, &path);
+                        for path in paths {
+                            import_picked_file(app, &path);
+                        }
                     }
                 }
                 #[cfg(target_os = "android")]
@@ -2955,6 +3005,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
     if poll_bg_file_import(app) {
         ui.ctx().request_repaint_after_secs(0.15);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
+        if !dropped.is_empty() && state_lock().file_import_rx.is_none() {
+            for file in dropped {
+                let path = file.path();
+                if !path.as_os_str().is_empty() {
+                    import_picked_file(app, path);
+                }
+            }
+        }
     }
     let (bg_import_label, bg_started, ocr_confirm) = {
         let st = state_lock();
@@ -4278,6 +4340,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     .prefs
                                     .last_read_text_ids
                                     .retain(|_, v| v != &row.id);
+                                app.store.remove_book_images(&row.id);
+                                crate::views::reader::invalidate_book_images(&row.id);
                                 app.data.remove_text(&row.id);
                             }
                             if was_selected {

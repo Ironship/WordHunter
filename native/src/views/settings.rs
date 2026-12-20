@@ -1328,7 +1328,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             });
                         if let Some(code) = chosen {
                             if code != app.data.prefs.word_detection_algorithm {
-                                app.data.prefs.word_detection_algorithm = code;
+                                app.data.prefs.word_detection_algorithm = code.clone();
+                                crate::views::reader::remap_reader_bookmarks_for_algorithm(
+                                    &mut app.data,
+                                    &code,
+                                );
                                 app.save();
                             }
                         }

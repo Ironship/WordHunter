@@ -58,6 +58,8 @@ impl TouchGestureState {
         });
         self.now = now;
 
+        let prev_time = self.primary.as_ref().map(|p| p.last_time).unwrap_or(now);
+        let prev_pos = self.primary.as_ref().map(|p| p.current_pos);
         for (id, phase, pos) in touch_events {
             match phase {
                 egui::TouchPhase::Start => {
@@ -85,19 +87,6 @@ impl TouchGestureState {
                 egui::TouchPhase::Move => {
                     if let Some(p) = self.primary.as_mut() {
                         if p.id == id {
-                            let dt = (now - p.last_time) as f32;
-                            if dt > 0.12 {
-                                p.velocity = egui::Vec2::ZERO;
-                            } else if dt > 0.0 {
-                                let inst = (pos - p.current_pos) / dt.max(0.008);
-                                p.velocity = if p.velocity == egui::Vec2::ZERO {
-                                    inst
-                                } else {
-                                    p.velocity * 0.4 + inst * 0.6
-                                };
-                            }
-                            p.last_pos = p.current_pos;
-                            p.last_time = now;
                             p.current_pos = pos;
                             p.max_travel = p.max_travel.max((pos - p.start_pos).length());
                         }
@@ -108,9 +97,12 @@ impl TouchGestureState {
                     if self.primary.as_ref().is_some_and(|p| p.id == id) {
                         if let Some(mut p) = self.primary.take() {
                             if !p.multi_touch_tainted {
-                                let dt = (now - p.last_time) as f32;
-                                if pos != p.last_pos && dt > 0.0 && dt <= 0.12 {
-                                    let inst = (pos - p.last_pos) / dt.max(0.008);
+                                // Compute final flick velocity once against the previous frame's
+                                // (pos, time) so batched Move+End events never collapse dt to 0.
+                                let dt = (now - prev_time) as f32;
+                                let base = prev_pos.unwrap_or(p.last_pos);
+                                if pos != base && dt > 0.0 && dt <= 0.12 {
+                                    let inst = (pos - base) / dt.max(0.008);
                                     p.velocity = if p.velocity == egui::Vec2::ZERO {
                                         inst
                                     } else {
@@ -141,6 +133,22 @@ impl TouchGestureState {
                     }
                 }
             }
+        }
+        // Update smoothed frame-level velocity once per frame after processing the event batch.
+        if let Some(p) = self.primary.as_mut() {
+            let dt = (now - p.last_time) as f32;
+            if dt > 0.12 {
+                p.velocity = egui::Vec2::ZERO;
+            } else if dt > 0.0 {
+                let inst = (p.current_pos - p.last_pos) / dt.max(0.008);
+                p.velocity = if p.velocity == egui::Vec2::ZERO {
+                    inst
+                } else {
+                    p.velocity * 0.4 + inst * 0.6
+                };
+            }
+            p.last_pos = p.current_pos;
+            p.last_time = now;
         }
 
         self.multi_touch_active = self.active_touches.len() >= 2 || has_multi_touch;
@@ -227,6 +235,25 @@ impl TouchGestureState {
         }
         if c.delta.y.abs() >= min_dist && c.delta.y.abs() >= c.delta.x.abs() * axis_ratio {
             Some(c.delta.y)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `Some(start_pos)` while a stationary single-finger touch started
+    /// inside `rect` has been held for at least `min_secs` with `max_travel < max_travel_px`.
+    pub fn long_press_pos(
+        &self,
+        rect: egui::Rect,
+        min_secs: f64,
+        max_travel_px: f32,
+    ) -> Option<egui::Pos2> {
+        let a = self.active()?;
+        if !rect.contains(a.start_pos) {
+            return None;
+        }
+        if a.max_travel < max_travel_px && (self.now - a.start_time) >= min_secs {
+            Some(a.start_pos)
         } else {
             None
         }

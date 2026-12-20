@@ -1740,25 +1740,41 @@ pub fn detected_ocr_status() -> String {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+struct OcrCancelGuard;
+#[cfg(not(target_os = "android"))]
+impl Drop for OcrCancelGuard {
+    fn drop(&mut self) {
+        reset_ocr_cancel();
+    }
+}
+
 /// Desktop only: prefers bundled PaddleOCR runner (`wordhunter-paddleocr`),
-/// falling back to system pdftoppm + tesseract.
+/// falling back to system pdftoppm + tesseract on non-cancel errors.
 #[cfg(not(target_os = "android"))]
 pub fn pdf_ocr_import(
     path: &Path,
     lang: &str,
 ) -> Result<(String, Vec<PdfOcrPage>, String), String> {
     reset_ocr_cancel();
+    let _guard = OcrCancelGuard;
+    let mut paddle_err: Option<String> = None;
     if let Some(runner) = find_paddle_runner() {
-        let pages = run_paddle_runner(&runner, path, 0, lang)?;
-        let text = pages
-            .iter()
-            .map(|page| page.text.clone())
-            .collect::<Vec<_>>()
-            .join(PDF_PAGE_SEPARATOR);
-        if text.trim().is_empty() {
-            return Err("OCR did not find readable text in this PDF".to_string());
+        match run_paddle_runner(&runner, path, 0, lang) {
+            Ok(pages) => {
+                let text = pages
+                    .iter()
+                    .map(|page| page.text.clone())
+                    .collect::<Vec<_>>()
+                    .join(PDF_PAGE_SEPARATOR);
+                if text.trim().is_empty() {
+                    return Err("OCR did not find readable text in this PDF".to_string());
+                }
+                return Ok((text, pages, "paddleocr".to_string()));
+            }
+            Err(e) if e == "OCR cancelled." => return Err(e),
+            Err(e) => paddle_err = Some(e),
         }
-        return Ok((text, pages, "paddleocr".to_string()));
     }
     if tesseract_available() && pdftoppm_available() {
         let pages = tesseract_pdf_pages(path, lang)?;
@@ -1772,7 +1788,7 @@ pub fn pdf_ocr_import(
         }
         return Ok((text, pages, "tesseract".to_string()));
     }
-    Err(OCR_TOOLS_NOT_FOUND.to_string())
+    Err(paddle_err.unwrap_or_else(|| OCR_TOOLS_NOT_FOUND.to_string()))
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1781,22 +1797,45 @@ pub fn pdf_ocr_text(path: &Path, lang: &str) -> Result<String, String> {
 }
 
 /// OCR a single image (JPG/PNG/WebP) to plain text plus its word-box
-/// page. Desktop only; see [`pdf_ocr_text`] for the tool chain.
+/// page. Prefers PaddleOCR runner, falling back to Tesseract on non-cancel error.
 #[cfg(not(target_os = "android"))]
 pub fn image_ocr_import(
     path: &Path,
     lang: &str,
 ) -> Result<(String, Vec<PdfOcrPage>, String), String> {
+    reset_ocr_cancel();
+    let _guard = OcrCancelGuard;
+    let mut paddle_err: Option<String> = None;
+    if let Some(runner) = find_paddle_runner() {
+        match run_paddle_runner(&runner, path, 1, lang) {
+            Ok(pages) => {
+                let text = pages
+                    .iter()
+                    .map(|page| page.text.clone())
+                    .collect::<Vec<_>>()
+                    .join(PDF_PAGE_SEPARATOR);
+                if text.trim().is_empty() {
+                    return Err("OCR did not find readable text in this image".to_string());
+                }
+                return Ok((text, pages, "paddleocr".to_string()));
+            }
+            Err(e) if e == "OCR cancelled." => return Err(e),
+            Err(e) => paddle_err = Some(e),
+        }
+    }
     if tesseract_available() {
         let bin = tesseract_bin();
         let text = tesseract_image_text(&bin, path, lang)?;
+        if OCR_CANCEL_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("OCR cancelled.".to_string());
+        }
         let (words, width, height) =
             tesseract_image_geometry(&bin, path, lang).unwrap_or_else(|| (Vec::new(), 0.0, 0.0));
+        if OCR_CANCEL_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("OCR cancelled.".to_string());
+        }
         let page = PdfOcrPage {
-            image_name: path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            image_name: String::new(),
             width,
             height,
             text: text.clone(),
@@ -1807,19 +1846,7 @@ pub fn image_ocr_import(
         };
         return Ok((text, vec![page], "tesseract".to_string()));
     }
-    if let Some(runner) = find_paddle_runner() {
-        let pages = run_paddle_runner(&runner, path, 1, lang)?;
-        let text = pages
-            .iter()
-            .map(|page| page.text.clone())
-            .collect::<Vec<_>>()
-            .join(PDF_PAGE_SEPARATOR);
-        if text.trim().is_empty() {
-            return Err("OCR did not find readable text in this image".to_string());
-        }
-        return Ok((text, pages, "paddleocr".to_string()));
-    }
-    Err(OCR_TOOLS_NOT_FOUND.to_string())
+    Err(paddle_err.unwrap_or_else(|| OCR_TOOLS_NOT_FOUND.to_string()))
 }
 
 /// OCR a single image (JPG/PNG/WebP) to plain text. Desktop only; see
@@ -1898,7 +1925,7 @@ fn render_pdf_page_png_inner(
         .arg("--")
         .arg(pdf_path)
         .arg(&prefix);
-    let output = run_command_with_timeout(&mut command, "pdftoppm", 60, 4 * 1024 * 1024)
+    let output = run_command_with_timeout(&mut command, "pdftoppm", 60, 4 * 1024 * 1024, None)
         .map_err(|(not_found, msg)| {
             if not_found {
                 OCR_TOOLS_NOT_FOUND.to_string()
@@ -2021,6 +2048,7 @@ fn run_command_with_timeout(
     tool: &str,
     budget_secs: u64,
     max_output_bytes: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<CmdOutput, (bool, String)> {
     command
         .stdin(Stdio::null())
@@ -2040,9 +2068,8 @@ fn run_command_with_timeout(
     let out_thread = std::thread::spawn(move || read_pipe_capped(out_pipe, max_output_bytes));
     let err_thread = std::thread::spawn(move || read_pipe_capped(err_pipe, err_cap));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(budget_secs);
-    let is_ocr_tool = matches!(tool, "pdftoppm" | "tesseract" | "paddleocr" | "wordhunter-paddleocr");
     let status = loop {
-        if is_ocr_tool && OCR_CANCEL_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
             let _ = child.kill();
             let _ = child.wait();
             let _ = out_thread.join();
@@ -2168,7 +2195,7 @@ fn tesseract_once(
     if let Some(code) = lang_code {
         command.arg("-l").arg(code);
     }
-    let output = match run_command_with_timeout(&mut command, "tesseract", 120, 16 * 1024 * 1024) {
+    let output = match run_command_with_timeout(&mut command, "tesseract", 120, 16 * 1024 * 1024, Some(&OCR_CANCEL_REQUESTED)) {
         Ok(output) => output,
         Err((true, _)) => {
             return Err(TesseractFailure {
@@ -2230,7 +2257,7 @@ fn tesseract_pdf_pages_inner(
         .arg("--")
         .arg(path)
         .arg(&prefix);
-    let output = run_command_with_timeout(&mut command, "pdftoppm", 180, 4 * 1024 * 1024)
+    let output = run_command_with_timeout(&mut command, "pdftoppm", 180, 4 * 1024 * 1024, Some(&OCR_CANCEL_REQUESTED))
         .map_err(|(not_found, msg)| {
             if not_found {
                 OCR_TOOLS_NOT_FOUND.to_string()
@@ -2268,6 +2295,9 @@ fn tesseract_pdf_pages_inner(
         };
         let (words, width, height) = tesseract_image_geometry(&bin, page_path, lang)
             .unwrap_or_else(|| (Vec::new(), 0.0, 0.0));
+        if OCR_CANCEL_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("OCR cancelled.".to_string());
+        }
         ocr_pages.push(PdfOcrPage {
             image_name: String::new(),
             width,
@@ -2324,7 +2354,7 @@ fn tesseract_tsv_once(
     if let Some(code) = lang_code {
         command.arg("-l").arg(code);
     }
-    let output = match run_command_with_timeout(&mut command, "tesseract", 120, 16 * 1024 * 1024) {
+    let output = match run_command_with_timeout(&mut command, "tesseract", 120, 16 * 1024 * 1024, Some(&OCR_CANCEL_REQUESTED)) {
         Ok(output) => output,
         Err((true, _)) => {
             return Err(TesseractFailure {
@@ -2596,6 +2626,7 @@ fn run_paddle_runner_inner(
             "PaddleOCR runner",
             300,
             16 * 1024 * 1024,
+            Some(&OCR_CANCEL_REQUESTED),
         ) {
             Ok(output) => output,
             Err((true, _)) => {
@@ -2642,11 +2673,9 @@ fn paddle_runner_pages(json_path: &Path) -> Result<Vec<PdfOcrPage>, String> {
     Ok(pages
         .iter()
         .map(|page| PdfOcrPage {
-            image_name: page
-                .get("imageName")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            // Do not keep dangling temp PNG filenames after TempDir drops;
+            // library::add_text persists real book images into books/<id>/images/.
+            image_name: String::new(),
             width: page
                 .get("width")
                 .and_then(serde_json::Value::as_f64)
@@ -2837,7 +2866,7 @@ fn mobi_text_inner(path: &Path, tmp: &Path) -> Result<(String, Option<String>, S
         let mut command = Command::new(&bin);
         command.arg("--").arg(path).arg(&target);
         let output =
-            match run_command_with_timeout(&mut command, "ebook-convert", 180, 4 * 1024 * 1024) {
+            match run_command_with_timeout(&mut command, "ebook-convert", 180, 4 * 1024 * 1024, None) {
                 Ok(output) => output,
                 Err((true, _)) => continue,
                 Err((false, msg)) => return Err(msg),
@@ -3121,7 +3150,7 @@ fn run_ytdlp(
 ) -> Result<(Vec<u8>, Vec<u8>, i32), String> {
     let mut command = Command::new(bin);
     command.args(args);
-    match run_command_with_timeout(&mut command, "yt-dlp", budget_secs, 32 * 1024 * 1024) {
+    match run_command_with_timeout(&mut command, "yt-dlp", budget_secs, 32 * 1024 * 1024, None) {
         Ok(out) => Ok((out.stdout, out.stderr, out.status)),
         Err((true, _)) => {
             Err("yt-dlp not found — install yt-dlp or set WORDHUNTER_YTDLP".to_string())
