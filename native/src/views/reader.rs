@@ -246,6 +246,8 @@ pub struct ReaderState {
     pub tts_android_active_effects: bool,
     /// Snapshot `(scroll_y, max_y)` when a touch begins inside the Pocket bottom sheet.
     pub pocket_sheet_touch_start_scroll: Option<(f32, f32)>,
+    /// True while an active touch drag is resizing the Pocket bottom sheet vertically.
+    pub pocket_sheet_touch_dragging_height: bool,
     /// Last saved intra-paragraph scroll fraction for continuous scroll resume.
     pub last_scrolled_sub_frac: f32,
     /// Single-fire guard so holding a long-press only triggers once per touch.
@@ -293,6 +295,7 @@ impl ReaderState {
         self.panel_save_due = None;
         self.tts_android_active_effects = false;
         self.pocket_sheet_touch_start_scroll = None;
+        self.pocket_sheet_touch_dragging_height = false;
         self.last_scrolled_sub_frac = 0.0;
         self.long_press_fired = false;
     }
@@ -467,6 +470,7 @@ impl Default for ReaderState {
             panel_save_due: None,
             tts_android_active_effects: false,
             pocket_sheet_touch_start_scroll: None,
+            pocket_sheet_touch_dragging_height: false,
             last_scrolled_sub_frac: 0.0,
             long_press_fired: false,
         }
@@ -4762,6 +4766,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     &word_positions,
                     &tokenized,
                     if keys.right { 1 } else { -1 },
+                    false,
                 );
             }
         }
@@ -5581,6 +5586,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 &word_positions,
                 &tokenized,
                 dir,
+                false,
             );
         }
     }
@@ -5880,47 +5886,110 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         });
                     });
             });
-        // Pocket free-height draggable word-panel bottom sheet (24%–86% of viewport).
+        // Pocket free-height draggable word-panel bottom sheet (26%–88% of viewport).
         if (app.selected_word_key.is_some() || app.reader.transient_range.is_some())
             && app.reader.show_word_panel
         {
-            let sheet_w = (content_rect.width() - 8.0).clamp(260.0, 540.0);
-            let avail_h = (content_rect.height() - bar_h - bottom_inset - app.safe_insets.0).max(220.0);
-            let cur_frac = app.ui_state.pocket_sheet_height_frac.clamp(0.24, 0.86);
+            let sheet_w = (content_rect.width() - 12.0).clamp(260.0, 540.0);
+            let avail_h =
+                (content_rect.height() - bar_h - bottom_inset - app.safe_insets.0 - 8.0).max(220.0);
+            let cur_frac = if app.ui_state.pocket_sheet_height_frac < 0.05 {
+                0.44
+            } else {
+                app.ui_state.pocket_sheet_height_frac.clamp(0.26, 0.88)
+            };
+            let base_h = (avail_h * cur_frac).clamp(avail_h * 0.24, avail_h * 0.88);
+            let sheet_bottom_y = content_rect.max.y - bar_h - bottom_inset - 6.0;
+            let base_sheet_x = content_rect.center().x - sheet_w * 0.5;
+            let base_sheet_rect = egui::Rect::from_min_size(
+                egui::pos2(base_sheet_x, sheet_bottom_y - base_h),
+                egui::vec2(sheet_w, base_h),
+            );
+            let header_zone_rect = egui::Rect::from_min_size(
+                base_sheet_rect.min,
+                egui::vec2(sheet_w, 120.0_f32.min(base_h)),
+            );
             let min_dy = avail_h * (cur_frac - 0.90);
             let max_dy = avail_h * (cur_frac - 0.10);
             if let Some(dy) = app.reader.pocket_sheet_drag_dy.as_mut() {
                 *dy = dy.clamp(min_dy, max_dy);
             }
-            let live_h = (avail_h * cur_frac - app.reader.pocket_sheet_drag_dy.unwrap_or(0.0))
-                .clamp(avail_h * 0.14, avail_h * 0.90);
-            let mut sheet_drag_stopped_this_frame = false;
-            let sheet_drag_dx = if !reader_modal_open
-                && !ui.ctx().egui_wants_keyboard_input()
-                && app.reader.pocket_sheet_drag_dy.is_none()
+            if app
+                .gestures
+                .active()
+                .is_some_and(|a| base_sheet_rect.contains(a.start_pos))
             {
-                app.reader
-                    .pocket_sheet_rect
-                    .and_then(|r| app.gestures.live_horizontal_drag(r, 1.2))
-                    .map(|dx| dx.clamp(-sheet_w * 0.72, sheet_w * 0.72))
-                    .unwrap_or(0.0)
-            } else {
-                0.0
-            };
+                if app.reader.pocket_sheet_touch_start_scroll.is_none() {
+                    app.reader.pocket_sheet_touch_start_scroll = Some((
+                        app.reader.pocket_sheet_scroll_y,
+                        app.reader.pocket_sheet_scroll_max_y,
+                    ));
+                }
+            } else if app.gestures.active().is_none() && app.gestures.completed().is_none() {
+                app.reader.pocket_sheet_touch_start_scroll = None;
+                app.reader.pocket_sheet_touch_dragging_height = false;
+            }
+            let mut sheet_drag_dx = 0.0_f32;
+            let mut touch_sheet_dy: Option<f32> = None;
+            let mut sheet_disable_scroll_drag = false;
+            if !reader_modal_open && !ui.ctx().egui_wants_keyboard_input() {
+                if let Some(a) = app.gestures.active().cloned() {
+                    if base_sheet_rect.contains(a.start_pos) {
+                        let d = a.current_pos - a.start_pos;
+                        if a.axis == crate::gestures::GestureAxis::Horizontal {
+                            sheet_drag_dx = d.x.clamp(-sheet_w * 0.72, sheet_w * 0.72);
+                            sheet_disable_scroll_drag = true;
+                        } else if a.axis == crate::gestures::GestureAxis::Vertical {
+                            let (start_sy, _) = app
+                                .reader
+                                .pocket_sheet_touch_start_scroll
+                                .unwrap_or((
+                                    app.reader.pocket_sheet_scroll_y,
+                                    app.reader.pocket_sheet_scroll_max_y,
+                                ));
+                            let in_header = header_zone_rect.contains(a.start_pos);
+                            let pull_up_expand = d.y < 0.0 && cur_frac < 0.76;
+                            let pull_down_from_top = d.y > 0.0 && start_sy <= 4.0;
+                            if app.reader.pocket_sheet_touch_dragging_height
+                                || in_header
+                                || pull_up_expand
+                                || pull_down_from_top
+                            {
+                                app.reader.pocket_sheet_touch_dragging_height = true;
+                                touch_sheet_dy = Some(d.y.clamp(min_dy, max_dy));
+                                sheet_disable_scroll_drag = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let active_dy = touch_sheet_dy
+                .or(app.reader.pocket_sheet_drag_dy)
+                .unwrap_or(0.0)
+                .clamp(min_dy, max_dy);
+            let live_h = (avail_h * cur_frac - active_dy).clamp(avail_h * 0.14, avail_h * 0.90);
             let sheet_area = egui::Area::new(egui::Id::unique("pocket-word-sheet"))
                 .order(egui::Order::Foreground)
-                .anchor(
-                    egui::Align2::CENTER_BOTTOM,
-                    egui::vec2(sheet_drag_dx, -(bar_h + bottom_inset + 4.0)),
-                )
+                .fixed_pos(egui::pos2(
+                    base_sheet_x + sheet_drag_dx,
+                    sheet_bottom_y - live_h,
+                ))
+                .constrain(false)
+                .movable(false)
                 .show(ui.ctx(), |ui| {
-                    word_panel_frame()
+                    let inner_w = (sheet_w - 30.0).max(220.0);
+                    let inner_h = (live_h - 30.0).max(120.0);
+                    let frame_resp = word_panel_frame()
                         .outer_margin(egui::Margin::ZERO)
                         .show(ui, |ui| {
-                            ui.set_width((sheet_w - 28.0).max(220.0));
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            ui.set_min_height(inner_h);
+                            ui.set_max_height(inner_h);
+                            let frame_top = ui.cursor().top();
                             // Free-drag grab handle pill + subtle height indicator.
                             let (handle_rect, handle_resp) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 24.0),
+                                egui::vec2(ui.available_width(), 28.0),
                                 egui::Sense::click_and_drag(),
                             );
                             let handle_resp =
@@ -5932,18 +6001,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             ui.painter().rect_filled(
                                 pill,
                                 egui::CornerRadius::same(3),
-                                if handle_resp.hovered() || handle_resp.dragged() {
+                                if handle_resp.hovered()
+                                    || handle_resp.dragged()
+                                    || touch_sheet_dy.is_some()
+                                {
                                     theme_tokens.accent
                                 } else {
                                     theme_tokens.line
                                 },
                             );
-                            if handle_resp.dragged() {
+                            let desktop_pill_drag = !ui.ctx().input(|i| i.any_touches())
+                                && app.gestures.active().is_none();
+                            if desktop_pill_drag && handle_resp.dragged() {
                                 let dy = app.reader.pocket_sheet_drag_dy.get_or_insert(0.0);
                                 *dy = (*dy + handle_resp.drag_delta().y).clamp(min_dy, max_dy);
                                 ui.ctx().request_repaint();
                             }
-                            if handle_resp.drag_stopped() {
+                            if handle_resp.drag_stopped() && app.reader.pocket_sheet_drag_dy.is_some()
+                            {
                                 let dy = app.reader.pocket_sheet_drag_dy.take().unwrap_or(0.0);
                                 let vy = ui.ctx().input(|i| i.pointer.velocity().y);
                                 let new_frac = (cur_frac - dy / avail_h).clamp(0.0, 0.90);
@@ -5952,39 +6027,53 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     app.reader.transient_range = None;
                                     app.reader.phrase_anchor = None;
                                 } else {
-                                    // Soft snap zones (peek 0.30, mid 0.50, full 0.82), else keep exact dragged height.
-                                    let snapped = [0.30_f32, 0.50, 0.82]
+                                    // Soft snap zones (peek 0.30, mid 0.52, full 0.84), else keep exact dragged height.
+                                    let snapped = [0.30_f32, 0.52, 0.84]
                                         .into_iter()
                                         .find(|&target| (new_frac - target).abs() < 0.045)
                                         .unwrap_or(new_frac)
-                                        .clamp(0.24, 0.86);
+                                        .clamp(0.24, 0.88);
                                     app.ui_state.pocket_sheet_height_frac = snapped;
                                     let _ = app.store.save_ui_state(&app.ui_state);
                                 }
                                 app.gestures.take_completed();
-                                sheet_drag_stopped_this_frame = true;
                                 app.gestures.suppress_clicks(0.25);
                                 ui.ctx().request_repaint();
-                            } else if handle_resp.clicked() && !app.gestures.clicks_suppressed() {
+                            } else if handle_resp.clicked()
+                                && !app.gestures.clicks_suppressed()
+                                && !app.reader.pocket_sheet_touch_dragging_height
+                            {
                                 let next = if cur_frac < 0.42 {
-                                    0.50
+                                    0.56
                                 } else if cur_frac < 0.72 {
-                                    0.82
+                                    0.84
                                 } else {
-                                    0.32
+                                    0.34
                                 };
                                 app.ui_state.pocket_sheet_height_frac = next;
                                 let _ = app.store.save_ui_state(&app.ui_state);
                             }
-                            // Pocket quick prev/next word chevrons flanking a draggable header bar.
-                            let hdr_resp = ui.horizontal(|ui| {
-                                if ui.small_button("‹").on_hover_text("Previous word").clicked() {
+                            // Pocket quick prev/next word chevrons flanking a passive hint label
+                            // (Sense::hover so it never steals touch swipes or vertical drags).
+                            let nav_btn_w = 32.0_f32;
+                            let nav_btn_h = 24.0_f32;
+                            ui.horizontal(|ui| {
+                                let gap = ui.spacing().item_spacing.x;
+                                let row_w = ui.available_width();
+                                let mid_w = (row_w - nav_btn_w * 2.0 - gap * 2.0).max(40.0);
+                                if ui
+                                    .add(
+                                        egui::Button::new("‹")
+                                            .min_size(egui::vec2(nav_btn_w, nav_btn_h)),
+                                    )
+                                    .on_hover_text("Previous word")
+                                    .clicked()
+                                {
                                     nav_step_action.set(Some(-1));
                                 }
-                                let mid_w = (ui.available_width() - 32.0).max(40.0);
-                                let (drag_rect, drag_r) = ui.allocate_exact_size(
-                                    egui::vec2(mid_w, 22.0),
-                                    egui::Sense::click_and_drag(),
+                                let (drag_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(mid_w, nav_btn_h),
+                                    egui::Sense::hover(),
                                 );
                                 ui.painter().text(
                                     drag_rect.center(),
@@ -5993,38 +6082,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     egui::FontId::proportional(10.0),
                                     theme_tokens.muted,
                                 );
-                                if ui.small_button("›").on_hover_text("Next word").clicked() {
+                                if ui
+                                    .add(
+                                        egui::Button::new("›")
+                                            .min_size(egui::vec2(nav_btn_w, nav_btn_h)),
+                                    )
+                                    .on_hover_text("Next word")
+                                    .clicked()
+                                {
                                     nav_step_action.set(Some(1));
                                 }
-                                drag_r
-                            }).inner;
-                            if hdr_resp.dragged() {
-                                let dy = app.reader.pocket_sheet_drag_dy.get_or_insert(0.0);
-                                *dy = (*dy + hdr_resp.drag_delta().y).clamp(min_dy, max_dy);
-                                ui.ctx().request_repaint();
-                            }
-                            if hdr_resp.drag_stopped() {
-                                let dy = app.reader.pocket_sheet_drag_dy.take().unwrap_or(0.0);
-                                let vy = ui.ctx().input(|i| i.pointer.velocity().y);
-                                let new_frac = (cur_frac - dy / avail_h).clamp(0.0, 0.90);
-                                if new_frac < 0.16 || vy > 700.0 {
-                                    app.selected_word_key = None;
-                                    app.reader.transient_range = None;
-                                    app.reader.phrase_anchor = None;
-                                } else {
-                                    let snapped = [0.30_f32, 0.50, 0.82]
-                                        .into_iter()
-                                        .find(|&target| (new_frac - target).abs() < 0.045)
-                                        .unwrap_or(new_frac)
-                                        .clamp(0.24, 0.86);
-                                    app.ui_state.pocket_sheet_height_frac = snapped;
-                                    let _ = app.store.save_ui_state(&app.ui_state);
-                                }
-                                app.gestures.take_completed();
-                                sheet_drag_stopped_this_frame = true;
-                                app.gestures.suppress_clicks(0.25);
-                                ui.ctx().request_repaint();
-                            }
+                            });
+                            let used_chrome = (ui.cursor().top() - frame_top).max(0.0);
+                            let remaining_panel_h = (inner_h - used_chrome).max(0.0);
                             show_word_panel_with_sticky_header(
                                 app,
                                 ui,
@@ -6033,68 +6103,107 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 &paragraphs,
                                 word_positions,
                                 tokenized,
-                                (live_h - 46.0).max(110.0),
+                                remaining_panel_h,
                                 "reader-word-panel-scroll",
+                                sheet_disable_scroll_drag,
                             );
                         });
+                    if sheet_drag_dx.abs() > 28.0 {
+                        let sr = frame_resp.response.rect;
+                        let (label, align, pos) = if sheet_drag_dx < 0.0 {
+                            (
+                                "Next ›",
+                                egui::Align2::RIGHT_TOP,
+                                egui::pos2(sr.max.x - 12.0, sr.min.y + 8.0),
+                            )
+                        } else {
+                            (
+                                "‹ Prev",
+                                egui::Align2::LEFT_TOP,
+                                egui::pos2(sr.min.x + 12.0, sr.min.y + 8.0),
+                            )
+                        };
+                        ui.painter().text(
+                            pos,
+                            align,
+                            label,
+                            egui::FontId::proportional(12.0),
+                            theme_tokens.accent,
+                        );
+                    }
                 });
-            let sheet_rect = sheet_area.response.rect;
-            app.reader.pocket_sheet_rect = Some(sheet_rect);
-            if app.gestures.active().is_some_and(|a| sheet_rect.contains(a.start_pos)) {
-                if app.reader.pocket_sheet_touch_start_scroll.is_none() {
-                    app.reader.pocket_sheet_touch_start_scroll = Some((
-                        app.reader.pocket_sheet_scroll_y,
-                        app.reader.pocket_sheet_scroll_max_y,
-                    ));
-                }
-            } else if app.gestures.completed().is_none() {
-                app.reader.pocket_sheet_touch_start_scroll = None;
-            }
+            let _ = sheet_area;
+            app.reader.pocket_sheet_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(base_sheet_x, sheet_bottom_y - live_h),
+                egui::vec2(sheet_w, live_h),
+            ));
             if !reader_modal_open
                 && !ui.ctx().egui_wants_keyboard_input()
                 && app.reader.pocket_sheet_drag_dy.is_none()
-                && !sheet_drag_stopped_this_frame
             {
-                let (start_scroll_y, start_scroll_max_y) = app
-                    .reader
-                    .pocket_sheet_touch_start_scroll
-                    .unwrap_or((
-                        app.reader.pocket_sheet_scroll_y,
-                        app.reader.pocket_sheet_scroll_max_y,
-                    ));
-                if let Some(dir) = app.gestures.horizontal_swipe_dir(sheet_rect, 56.0, 1.2, 90.0) {
-                    app.gestures.take_completed();
-                    app.reader.pocket_sheet_touch_start_scroll = None;
-                    app.gestures.suppress_clicks(0.35);
-                    nav_step_action.set(Some(dir));
-                } else if let Some(dy) = app.gestures.vertical_pull_dy(sheet_rect, 48.0, 1.4) {
-                    if dy > 0.0 && start_scroll_y <= 4.0 {
-                        app.gestures.take_completed();
-                        app.reader.pocket_sheet_touch_start_scroll = None;
-                        app.gestures.suppress_clicks(0.30);
-                        if dy > 140.0 || cur_frac < 0.30 {
-                            app.selected_word_key = None;
-                            app.reader.transient_range = None;
-                            app.reader.phrase_anchor = None;
-                        } else {
-                            app.ui_state.pocket_sheet_height_frac = (cur_frac - 0.22).max(0.24);
-                            let _ = app.store.save_ui_state(&app.ui_state);
+                if let Some(c) = app.gestures.completed().cloned() {
+                    if base_sheet_rect.contains(c.start_pos) {
+                        if app.reader.pocket_sheet_touch_dragging_height
+                            || (c.axis == crate::gestures::GestureAxis::Vertical
+                                && header_zone_rect.contains(c.start_pos))
+                        {
+                            app.reader.pocket_sheet_touch_dragging_height = false;
+                            app.reader.pocket_sheet_touch_start_scroll = None;
+                            let dy = c.delta.y.clamp(min_dy, max_dy);
+                            let vy = c.velocity.y;
+                            let new_frac = (cur_frac - dy / avail_h).clamp(0.0, 0.90);
+                            if vy < -450.0 && dy < -20.0 {
+                                app.ui_state.pocket_sheet_height_frac =
+                                    if cur_frac < 0.45 { 0.56 } else { 0.84 };
+                                let _ = app.store.save_ui_state(&app.ui_state);
+                            } else if vy > 550.0 && dy > 20.0 {
+                                if cur_frac <= 0.38 {
+                                    app.selected_word_key = None;
+                                    app.reader.transient_range = None;
+                                    app.reader.phrase_anchor = None;
+                                } else {
+                                    app.ui_state.pocket_sheet_height_frac =
+                                        if cur_frac > 0.65 { 0.48 } else { 0.28 };
+                                    let _ = app.store.save_ui_state(&app.ui_state);
+                                }
+                            } else if new_frac < 0.16 {
+                                app.selected_word_key = None;
+                                app.reader.transient_range = None;
+                                app.reader.phrase_anchor = None;
+                            } else {
+                                let snapped = [0.30_f32, 0.52, 0.84]
+                                    .into_iter()
+                                    .find(|&target| (new_frac - target).abs() < 0.045)
+                                    .unwrap_or(new_frac)
+                                    .clamp(0.24, 0.88);
+                                app.ui_state.pocket_sheet_height_frac = snapped;
+                                let _ = app.store.save_ui_state(&app.ui_state);
+                            }
+                            app.gestures.take_completed();
+                            app.gestures.suppress_clicks(0.28);
+                            ui.ctx().request_repaint();
+                        } else if let Some(dir) = app
+                            .gestures
+                            .horizontal_swipe_dir(base_sheet_rect, 44.0, 1.15, 150.0)
+                        {
+                            app.gestures.take_completed();
+                            app.reader.pocket_sheet_touch_start_scroll = None;
+                            app.reader.pocket_sheet_touch_dragging_height = false;
+                            app.gestures.suppress_clicks(0.32);
+                            nav_step_action.set(Some(dir));
+                            ui.ctx().request_repaint();
                         }
-                        ui.ctx().request_repaint();
-                    } else if dy < 0.0 && start_scroll_y >= (start_scroll_max_y - 4.0).max(0.0) {
-                        app.gestures.take_completed();
-                        app.reader.pocket_sheet_touch_start_scroll = None;
-                        app.gestures.suppress_clicks(0.30);
-                        app.ui_state.pocket_sheet_height_frac = (cur_frac + 0.24).min(0.86);
-                        let _ = app.store.save_ui_state(&app.ui_state);
-                        ui.ctx().request_repaint();
                     }
                 }
+            }
+            if app.gestures.active().is_none() && app.gestures.completed().is_none() {
+                app.reader.pocket_sheet_touch_dragging_height = false;
             }
         } else {
             app.reader.pocket_sheet_rect = None;
             app.reader.pocket_sheet_drag_dy = None;
             app.reader.pocket_sheet_touch_start_scroll = None;
+            app.reader.pocket_sheet_touch_dragging_height = false;
         }
     }
 
@@ -7282,10 +7391,29 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 let pending_delta = app.reader.pending_scroll_delta;
                                 app.reader.pending_scroll_delta = 0.0;
 
+                                let body_horiz_swiping = app
+                                    .reader
+                                    .reader_body_rect
+                                    .is_some_and(|r| {
+                                        app.gestures.live_horizontal_drag(r, 1.15).is_some()
+                                    })
+                                    && app.reader.pocket_sheet_rect.is_none_or(|sr| {
+                                        app.gestures
+                                            .active()
+                                            .is_none_or(|a| !sr.contains(a.start_pos))
+                                    });
                                 let mut scroll_area = egui::ScrollArea::vertical()
                                     .id_salt("reader-text-scroll")
                                     .auto_shrink([false, false])
                                     .max_height(max_scroll_h);
+                                if body_horiz_swiping {
+                                    scroll_area = scroll_area.scroll_source(
+                                        egui::scroll_area::ScrollSource {
+                                            drag: egui::scroll_area::DragScroll::Never,
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
                                 if let Some(bench_off) =
                                     crate::profiler::next_bench_scroll_offset(ui.ctx())
                                 {
@@ -8312,7 +8440,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         {
                                             if let Some(dir) = app
                                                 .gestures
-                                                .horizontal_swipe_dir(body_rect, 56.0, 1.2, 90.0)
+                                                .horizontal_swipe_dir(body_rect, 44.0, 1.15, 150.0)
                                             {
                                                 app.gestures.take_completed();
                                                 app.gestures.suppress_clicks(0.35);
@@ -8324,7 +8452,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         {
                                             if let Some(dir) = app
                                                 .gestures
-                                                .horizontal_swipe_dir(body_rect, 80.0, 1.5, 60.0)
+                                                .horizontal_swipe_dir(body_rect, 60.0, 1.25, 130.0)
                                             {
                                                 if is_pdf_source
                                                     && app.reader.pdf_view_mode != "text"
@@ -8438,6 +8566,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         tokenized,
                                         inner_panel_h,
                                         "reader-word-panel-scroll-right",
+                                        false,
                                     );
                                 });
                                 let panel_rect = panel_resp.response.rect;
@@ -8574,6 +8703,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 &word_positions,
                 &tokenized,
                 dir,
+                compact_reader,
             );
             ui.ctx().request_repaint();
         }
@@ -9397,6 +9527,7 @@ fn step_word_nav(
     word_positions: &[(usize, usize)],
     tokenized: &[Vec<TokenInfo>],
     dir: i32,
+    select_target: bool,
 ) {
     let count = word_positions.len();
     if count == 0 {
@@ -9410,17 +9541,31 @@ fn step_word_nav(
     } else {
         current.map_or(count - 1, |c| c.saturating_sub(1))
     };
-    focus_ordinal(
-        app,
-        text_id,
-        title,
-        lang,
-        paragraphs,
-        paragraph_char_offsets,
-        word_positions,
-        tokenized,
-        new_ordinal,
-    );
+    if select_target {
+        select_ordinal(
+            app,
+            text_id,
+            title,
+            lang,
+            paragraphs,
+            paragraph_char_offsets,
+            word_positions,
+            tokenized,
+            new_ordinal,
+        );
+    } else {
+        focus_ordinal(
+            app,
+            text_id,
+            title,
+            lang,
+            paragraphs,
+            paragraph_char_offsets,
+            word_positions,
+            tokenized,
+            new_ordinal,
+        );
+    }
 }
 
 /// Change the word-pagination page (production `applyReaderPage`):
@@ -10203,6 +10348,7 @@ fn show_word_panel_with_sticky_header(
     tokenized: &[Vec<TokenInfo>],
     max_total_h: f32,
     scroll_salt: &str,
+    disable_drag_scroll: bool,
 ) {
     let tokens = crate::app::tokens_for(&app.data.prefs.theme);
     let key_changed = app.reader.last_word_panel_key != app.selected_word_key;
@@ -10286,11 +10432,25 @@ fn show_word_panel_with_sticky_header(
         ui.add_space(6.0);
         header_h = (ui.cursor().top() - top_y).max(0.0);
     }
-    let body_max_h = (max_total_h - header_h).max(100.0);
+    let body_max_h = (max_total_h - header_h).max(0.0);
+    if body_max_h <= 1.0 {
+        if scroll_salt == "reader-word-panel-scroll" {
+            app.reader.pocket_sheet_scroll_y = 0.0;
+            app.reader.pocket_sheet_scroll_max_y = 0.0;
+        }
+        return;
+    }
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt(scroll_salt)
+        .min_scrolled_height(body_max_h)
         .max_height(body_max_h)
         .auto_shrink([false, false]);
+    if disable_drag_scroll {
+        scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
+            drag: egui::scroll_area::DragScroll::Never,
+            ..Default::default()
+        });
+    }
     if key_changed {
         scroll = scroll.vertical_scroll_offset(0.0);
     }

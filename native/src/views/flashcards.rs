@@ -1436,10 +1436,21 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let session_queue: Vec<String> = app.flashcards.order.clone();
 
     // One outer scrolling panel card containing the whole view.
-    egui::ScrollArea::vertical()
+    let card_horiz_swiping = app.flashcards.last_card_rect.is_some_and(|r| {
+        app.gestures
+            .live_horizontal_drag(r.expand2(egui::vec2(20.0, 20.0)), 1.15)
+            .is_some()
+    });
+    let mut page_scroll = egui::ScrollArea::vertical()
         .id_salt("flashcards-page-scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .auto_shrink([false, false]);
+    if card_horiz_swiping {
+        page_scroll = page_scroll.scroll_source(egui::scroll_area::ScrollSource {
+            drag: egui::scroll_area::DragScroll::Never,
+            ..Default::default()
+        });
+    }
+    page_scroll.show(ui, |ui| {
             egui::Frame::new()
                 .fill(tokens.panel)
                 .stroke(egui::Stroke::new(1.0, tokens.line))
@@ -2090,7 +2101,10 @@ fn show_column(
         let touch_dx = app
             .flashcards
             .last_card_rect
-            .and_then(|r| app.gestures.live_horizontal_drag(r, 1.2))
+            .and_then(|r| {
+                app.gestures
+                    .live_horizontal_drag(r.expand2(egui::vec2(20.0, 20.0)), 1.15)
+            })
             .unwrap_or(0.0);
         if touch_dx.abs() >= ptr_drag_dx.abs() {
             touch_dx
@@ -2159,26 +2173,25 @@ fn show_column(
                             base_fill
                         };
                         let fixed_card_w = (col_w - 72.0).max(200.0);
-                        let card_outer_rect = ui.available_rect_before_wrap();
-                        let shifted_min = card_outer_rect.min + egui::vec2(damped_drag_dx, 0.0);
+                        let card_origin = ui.cursor().min;
                         let shifted_max_rect = egui::Rect::from_min_size(
-                            shifted_min,
-                            egui::vec2(col_w, card_outer_rect.height().max(420.0)),
+                            card_origin + egui::vec2(damped_drag_dx, 0.0),
+                            egui::vec2(col_w, ui.available_height().max(420.0)),
                         );
-                        let inner_res = ui
-                            .scope_builder(egui::UiBuilder::new().max_rect(shifted_max_rect), |ui| {
-                                egui::Frame::new()
-                                    .fill(swipe_fill)
-                                    .stroke(egui::Stroke::new(
-                                        if raw_drag_dx.abs() > 28.0 { 2.5 } else { 1.5 },
-                                        card_stroke_color,
-                                    ))
-                                    .corner_radius(egui::CornerRadius::same(10))
-                                    .inner_margin(egui::Margin::same(28))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(fixed_card_w);
-                                        ui.set_max_width(fixed_card_w);
-                                        ui.vertical_centered(|ui| {
+                        let mut card_ui =
+                            ui.new_child(egui::UiBuilder::new().max_rect(shifted_max_rect));
+                        let frame_resp = egui::Frame::new()
+                            .fill(swipe_fill)
+                            .stroke(egui::Stroke::new(
+                                if raw_drag_dx.abs() > 28.0 { 2.5 } else { 1.5 },
+                                card_stroke_color,
+                            ))
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .inner_margin(egui::Margin::same(28))
+                            .show(&mut card_ui, |ui| {
+                                ui.set_min_width(fixed_card_w);
+                                ui.set_max_width(fixed_card_w);
+                                ui.vertical_centered(|ui| {
                                             ui.horizontal(|ui| {
                                                 if reverse_missing_tx && !revealed {
                                                     let hint_tx = tr(
@@ -2543,14 +2556,13 @@ fn show_column(
                                         }
                                     }
                                 });
-                            })
-                        });
-                        let card_h = inner_res.inner.response.rect.height();
+                            });
+                        let card_h = frame_resp.response.rect.height();
                         let (base_card_rect, _) = ui.allocate_exact_size(
                             egui::vec2(col_w, card_h),
                             egui::Sense::hover(),
                         );
-                        (inner_res.inner.response, base_card_rect)
+                        (frame_resp.response, base_card_rect)
                     });
                     // Paint 2 offset stacked card outlines behind the main card.
                     let card_rect = card_resp.inner.0.rect;
@@ -2615,7 +2627,12 @@ fn show_column(
                         } else {
                             None
                         };
-                        if let Some(dir) = app.gestures.horizontal_swipe_dir(base_card_rect, 56.0, 1.2, 90.0) {
+                        if let Some(dir) = app.gestures.horizontal_swipe_dir(
+                            base_card_rect.expand2(egui::vec2(20.0, 20.0)),
+                            44.0,
+                            1.15,
+                            150.0,
+                        ) {
                             app.gestures.take_completed();
                             app.gestures.suppress_clicks(0.35);
                             if swipe_grade_active {
@@ -2626,6 +2643,7 @@ fn show_column(
                             } else if dir < 0 && can_prev {
                                 prev_clicked = true;
                             }
+                            ui.ctx().request_repaint();
                         } else if let Some(dx) = ptr_release_dx {
                             app.gestures.suppress_clicks(0.25);
                             if swipe_grade_active {
@@ -2635,20 +2653,26 @@ fn show_column(
                             } else if dx > 0.0 && can_prev {
                                 prev_clicked = true;
                             }
+                            ui.ctx().request_repaint();
                         }
                     }
                     let swipe_or_drag_completed = app
                         .gestures
                         .completed()
                         .is_some_and(|c| c.max_travel > 14.0);
+                    let tapped_card = ui.input(|i| {
+                        i.pointer.primary_clicked()
+                            && i.pointer
+                                .interact_pos()
+                                .is_some_and(|pos| base_card_rect.contains(pos))
+                    });
                     if !revealed
                         && !reverse_missing_tx
                         && !typing
                         && !card_inner_btn_clicked
                         && !app.gestures.clicks_suppressed()
                         && !swipe_or_drag_completed
-                        && card_resp.inner.0.hovered()
-                        && ui.input(|i| i.pointer.primary_clicked())
+                        && tapped_card
                     {
                         toggle_clicked = true;
                     }

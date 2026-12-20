@@ -6,6 +6,13 @@
 
 use eframe::egui;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GestureAxis {
+    Undecided,
+    Horizontal,
+    Vertical,
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveTouch {
     pub id: egui::TouchId,
@@ -17,6 +24,8 @@ pub struct ActiveTouch {
     /// Instantaneous pointer velocity in points per second.
     pub velocity: egui::Vec2,
     pub max_travel: f32,
+    /// Locked gesture axis once travel passes slop threshold.
+    pub axis: GestureAxis,
     /// Set once a second finger touches down so pinch gestures never trigger
     /// a single-finger swipe when one finger lifts.
     pub multi_touch_tainted: bool,
@@ -31,9 +40,10 @@ pub struct CompletedTouch {
     /// Pointer velocity in points per second at lift-off.
     pub velocity: egui::Vec2,
     pub max_travel: f32,
+    pub axis: GestureAxis,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TouchGestureState {
     active_touches: Vec<egui::TouchId>,
     primary: Option<ActiveTouch>,
@@ -41,11 +51,53 @@ pub struct TouchGestureState {
     suppress_click_until: f64,
     now: f64,
     multi_touch_active: bool,
+    last_frame_nr: u64,
+}
+
+impl Default for TouchGestureState {
+    fn default() -> Self {
+        Self {
+            active_touches: Vec::new(),
+            primary: None,
+            completed: None,
+            suppress_click_until: 0.0,
+            now: 0.0,
+            multi_touch_active: false,
+            last_frame_nr: u64::MAX,
+        }
+    }
+}
+
+fn update_axis(axis: &mut GestureAxis, start: egui::Pos2, pos: egui::Pos2) {
+    if *axis != GestureAxis::Undecided {
+        return;
+    }
+    let d = pos - start;
+    let ax = d.x.abs();
+    let ay = d.y.abs();
+    if ax.max(ay) >= 10.0 {
+        if ax >= ay * 1.15 {
+            *axis = GestureAxis::Horizontal;
+        } else if ay >= ax * 1.15 {
+            *axis = GestureAxis::Vertical;
+        } else if d.length() >= 18.0 {
+            *axis = if ax >= ay {
+                GestureAxis::Horizontal
+            } else {
+                GestureAxis::Vertical
+            };
+        }
+    }
 }
 
 impl TouchGestureState {
     /// Sample this frame's raw touch events. Call once per frame before any view renders.
     pub fn begin_frame(&mut self, ctx: &egui::Context) {
+        let frame_nr = ctx.cumulative_frame_nr();
+        if frame_nr == self.last_frame_nr {
+            return;
+        }
+        self.last_frame_nr = frame_nr;
         self.completed = None;
         let (now, has_multi_touch, any_touches, touch_events) = ctx.input(|i| {
             let mut events = Vec::new();
@@ -76,6 +128,7 @@ impl TouchGestureState {
                             last_time: now,
                             velocity: egui::Vec2::ZERO,
                             max_travel: 0.0,
+                            axis: GestureAxis::Undecided,
                             multi_touch_tainted: false,
                         });
                     } else if self.active_touches.len() >= 2 {
@@ -89,6 +142,7 @@ impl TouchGestureState {
                         if p.id == id {
                             p.current_pos = pos;
                             p.max_travel = p.max_travel.max((pos - p.start_pos).length());
+                            update_axis(&mut p.axis, p.start_pos, pos);
                         }
                     }
                 }
@@ -114,6 +168,7 @@ impl TouchGestureState {
                                 let delta = pos - p.start_pos;
                                 let duration = (now - p.start_time).max(0.001);
                                 let max_travel = p.max_travel.max(delta.length());
+                                update_axis(&mut p.axis, p.start_pos, pos);
                                 self.completed = Some(CompletedTouch {
                                     start_pos: p.start_pos,
                                     end_pos: pos,
@@ -121,6 +176,7 @@ impl TouchGestureState {
                                     duration,
                                     velocity: p.velocity,
                                     max_travel,
+                                    axis: p.axis,
                                 });
                             }
                         }
@@ -151,9 +207,13 @@ impl TouchGestureState {
             p.last_time = now;
         }
 
-        self.multi_touch_active = self.active_touches.len() >= 2 || has_multi_touch;
-        if self.active_touches.is_empty() && !any_touches {
+        if !any_touches {
+            self.active_touches.clear();
             self.primary = None;
+        }
+        self.multi_touch_active = self.active_touches.len() >= 2 || has_multi_touch;
+        if self.primary.is_some() {
+            ctx.request_repaint();
         }
     }
 
@@ -192,11 +252,22 @@ impl TouchGestureState {
         }
         let abs_x = c.delta.x.abs();
         let abs_y = c.delta.y.abs();
-        if abs_y > max_vertical || abs_x < abs_y * axis_ratio {
+        let locked_h = c.axis == GestureAxis::Horizontal;
+        let angle_ok = if locked_h {
+            abs_y <= max_vertical.max(abs_x * 0.95)
+        } else {
+            abs_y <= max_vertical && abs_x >= abs_y * axis_ratio
+        };
+        if !angle_ok {
             return None;
         }
-        let flick = abs_x >= min_dist * 0.65 && c.velocity.x.abs() >= 350.0;
-        if abs_x >= min_dist || flick {
+        let dist_ok = if locked_h {
+            abs_x >= min_dist * 0.85
+        } else {
+            abs_x >= min_dist
+        };
+        let flick = abs_x >= min_dist * 0.55 && c.velocity.x.abs() >= 260.0;
+        if dist_ok || flick {
             if c.delta.x < 0.0 {
                 Some(1)
             } else {
@@ -208,18 +279,23 @@ impl TouchGestureState {
     }
 
     /// Returns the active horizontal drag offset `dx` if a single-finger drag
-    /// started inside `rect` and is clearly horizontal.
-    pub fn live_horizontal_drag(&self, rect: egui::Rect, axis_ratio: f32) -> Option<f32> {
+    /// started inside `rect` and locked horizontally.
+    pub fn live_horizontal_drag(&self, rect: egui::Rect, _axis_ratio: f32) -> Option<f32> {
         let a = self.active()?;
-        if !rect.contains(a.start_pos) {
+        if !rect.contains(a.start_pos) || a.axis != GestureAxis::Horizontal {
             return None;
         }
-        let d = a.current_pos - a.start_pos;
-        if d.x.abs() >= 14.0 && d.x.abs() >= d.y.abs() * axis_ratio {
-            Some(d.x)
-        } else {
-            None
+        Some((a.current_pos - a.start_pos).x)
+    }
+
+    /// Returns the active vertical drag offset `dy` if a single-finger drag
+    /// started inside `rect` and locked vertically.
+    pub fn live_vertical_drag(&self, rect: egui::Rect) -> Option<f32> {
+        let a = self.active()?;
+        if !rect.contains(a.start_pos) || a.axis != GestureAxis::Vertical {
+            return None;
         }
+        Some((a.current_pos - a.start_pos).y)
     }
 
     /// Returns `Some(dy)` for a completed vertical pull starting inside `rect`.
@@ -233,7 +309,9 @@ impl TouchGestureState {
         if !rect.contains(c.start_pos) {
             return None;
         }
-        if c.delta.y.abs() >= min_dist && c.delta.y.abs() >= c.delta.x.abs() * axis_ratio {
+        if c.delta.y.abs() >= min_dist
+            && (c.axis == GestureAxis::Vertical || c.delta.y.abs() >= c.delta.x.abs() * axis_ratio)
+        {
             Some(c.delta.y)
         } else {
             None

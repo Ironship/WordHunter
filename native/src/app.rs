@@ -2449,6 +2449,7 @@ impl eframe::App for WordHunterApp {
             let (safe_top_d, safe_bot_d, safe_left_d, _, _) = self.safe_insets;
             let drawer = egui::Area::new(egui::Id::unique("pocket-drawer"))
                 .fixed_pos(egui::pos2(screen.min.x + drag_dx, screen.min.y))
+                .constrain(false)
                 .order(egui::Order::Foreground)
                 .movable(false)
                 .sense(egui::Sense::click())
@@ -2472,7 +2473,7 @@ impl eframe::App for WordHunterApp {
                         })
                 });
             // Swipe left closes the open Pocket drawer (matches classic Android).
-            if self.gestures.horizontal_swipe_dir(screen, 56.0, 1.2, 90.0) == Some(1) {
+            if self.gestures.horizontal_swipe_dir(screen, 48.0, 1.15, 150.0) == Some(1) {
                 self.gestures.take_completed();
                 self.gestures.suppress_clicks(0.25);
                 self.sidebar_open = false;

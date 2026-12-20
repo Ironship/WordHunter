@@ -1438,7 +1438,7 @@ pub struct PersistedUiState {
 }
 
 fn default_pocket_sheet_frac() -> f32 {
-    0.48
+    0.44
 }
 
 fn ui_state_path(store_path: &Path, records_dir: Option<&Path>) -> PathBuf {
@@ -1462,10 +1462,14 @@ impl Store {
 
     pub fn load_ui_state(&self) -> PersistedUiState {
         let path = ui_state_path(&self.path, self.records_dir.as_deref());
-        std::fs::read_to_string(&path)
+        let mut state = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<PersistedUiState>(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if state.pocket_sheet_height_frac < 0.05 {
+            state.pocket_sheet_height_frac = default_pocket_sheet_frac();
+        }
+        state
     }
 
     pub fn save_ui_state(&self, state: &PersistedUiState) {
