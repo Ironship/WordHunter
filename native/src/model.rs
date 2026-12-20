@@ -1030,6 +1030,15 @@ pub struct Prefs {
     /// `"dashed"`, `"wavy"`, or `"highlight"` (soft word background pill).
     #[serde(default = "default_reader_underline_style")]
     pub reader_underline_style: String,
+    /// KDE Glass theme panel opacity (`0.35..=0.90`, default `0.62`).
+    #[serde(default = "default_glass_opacity")]
+    pub glass_opacity: f32,
+    /// KDE Glass theme desktop whole-window opacity (`0.70..=1.00`, default `1.0`).
+    #[serde(default = "default_glass_window_opacity")]
+    pub glass_window_opacity: f32,
+    /// KDE Glass theme ambient backdrop (`"aurora"`, `"ocean"`, or `"dusk"`).
+    #[serde(default = "default_glass_backdrop")]
+    pub glass_backdrop: String,
     /// Outline thickness for OCR word boxes on PDF pages (`"thin"` / `"medium"` / `"thick"`,
     /// discussion #59 pt 1).
     #[serde(default = "default_pdf_highlight_thickness")]
@@ -1437,6 +1446,22 @@ pub fn normalize_reader_underline_style(raw: &str) -> &'static str {
         _ => "pill",
     }
 }
+fn default_glass_opacity() -> f32 {
+    0.62
+}
+fn default_glass_window_opacity() -> f32 {
+    1.0
+}
+fn default_glass_backdrop() -> String {
+    "aurora".to_string()
+}
+pub fn normalize_glass_backdrop(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ocean" => "ocean",
+        "dusk" => "dusk",
+        _ => "aurora",
+    }
+}
 fn default_reader_font() -> String {
     "serif".to_string()
 }
@@ -1629,6 +1654,9 @@ impl Default for Prefs {
             highlight_new: default_highlight_new(),
             highlight_tokens: true,
             reader_underline_style: default_reader_underline_style(),
+            glass_opacity: default_glass_opacity(),
+            glass_window_opacity: default_glass_window_opacity(),
+            glass_backdrop: default_glass_backdrop(),
             pdf_highlight_thickness: default_pdf_highlight_thickness(),
             auto_learn_on_click: false,
             tts_word_highlight: true,

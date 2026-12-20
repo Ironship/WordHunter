@@ -853,11 +853,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
 
     // --- Full-height word-list card (matches pc-word-base.png) -------------
-    egui::Frame::new()
-        .fill(tokens.panel)
-        .stroke(egui::Stroke::new(1.0, tokens.line))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(16))
+    let vocab_card = crate::app::card_frame(&tokens, 8, egui::Margin::same(16))
         .show(ui, |ui| {
             let mut title_block = |ui: &mut egui::Ui| {
                 ui.label(
@@ -1946,6 +1942,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             state.mobile_card_rev = next_mobile_rev;
             let _ = total_filtered;
         });
+    crate::app::paint_glass_sheen(ui.painter(), vocab_card.response.rect, 10, &tokens);
 
     if let Some(word) = quick_translate_word {
         app.open_quick_translator(Some(word));

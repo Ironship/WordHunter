@@ -781,6 +781,103 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn apply_window_appearance(dark: bool, glass: bool, backdrop_id: u8, win_alpha: u8) {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+        SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED,
+    };
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    struct Search {
+        pid: u32,
+        hwnd: HWND,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let search = &mut *(lparam.0 as *mut Search);
+        let mut wp = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut wp));
+        if wp != search.pid || !IsWindowVisible(hwnd).as_bool() {
+            return windows::core::BOOL(1);
+        }
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok()
+            && (rect.right - rect.left) > 200
+            && (rect.bottom - rect.top) > 200
+        {
+            search.hwnd = hwnd;
+            return windows::core::BOOL(0);
+        }
+        windows::core::BOOL(1)
+    }
+
+    unsafe {
+        let mut search = Search {
+            pid: std::process::id(),
+            hwnd: HWND::default(),
+        };
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut search as *mut Search as isize));
+        if search.hwnd.0.is_null() {
+            return;
+        }
+        let hwnd = search.hwnd;
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+        const DWMWA_BORDER_COLOR: u32 = 34;
+        const DWMWA_CAPTION_COLOR: u32 = 35;
+        const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+
+        let dark_val: i32 = if dark { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_val as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let (caption_color, border_color): (u32, u32) = if glass {
+            match backdrop_id {
+                1 => (0x001D_1005, 0x00F0_C94C), // Ocean: BGR dark navy + arctic cyan border
+                2 => (0x0017_080D, 0x00F7_5E84), // Dusk: BGR plum-indigo + amethyst border
+                _ => (0x0017_0C05, 0x00E9_AE3D), // Aurora: BGR deep slate + KDE Breeze cyan border
+            }
+        } else {
+            (DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT)
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption_color as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border_color as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let layered_bit = WS_EX_LAYERED.0 as isize;
+        if glass && win_alpha < 254 {
+            if (ex & layered_bit) == 0 {
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | layered_bit);
+            }
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), win_alpha, LWA_ALPHA);
+        } else if (ex & layered_bit) != 0 {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !layered_bit);
+        }
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     // Allow explicit isolated multi-instance smoke tests via WORDHUNTER_NATIVE_DATA.

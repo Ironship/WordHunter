@@ -153,6 +153,7 @@ pub enum UiIcon {
     ThemeClassicLight,
     ThemeClassicDark,
     ThemePixel,
+    ThemeGlass,
     // Shared action icons (src/web/js/icons.ts & index.html)
     Play,
     Stop,
@@ -208,6 +209,7 @@ impl UiIcon {
             UiIcon::ThemeClassicLight => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4" fill="#ffffff" opacity=".25"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.66 6.34l1.41-1.41"></path></svg>"##,
             UiIcon::ThemeClassicDark => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 15.2A8.5 8.5 0 0 1 8.8 4a8.5 8.5 0 1 0 11.2 11.2Z" fill="#ffffff" opacity=".28"></path></svg>"##,
             UiIcon::ThemePixel => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#ffffff" shape-rendering="crispEdges"><path d="M7 5h10v2h2v2h2v6h-2v2h-2v2H7v-2H5v-2H3V9h2V7h2V5Zm0 4H5v6h2v2h2v2h6v-2h2v-2h2v-6h-2V9h-2V7H9v2H7Zm2 1h2v4H9V10Zm4 0h2v4h-2v-4Z"></path></svg>"##,
+            UiIcon::ThemeGlass => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="13" height="13" rx="3" fill="#ffffff" fill-opacity=".22"/><rect x="8" y="8" width="13" height="13" rx="3" fill="#ffffff" fill-opacity=".14"/><path d="M6.5 8.5 9.5 6.5"/></svg>"##,
             UiIcon::Play => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>"##,
             UiIcon::Stop => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16"></rect></svg>"##,
             UiIcon::Book => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"></path></svg>"##,
@@ -248,6 +250,7 @@ pub fn theme_icon(theme: &str) -> UiIcon {
         "classic-light" => UiIcon::ThemeClassicLight,
         "classic-dark" => UiIcon::ThemeClassicDark,
         "pixel" => UiIcon::ThemePixel,
+        "glass" => UiIcon::ThemeGlass,
         _ => UiIcon::ThemeFamiliar,
     }
 }

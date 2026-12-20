@@ -5425,15 +5425,29 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 s
             }
         };
-        egui::Panel::top("reader-toolbar-compact")
+        let tb_resp = egui::Panel::top("reader-toolbar-compact")
             .frame(
                 egui::Frame::new()
-                    .fill(theme_tokens.panel)
+                    .fill(if theme_tokens.glass {
+                        crate::app::glass_elevated_fill(&theme_tokens, 196)
+                    } else {
+                        theme_tokens.panel
+                    })
                     .stroke(egui::Stroke::new(
                         1.0,
                         crate::app::blend_color(theme_tokens.panel, theme_tokens.line, 0.72),
                     ))
-                    .corner_radius(egui::CornerRadius::same(8))
+                    .corner_radius(egui::CornerRadius::same(if theme_tokens.glass { 10 } else { 8 }))
+                    .shadow(if theme_tokens.glass {
+                        egui::Shadow {
+                            offset: [0, 4],
+                            blur: 14,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(64),
+                        }
+                    } else {
+                        egui::Shadow::NONE
+                    })
                     .inner_margin(egui::Margin::symmetric(10, 7)),
             )
             .show(ui, |ui| {
@@ -5607,6 +5621,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
             });
+        crate::app::paint_glass_sheen(ui.painter(), tb_resp.response.rect, 10, &theme_tokens);
     }
 
     // Toolbar text switch (Row A ComboBox): applies from the next frame
@@ -5750,32 +5765,67 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .map(|entry| entry.status);
     let compact_word_mode = compact_reader || cfg!(target_os = "android");
     let word_panel_frame = || {
-        let (fill, border) = match selected_status {
+        let tint_amt = if theme_tokens.glass { 0.26 } else { 0.76 };
+        let base_panel = if theme_tokens.glass {
+            crate::app::glass_elevated_fill(&theme_tokens, 176)
+        } else {
+            theme_tokens.panel
+        };
+        let (mut fill, mut border) = match selected_status {
             Some(VocabStatus::New) => (
-                crate::app::blend_color(theme_tokens.panel, theme_tokens.amber_soft, 0.76),
-                crate::app::blend_color(theme_tokens.line, theme_tokens.amber, 0.34),
+                crate::app::blend_color(base_panel, theme_tokens.amber_soft, tint_amt),
+                crate::app::blend_color(
+                    theme_tokens.line,
+                    theme_tokens.amber,
+                    if theme_tokens.glass { 0.42 } else { 0.34 },
+                ),
             ),
             Some(VocabStatus::Learning) => (
-                crate::app::blend_color(theme_tokens.panel, theme_tokens.blue_soft, 0.76),
-                crate::app::blend_color(theme_tokens.line, theme_tokens.blue, 0.34),
+                crate::app::blend_color(base_panel, theme_tokens.blue_soft, tint_amt),
+                crate::app::blend_color(
+                    theme_tokens.line,
+                    theme_tokens.blue,
+                    if theme_tokens.glass { 0.42 } else { 0.34 },
+                ),
             ),
             Some(VocabStatus::Known) => (
-                crate::app::blend_color(theme_tokens.panel, theme_tokens.green_soft, 0.76),
-                crate::app::blend_color(theme_tokens.line, theme_tokens.green, 0.34),
+                crate::app::blend_color(base_panel, theme_tokens.green_soft, tint_amt),
+                crate::app::blend_color(
+                    theme_tokens.line,
+                    theme_tokens.green,
+                    if theme_tokens.glass { 0.42 } else { 0.34 },
+                ),
             ),
             Some(VocabStatus::Ignored) => (
-                crate::app::blend_color(theme_tokens.panel, theme_tokens.muted, 0.10),
+                crate::app::blend_color(base_panel, theme_tokens.muted, 0.10),
                 crate::app::blend_color(theme_tokens.line, theme_tokens.muted, 0.30),
             ),
-            None => (theme_tokens.panel, theme_tokens.line),
+            None => (base_panel, theme_tokens.line),
         };
-        let radius = if compact_reader { 12 } else { 8 };
-        egui::Frame::new()
+        if theme_tokens.glass {
+            let [br, bg, bb, ba] = border.to_srgba_unmultiplied();
+            border = egui::Color32::from_rgba_unmultiplied(br, bg, bb, ba.max(88));
+            if compact_reader {
+                let [r, g, b, a] = fill.to_srgba_unmultiplied();
+                fill = egui::Color32::from_rgba_unmultiplied(r, g, b, a.max(220));
+            }
+        }
+        let radius = if compact_reader || theme_tokens.glass { 12 } else { 8 };
+        let mut frame = egui::Frame::new()
             .fill(fill)
             .stroke(egui::Stroke::new(1.0, border))
             .corner_radius(egui::CornerRadius::same(radius))
             .inner_margin(egui::Margin::same(14))
-            .outer_margin(egui::Margin::ZERO)
+            .outer_margin(egui::Margin::ZERO);
+        if theme_tokens.glass {
+            frame = frame.shadow(egui::Shadow {
+                offset: [0, 8],
+                blur: 22,
+                spread: 0,
+                color: egui::Color32::from_black_alpha(86),
+            });
+        }
+        frame
     };
     let reader_modal_open = app.sidebar_open
         || app.reader.bookmarks_modal_open
@@ -5802,7 +5852,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(0.0, -bottom_inset))
             .show(ui.ctx(), |ui| {
                 let frame_resp = egui::Frame::new()
-                    .fill(theme_tokens.sidebar_bg)
+                    .fill(if theme_tokens.glass {
+                        let [r, g, b, a] = theme_tokens.sidebar_bg.to_srgba_unmultiplied();
+                        egui::Color32::from_rgba_unmultiplied(r, g, b, a.max(214))
+                    } else {
+                        theme_tokens.sidebar_bg
+                    })
                     .inner_margin(egui::Margin::symmetric(0, 0))
                     .show(ui, |ui| {
                         let bar_w = content_rect.width().max(240.0);
@@ -5967,7 +6022,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 let br = frame_resp.response.rect;
                 ui.painter().line_segment(
                     [br.left_top(), br.right_top()],
-                    egui::Stroke::new(1.0, egui::Color32::from_white_alpha(36)),
+                    egui::Stroke::new(
+                        1.0,
+                        if theme_tokens.glass {
+                            egui::Color32::from_rgba_unmultiplied(195, 236, 255, 76)
+                        } else {
+                            egui::Color32::from_white_alpha(36)
+                        },
+                    ),
                 );
             });
         // Pocket free-height draggable word-panel bottom sheet (26%–88% of viewport).
@@ -6190,6 +6252,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 compact_word_mode,
                             );
                         });
+                    crate::app::paint_glass_sheen(
+                        ui.painter(),
+                        frame_resp.response.rect,
+                        12,
+                        &theme_tokens,
+                    );
                     if sheet_drag_dx.abs() > 28.0 {
                         let sr = frame_resp.response.rect;
                         let (label, align, pos) = if sheet_drag_dx < 0.0 {
@@ -6451,16 +6519,29 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     egui::vec2(doc_width_raw, row_height),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        egui::Frame::new()
-                            .fill(theme_tokens.panel)
-                            .stroke(egui::Stroke::new(1.0, theme_tokens.line))
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .inner_margin(if compact_reader {
-                                egui::Margin::same(12)
-                            } else {
-                                egui::Margin::symmetric(18, 10)
-                            })
-                            .show(ui, |ui| {
+                        let doc_frame = if theme_tokens.glass {
+                            crate::app::card_frame(
+                                &theme_tokens,
+                                10,
+                                if compact_reader {
+                                    egui::Margin::same(12)
+                                } else {
+                                    egui::Margin::symmetric(18, 10)
+                                },
+                            )
+                            .fill(crate::app::glass_elevated_fill(&theme_tokens, 178))
+                        } else {
+                            egui::Frame::new()
+                                .fill(theme_tokens.panel)
+                                .stroke(egui::Stroke::new(1.0, theme_tokens.line))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(if compact_reader {
+                                    egui::Margin::same(12)
+                                } else {
+                                    egui::Margin::symmetric(18, 10)
+                                })
+                        };
+                        let doc_resp = doc_frame.show(ui, |ui| {
                                 let mut clicked: Option<(ClickedWord, bool)> = None;
                                 let mut dblclicked: Option<ClickedWord> = None;
                                 let mut long_press_ord: Option<usize> = None;
@@ -8878,8 +8959,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     }
                                 }
                                 (clicked, dblclicked, header_page, long_press_ord)
-                            })
-                            .inner
+                            });
+                        crate::app::paint_glass_sheen(
+                            ui.painter(),
+                            doc_resp.response.rect,
+                            10,
+                            &theme_tokens,
+                        );
+                        doc_resp.inner
                     },
                 )
                 .inner;
@@ -8970,6 +9057,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     );
                                 });
                                 let panel_rect = panel_resp.response.rect;
+                                crate::app::paint_glass_sheen(
+                                    ui.painter(),
+                                    panel_rect,
+                                    12,
+                                    &theme_tokens,
+                                );
                                 app.reader.desktop_word_panel_rect = Some(panel_rect);
                                 if !reader_modal_open
                                     && !ui.ctx().egui_wants_keyboard_input()
@@ -8988,13 +9081,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         );
                         if shortcuts_card_h > 0.0 {
                             ui.add_space(gap_h);
-                            egui::Frame::new()
-                                .fill(theme_tokens.panel)
-                                .stroke(egui::Stroke::new(1.0, theme_tokens.line))
-                                .corner_radius(egui::CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(14, 7))
-                                .outer_margin(egui::Margin::ZERO)
-                                .show(ui, |ui| {
+                            let sc_resp = crate::app::card_frame(
+                                &theme_tokens,
+                                8,
+                                egui::Margin::symmetric(14, 7),
+                            )
+                            .outer_margin(egui::Margin::ZERO)
+                            .show(ui, |ui| {
                                     ui.set_width((target_panel_w - 30.0).max(220.0));
                                     let toggle_resp = ui
                                         .horizontal(|ui| {
@@ -9064,6 +9157,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         });
                                     }
                                 });
+                            crate::app::paint_glass_sheen(
+                                ui.painter(),
+                                sc_resp.response.rect,
+                                10,
+                                &theme_tokens,
+                            );
                         }
                     },
                 );

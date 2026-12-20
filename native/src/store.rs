@@ -1830,6 +1830,9 @@ fn hash_prefs(prefs: &crate::model::Prefs) -> u64 {
     prefs.highlight_new.hash(&mut h);
     prefs.highlight_tokens.hash(&mut h);
     prefs.reader_underline_style.hash(&mut h);
+    prefs.glass_opacity.to_bits().hash(&mut h);
+    prefs.glass_window_opacity.to_bits().hash(&mut h);
+    prefs.glass_backdrop.hash(&mut h);
     prefs.pdf_highlight_thickness.hash(&mut h);
     prefs.auto_learn_on_click.hash(&mut h);
     prefs.tts_word_highlight.hash(&mut h);
@@ -2476,6 +2479,28 @@ fn parse_records_dir_full(
                 Some(s) => {
                     data.prefs.reader_underline_style =
                         crate::model::normalize_reader_underline_style(&s).to_string();
+                    true
+                }
+                None => false,
+            },
+            "glassOpacity" => match yf64(value) {
+                Some(v) if v.is_finite() => {
+                    data.prefs.glass_opacity = (v as f32).clamp(0.35, 0.90);
+                    true
+                }
+                _ => false,
+            },
+            "glassWindowOpacity" => match yf64(value) {
+                Some(v) if v.is_finite() => {
+                    data.prefs.glass_window_opacity = (v as f32).clamp(0.70, 1.0);
+                    true
+                }
+                _ => false,
+            },
+            "glassBackdrop" => match nonempty_str(value) {
+                Some(s) => {
+                    data.prefs.glass_backdrop =
+                        crate::model::normalize_glass_backdrop(&s).to_string();
                     true
                 }
                 None => false,
@@ -4397,6 +4422,18 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
                 .into(),
         ),
         (
+            "glassOpacity",
+            f64::from(prefs.glass_opacity.clamp(0.35, 0.90)).into(),
+        ),
+        (
+            "glassWindowOpacity",
+            f64::from(prefs.glass_window_opacity.clamp(0.70, 1.0)).into(),
+        ),
+        (
+            "glassBackdrop",
+            crate::model::normalize_glass_backdrop(&prefs.glass_backdrop).into(),
+        ),
+        (
             "pdfHighlightThickness",
             prefs.pdf_highlight_thickness.clone().into(),
         ),
@@ -5827,6 +5864,7 @@ fn map_theme(name: &str) -> Option<String> {
         "classic-light" => Some("classic-light".to_string()),
         "classic-dark" => Some("classic-dark".to_string()),
         "pixel" => Some("pixel".to_string()),
+        "glass" => Some("glass".to_string()),
         // Preserve Tauri's "classic-auto" verbatim (tokens_for maps it visually).
         "classic-auto" => Some("classic-auto".to_string()),
         _ => None,

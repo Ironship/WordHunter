@@ -3415,11 +3415,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // --- Import column (docked only on wide desktop >= 940px content; modal otherwise) ---
     let compact = ui.available_width() < 560.0;
     let dock_import = ui.available_width() >= 940.0;
-    let import_card_frame = egui::Frame::new()
-        .fill(tokens.panel)
-        .stroke(egui::Stroke::new(1.0, tokens.line))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(16))
+    let import_card_frame = crate::app::card_frame(&tokens, 8, egui::Margin::same(16))
         .outer_margin(egui::Margin::same(8));
     let (add_request, youtube_request) = if !dock_import {
         let (mobile_open, lib_modals_open) = {
@@ -3457,9 +3453,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 ))
                 .frame(
                     egui::Frame::new()
-                        .fill(tokens.panel)
+                        .fill(crate::app::glass_elevated_fill(&tokens, 218))
                         .stroke(egui::Stroke::new(1.0, tokens.line))
-                        .corner_radius(egui::CornerRadius::same(10))
+                        .corner_radius(egui::CornerRadius::same(if tokens.glass { 12 } else { 10 }))
+                        .shadow(if tokens.glass {
+                            egui::Shadow {
+                                offset: [0, 10],
+                                blur: 26,
+                                spread: 0,
+                                color: egui::Color32::from_black_alpha(120),
+                            }
+                        } else {
+                            egui::Shadow::NONE
+                        })
                         .inner_margin(egui::Margin::same(16)),
                 )
                 .show(ui.ctx(), |ui| {
@@ -3557,7 +3563,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .min_size(280.0)
             .frame(
                 egui::Frame::new()
-                    .fill(tokens.bg)
+                    .fill(if tokens.glass {
+                        egui::Color32::TRANSPARENT
+                    } else {
+                        tokens.bg
+                    })
                     .inner_margin(egui::Margin {
                         left: 12,
                         right: 0,
@@ -3566,7 +3576,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }),
             )
             .show(ui, |ui| {
-                import_card_frame
+                let imp_resp = import_card_frame
                     .outer_margin(egui::Margin::ZERO)
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
@@ -3577,8 +3587,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 (a, y)
                             })
                             .inner
-                    })
-                    .inner
+                    });
+                crate::app::paint_glass_sheen(ui.painter(), imp_resp.response.rect, 10, &tokens);
+                imp_resp.inner
             })
             .inner
     };
@@ -3656,11 +3667,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     ui.add_space(4.0);
     {
         let mut st = state_lock();
-        egui::Frame::new()
-            .fill(tokens.panel)
-            .stroke(egui::Stroke::new(1.0, tokens.line))
-            .corner_radius(egui::CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(16))
+        let filter_resp = crate::app::card_frame(&tokens, 8, egui::Margin::same(16))
             .show(ui, |ui| {
                 let books_font = crate::app::heading_font(20.0, &app.data.prefs.theme);
                 let title_block = |ui: &mut egui::Ui| {
@@ -3866,6 +3873,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 }
             });
+        crate::app::paint_glass_sheen(ui.painter(), filter_resp.response.rect, 10, &tokens);
     }
     ui.add_space(12.0);
 
@@ -3931,11 +3939,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         let move_clicked = std::cell::Cell::new(false);
                         let confirm_clicked = std::cell::Cell::new(false);
                         let cancel_clicked = std::cell::Cell::new(false);
-                        egui::Frame::new()
-                            .fill(tokens.panel)
-                            .stroke(egui::Stroke::new(1.0, tokens.line))
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .inner_margin(egui::Margin::same(16))
+                        let book_card_resp = crate::app::card_frame(&tokens, 8, egui::Margin::same(16))
                             .show(ui, |ui| {
                                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                                 ui.horizontal(|ui| {
@@ -4328,6 +4332,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     }
                                 });
                             });
+                        crate::app::paint_glass_sheen(ui.painter(), book_card_resp.response.rect, 10, &tokens);
 
                         if open_clicked.get() {
                             app.selected_text_id = Some(row.id.clone());

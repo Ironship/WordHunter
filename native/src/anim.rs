@@ -62,7 +62,7 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
 pub fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
     let k = t.clamp(0.0, 1.0);
     let ch = |x: u8, y: u8| -> u8 { lerp(x as f32, y as f32, k).round().clamp(0.0, 255.0) as u8 };
-    egui::Color32::from_rgba_unmultiplied(
+    egui::Color32::from_rgba_premultiplied(
         ch(a.r(), b.r()),
         ch(a.g(), b.g()),
         ch(a.b(), b.b()),

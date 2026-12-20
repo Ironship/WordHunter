@@ -286,12 +286,35 @@ fn section_card<F: FnOnce(&mut egui::Ui)>(
         tokens.line
     };
     let title_color = if danger { tokens.red } else { tokens.ink };
-    egui::Frame::new()
-        .fill(tokens.panel)
-        .stroke(egui::Stroke::new(1.0, stroke_color))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(18))
-        .show(ui, |ui| {
+    let resp = if danger {
+        egui::Frame::new()
+            .fill(tokens.panel)
+            .stroke(egui::Stroke::new(1.0, stroke_color))
+            .corner_radius(egui::CornerRadius::same(if tokens.glass { 10 } else { 8 }))
+            .shadow(if tokens.glass {
+                egui::Shadow {
+                    offset: [0, 6],
+                    blur: 18,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(72),
+                }
+            } else {
+                egui::Shadow::NONE
+            })
+            .inner_margin(egui::Margin::same(18))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(heading.to_string())
+                        .strong()
+                        .font(crate::app::heading_font(16.0, tokens.name))
+                        .size(16.0)
+                        .color(title_color),
+                );
+                ui.add_space(10.0);
+                add(ui);
+            })
+    } else {
+        crate::app::card_frame(&tokens, 8, egui::Margin::same(18)).show(ui, |ui| {
             ui.label(
                 egui::RichText::new(heading.to_string())
                     .strong()
@@ -301,7 +324,9 @@ fn section_card<F: FnOnce(&mut egui::Ui)>(
             );
             ui.add_space(10.0);
             add(ui);
-        });
+        })
+    };
+    crate::app::paint_glass_sheen(ui.painter(), resp.response.rect, 10, &tokens);
     ui.add_space(12.0);
 }
 
@@ -428,6 +453,89 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     });
                     muted_note(ui, tokens, app.t("settings.themeHint"));
+                    if app.data.prefs.theme == "glass" {
+                        ui.add_space(6.0);
+                        label_row(ui, tokens, &app.t("settings.glassBackdrop"), |ui| {
+                            let cur = crate::model::normalize_glass_backdrop(
+                                &app.data.prefs.glass_backdrop,
+                            );
+                            let opts = [
+                                ("aurora", app.t("settings.glassBackdropAurora")),
+                                ("ocean", app.t("settings.glassBackdropOcean")),
+                                ("dusk", app.t("settings.glassBackdropDusk")),
+                            ];
+                            let selected_lbl = opts
+                                .iter()
+                                .find(|(code, _)| *code == cur)
+                                .map(|(_, l)| l.as_str())
+                                .unwrap_or(opts[0].1.as_str());
+                            let mut next: Option<&'static str> = None;
+                            egui::ComboBox::from_id_salt("settings-glass-backdrop")
+                                .selected_text(selected_lbl)
+                                .width(240.0)
+                                .show_ui(ui, |ui| {
+                                    for (code, label) in &opts {
+                                        if ui.selectable_label(cur == *code, label).clicked() {
+                                            next = Some(*code);
+                                        }
+                                    }
+                                });
+                            if let Some(code) = next {
+                                if code != app.data.prefs.glass_backdrop {
+                                    app.data.prefs.glass_backdrop = code.to_string();
+                                    app.last_applied_theme = None;
+                                    app.save();
+                                }
+                            }
+                        });
+                        let op_pct = (app.data.prefs.glass_opacity.clamp(0.35, 0.90) * 100.0).round() as i32;
+                        label_row(
+                            ui,
+                            tokens,
+                            &app.t("settings.glassOpacity").replace("{n}", &op_pct.to_string()),
+                            |ui| {
+                                let mut pct = op_pct as f32;
+                                let resp = ui.add(
+                                    egui::Slider::new(&mut pct, 35.0..=90.0)
+                                        .step_by(1.0)
+                                        .show_value(false),
+                                );
+                                if resp.changed() {
+                                    app.data.prefs.glass_opacity = (pct / 100.0).clamp(0.35, 0.90);
+                                }
+                                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                                    app.save();
+                                }
+                            },
+                        );
+                        muted_note(ui, tokens, app.t("settings.glassOpacityHint"));
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let win_pct = (app.data.prefs.glass_window_opacity.clamp(0.70, 1.0) * 100.0).round() as i32;
+                            label_row(
+                                ui,
+                                tokens,
+                                &app.t("settings.glassWindowOpacity").replace("{n}", &win_pct.to_string()),
+                                |ui| {
+                                    let mut pct = win_pct as f32;
+                                    let resp = ui.add(
+                                        egui::Slider::new(&mut pct, 70.0..=100.0)
+                                            .step_by(1.0)
+                                            .show_value(false),
+                                    );
+                                    if resp.changed() {
+                                        app.data.prefs.glass_window_opacity =
+                                            (pct / 100.0).clamp(0.70, 1.0);
+                                    }
+                                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                                        app.save();
+                                    }
+                                },
+                            );
+                            muted_note(ui, tokens, app.t("settings.glassWindowOpacityHint"));
+                        }
+                        ui.add_space(4.0);
+                    }
 
                     // Interface scale (desktop only; pinned to 100% on Android).
                     #[cfg(not(target_os = "android"))]

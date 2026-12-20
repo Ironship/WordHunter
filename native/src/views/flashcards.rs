@@ -1454,15 +1454,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         });
     }
     page_scroll.show(ui, |ui| {
-            egui::Frame::new()
-                .fill(tokens.panel)
-                .stroke(egui::Stroke::new(1.0, tokens.line))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(20))
-                .show(ui, |ui| {
-                    show_column(app, ui, tokens, &session_queue, total_vocab, known_count);
-                });
+        let card_resp = crate::app::card_frame(&tokens, 8, egui::Margin::same(20)).show(ui, |ui| {
+            show_column(app, ui, tokens, &session_queue, total_vocab, known_count);
         });
+        crate::app::paint_glass_sheen(ui.painter(), card_resp.response.rect, 10, &tokens);
+    });
 }
 
 fn show_column(
