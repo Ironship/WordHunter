@@ -3287,18 +3287,35 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .inner_margin(egui::Margin::same(16))
         .outer_margin(egui::Margin::same(8));
     let (add_request, youtube_request) = if !dock_import {
-        let mobile_open = state_lock().mobile_import_open;
+        let (mobile_open, lib_modals_open) = {
+            let st = state_lock();
+            (
+                st.mobile_import_open,
+                st.edit_open || st.youtube_picker_open || st.move_open,
+            )
+        };
+        let screen = ui.ctx().content_rect();
+        let swipe_allowed = !app.sidebar_open
+            && !lib_modals_open
+            && !ui.ctx().egui_wants_keyboard_input();
         if mobile_open {
             let mut add_req = None;
             let mut yt_req = None;
             let mut close_modal = false;
-            let screen = ui.ctx().content_rect();
-            egui::Window::new("library-import-modal")
+            let drag_dx = if swipe_allowed {
+                app.gestures
+                    .live_horizontal_drag(screen, 1.1)
+                    .map(|dx| dx.clamp(0.0, 220.0))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let win_resp = egui::Window::new("library-import-modal")
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
                 .movable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(drag_dx, 0.0))
                 .fixed_size(egui::vec2(
                     (screen.width() - 24.0).clamp(280.0, 560.0),
                     (screen.height() - 48.0).max(320.0),
@@ -3321,11 +3338,52 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             close_modal = c;
                         });
                 });
+            if swipe_allowed {
+                let swiped_right = app.gestures.completed().is_some_and(|c| {
+                    c.delta.y.abs() <= 80.0
+                        && c.delta.x.abs() >= c.delta.y.abs() * 1.1
+                        && (c.delta.x >= 60.0 || (c.delta.x >= 40.0 && c.velocity.x >= 320.0))
+                });
+                if swiped_right {
+                    app.gestures.take_completed();
+                    app.gestures.suppress_clicks(0.30);
+                    close_modal = true;
+                    ui.ctx().request_repaint();
+                } else if !app.gestures.clicks_suppressed() {
+                    if let Some(inner) = win_resp.as_ref() {
+                        let modal_rect = inner.response.rect;
+                        let outside_press = ui.ctx().input(|i| {
+                            i.pointer.primary_pressed()
+                                && i.pointer
+                                    .interact_pos()
+                                    .or_else(|| i.pointer.press_origin())
+                                    .is_some_and(|pos| !modal_rect.contains(pos))
+                        });
+                        if outside_press {
+                            close_modal = true;
+                        }
+                    }
+                }
+            }
             if close_modal || add_req.is_some() || yt_req.is_some() {
                 state_lock().mobile_import_open = false;
             }
             (add_req, yt_req)
         } else {
+            if swipe_allowed {
+                let edge_swipe_left = app.gestures.completed().is_some_and(|c| {
+                    c.start_pos.x >= screen.max.x - 72.0
+                        && c.delta.y.abs() <= 80.0
+                        && c.delta.x.abs() >= c.delta.y.abs() * 1.1
+                        && (c.delta.x <= -60.0 || (c.delta.x <= -40.0 && c.velocity.x <= -320.0))
+                });
+                if edge_swipe_left {
+                    app.gestures.take_completed();
+                    app.gestures.suppress_clicks(0.30);
+                    state_lock().mobile_import_open = true;
+                    ui.ctx().request_repaint();
+                }
+            }
             // Still poll Android SAF picker even if the sheet was dismissed.
             #[cfg(target_os = "android")]
             if let Some(outcome) = crate::android_jni::poll_document_picker_for("library-import") {

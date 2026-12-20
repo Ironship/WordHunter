@@ -52,6 +52,7 @@ pub struct FlashcardState {
     pub session_completed: bool,
     pub inline_translation_draft: String,
     pub inline_translation_key: Option<String>,
+    pub last_card_rect: Option<egui::Rect>,
 }
 
 /// One xorshift64* step; used as a tiny shuffle RNG (no `rand` dependency).
@@ -1972,9 +1973,27 @@ fn show_column(
     }
 
     // Centered column (~760px) holding stacked card + controls + grades + footer.
+    let can_prev = queue_pos_now > 0;
+    let can_next = queue_pos_now + 1 < queue.len();
     let compact_fc = ui.available_width() < 600.0;
     let avail_w = ui.available_width();
     let col_w = avail_w.min(760.0);
+    let raw_drag_dx = if !typing && !app.sidebar_open {
+        app.flashcards
+            .last_card_rect
+            .and_then(|r| app.gestures.live_horizontal_drag(r, 1.2))
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let damped_drag_dx = {
+        let factor = if (raw_drag_dx < 0.0 && !can_next) || (raw_drag_dx > 0.0 && !can_prev) {
+            0.15
+        } else {
+            0.45
+        };
+        (raw_drag_dx * factor).clamp(-140.0, 140.0)
+    };
     let pad = ((avail_w - col_w) / 2.0).max(0.0);
     ui.horizontal(|ui| {
         if pad > 0.0 {
@@ -1991,11 +2010,37 @@ fn show_column(
                     let stack_slot_2 = ui.painter().add(egui::Shape::Noop);
                     let stack_slot_1 = ui.painter().add(egui::Shape::Noop);
                     let card_resp = ui.vertical_centered(|ui| {
+                        let card_stroke_color = if raw_drag_dx.abs() > 28.0 {
+                            let allowed = (raw_drag_dx < 0.0 && can_next)
+                                || (raw_drag_dx > 0.0 && can_prev);
+                            if allowed {
+                                tokens.accent
+                            } else {
+                                tokens.line
+                            }
+                        } else {
+                            tokens.accent
+                        };
+                        let right_push = damped_drag_dx.max(0.0);
                         egui::Frame::new()
                             .fill(tokens.panel_strong)
-                            .stroke(egui::Stroke::new(1.5, tokens.accent))
+                            .stroke(egui::Stroke::new(
+                                if raw_drag_dx.abs() > 28.0 { 2.0 } else { 1.5 },
+                                card_stroke_color,
+                            ))
                             .corner_radius(egui::CornerRadius::same(10))
-                            .inner_margin(egui::Margin::same(28))
+                            .inner_margin(egui::Margin {
+                                left: 28,
+                                right: 28,
+                                top: 28,
+                                bottom: 28,
+                            })
+                            .outer_margin(egui::Margin {
+                                left: right_push.round().clamp(0.0, 127.0) as i8,
+                                right: (-damped_drag_dx.min(0.0)).round().clamp(0.0, 127.0) as i8,
+                                top: 0,
+                                bottom: 0,
+                            })
                             .show(ui, |ui| {
                                 ui.set_min_width((col_w - 72.0).max(200.0));
                                 ui.vertical_centered(|ui| {
@@ -2300,9 +2345,52 @@ fn show_column(
                     });
                     // Paint 2 offset stacked card outlines behind the main card.
                     let card_rect = card_resp.inner.response.rect;
+                    app.flashcards.last_card_rect = Some(card_rect);
+                    if raw_drag_dx.abs() > 28.0 {
+                        let (label, allowed, align, pos) = if raw_drag_dx < 0.0 {
+                            (
+                                "Next ›",
+                                can_next,
+                                egui::Align2::RIGHT_TOP,
+                                egui::pos2(card_rect.max.x - 10.0, card_rect.min.y + 8.0),
+                            )
+                        } else {
+                            (
+                                "‹ Previous",
+                                can_prev,
+                                egui::Align2::LEFT_TOP,
+                                egui::pos2(card_rect.min.x + 10.0, card_rect.min.y + 8.0),
+                            )
+                        };
+                        let pill_color = if allowed { tokens.accent } else { tokens.muted };
+                        ui.painter().text(
+                            pos,
+                            align,
+                            label,
+                            egui::FontId::proportional(12.0),
+                            pill_color,
+                        );
+                    }
+                    if !typing && !app.sidebar_open {
+                        if let Some(dir) = app.gestures.horizontal_swipe_dir(card_rect, 56.0, 1.2, 90.0) {
+                            app.gestures.take_completed();
+                            app.gestures.suppress_clicks(0.35);
+                            if dir > 0 && can_next {
+                                next_clicked = true;
+                            } else if dir < 0 && can_prev {
+                                prev_clicked = true;
+                            }
+                        }
+                    }
+                    let swipe_or_drag_completed = app
+                        .gestures
+                        .completed()
+                        .is_some_and(|c| c.max_travel > 14.0);
                     if !revealed
                         && !typing
                         && !card_inner_btn_clicked
+                        && !app.gestures.clicks_suppressed()
+                        && !swipe_or_drag_completed
                         && card_resp.inner.response.hovered()
                         && ui.input(|i| i.pointer.primary_clicked())
                     {
@@ -2347,8 +2435,6 @@ fn show_column(
                     ui.add_space(18.0);
 
                     // --- Controls row with inline keycap chips inside buttons ---
-                    let can_prev = queue_pos_now > 0;
-                    let can_next = queue_pos_now + 1 < queue.len();
                     let prev_label = tr(app, "vocab.reviewPrev", "Previous");
                     let next_label = tr(app, "vocab.reviewNext", "Next");
                     let dict_tip = tr(app, "vocab.openDictionary", "Open dictionary");

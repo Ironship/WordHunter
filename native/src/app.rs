@@ -431,6 +431,7 @@ pub struct WordHunterApp {
     status_at: Option<std::time::Instant>,
     pub reader: ReaderState,
     pub flashcards: FlashcardState,
+    pub gestures: crate::gestures::TouchGestureState,
     /// Compact-layout drawer state (hamburger) — ignored on desktop widths.
     pub sidebar_open: bool,
     /// First-run language onboarding (Android/Pocket only, production
@@ -1011,6 +1012,7 @@ impl WordHunterApp {
             status_at: load_error.as_ref().map(|_| std::time::Instant::now()),
             reader: ReaderState::default(),
             flashcards: FlashcardState::default(),
+            gestures: crate::gestures::TouchGestureState::default(),
             sidebar_open: false,
             show_onboarding,
             onboarding_locale_draft,
@@ -1987,6 +1989,7 @@ impl eframe::App for WordHunterApp {
         self.poll_update_check(&ctx);
         crate::tts::set_status_sound_volume(self.data.prefs.status_sound_volume);
         self.handle_shortcuts(&ctx);
+        self.gestures.begin_frame(&ctx);
         // Compact (Pocket-like) layout below this width: hamburger drawer
         // overlay instead of the desktop sidebar.
         let compact = ui.available_width() < 700.0;
@@ -2014,8 +2017,14 @@ impl eframe::App for WordHunterApp {
             // Pocket drawer: an overlay area on top of the content (like the
             // production Android drawer), not a space-reserving panel — a
             // panel would push/clip the main content instead of covering it.
+            let screen = ctx.content_rect();
+            let drag_dx = self
+                .gestures
+                .live_horizontal_drag(screen, 1.1)
+                .map(|dx| dx.clamp(-264.0, 0.0))
+                .unwrap_or(0.0);
             let drawer = egui::Area::new(egui::Id::unique("pocket-drawer"))
-                .fixed_pos(ctx.content_rect().min)
+                .fixed_pos(egui::pos2(screen.min.x + drag_dx, screen.min.y))
                 .order(egui::Order::Foreground)
                 .movable(false)
                 .sense(egui::Sense::click())
@@ -2028,24 +2037,33 @@ impl eframe::App for WordHunterApp {
                             // Full-height drawer (minus frame margins) on any
                             // screen height; also drives the theme-button
                             // pinning via ui.available_height() below.
-                            ui.set_height((ctx.content_rect().height() - 24.0).max(0.0));
+                            ui.set_height((screen.height() - 24.0).max(0.0));
                             self.sidebar_content(ui, &tokens, compact)
                         })
                 });
-            // Tap outside the drawer closes it (the press that opened it via
-            // the hamburger is inside the drawer rect, so it cannot
-            // immediately re-close it; nav selection also closes — see
-            // sidebar_content).
-            let drawer_rect = drawer.response.rect;
-            let outside_press = ctx.input(|i| {
-                i.pointer.primary_pressed()
-                    && i.pointer
-                        .interact_pos()
-                        .or_else(|| i.pointer.press_origin())
-                        .map_or(false, |pos| !drawer_rect.contains(pos))
-            });
-            if outside_press {
+            // Swipe left closes the open Pocket drawer (matches classic Android).
+            if self.gestures.horizontal_swipe_dir(screen, 56.0, 1.2, 90.0) == Some(1) {
+                self.gestures.take_completed();
+                self.gestures.suppress_clicks(0.25);
                 self.sidebar_open = false;
+                ctx.request_repaint();
+            } else {
+                // Tap outside the drawer closes it (the press that opened it via
+                // the hamburger is inside the drawer rect, so it cannot
+                // immediately re-close it; nav selection also closes — see
+                // sidebar_content).
+                let drawer_rect = drawer.response.rect;
+                let outside_press = !self.gestures.clicks_suppressed()
+                    && ctx.input(|i| {
+                        i.pointer.primary_pressed()
+                            && i.pointer
+                                .interact_pos()
+                                .or_else(|| i.pointer.press_origin())
+                                .map_or(false, |pos| !drawer_rect.contains(pos))
+                    });
+                if outside_press {
+                    self.sidebar_open = false;
+                }
             }
         }
 

@@ -1,6 +1,7 @@
 #[cfg(target_os = "android")]
 mod android_jni;
 mod app;
+pub mod gestures;
 pub mod import_formats;
 mod model;
 pub mod profiler;
