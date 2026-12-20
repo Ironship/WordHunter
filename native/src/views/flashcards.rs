@@ -1563,8 +1563,9 @@ fn show_column(
         }
     }
 
-    // Header row: eyebrow + title left; shuffle + direction right.
-    ui.horizontal(|ui| {
+    // Header row: eyebrow + title left; swipe mode, shuffle, and direction right
+    // (stacked into two clean rows below 520px so narrow Pocket widths never overlap).
+    let draw_heading = |ui: &mut egui::Ui, app: &WordHunterApp| {
         ui.vertical(|ui| {
             ui.label(
                 egui::RichText::new(tr(app, "vocab.reviewEyebrow", "Review").to_uppercase())
@@ -1580,95 +1581,132 @@ fn show_column(
                     .color(tokens.ink),
             );
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let direction_label = if app.data.prefs.review_reverse {
-                "Native → Foreign"
-            } else {
-                "Foreign → Native"
-            };
-            let dir_font = egui::FontId::proportional(14.0);
-            let dir_tw = ui
-                .painter()
-                .layout_no_wrap(direction_label.to_string(), dir_font.clone(), tokens.ink)
-                .size()
-                .x;
-            let direction_resp = ui
-                .add(
-                    egui::Button::new("")
-                        .fill(tokens.panel_strong)
-                        .stroke(egui::Stroke::new(1.0, tokens.line))
-                        .min_size(egui::vec2(dir_tw + 44.0, 32.0)),
-                )
-                .on_hover_text(app.t("vocab.reverseTooltip"));
-            let dstart = direction_resp.rect.center().x - (14.0 + 7.0 + dir_tw) * 0.5;
-            crate::svg_assets::paint_icon_at(
-                ui.ctx(),
-                ui.painter(),
-                egui::pos2(dstart + 7.0, direction_resp.rect.center().y),
-                14.0,
-                crate::svg_assets::UiIcon::Reload,
-                tokens.ink,
-            );
-            ui.painter().text(
-                egui::pos2(dstart + 21.0, direction_resp.rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                direction_label,
-                dir_font,
-                tokens.ink,
-            );
-            if direction_resp.clicked() {
-                app.data.prefs.review_reverse = !app.data.prefs.review_reverse;
-                app.save();
-                app.flashcards.revealed = false;
+    };
+    let mut toggle_direction = false;
+    let mut toggle_swipe_mode = false;
+    let direction_label = if app.data.prefs.review_reverse {
+        "Native → Foreign"
+    } else {
+        "Foreign → Native"
+    };
+    let reverse_tooltip = app.t("vocab.reverseTooltip");
+    let grade_mode = app.data.prefs.flashcard_swipe_mode != "navigate_only";
+    let swipe_label = if grade_mode {
+        "Swipe: Grade"
+    } else {
+        "Swipe: Nav"
+    };
+    let draw_direction_btn = |ui: &mut egui::Ui| -> bool {
+        let dir_font = egui::FontId::proportional(14.0);
+        let dir_tw = ui
+            .painter()
+            .layout_no_wrap(direction_label.to_string(), dir_font.clone(), tokens.ink)
+            .size()
+            .x;
+        let direction_resp = ui
+            .add(
+                egui::Button::new("")
+                    .fill(tokens.panel_strong)
+                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                    .min_size(egui::vec2(dir_tw + 44.0, 32.0)),
+            )
+            .on_hover_text(&reverse_tooltip);
+        let dstart = direction_resp.rect.center().x - (14.0 + 7.0 + dir_tw) * 0.5;
+        crate::svg_assets::paint_icon_at(
+            ui.ctx(),
+            ui.painter(),
+            egui::pos2(dstart + 7.0, direction_resp.rect.center().y),
+            14.0,
+            crate::svg_assets::UiIcon::Reload,
+            tokens.ink,
+        );
+        ui.painter().text(
+            egui::pos2(dstart + 21.0, direction_resp.rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            direction_label,
+            dir_font,
+            tokens.ink,
+        );
+        direction_resp.clicked()
+    };
+    let draw_shuffle_btn = |ui: &mut egui::Ui| -> bool {
+        let shuf_resp = ui
+            .add(
+                egui::Button::new("")
+                    .min_size(egui::vec2(36.0, 32.0))
+                    .fill(tokens.panel_strong)
+                    .stroke(egui::Stroke::new(1.0, tokens.line)),
+            )
+            .on_hover_text("Shuffle");
+        crate::svg_assets::paint_icon_at(
+            ui.ctx(),
+            ui.painter(),
+            shuf_resp.rect.center(),
+            15.0,
+            crate::svg_assets::UiIcon::Swap,
+            tokens.ink,
+        );
+        shuf_resp.clicked()
+    };
+    let draw_swipe_btn = |ui: &mut egui::Ui| -> bool {
+        ui.add(
+            egui::Button::new(egui::RichText::new(swipe_label).small().color(tokens.ink))
+                .fill(if grade_mode {
+                    tokens.accent.gamma_multiply(0.18)
+                } else {
+                    tokens.panel_strong
+                })
+                .stroke(egui::Stroke::new(1.0, tokens.line))
+                .min_size(egui::vec2(0.0, 32.0)),
+        )
+        .on_hover_text("Toggle swipe action when card answer is revealed")
+        .clicked()
+    };
+    let narrow_header = ui.available_width() < 520.0;
+    if narrow_header {
+        draw_heading(ui, app);
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            if draw_direction_btn(ui) {
+                toggle_direction = true;
             }
-            let shuf_resp = ui
-                .add(
-                    egui::Button::new("")
-                        .min_size(egui::vec2(36.0, 32.0))
-                        .fill(tokens.panel_strong)
-                        .stroke(egui::Stroke::new(1.0, tokens.line)),
-                )
-                .on_hover_text("Shuffle");
-            crate::svg_assets::paint_icon_at(
-                ui.ctx(),
-                ui.painter(),
-                shuf_resp.rect.center(),
-                15.0,
-                crate::svg_assets::UiIcon::Swap,
-                tokens.ink,
-            );
-            if shuf_resp.clicked() {
+            if draw_shuffle_btn(ui) {
                 shuffle_clicked = true;
             }
-            let grade_mode = app.data.prefs.flashcard_swipe_mode != "navigate_only";
-            let swipe_label = if grade_mode {
-                "Swipe: Grade"
-            } else {
-                "Swipe: Nav"
-            };
-            if ui
-                .add(
-                    egui::Button::new(egui::RichText::new(swipe_label).small().color(tokens.ink))
-                        .fill(if grade_mode {
-                            tokens.accent.gamma_multiply(0.18)
-                        } else {
-                            tokens.panel_strong
-                        })
-                        .stroke(egui::Stroke::new(1.0, tokens.line))
-                        .min_size(egui::vec2(0.0, 32.0)),
-                )
-                .on_hover_text("Toggle swipe action when card answer is revealed")
-                .clicked()
-            {
-                app.data.prefs.flashcard_swipe_mode = if grade_mode {
-                    "navigate_only".to_string()
-                } else {
-                    "grade_when_revealed".to_string()
-                };
-                app.save();
+            if draw_swipe_btn(ui) {
+                toggle_swipe_mode = true;
             }
         });
-    });
+    } else {
+        ui.horizontal(|ui| {
+            draw_heading(ui, app);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if draw_direction_btn(ui) {
+                    toggle_direction = true;
+                }
+                if draw_shuffle_btn(ui) {
+                    shuffle_clicked = true;
+                }
+                if draw_swipe_btn(ui) {
+                    toggle_swipe_mode = true;
+                }
+            });
+        });
+    }
+    if toggle_direction {
+        app.data.prefs.review_reverse = !app.data.prefs.review_reverse;
+        app.save();
+        app.flashcards.revealed = false;
+    }
+    if toggle_swipe_mode {
+        app.data.prefs.flashcard_swipe_mode = if grade_mode {
+            "navigate_only".to_string()
+        } else {
+            "grade_when_revealed".to_string()
+        };
+        app.save();
+    }
     ui.separator();
     ui.add_space(8.0);
 
