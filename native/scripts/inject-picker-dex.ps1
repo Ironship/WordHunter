@@ -77,7 +77,9 @@ Write-Host "Built dex: $dex"
 
 # Patch AndroidManifest.xml to enforce android:allowBackup="false" (cargo-apk 0.10 ignores allow_backup).
 $origManifest = Join-Path $nativeDir "target\$profile\apk\AndroidManifest.xml"
-$patchedManifest = Join-Path $work "AndroidManifest.patched.xml"
+$manifestSrcDir = Join-Path $work "manifest-src"
+New-Item -ItemType Directory -Force $manifestSrcDir | Out-Null
+$patchedManifest = Join-Path $manifestSrcDir "AndroidManifest.xml"
 $manifestApk = Join-Path $work "manifest-compiled.apk"
 $compiledManifestBin = Join-Path $work "AndroidManifest.bin.xml"
 $useCompiledManifest = ""
@@ -88,7 +90,7 @@ if (Test-Path $origManifest) {
     } else {
         $xmlText = $xmlText -replace 'android:allowBackup="[^"]*"', 'android:allowBackup="false"'
     }
-    Set-Content -Path $patchedManifest -Value $xmlText -Encoding UTF8
+    [System.IO.File]::WriteAllText($patchedManifest, $xmlText, (New-Object System.Text.UTF8Encoding($false)))
     $resDir = Join-Path $nativeDir "android-res"
     & $aapt package -f -F $manifestApk -M $patchedManifest -I $androidJar -S $resDir
     if ($LASTEXITCODE -ne 0) { throw "aapt manifest compile failed with exit code $LASTEXITCODE" }
