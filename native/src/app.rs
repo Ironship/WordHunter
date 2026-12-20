@@ -883,6 +883,19 @@ pub(crate) fn ai_explain_worker(
     user: &str,
     tx: &std::sync::mpsc::Sender<Result<AiStreamMsg, String>>,
 ) {
+    ai_explain_worker_with_image(endpoint, model, api_key, effort, system, user, None, tx);
+}
+
+pub(crate) fn ai_explain_worker_with_image(
+    endpoint: &str,
+    model: &str,
+    api_key: &str,
+    effort: &str,
+    system: &str,
+    user: &str,
+    image_data_url: Option<&str>,
+    tx: &std::sync::mpsc::Sender<Result<AiStreamMsg, String>>,
+) {
     use std::io::{BufRead as _, Read as _};
     const MAX_AI_BYTES: usize = 256 * 1024;
     let run = || -> Result<String, String> {
@@ -894,29 +907,55 @@ pub(crate) fn ai_explain_worker(
             .timeout(std::time::Duration::from_secs(180))
             .redirects(0)
             .build();
-        let mut body = serde_json::json!({
-            "model": model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            "temperature": 0.2,
-            "max_tokens": 1500,
-            "stream": true,
-        });
-        let effort = effort.trim();
-        if ["minimal", "low", "medium", "high", "max"].contains(&effort) {
-            body["reasoning_effort"] = serde_json::json!(effort);
-        }
-        let body = body.to_string();
-        let mut request = agent
-            .post(&normalized)
-            .set("Content-Type", "application/json");
-        let trimmed_key = api_key.trim();
-        if !trimmed_key.is_empty() {
-            request = request.set("Authorization", &format!("Bearer {trimmed_key}"));
-        }
-        let response = request.send_string(&body).map_err(|e| e.to_string())?;
+        let make_body = |with_img: bool| -> String {
+            let user_content = if with_img {
+                if let Some(url) = image_data_url {
+                    serde_json::json!([
+                        {"type": "text", "text": user},
+                        {"type": "image_url", "image_url": {"url": url}}
+                    ])
+                } else {
+                    serde_json::json!(user)
+                }
+            } else {
+                serde_json::json!(user)
+            };
+            let mut body = serde_json::json!({
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user_content},
+                ],
+                "temperature": 0.2,
+                "max_tokens": 1500,
+                "stream": true,
+            });
+            let effort = effort.trim();
+            if ["minimal", "low", "medium", "high", "max"].contains(&effort) {
+                body["reasoning_effort"] = serde_json::json!(effort);
+            }
+            body.to_string()
+        };
+        let send = |payload: String| {
+            let mut request = agent
+                .post(&normalized)
+                .set("Content-Type", "application/json");
+            let trimmed_key = api_key.trim();
+            if !trimmed_key.is_empty() {
+                request = request.set("Authorization", &format!("Bearer {trimmed_key}"));
+            }
+            request.send_string(&payload)
+        };
+        let response = match send(make_body(image_data_url.is_some())) {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(code, _))
+                if image_data_url.is_some() && matches!(code, 400 | 415 | 422) =>
+            {
+                // Transparent fallback to text-only when the server rejects multimodal parts.
+                send(make_body(false)).map_err(|e| e.to_string())?
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         let content_type = response.content_type().to_string();
         if content_type.contains("text/event-stream") {
             let reader = std::io::BufReader::new(response.into_reader().take(MAX_AI_BYTES as u64));

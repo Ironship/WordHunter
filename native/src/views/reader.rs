@@ -4000,9 +4000,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         app.reader.position_chars = saved_position;
     }
 
-    // Paragraph to scroll to on first open (contains the saved position):
-    // the last paragraph whose char offset is <= the saved position.
-    let restore_paragraph = if saved_position > 0 {
+    // Precision resume: prefer ui-state.json `reader_scrolls` anchor over coarse `position_chars`.
+    let restore_paragraph = if let Some(anchor) = app.ui_state.reader_scrolls.get(&text_id).cloned() {
+        if anchor.para_idx < paragraphs.len() {
+            Some(anchor.para_idx)
+        } else if anchor.char_offset > 0 {
+            paragraph_char_offsets
+                .iter()
+                .rposition(|&start| start <= anchor.char_offset)
+        } else {
+            None
+        }
+    } else if saved_position > 0 {
         paragraph_char_offsets
             .iter()
             .rposition(|&start| start <= saved_position)
@@ -4273,6 +4282,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 app.selected_word_key = None;
                 app.reader.nav_ordinal = None;
                 app.reader.phrase_anchor = None;
+                app.reader.transient_range = None;
                 app.reader.pending_delete_key = None;
                 selected_key = None;
             }
@@ -4465,6 +4475,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
             if keys.ctrl_home || keys.ctrl_end {
                 app.reader.phrase_anchor = None;
+                app.reader.transient_range = None;
                 let target = if keys.ctrl_home { 0 } else { count - 1 };
                 focus_ordinal(
                     app,
@@ -4478,42 +4489,37 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     target,
                 );
             } else if keys.shift_left || keys.shift_right {
-                let current = resolve_current_ordinal(app, &word_positions, &tokenized);
-                let base = current.unwrap_or(if keys.shift_right { 0 } else { count - 1 });
+                // Non-polluting transient multi-word phrase selection across paragraphs
+                // (no 12-word cap; never inserts into vocab until user saves/translates).
+                let current = app
+                    .reader
+                    .transient_range
+                    .map(|(_, end)| end)
+                    .or_else(|| resolve_current_ordinal(app, &word_positions, &tokenized))
+                    .unwrap_or(if keys.shift_right { 0 } else { count - 1 });
+                let anchor = app
+                    .reader
+                    .transient_range
+                    .map(|(a, _)| a)
+                    .or(app.reader.phrase_anchor)
+                    .unwrap_or(current);
                 let new_ordinal = if keys.shift_right {
-                    (base + 1).min(count - 1)
+                    (current + 1).min(count - 1)
                 } else {
-                    base.saturating_sub(1)
+                    current.saturating_sub(1)
                 };
-                if app.reader.phrase_anchor.is_none() {
-                    app.reader.phrase_anchor = Some(base);
-                }
-                let (anchor_p, _) = word_positions[base];
-                let (new_p, _) = word_positions[new_ordinal];
-                if anchor_p == new_p {
-                    let anchor_val = app.reader.phrase_anchor.unwrap_or(base);
-                    let span = anchor_val.abs_diff(new_ordinal) + 1;
-                    if span <= 12 {
-                        app.reader.phrase_anchor = Some(anchor_val);
-                        select_phrase_range(
-                            app,
-                            &text_id,
-                            &title,
-                            &lang,
-                            &paragraphs,
-                            paragraph_char_offsets,
-                            word_positions,
-                            tokenized,
-                            anchor_val,
-                            new_ordinal,
-                        );
-                    }
+                app.reader.phrase_anchor = Some(anchor);
+                app.reader.transient_range = Some((anchor, new_ordinal));
+                app.reader.nav_ordinal = Some(new_ordinal);
+                if let Some(&(p_idx, _)) = word_positions.get(new_ordinal) {
+                    app.reader.nav_scroll_para = Some(p_idx);
                 }
             } else if keys.up || keys.down {
                 if let Some(current) = resolve_current_ordinal(app, &word_positions, &tokenized) {
                     if let Some(target) = visual_line_target(app, &text_id, count, current, keys.up)
                     {
                         app.reader.phrase_anchor = None;
+                app.reader.transient_range = None;
                         focus_ordinal(
                             app,
                             &text_id,
@@ -4549,6 +4555,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                         if let Some(target) = target {
                             app.reader.phrase_anchor = None;
+                app.reader.transient_range = None;
                             focus_ordinal(
                                 app,
                                 &text_id,
@@ -5871,10 +5878,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // the frame closure.
     let default_color = ui.visuals().text_color();
     let fallback_color = ui.visuals().text_color();
-    let phrase_range = match (app.reader.phrase_anchor, app.reader.nav_ordinal) {
-        (Some(anchor), Some(current)) => Some((anchor.min(current), anchor.max(current))),
-        _ => None,
-    };
+    let phrase_range = app
+        .reader
+        .transient_range
+        .map(|(a, b)| (a.min(b), a.max(b)))
+        .or_else(|| match (app.reader.phrase_anchor, app.reader.nav_ordinal) {
+            (Some(anchor), Some(current)) => Some((anchor.min(current), anchor.max(current))),
+            _ => None,
+        });
     // Find highlights: every match gets the amber wash, the current
     // match the selection background (production .find-match class,
     // which paints all matches on the rendered page).
@@ -7714,6 +7725,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                         app.selected_word_key = None;
                                                                         app.reader.nav_ordinal = None;
                                                                         app.reader.phrase_anchor = None;
+                app.reader.transient_range = None;
                                                                     }
                                                                 }
                                                             }
@@ -7989,6 +8001,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         app.selected_word_key = None;
                                                         app.reader.nav_ordinal = None;
                                                         app.reader.phrase_anchor = None;
+                app.reader.transient_range = None;
                                                         app.reader.pending_scroll_offset =
                                                             Some(0.0);
                                                     }
@@ -8403,14 +8416,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         );
                     } else {
                         app.reader.phrase_anchor = None;
+                app.reader.transient_range = None;
                         select_word(app, &text_id, &title, &lang, &click);
                     }
                 } else {
                     app.reader.phrase_anchor = None;
+                app.reader.transient_range = None;
                     select_word(app, &text_id, &title, &lang, &click);
                 }
             } else {
                 app.reader.phrase_anchor = None;
+                app.reader.transient_range = None;
                 select_word(app, &text_id, &title, &lang, &click);
             }
         }
@@ -8598,15 +8614,30 @@ fn token_format(
             };
         }
     }
-    // Format-marker faces: bold companions exist for every reader
-    // family; italic only for the serif stack (Georgia Italic when
-    // present) — other families render italic text in the regular
-    // face (markers are still stripped, like production text).
-    let effective_family = if bold {
+    // Format-marker faces: full bold / italic / bold-italic companions across
+    // serif, Atkinson Hyperlegible, OpenDyslexic, and UI sans.
+    let effective_family = if bold && italic {
+        match &font_family {
+            egui::FontFamily::Name(name) if &**name == "reader-dyslexia" => {
+                egui::FontFamily::Name("reader-dyslexia-bold-italic".into())
+            }
+            egui::FontFamily::Name(name) if &**name == "reader-atkinson" => {
+                egui::FontFamily::Name("reader-atkinson-bold-italic".into())
+            }
+            egui::FontFamily::Name(name) if &**name == "reader-serif" => {
+                egui::FontFamily::Name("reader-serif-bold-italic".into())
+            }
+            egui::FontFamily::Proportional => egui::FontFamily::Name("inter-bold".into()),
+            other => other.clone(),
+        }
+    } else if bold {
         match &font_family {
             egui::FontFamily::Proportional => egui::FontFamily::Name("inter-bold".into()),
             egui::FontFamily::Name(name) if &**name == "reader-dyslexia" => {
                 egui::FontFamily::Name("reader-dyslexia-bold".into())
+            }
+            egui::FontFamily::Name(name) if &**name == "reader-atkinson" => {
+                egui::FontFamily::Name("reader-atkinson-bold".into())
             }
             egui::FontFamily::Name(name) if &**name == "reader-serif" => {
                 egui::FontFamily::Name("reader-serif-bold".into())
@@ -8615,6 +8646,12 @@ fn token_format(
         }
     } else if italic {
         match &font_family {
+            egui::FontFamily::Name(name) if &**name == "reader-dyslexia" => {
+                egui::FontFamily::Name("reader-dyslexia-italic".into())
+            }
+            egui::FontFamily::Name(name) if &**name == "reader-atkinson" => {
+                egui::FontFamily::Name("reader-atkinson-italic".into())
+            }
             egui::FontFamily::Name(name) if &**name == "reader-serif" => {
                 egui::FontFamily::Name("reader-serif-italic".into())
             }
@@ -9747,6 +9784,86 @@ fn show_word_panel(
     let focus_field = app.reader.focus_field.take();
     let ai_explain_pending = app.reader.ai_explain_pending;
     app.reader.ai_explain_pending = false;
+    // Non-polluting transient multi-word phrase banner (Save / Auto-translate / Clear).
+    if let Some((ra, rb)) = app.reader.transient_range {
+        let lo = ra.min(rb).min(word_positions.len().saturating_sub(1));
+        let hi = ra.max(rb).min(word_positions.len().saturating_sub(1));
+        if lo < hi && !word_positions.is_empty() {
+            let mut phrase_words = Vec::new();
+            for ord in lo..=hi {
+                let (p_i, t_i) = word_positions[ord];
+                if let Some(tok) = tokenized.get(p_i).and_then(|p| p.get(t_i)) {
+                    phrase_words.push(tok.text.clone());
+                }
+            }
+            let phrase_text = phrase_words.join(" ");
+            let mut save_phrase = false;
+            let mut tx_phrase = false;
+            let mut clear_phrase = false;
+            egui::Frame::new()
+                .fill(tokens.accent.gamma_multiply(0.14))
+                .stroke(egui::Stroke::new(1.0, tokens.accent.gamma_multiply(0.55)))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Selected phrase (not saved yet)")
+                            .small()
+                            .strong()
+                            .color(tokens.accent),
+                    );
+                    ui.label(egui::RichText::new(&phrase_text).strong().color(tokens.ink));
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Save (Learning)").clicked() {
+                            save_phrase = true;
+                        }
+                        if ui.small_button("Save & Translate").clicked() {
+                            save_phrase = true;
+                            tx_phrase = true;
+                        }
+                        if ui.small_button("Clear").clicked() {
+                            clear_phrase = true;
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+            if clear_phrase {
+                app.reader.transient_range = None;
+                app.reader.phrase_anchor = None;
+            } else if save_phrase {
+                let p_key = tokenizer::vocabulary_word_key(&phrase_text, lang);
+                if !p_key.is_empty() {
+                    let entry = app
+                        .data
+                        .profiles
+                        .entry(lang.to_string())
+                        .or_insert_with(|| crate::model::Profile::new(lang, lang))
+                        .vocab
+                        .entry(p_key.clone())
+                        .or_insert_with(|| {
+                            let mut e = WordEntry::default();
+                            e.word = phrase_text.clone();
+                            e.added_at = crate::model::now_iso();
+                            e
+                        });
+                    entry.word = phrase_text.clone();
+                    srs::set_entry_status(entry, VocabStatus::Learning);
+                    entry.updated_at = crate::model::now_iso();
+                    app.selected_word_key = Some(p_key.clone());
+                    app.reader.transient_range = None;
+                    app.reader.phrase_anchor = None;
+                    app.save();
+                    if app.data.prefs.status_sounds_enabled {
+                        crate::tts::play_status_sound(VocabStatus::Learning);
+                    }
+                    if tx_phrase {
+                        spawn_translate(app, lang, &p_key, &phrase_text, true);
+                    }
+                }
+            }
+        }
+    }
     let Some(key) = app.selected_word_key.clone() else {
         // No selection yet (production placeholder panel).
         ui.label(
@@ -10681,6 +10798,31 @@ fn show_word_panel(
                  it is, any nuance or idiom it carries here, and give one short example \
                  sentence of your own. Stay focused and learner-friendly."
             );
+            let vision_data_url: Option<String> = app
+                .selected_text_id
+                .as_deref()
+                .and_then(|tid| app.data.text(tid))
+                .and_then(|doc| {
+                    let page_idx = app.reader.page.saturating_sub(1);
+                    let ocr_page = doc.pdf_ocr_pages.get(page_idx)?;
+                    if ocr_page.image_name.trim().is_empty() {
+                        return None;
+                    }
+                    let bytes = app.store.read_book_image(&doc.id, &ocr_page.image_name).ok()?;
+                    let img = image::load_from_memory(&bytes).ok()?;
+                    let resized = if img.width() > 1024 {
+                        img.resize(1024, 1024, image::imageops::FilterType::Triangle)
+                    } else {
+                        img
+                    };
+                    let mut jpeg = Vec::new();
+                    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80);
+                    enc.encode_image(&resized.to_rgb8()).ok()?;
+                    Some(format!(
+                        "data:image/jpeg;base64,{}",
+                        crate::import_formats::base64_encode(&jpeg)
+                    ))
+                });
             let (tx, rx) = mpsc::channel();
             app.reader.ai_receiver = Some(rx);
             app.reader.ai_loading = true;
@@ -10688,13 +10830,14 @@ fn show_word_panel(
             app.reader.ai_for_key = Some(key.clone());
             app.reader.ai_for_lang = Some(lang.to_string());
             std::thread::spawn(move || {
-                crate::app::ai_explain_worker(
+                crate::app::ai_explain_worker_with_image(
                     &ai_endpoint,
                     &model,
                     &ai_api_key,
                     &ai_effort,
                     &system,
                     &prompt,
+                    vision_data_url.as_deref(),
                     &tx,
                 );
             });

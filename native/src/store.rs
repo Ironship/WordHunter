@@ -927,6 +927,26 @@ impl Store {
         (ops, local_meta_update)
     }
 
+    /// Read a persisted book image bytes from native data dir (or live mirror).
+    pub fn read_book_image(&self, book_id: &str, img_name: &str) -> Result<Vec<u8>, String> {
+        if let Some(native_data_dir) = self.path.parent() {
+            if let Some(p) = book_image_path(native_data_dir, book_id, img_name) {
+                if p.is_file() {
+                    return std::fs::read(&p).map_err(|e| e.to_string());
+                }
+            }
+        }
+        if let Some(records_dir) = &self.records_dir {
+            let live_data_dir = live_data_dir_from_records_dir(records_dir);
+            if let Some(p) = book_image_path(&live_data_dir, book_id, img_name) {
+                if p.is_file() {
+                    return std::fs::read(&p).map_err(|e| e.to_string());
+                }
+            }
+        }
+        Err("Book image not found.".to_string())
+    }
+
     /// Persist one book inline image (`[IMG:<img_name>]`) under the native
     /// data dir and, when the live production-records mirror is enabled,
     /// mirror it to `<live_data_dir>/books/<id>/images/<img_name>`.

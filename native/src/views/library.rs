@@ -181,6 +181,61 @@ fn add_text(
             .unwrap_or(0)
     );
     let now = now_iso();
+    let mut ocr_pages = pdf_ocr_pages;
+    let mut final_cover = cover_url.to_string();
+    // Persist OCR page PNGs (image imports directly; PDF pages via renderer up to 24 pages inline
+    // so library add stays snappy, with cover fallback from page 1 when none set).
+    if !ocr_pages.is_empty() && !source_path.trim().is_empty() {
+        let lower_src = source_path.to_ascii_lowercase();
+        let is_img_src = lower_src.ends_with(".png")
+            || lower_src.ends_with(".jpg")
+            || lower_src.ends_with(".jpeg")
+            || lower_src.ends_with(".webp");
+        if is_img_src {
+            if let Ok(raw_bytes) = std::fs::read(source_path) {
+                let img_name = "page-001.png".to_string();
+                let encoded = image::load_from_memory(&raw_bytes).ok().and_then(|im| {
+                    let mut buf = Vec::new();
+                    let mut cursor = std::io::Cursor::new(&mut buf);
+                    im.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
+                    Some(buf)
+                });
+                let bytes_to_store = encoded.as_deref().unwrap_or(&raw_bytes);
+                if app.store.write_book_image(&id, &img_name, bytes_to_store).is_ok() {
+                    if let Some(p0) = ocr_pages.first_mut() {
+                        p0.image_name = img_name;
+                    }
+                    if final_cover.trim().is_empty() {
+                        final_cover = format!(
+                            "data:image/png;base64,{}",
+                            crate::import_formats::base64_encode(bytes_to_store)
+                        );
+                    }
+                }
+            }
+        } else if lower_src.ends_with(".pdf") && !cfg!(target_os = "android") {
+            let max_eager = ocr_pages.len().min(24);
+            for idx in 0..max_eager {
+                if !ocr_pages[idx].image_name.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(png) =
+                    crate::import_formats::render_pdf_page_png(source_path, (idx + 1) as u32, 120)
+                {
+                    let img_name = format!("page-{:03}.png", idx + 1);
+                    if app.store.write_book_image(&id, &img_name, &png).is_ok() {
+                        ocr_pages[idx].image_name = img_name;
+                        if idx == 0 && final_cover.trim().is_empty() {
+                            final_cover = format!(
+                                "data:image/png;base64,{}",
+                                crate::import_formats::base64_encode(&png)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     app.data.ensure_profile(&lang, &lang);
     app.data.texts.push(TextDoc {
         id: id.clone(),
@@ -189,7 +244,7 @@ fn add_text(
         language: lang,
         level: level.trim().to_string(),
         tags: Vec::new(),
-        cover_url: cover_url.to_string(),
+        cover_url: final_cover,
         content: content.to_string(),
         source_path: source_path.to_string(),
         source_url: String::new(),
@@ -200,7 +255,7 @@ fn add_text(
         created_at: now.clone(),
         updated_at: now,
         position_chars: 0,
-        pdf_ocr_pages,
+        pdf_ocr_pages: ocr_pages,
         pdf_ocr_engine: pdf_ocr_engine.to_string(),
     });
     app.selected_text_id = Some(id);
