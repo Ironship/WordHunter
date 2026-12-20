@@ -319,7 +319,7 @@ fn label_row<F: FnOnce(&mut egui::Ui)>(
         ui.vertical(|ui| {
             ui.label(
                 egui::RichText::new(label.to_string())
-                    .size(14.0)
+                    .size(14.5)
                     .color(tokens.ink),
             );
             control(ui);
@@ -328,13 +328,13 @@ fn label_row<F: FnOnce(&mut egui::Ui)>(
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(label.to_string())
-                    .size(14.0)
+                    .size(14.5)
                     .color(tokens.ink),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
         });
     }
-    ui.add_space(4.0);
+    ui.add_space(6.0);
 }
 
 fn muted_note(ui: &mut egui::Ui, tokens: ThemeTokens, text: String) {
@@ -360,10 +360,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             let label = app.t(key);
             if ui
                 .add(
-                    egui::Button::new(egui::RichText::new(label).small().color(tokens.ink))
-                        .fill(tokens.panel_strong)
-                        .stroke(egui::Stroke::new(1.0, tokens.line))
-                        .corner_radius(egui::CornerRadius::same(12)),
+                    egui::Button::new(
+                        egui::RichText::new(label)
+                            .font(crate::app::semibold_font(12.5, tokens.name))
+                            .color(tokens.ink),
+                    )
+                    .fill(tokens.panel_strong)
+                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .min_size(egui::vec2(0.0, 28.0)),
                 )
                 .clicked()
             {

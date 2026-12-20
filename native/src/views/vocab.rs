@@ -1009,8 +1009,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             ui.vertical(|ui| {
                 ui.label(
                     egui::RichText::new(app.t("vocab.thStatus"))
-                        .small()
-                        .strong()
+                        .font(crate::app::semibold_font(12.5, &app.data.prefs.theme))
                         .color(tokens.muted),
                 );
                 // "+ Add word" stays on the checkbox row only while the
@@ -1055,7 +1054,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     for status in VocabStatus::all() {
                         let checked = state.status_filter.contains(&status);
                         let label = status_label(app, status);
-                        let font = egui::FontId::proportional(13.0);
+                        let font = crate::app::semibold_font(13.0, &app.data.prefs.theme);
                         let text_w = ui
                             .painter()
                             .layout_no_wrap(label.clone(), font.clone(), tokens.ink)
@@ -1166,7 +1165,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ui.allocate_exact_size(egui::vec2(avail_w, 30.0), egui::Sense::hover());
                 let p = ui.painter().clone();
                 p.rect_filled(rect, egui::CornerRadius::same(6), tokens.panel_strong);
-                let font = egui::FontId::proportional(12.0);
+                let font = crate::app::semibold_font(12.5, &app.data.prefs.theme);
                 let y = rect.center().y;
                 let mut x = rect.left();
                 for (label, w) in [
@@ -1262,11 +1261,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 app.selected_word_key.as_deref() == Some(row.key.as_str());
                             let is_session = app.is_session_added(&profile_key, &row.key);
                             let armed = next_armed_delete.as_deref() == Some(row.key.as_str());
-                            let status_color = match row.status {
-                                VocabStatus::New => tokens.red,
-                                VocabStatus::Learning => tokens.amber,
-                                VocabStatus::Known => tokens.green,
-                                VocabStatus::Ignored => tokens.muted,
+                            let (status_color, status_soft) = match row.status {
+                                VocabStatus::New => (tokens.amber, tokens.amber_soft),
+                                VocabStatus::Learning => (tokens.blue, tokens.blue_soft),
+                                VocabStatus::Known => (tokens.green, tokens.green_soft),
+                                VocabStatus::Ignored => (tokens.muted, tokens.panel_strong),
                             };
                             let today_days =
                                 crate::model::iso_to_days(&crate::model::today_iso()).unwrap_or(0);
@@ -1301,8 +1300,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             let word_resp = ui.add(
                                                 egui::Label::new(
                                                     egui::RichText::new(truncate(&row.headword, 28))
-                                                        .size(16.0)
-                                                        .strong()
+                                                        .font(crate::app::heading_font(
+                                                            16.0,
+                                                            &app.data.prefs.theme,
+                                                        ))
                                                         .color(tokens.ink),
                                                 )
                                                 .sense(egui::Sense::click()),
@@ -1326,17 +1327,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 egui::Frame::new()
-                                                    .fill(status_color.gamma_multiply(0.18))
+                                                    .fill(status_soft)
                                                     .stroke(egui::Stroke::new(
                                                         1.0,
-                                                        status_color.gamma_multiply(0.6),
+                                                        crate::app::blend_color(
+                                                            tokens.line,
+                                                            status_color,
+                                                            0.42,
+                                                        ),
                                                     ))
                                                     .corner_radius(egui::CornerRadius::same(10))
                                                     .inner_margin(egui::Margin::symmetric(8, 2))
                                                     .show(ui, |ui| {
                                                         ui.label(
                                                             egui::RichText::new(status_label(app, row.status))
-                                                                .small()
+                                                                .font(crate::app::semibold_font(
+                                                                    12.0,
+                                                                    &app.data.prefs.theme,
+                                                                ))
                                                                 .color(status_color),
                                                         );
                                                     });
@@ -1515,11 +1523,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             app.selected_word_key.as_deref() == Some(row.key.as_str());
                         let is_session = app.is_session_added(&profile_key, &row.key);
                         let armed = next_armed_delete.as_deref() == Some(row.key.as_str());
-                        let status_color = match row.status {
-                            VocabStatus::New => tokens.red,
-                            VocabStatus::Learning => tokens.amber,
-                            VocabStatus::Known => tokens.green,
-                            VocabStatus::Ignored => tokens.muted,
+                        let (status_color, status_soft) = match row.status {
+                            VocabStatus::New => (tokens.amber, tokens.amber_soft),
+                            VocabStatus::Learning => (tokens.blue, tokens.blue_soft),
+                            VocabStatus::Known => (tokens.green, tokens.green_soft),
+                            VocabStatus::Ignored => (tokens.muted, tokens.panel_strong),
                         };
                         let row_frame = if is_session {
                             egui::Frame::new().fill(tokens.accent.gamma_multiply(0.08))
@@ -1593,11 +1601,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     let pill_label = status_label(app, row.status);
-                                    let pill_font = egui::FontId::proportional(if cols.btn < 30.0 {
-                                        12.0
-                                    } else {
-                                        14.0
-                                    });
+                                    let pill_font = crate::app::semibold_font(
+                                        if cols.btn < 30.0 { 12.0 } else { 13.0 },
+                                        &app.data.prefs.theme,
+                                    );
                                     let pill_pad = if cols.btn < 30.0 { 12.0 } else { 18.0 };
                                     let text_w = ui
                                         .painter()
@@ -1613,10 +1620,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         egui::Sense::hover(),
                                     );
                                     let painter = ui.painter();
+                                    painter.rect_filled(
+                                        pill_rect,
+                                        egui::CornerRadius::same(6),
+                                        status_soft,
+                                    );
                                     painter.rect_stroke(
                                         pill_rect,
                                         egui::CornerRadius::same(6),
-                                        egui::Stroke::new(1.0, status_color),
+                                        egui::Stroke::new(
+                                            1.0,
+                                            crate::app::blend_color(
+                                                tokens.line,
+                                                status_color,
+                                                0.42,
+                                            ),
+                                        ),
                                         egui::StrokeKind::Inside,
                                     );
                                     painter.text(

@@ -1717,8 +1717,7 @@ fn library_filter_row(
         let field_label = |ui: &mut egui::Ui, text: String| {
             ui.label(
                 egui::RichText::new(text)
-                    .small()
-                    .strong()
+                    .font(crate::app::semibold_font(12.5, &app.data.prefs.theme))
                     .color(tokens.muted),
             );
         };
@@ -1878,8 +1877,7 @@ fn library_filter_row_desktop(
     let field_label = |ui: &mut egui::Ui, text: String| {
         ui.label(
             egui::RichText::new(text)
-                .small()
-                .strong()
+                .font(crate::app::semibold_font(12.5, &app.data.prefs.theme))
                 .color(tokens.muted),
         );
     };
@@ -2067,6 +2065,7 @@ fn stat_label(
     count: usize,
     mode: &str,
     locale: &str,
+    theme: &str,
     label: &str,
     color: egui::Color32,
     muted: egui::Color32,
@@ -2076,23 +2075,31 @@ fn stat_label(
             "counts" => {
                 ui.label(
                     egui::RichText::new(format_count(count, locale))
-                        .strong()
+                        .font(crate::app::heading_font(15.0, theme))
                         .color(color),
                 );
             }
             "both" => {
-                ui.label(egui::RichText::new(format!("{pct}%")).strong().color(color));
+                ui.label(
+                    egui::RichText::new(format!("{pct}%"))
+                        .font(crate::app::heading_font(15.0, theme))
+                        .color(color),
+                );
                 ui.label(
                     egui::RichText::new(format_count(count, locale))
-                        .small()
+                        .size(12.0)
                         .color(muted),
                 );
             }
             _ => {
-                ui.label(egui::RichText::new(format!("{pct}%")).strong().color(color));
+                ui.label(
+                    egui::RichText::new(format!("{pct}%"))
+                        .font(crate::app::heading_font(15.0, theme))
+                        .color(color),
+                );
             }
         }
-        ui.label(egui::RichText::new(label).small().color(muted));
+        ui.label(egui::RichText::new(label).size(12.0).color(muted));
     });
 }
 
@@ -4060,7 +4067,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             ui.add_space(4.0);
                                             ui.label(
                                                 egui::RichText::new(row.description.clone())
-                                                    .size(13.0)
+                                                    .size(13.5)
                                                     .color(tokens.muted),
                                             );
                                         }
@@ -4069,6 +4076,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             let stats_mode =
                                                 app.data.prefs.card_stats_mode.as_str();
                                             let stat_locale = app.data.prefs.locale.as_str();
+                                            let stat_theme = app.data.prefs.theme.as_str();
                                             ui.columns(3, |cols| {
                                                 stat_label(
                                                     &mut cols[0],
@@ -4076,6 +4084,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     row.known_count,
                                                     stats_mode,
                                                     stat_locale,
+                                                    stat_theme,
                                                     "known/ignored",
                                                     tokens.green,
                                                     tokens.muted,
@@ -4086,6 +4095,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     row.learning_count,
                                                     stats_mode,
                                                     stat_locale,
+                                                    stat_theme,
                                                     "learning",
                                                     tokens.blue,
                                                     tokens.muted,
@@ -4096,6 +4106,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     row.new_count,
                                                     stats_mode,
                                                     stat_locale,
+                                                    stat_theme,
                                                     "new",
                                                     tokens.amber,
                                                     tokens.muted,
@@ -4111,12 +4122,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                             row.words,
                                                             stat_locale,
                                                         ))
-                                                        .strong()
+                                                        .font(crate::app::heading_font(
+                                                            14.5,
+                                                            stat_theme,
+                                                        ))
                                                         .color(tokens.ink),
                                                     );
                                                     ui.label(
                                                         egui::RichText::new("word occurrences")
-                                                            .small()
+                                                            .size(12.0)
                                                             .color(tokens.muted),
                                                     );
                                                 });
@@ -4126,12 +4140,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                             row.unique_words,
                                                             stat_locale,
                                                         ))
-                                                        .strong()
+                                                        .font(crate::app::heading_font(
+                                                            14.5,
+                                                            stat_theme,
+                                                        ))
                                                         .color(tokens.ink),
                                                     );
                                                     ui.label(
                                                         egui::RichText::new("unique words")
-                                                            .small()
+                                                            .size(12.0)
                                                             .color(tokens.muted),
                                                     );
                                                 });

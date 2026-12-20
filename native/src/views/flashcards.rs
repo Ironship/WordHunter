@@ -1588,8 +1588,7 @@ fn show_column(
         ui.vertical(|ui| {
             ui.label(
                 egui::RichText::new(tr(app, "vocab.reviewEyebrow", "Review").to_uppercase())
-                    .small()
-                    .strong()
+                    .font(crate::app::semibold_font(11.5, &app.data.prefs.theme))
                     .color(tokens.muted),
             );
             ui.label(
@@ -1791,8 +1790,7 @@ fn show_column(
                     .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new("Session complete")
-                                .size(18.0)
-                                .strong()
+                                .font(crate::app::heading_font(18.0, &app.data.prefs.theme))
                                 .color(tokens.green),
                         );
                         ui.add_space(4.0);
@@ -1861,7 +1859,7 @@ fn show_column(
                                     "vocab.practiceAhead",
                                     "Practice ahead",
                                 ))
-                                .strong()
+                                .font(crate::app::semibold_font(14.5, &app.data.prefs.theme))
                                 .color(tokens.accent_ink),
                             )
                             .fill(tokens.accent),
@@ -3189,8 +3187,7 @@ fn show_column(
                         ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new(app.t("sm2.prompt"))
-                                .small()
-                                .strong()
+                                .font(crate::app::semibold_font(13.0, &app.data.prefs.theme))
                                 .color(tokens.muted),
                         );
                         ui.add_space(4.0);

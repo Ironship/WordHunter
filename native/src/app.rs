@@ -157,9 +157,16 @@ pub struct ThemeTokens {
     pub sidebar_active: egui::Color32,
     pub sidebar_ink: egui::Color32,
     pub green: egui::Color32,
+    pub green_soft: egui::Color32,
     pub amber: egui::Color32,
+    pub amber_soft: egui::Color32,
     pub red: egui::Color32,
+    pub red_soft: egui::Color32,
     pub blue: egui::Color32,
+    pub blue_soft: egui::Color32,
+    pub purple: egui::Color32,
+    pub toast_bg: egui::Color32,
+    pub toast_ink: egui::Color32,
     pub dark: bool,
     /// Theme name (for heading_font selection in helpers without app scope).
     pub name: &'static str,
@@ -201,6 +208,31 @@ pub fn heading_font(size: f32, theme: &str) -> egui::FontId {
     }
 }
 
+/// True semi-bold font (weight 600) for labels, buttons, tabs, and counters
+/// where CSS uses `font-weight: 500/600` (egui's `.strong()` is color-only).
+pub fn semibold_font(size: f32, theme: &str) -> egui::FontId {
+    if theme == "pixel" {
+        egui::FontId::new(size, egui::FontFamily::Name("pixelify-bold".into()))
+    } else {
+        egui::FontId::new(size, egui::FontFamily::Name("inter-semibold".into()))
+    }
+}
+
+/// Linear RGB blend mirroring CSS `color-mix(in srgb, tint (alpha*100%), base)`.
+pub(crate) fn blend_color(
+    base: egui::Color32,
+    tint: egui::Color32,
+    alpha: f32,
+) -> egui::Color32 {
+    let a = alpha.clamp(0.0, 1.0);
+    let mix = |b: u8, t: u8| ((b as f32) * (1.0 - a) + (t as f32) * a).round() as u8;
+    egui::Color32::from_rgb(
+        mix(base.r(), tint.r()),
+        mix(base.g(), tint.g()),
+        mix(base.b(), tint.b()),
+    )
+}
+
 static SYSTEM_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 pub fn tokens_for(theme: &str) -> ThemeTokens {
@@ -232,9 +264,16 @@ pub fn tokens_for_with_system(theme: &str, system_dark: bool) -> ThemeTokens {
             sidebar_active: c(0x5e2750),
             sidebar_ink: c(0xffffff),
             green: c(0x7edb91),
+            green_soft: c(0x173821),
             amber: c(0xffb38f),
+            amber_soft: c(0x48251a),
             red: c(0xff9494),
+            red_soft: c(0x471e25),
             blue: c(0xe7a7da),
+            blue_soft: c(0x42213a),
+            purple: c(0xe7a7df),
+            toast_bg: c(0x2c001e),
+            toast_ink: c(0xffffff),
             dark: true,
             name: "",
         },
@@ -251,9 +290,16 @@ pub fn tokens_for_with_system(theme: &str, system_dark: bool) -> ThemeTokens {
             sidebar_active: c(0x26352f),
             sidebar_ink: c(0xf7faf5),
             green: c(0x23694d),
+            green_soft: c(0xe5ebe8),
             amber: c(0x8a5700),
+            amber_soft: c(0xf5f0e5),
             red: c(0xa4262c),
+            red_soft: c(0xf4edec),
             blue: c(0x2d6b9e),
+            blue_soft: c(0xe8ebef),
+            purple: c(0x6f59a8),
+            toast_bg: c(0x17201c),
+            toast_ink: c(0xffffff),
             dark: false,
             name: "",
         },
@@ -270,9 +316,16 @@ pub fn tokens_for_with_system(theme: &str, system_dark: bool) -> ThemeTokens {
             sidebar_active: c(0x26352f),
             sidebar_ink: c(0xf7faf5),
             green: c(0x4fb38e),
+            green_soft: c(0x1b2c25),
             amber: c(0xe6b361),
+            amber_soft: c(0x322b1e),
             red: c(0xe37e76),
+            red_soft: c(0x302321),
             blue: c(0x6faae0),
+            blue_soft: c(0x1b2936),
+            purple: c(0xa99bdb),
+            toast_bg: c(0x17201c),
+            toast_ink: c(0xffffff),
             dark: true,
             name: "",
         },
@@ -289,9 +342,16 @@ pub fn tokens_for_with_system(theme: &str, system_dark: bool) -> ThemeTokens {
             sidebar_active: c(0x0f2a40),
             sidebar_ink: c(0xfbf3dc),
             green: c(0x7ee2a0),
+            green_soft: c(0x113b31),
             amber: c(0xffd23f),
+            amber_soft: c(0x3d2d12),
             red: c(0xff8d8d),
+            red_soft: c(0x43202b),
             blue: c(0x6ad7ff),
+            blue_soft: c(0x10334f),
+            purple: c(0xc6a8ff),
+            toast_bg: c(0x081a2a),
+            toast_ink: c(0xfbf3dc),
             dark: true,
             name: "",
         },
@@ -309,9 +369,16 @@ pub fn tokens_for_with_system(theme: &str, system_dark: bool) -> ThemeTokens {
             sidebar_active: c(0x005a95),
             sidebar_ink: c(0xffffff),
             green: c(0x5fd39a),
+            green_soft: c(0x173028),
             amber: c(0xf2be63),
+            amber_soft: c(0x352e20),
             red: c(0xff8d8d),
+            red_soft: c(0x332526),
             blue: c(0x65c8f5),
+            blue_soft: c(0x17303f),
+            purple: c(0xb3a2dc),
+            toast_bg: c(0x00395d),
+            toast_ink: c(0xffffff),
             dark: true,
             name: "",
         },
@@ -391,6 +458,8 @@ fn apply_theme(ctx: &egui::Context, theme: &str, touch_controls: bool) {
             expansion: 0.0,
         };
     visuals.widgets.noninteractive = widget(t.panel, t.panel_strong, t.ink);
+    visuals.widgets.noninteractive.bg_stroke =
+        egui::Stroke::new(1.0, blend_color(t.panel, t.line, 0.65));
     visuals.widgets.inactive = widget(t.panel_strong, t.panel, t.ink);
     visuals.widgets.hovered = widget(t.accent.gamma_multiply(0.30), t.panel_strong, t.ink);
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.2, t.accent.gamma_multiply(0.65));
@@ -401,16 +470,16 @@ fn apply_theme(ctx: &egui::Context, theme: &str, touch_controls: bool) {
     let mut style = egui::Style::default();
     style.visuals = visuals;
     // Production type scale (styles.css: body .9375rem = 15px at a 16px root,
-    // buttons 14.5px, heading 26px).
+    // buttons 14.5px semibold, small 12.5px, heading 26px bold).
     style
         .text_styles
         .insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
     style
         .text_styles
-        .insert(egui::TextStyle::Button, egui::FontId::proportional(14.5));
+        .insert(egui::TextStyle::Button, semibold_font(14.5, theme));
     style
         .text_styles
-        .insert(egui::TextStyle::Small, egui::FontId::proportional(11.0));
+        .insert(egui::TextStyle::Small, egui::FontId::proportional(12.5));
     style
         .text_styles
         .insert(egui::TextStyle::Heading, heading_font(26.0, theme));
@@ -2286,7 +2355,7 @@ impl WordHunterApp {
                     tokens.sidebar_ink
                 } else {
                     crate::anim::lerp_color(
-                        tokens.sidebar_ink.gamma_multiply(0.84),
+                        tokens.sidebar_ink.gamma_multiply(0.90),
                         tokens.sidebar_ink,
                         h_t,
                     )
@@ -2299,11 +2368,16 @@ impl WordHunterApp {
                     view,
                     ink_color,
                 );
+                let nav_font = if selected {
+                    crate::app::semibold_font(15.0, &self.data.prefs.theme)
+                } else {
+                    egui::FontId::proportional(15.0)
+                };
                 painter.text(
                     rect.min + egui::vec2(52.0, 21.0),
                     egui::Align2::LEFT_CENTER,
                     self.t(view.i18n_key()),
-                    egui::FontId::proportional(15.0),
+                    nav_font,
                     ink_color,
                 );
                 if !compact && !cfg!(target_os = "android") {
@@ -2355,7 +2429,7 @@ impl WordHunterApp {
                         pill_rect,
                         egui::CornerRadius::same(6),
                         tokens.sidebar_active,
-                        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(120)),
+                        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(56)),
                         egui::StrokeKind::Inside,
                     ),
                 );
@@ -2928,17 +3002,23 @@ impl eframe::App for WordHunterApp {
                         // docs/screenshots/pocket-library.png).
                         ui.horizontal(|ui| {
                             let (rect, response) = ui
-                                .allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
+                                .allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::click());
                             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                             let p = ui.painter().clone();
-                            p.rect_filled(rect, egui::CornerRadius::same(6), tokens.accent);
+                            p.rect_filled(rect, egui::CornerRadius::same(6), tokens.sidebar_bg);
+                            p.rect_stroke(
+                                rect,
+                                egui::CornerRadius::same(6),
+                                egui::Stroke::new(1.0, egui::Color32::from_white_alpha(36)),
+                                egui::StrokeKind::Inside,
+                            );
                             crate::svg_assets::paint_icon_at(
                                 ui.ctx(),
                                 &p,
                                 rect.center(),
                                 20.0,
                                 crate::svg_assets::UiIcon::Menu,
-                                tokens.accent_ink,
+                                tokens.sidebar_ink,
                             );
                             if response.clicked() {
                                 self.sidebar_open = !self.sidebar_open;
@@ -2947,7 +3027,6 @@ impl eframe::App for WordHunterApp {
                             ui.label(
                                 egui::RichText::new(self.t(self.view.i18n_key()))
                                     .size(22.0)
-                                    .strong()
                                     .font(crate::app::heading_font(22.0, &self.data.prefs.theme))
                                     .color(tokens.ink),
                             );
@@ -2958,14 +3037,17 @@ impl eframe::App for WordHunterApp {
                             for (icon, count, color, tip) in [
                                 (crate::svg_assets::UiIcon::Check, known, tokens.green, known_tip.as_str()),
                                 (crate::svg_assets::UiIcon::Pencil, learning, tokens.blue, learning_tip.as_str()),
-                                (crate::svg_assets::UiIcon::Star, new_words, tokens.muted, new_tip.as_str()),
+                                (crate::svg_assets::UiIcon::Star, new_words, tokens.purple, new_tip.as_str()),
                             ] {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 3.0;
                                     crate::svg_assets::inline_icon(ui, 13.0, icon, color);
                                     ui.label(
                                         egui::RichText::new(format!("{count}"))
-                                            .small()
+                                            .font(crate::app::semibold_font(
+                                                12.5,
+                                                &self.data.prefs.theme,
+                                            ))
                                             .color(color),
                                     )
                                     .on_hover_text(tip);
@@ -2973,8 +3055,7 @@ impl eframe::App for WordHunterApp {
                             }
                             ui.label(
                                 egui::RichText::new(&total_label)
-                                    .small()
-                                    .strong()
+                                    .font(crate::app::heading_font(12.5, &self.data.prefs.theme))
                                     .color(tokens.ink),
                             )
                             .on_hover_text(total_tip.as_str());
@@ -2998,14 +3079,15 @@ impl eframe::App for WordHunterApp {
                                 ui.vertical(|ui| {
                                     ui.label(
                                         egui::RichText::new(&eyebrow_text)
-                                            .small()
-                                            .strong()
+                                            .font(crate::app::semibold_font(
+                                                11.5,
+                                                &self.data.prefs.theme,
+                                            ))
                                             .color(tokens.muted),
                                     );
                                     ui.label(
                                         egui::RichText::new(self.t(self.view.i18n_key()))
                                             .size(26.0)
-                                            .strong()
                                             .font(crate::app::heading_font(
                                                 26.0,
                                                 &self.data.prefs.theme,
@@ -3030,25 +3112,36 @@ impl eframe::App for WordHunterApp {
                                         ui.add_space(8.0);
                                         ui.label(
                                             egui::RichText::new(&total_label)
-                                                .strong()
+                                                .font(crate::app::heading_font(
+                                                    14.0,
+                                                    &self.data.prefs.theme,
+                                                ))
                                                 .color(tokens.ink),
                                         )
                                         .on_hover_text(total_tip.as_str());
                                         ui.add_space(12.0);
                                         ui.label(
                                             egui::RichText::new(format!("{new_words}"))
-                                                .color(tokens.muted),
+                                                .font(crate::app::semibold_font(
+                                                    13.5,
+                                                    &self.data.prefs.theme,
+                                                ))
+                                                .color(tokens.purple),
                                         )
                                         .on_hover_text(new_tip.as_str());
                                         crate::svg_assets::inline_icon(
                                             ui,
                                             14.0,
                                             crate::svg_assets::UiIcon::Star,
-                                            tokens.muted,
+                                            tokens.purple,
                                         );
                                         ui.add_space(12.0);
                                         ui.label(
                                             egui::RichText::new(format!("{learning}"))
+                                                .font(crate::app::semibold_font(
+                                                    13.5,
+                                                    &self.data.prefs.theme,
+                                                ))
                                                 .color(tokens.blue),
                                         )
                                         .on_hover_text(learning_tip.as_str());
@@ -3060,7 +3153,12 @@ impl eframe::App for WordHunterApp {
                                         );
                                         ui.add_space(12.0);
                                         ui.label(
-                                            egui::RichText::new(format!("{known}")).color(tokens.green),
+                                            egui::RichText::new(format!("{known}"))
+                                                .font(crate::app::semibold_font(
+                                                    13.5,
+                                                    &self.data.prefs.theme,
+                                                ))
+                                                .color(tokens.green),
                                         )
                                         .on_hover_text(known_tip.as_str());
                                         crate::svg_assets::inline_icon(
@@ -3357,7 +3455,7 @@ impl eframe::App for WordHunterApp {
                 let (align, offset) = if pocket_sheet_open {
                     (
                         egui::Align2::CENTER_TOP,
-                        egui::vec2(0.0, self.safe_insets.0 + 12.0 - slide_y),
+                        egui::vec2(0.0, self.safe_insets.0 + 70.0 - slide_y),
                     )
                 } else if compact {
                     (egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -64.0 + slide_y))
@@ -3370,16 +3468,23 @@ impl eframe::App for WordHunterApp {
                     .show(&ctx, |ui| {
                         ui.multiply_opacity(alpha);
                         egui::Frame::new()
-                            .fill(tokens.panel_strong)
-                            .stroke(egui::Stroke::new(1.0, tokens.accent))
+                            .fill(tokens.toast_bg)
+                            .stroke(egui::Stroke::new(1.0, tokens.line))
                             .corner_radius(egui::CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(14, 10))
                             .show(ui, |ui| {
                                 ui.set_max_width(420.0);
                                 ui.add(
-                                    egui::Label::new(egui::RichText::new(msg).color(tokens.ink))
-                                        .wrap()
-                                        .sense(egui::Sense::click()),
+                                    egui::Label::new(
+                                        egui::RichText::new(msg)
+                                            .font(crate::app::semibold_font(
+                                                13.5,
+                                                &self.data.prefs.theme,
+                                            ))
+                                            .color(tokens.toast_ink),
+                                    )
+                                    .wrap()
+                                    .sense(egui::Sense::click()),
                                 )
                             })
                             .inner

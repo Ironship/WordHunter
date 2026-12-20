@@ -135,6 +135,10 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
     let bundled: &[(&str, &[u8])] = &[
         ("inter", include_bytes!("../assets/fonts/Inter-Regular.ttf")),
         (
+            "inter-semibold",
+            include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
+        ),
+        (
             "inter-bold",
             include_bytes!("../assets/fonts/Inter-Bold.ttf"),
         ),
@@ -481,6 +485,16 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
         &mut fonts,
         "inter",
         named_family(&["inter"], &[], &default_proportional_chain, &loaded_cjk),
+    );
+    insert_named(
+        &mut fonts,
+        "inter-semibold",
+        named_family(
+            &["inter-semibold", "inter"],
+            &[],
+            &default_proportional_chain,
+            &loaded_cjk,
+        ),
     );
     insert_named(
         &mut fonts,
