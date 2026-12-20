@@ -2001,7 +2001,8 @@ impl WordHunterApp {
                     self.ui_state.sidebar_collapsed = false;
                     self.save_without_vocab_rev();
                     self.store.save_ui_state(&self.ui_state);
-                    self.set_status("Exited focus mode");
+                    let msg = self.t("toast.exitedFocusMode");
+                    self.set_status(msg);
                 } else {
                     self.ui_state.sidebar_collapsed = !self.ui_state.sidebar_collapsed;
                     self.store.save_ui_state(&self.ui_state);
@@ -2014,7 +2015,8 @@ impl WordHunterApp {
                     if !self.data.prefs.reader_focus_mode {
                         self.ui_state.sidebar_collapsed = false;
                         self.store.save_ui_state(&self.ui_state);
-                        self.set_status("Exited focus mode");
+                        let msg = self.t("toast.exitedFocusMode");
+                    self.set_status(msg);
                     }
                     self.save_without_vocab_rev();
                 } else {
@@ -2041,7 +2043,8 @@ impl WordHunterApp {
                 self.ui_state.sidebar_collapsed = false;
                 self.save_without_vocab_rev();
                 self.store.save_ui_state(&self.ui_state);
-                self.set_status("Exited focus mode");
+                let msg = self.t("toast.exitedFocusMode");
+                    self.set_status(msg);
                 return;
             }
         }
@@ -2586,11 +2589,11 @@ impl eframe::App for WordHunterApp {
         if !compact {
             let screen = ctx.content_rect();
             let toggle_tip = if focus_reader {
-                "Exit focus mode & show sidebar (Ctrl+\\ / Esc)"
+                self.t("nav.exitFocusShowSidebar")
             } else if self.ui_state.sidebar_collapsed {
-                "Show sidebar (Ctrl+\\)"
+                self.t("nav.showSidebar")
             } else {
-                "Hide sidebar (Ctrl+\\)"
+                self.t("nav.hideSidebar")
             };
             let handle_area = egui::Area::new(egui::Id::unique("desktop-sidebar-toggle"))
                 .order(egui::Order::Foreground)
@@ -2604,7 +2607,7 @@ impl eframe::App for WordHunterApp {
                     );
                     let resp = resp
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(toggle_tip);
+                        .on_hover_text(&toggle_tip);
                     let ht = crate::anim::hover_t(
                         &ctx,
                         egui::Id::unique("anim-sidebar-handle-hover"),
@@ -2659,7 +2662,8 @@ impl eframe::App for WordHunterApp {
                     self.ui_state.sidebar_collapsed = false;
                     self.save_without_vocab_rev();
                     self.store.save_ui_state(&self.ui_state);
-                    self.set_status("Exited focus mode");
+                    let msg = self.t("toast.exitedFocusMode");
+                    self.set_status(msg);
                 } else {
                     self.ui_state.sidebar_collapsed = !self.ui_state.sidebar_collapsed;
                     self.store.save_ui_state(&self.ui_state);

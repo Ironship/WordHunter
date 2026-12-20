@@ -6699,13 +6699,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     .min_size(egui::vec2(0.0, 26.0)),
                                                 )
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .on_hover_text("Exit focus mode (Esc / F11)");
+                                                .on_hover_text(app.t("reader.exitFocusTooltip"));
                                             if exit_btn.clicked() {
                                                 app.data.prefs.reader_focus_mode = false;
                                                 app.ui_state.sidebar_collapsed = false;
                                                 app.save_without_vocab_rev();
                                                 app.store.save_ui_state(&app.ui_state);
-                                                app.set_status("Exited focus mode");
+                                                let msg = app.t("toast.exitedFocusMode");
+                                                app.set_status(msg);
                                             }
                                         }
                                         let opt_btn = tb_icon_btn(
@@ -6761,10 +6762,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             {
                                                 app.save_without_vocab_rev();
                                             }
+                                            let focus_label = app.t("reader.focusModeEsc");
                                             if ui
                                                 .checkbox(
                                                     &mut app.data.prefs.reader_focus_mode,
-                                                    "Focus mode (Esc)",
+                                                    focus_label,
                                                 )
                                                 .changed()
                                             {

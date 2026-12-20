@@ -349,14 +349,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let active_jump: Option<&'static str>;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-        for (id, label) in [
-            ("appearance", "Appearance"),
-            ("reader", "Reader"),
-            ("learning", "Learning"),
-            ("ai", "AI"),
-            ("translator", "Translator"),
-            ("data", "Local data"),
+        for (id, key) in [
+            ("appearance", "settings.appearanceEyebrow"),
+            ("reader", "settings.readerEyebrow"),
+            ("learning", "settings.groupLearningDisplay"),
+            ("ai", "settings.aiEyebrow"),
+            ("translator", "settings.translatorEyebrow"),
+            ("data", "settings.dataEyebrow"),
         ] {
+            let label = app.t(key);
             if ui
                 .add(
                     egui::Button::new(egui::RichText::new(label).small().color(tokens.ink))
@@ -451,7 +452,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     );
 
                     // Interface language (all production locales).
-                    label_row(ui, tokens, "Interface language", |ui| {
+                    label_row(ui, tokens, &app.t("settings.interfaceLanguageTitle"), |ui| {
                         let current = app.data.prefs.locale.clone();
                         let mut chosen: Option<String> = None;
                         let (flag_rect, _) =
@@ -475,11 +476,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             }
                         }
                     });
-                    muted_note(
-                        ui,
-                        tokens,
-                        "Translations missing in a locale fall back to English.".to_string(),
-                    );
+                    muted_note(ui, tokens, app.t("settings.localeFallbackHint"));
                     // Book-card statistics (production `pref-card-stats`
                     // + `pref-card-stats-mode`, dimmed when stats are off).
                     label_row(ui, tokens, &app.t("settings.cardStats"), |ui| {
@@ -538,19 +535,21 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     {
                         ui.add_space(6.0);
                         let gpu = crate::profiler::gpu_info();
-                        label_row(ui, tokens, "Graphics renderer", |ui| {
+                        label_row(ui, tokens, &app.t("settings.graphicsRenderer"), |ui| {
                             let current = app.store.graphics_renderer();
+                            let auto_lbl = app.t("settings.graphicsRendererAuto");
+                            let glow_lbl = app.t("settings.graphicsRendererGlow");
                             let label = match current.as_str() {
-                                "glow" => "OpenGL (Glow compatibility)",
-                                _ => "Auto (GPU - DX12/Vulkan/Metal)",
+                                "glow" => glow_lbl.as_str(),
+                                _ => auto_lbl.as_str(),
                             };
                             let mut chosen: Option<&str> = None;
                             egui::ComboBox::from_id_salt("settings-graphics-renderer")
                                 .selected_text(label)
                                 .show_ui(ui, |ui| {
                                     for (code, text) in [
-                                        ("auto", "Auto (GPU - DX12/Vulkan/Metal)"),
-                                        ("glow", "OpenGL (Glow compatibility)"),
+                                        ("auto", auto_lbl.as_str()),
+                                        ("glow", glow_lbl.as_str()),
                                     ] {
                                         if ui.selectable_label(current == code, text).clicked() {
                                             chosen = Some(code);
@@ -560,36 +559,34 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             if let Some(code) = chosen {
                                 if code != current {
                                     match app.store.set_graphics_renderer(code) {
-                                        Ok(()) => app.set_status(
-                                            "Renderer preference saved — takes effect on next launch.",
+                                        Ok(()) => app.set_status(app.t("settings.graphicsRendererSaved")),
+                                        Err(e) => app.set_status(
+                                            app.t("settings.graphicsRendererSaveFailed")
+                                                .replace("{error}", &e),
                                         ),
-                                        Err(e) => app.set_status(format!(
-                                            "Could not save renderer preference: {e}"
-                                        )),
                                     }
                                 }
                             }
                         });
                         if !gpu.trim().is_empty() {
-                            muted_note(ui, tokens, format!("Active adapter: {gpu}"));
+                            muted_note(
+                                ui,
+                                tokens,
+                                app.t("settings.graphicsRendererActive").replace("{gpu}", &gpu),
+                            );
                         }
-                        muted_note(
-                            ui,
-                            tokens,
-                            "Takes effect on next launch. Switch to OpenGL (Glow) only if your GPU driver has artifacts."
-                                .to_string(),
-                        );
+                        muted_note(ui, tokens, app.t("settings.graphicsRendererHint"));
                     }
                 },
             );
 
             // --- Learning language --------------------------------------------------
-            section_card(ui, tokens, "Learning language", false, |ui| {
+            section_card(ui, tokens, &app.t("settings.learningLanguageHeading"), false, |ui| {
                 // Production parity: named dropdown of the 13 learning languages
                 // (plus any extra imported profile codes) with the current
                 // profile's flag, mirroring the production settings select.
                 // Selecting a language creates its profile if needed.
-                label_row(ui, tokens, "Learning language (profile)", |ui| {
+                label_row(ui, tokens, &app.t("settings.learningLanguageTitle"), |ui| {
                     let current = app.data.prefs.learning_language.clone();
                     let mut chosen: Option<String> = None;
                     let (flag_rect, _) =
@@ -675,7 +672,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             tgt_typed = buf.clone();
                         },
                     );
-                    if ui.button("Save").clicked() {
+                    if ui.button(app.t("editBook.save")).clicked() {
                         let s = src_typed.trim().to_string();
                         let t = tgt_typed.trim().to_string();
                         if (!s.is_empty() && !is_valid_profile_code(&s.to_lowercase()))
@@ -690,7 +687,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             app.data.prefs.translation_source_language = s;
                             app.data.prefs.translation_target_language = t;
                             app.save();
-                            app.set_status("Translation language pair saved.");
+                            app.set_status(app.t("settings.translationLangPairSaved"));
                         }
                     }
                     muted_note(
@@ -717,12 +714,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         ui.add(egui::TextEdit::singleline(buf).desired_width(160.0));
                         let typed = buf.clone();
                         drop(draft);
-                        if ui.button("Add / switch profile").clicked() {
+                        if ui.button(app.t("settings.addSwitchProfile")).clicked() {
                             let code = typed.trim().to_lowercase();
                             if !is_valid_profile_code(&code) {
-                                app.set_status(
-                                    "Profile code must be 1–16 chars: lowercase letters, digits, '_' or '-'.",
-                                );
+                                app.set_status(app.t("settings.profileCodeInvalid"));
                             } else {
                                 app.switch_learning_language(&code);
                                 clear_all_drafts();
@@ -733,9 +728,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 ui.add_space(4.0);
                 let codes: Vec<String> = app.data.profiles.keys().cloned().collect();
                 if codes.is_empty() {
-                    muted_note(ui, tokens, "No profiles yet.".to_string());
+                    muted_note(ui, tokens, app.t("settings.noProfilesYet"));
                 } else {
-                    muted_note(ui, tokens, format!("Profiles: {}", codes.join(", ")));
+                    muted_note(
+                        ui,
+                        tokens,
+                        app.t("settings.profilesList").replace("{list}", &codes.join(", ")),
+                    );
                 }
             });
 
@@ -770,7 +769,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
-                label_row(ui, tokens, "Reader font size", |ui| {
+                let font_size_label = app
+                    .t("settings.fontSize")
+                    .replace("{n}", &format!("{:.0}", app.data.prefs.reader_font_size));
+                label_row(ui, tokens, &font_size_label, |ui| {
                     let size_label = format!("{:.0}px", app.data.prefs.reader_font_size);
                     let resp = ui.add(
                         egui::Slider::new(&mut app.data.prefs.reader_font_size, 12.0..=32.0)
@@ -783,7 +785,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 label_row(
                     ui,
                     tokens,
-                    "Disable pagination (continuous dynamic loading)",
+                    &app.t("settings.continuousScroll"),
                     |ui| {
                         let mut enabled = app.data.prefs.reader_continuous_scroll;
                         if ui.checkbox(&mut enabled, "").changed() {
@@ -792,12 +794,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     },
                 );
-                muted_note(
-                    ui,
-                    tokens,
-                    "Streams the whole book in a virtualized viewport — only visible paragraphs are laid out."
-                        .to_string(),
-                );
+                muted_note(ui, tokens, app.t("settings.continuousScrollHint"));
                 // In-text review while reading (production `inTextReview`,
                 // default on; the reader toolbar checkbox and plain 'r' toggle
                 // the same pref).
@@ -964,7 +961,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 });
                 muted_note(ui, tokens, app.t("settings.touchControlsHint"));
                 // Smooth KDE-style UI transitions (persisted in native-ui-state.json).
-                label_row(ui, tokens, "Smooth animations", |ui| {
+                label_row(ui, tokens, &app.t("settings.smoothAnimations"), |ui| {
                     let mut enabled = app.ui_state.animations_enabled();
                     if ui.checkbox(&mut enabled, "").changed() {
                         app.ui_state.smooth_animations = Some(enabled);
@@ -972,11 +969,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         app.store.save_ui_state(&app.ui_state);
                     }
                 });
-                muted_note(
-                    ui,
-                    tokens,
-                    "Smooth KDE-style transitions for sidebar, panels, views, and cards. Turn off for instant motion.".to_string(),
-                );
+                muted_note(ui, tokens, app.t("settings.smoothAnimationsHint"));
                 // Panel widths (production `readerSidebarWidth` /
                 // `librarySidebarWidth`; production adjusts these by
                 // dragging splitters — native exposes sliders).
@@ -1116,16 +1109,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 &app.t("settings.groupLearningDisplay"),
                 false,
                 |ui| {
-                    label_row(ui, tokens, "SRS algorithm", |ui| {
+                    label_row(ui, tokens, &app.t("settings.srsAlgorithm"), |ui| {
                         let current = app.data.prefs.srs_algorithm.clone();
+                        let sm2_lbl = app.t("settings.srsAlgorithmSm2");
+                        let fsrs_lbl = app.t("settings.srsAlgorithmFsrs");
                         let mut chosen: Option<String> = None;
                         egui::ComboBox::from_id_salt("settings-srs")
                             .selected_text(match current.as_str() {
-                                "fsrs" => "FSRS",
-                                _ => "SM-2",
+                                "fsrs" => fsrs_lbl.as_str(),
+                                _ => sm2_lbl.as_str(),
                             })
                             .show_ui(ui, |ui| {
-                                for (code, label) in [("sm2", "SM-2"), ("fsrs", "FSRS")] {
+                                for (code, label) in
+                                    [("sm2", sm2_lbl.as_str()), ("fsrs", fsrs_lbl.as_str())]
+                                {
                                     if ui.selectable_label(current == code, label).clicked() {
                                         chosen = Some(code.to_string());
                                     }
@@ -1138,17 +1135,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             }
                         }
                     });
+                    muted_note(ui, tokens, app.t("settings.srsAlgorithmHint"));
 
-                    label_row(ui, tokens, "Auto-add words as Learning only", |ui| {
+                    label_row(ui, tokens, &app.t("settings.autoAddLearningOnly"), |ui| {
                         let r = ui.checkbox(&mut app.data.prefs.auto_add_learning_only, "");
                         if r.changed() {
                             app.save();
                         }
                     });
+                    muted_note(ui, tokens, app.t("settings.autoAddLearningOnlyHint"));
                     label_row(
                         ui,
                         tokens,
-                        "Hide Known / Ignored words in the reader",
+                        &app.t("settings.hideKnownIgnored"),
                         |ui| {
                             let r = ui.checkbox(&mut app.data.prefs.hide_known_ignored, "");
                             if r.changed() {
@@ -1156,25 +1155,31 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             }
                         },
                     );
-                    label_row(ui, tokens, "Highlight new words in the reader", |ui| {
+                    muted_note(ui, tokens, app.t("settings.hideKnownIgnoredHint"));
+                    label_row(ui, tokens, &app.t("settings.highlightNewTokens"), |ui| {
                         let r = ui.checkbox(&mut app.data.prefs.highlight_new, "");
                         if r.changed() {
                             app.save();
                         }
                     });
+                    muted_note(ui, tokens, app.t("settings.highlightNewTokensHint"));
                     label_row(ui, tokens, &app.t("settings.highlight"), |ui| {
                         let r = ui.checkbox(&mut app.data.prefs.highlight_tokens, "");
                         if r.changed() {
                             app.save();
                         }
                     });
+                    muted_note(ui, tokens, app.t("settings.highlightHint"));
                     // PDF OCR word box outline thickness (discussion #59 pt 1).
-                    label_row(ui, tokens, "PDF word outline", |ui| {
+                    label_row(ui, tokens, &app.t("settings.pdfWordOutline"), |ui| {
                         let current = app.data.prefs.pdf_highlight_thickness.as_str();
+                        let thin_lbl = app.t("settings.pdfWordOutlineThin");
+                        let med_lbl = app.t("settings.pdfWordOutlineMedium");
+                        let thick_lbl = app.t("settings.pdfWordOutlineThick");
                         let selected = match current {
-                            "thin" => "Thin (1 px)",
-                            "thick" => "Thick (2.8 px)",
-                            _ => "Medium (1.8 px)",
+                            "thin" => thin_lbl.as_str(),
+                            "thick" => thick_lbl.as_str(),
+                            _ => med_lbl.as_str(),
                         };
                         let mut next: Option<&'static str> = None;
                         egui::ComboBox::from_id_salt("settings-pdf-highlight-thickness")
@@ -1182,9 +1187,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             .width(160.0)
                             .show_ui(ui, |ui| {
                                 for (val, label) in [
-                                    ("thin", "Thin (1 px)"),
-                                    ("medium", "Medium (1.8 px)"),
-                                    ("thick", "Thick (2.8 px)"),
+                                    ("thin", thin_lbl.as_str()),
+                                    ("medium", med_lbl.as_str()),
+                                    ("thick", thick_lbl.as_str()),
                                 ] {
                                     if ui.selectable_label(current == val, label).clicked() {
                                         next = Some(val);
@@ -1324,18 +1329,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     });
                     muted_note(ui, tokens, app.t("settings.autoLearnHint"));
-                    label_row(ui, tokens, "Word detection algorithm", |ui| {
+                    label_row(ui, tokens, &app.t("settings.wordAlgorithm"), |ui| {
                         let current = app.data.prefs.word_detection_algorithm.clone();
+                        let modern_lbl = app.t("settings.wordAlgorithmModern");
+                        let classic_lbl = app.t("settings.wordAlgorithmClassic");
                         let mut chosen: Option<String> = None;
                         egui::ComboBox::from_id_salt("settings-word-detection")
                             .selected_text(match current.as_str() {
-                                "classic" => "Classic",
-                                "modern" => "Modern",
+                                "classic" => classic_lbl.as_str(),
+                                "modern" => modern_lbl.as_str(),
                                 other => other,
                             })
                             .show_ui(ui, |ui| {
-                                for (code, label) in [("modern", "Modern"), ("classic", "Classic")]
-                                {
+                                for (code, label) in [
+                                    ("modern", modern_lbl.as_str()),
+                                    ("classic", classic_lbl.as_str()),
+                                ] {
                                     if ui.selectable_label(current == code, label).clicked() {
                                         chosen = Some(code.to_string());
                                     }
@@ -1352,6 +1361,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             }
                         }
                     });
+                    muted_note(ui, tokens, app.t("settings.wordAlgorithmHint"));
                     label_row(ui, tokens, &app.t("settings.statusSounds"), |ui| {
                         let r = ui.checkbox(&mut app.data.prefs.status_sounds_enabled, "");
                         if r.changed() {
@@ -1411,17 +1421,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     // TTS speech rate (production `ttsRate`).
                     label_row(ui, tokens, &app.t("settings.ttsRate"), |ui| {
                         let current = app.data.prefs.tts_rate.clone();
+                        let slow_lbl = app.t("settings.rateSlow");
+                        let normal_lbl = app.t("settings.rateNormal");
+                        let fast_lbl = app.t("settings.rateFast");
                         let mut chosen: Option<String> = None;
                         egui::ComboBox::from_id_salt("settings-tts-rate")
                             .selected_text(match current.as_str() {
-                                "slow" => "Slow",
-                                "fast" => "Fast",
-                                _ => "Normal",
+                                "slow" => slow_lbl.as_str(),
+                                "fast" => fast_lbl.as_str(),
+                                _ => normal_lbl.as_str(),
                             })
                             .show_ui(ui, |ui| {
-                                for (code, label) in
-                                    [("slow", "Slow"), ("normal", "Normal"), ("fast", "Fast")]
-                                {
+                                for (code, label) in [
+                                    ("slow", slow_lbl.as_str()),
+                                    ("normal", normal_lbl.as_str()),
+                                    ("fast", fast_lbl.as_str()),
+                                ] {
                                     if ui.selectable_label(current == code, label).clicked() {
                                         chosen = Some(code.to_string());
                                     }
@@ -1437,23 +1452,27 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     // Modern 4-tier TTS Engine selector (desktop; Android uses system TTS).
                     #[cfg(not(target_os = "android"))]
                     {
-                        label_row(ui, tokens, "TTS engine", |ui| {
+                        label_row(ui, tokens, &app.t("settings.ttsEngine"), |ui| {
                             let current = app.data.prefs.tts_engine.clone();
+                            let edge_lbl = app.t("settings.ttsEngineEdge");
+                            let sys_lbl = app.t("settings.ttsEngineSystem");
+                            let piper_lbl = app.t("settings.ttsEnginePiper");
+                            let oai_lbl = app.t("settings.ttsEngineOpenAiCompat");
                             let label = match current.as_str() {
-                                "system" => "OS Native (WinRT / Offline)",
-                                "piper" => "Piper Neural (Local CLI)",
-                                "openai_compat" => "OpenAI-Compat (Kokoro / Speaches)",
-                                _ => "Edge Neural (Online)",
+                                "system" => sys_lbl.as_str(),
+                                "piper" => piper_lbl.as_str(),
+                                "openai_compat" => oai_lbl.as_str(),
+                                _ => edge_lbl.as_str(),
                             };
                             let mut chosen: Option<&str> = None;
                             egui::ComboBox::from_id_salt("settings-tts-engine")
                                 .selected_text(label)
                                 .show_ui(ui, |ui| {
                                     for (code, text) in [
-                                        ("edge", "Edge Neural (Online)"),
-                                        ("system", "OS Native (WinRT / Offline)"),
-                                        ("piper", "Piper Neural (Local CLI)"),
-                                        ("openai_compat", "OpenAI-Compat (Kokoro / Speaches)"),
+                                        ("edge", edge_lbl.as_str()),
+                                        ("system", sys_lbl.as_str()),
+                                        ("piper", piper_lbl.as_str()),
+                                        ("openai_compat", oai_lbl.as_str()),
                                     ] {
                                         if ui.selectable_label(current == code, text).clicked() {
                                             chosen = Some(code);
@@ -1475,7 +1494,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .unwrap_or("en")
                                 .to_ascii_lowercase();
                             let default_voice = crate::tts::voice_for(&prefix);
-                            label_row(ui, tokens, &format!("Edge voice ({prefix})"), |ui| {
+                            let edge_voice_lbl = app
+                                .t("settings.ttsEdgeVoice")
+                                .replace("{lang}", &prefix);
+                            label_row(ui, tokens, &edge_voice_lbl, |ui| {
                                 static EDGE_VOICE_DRAFT: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
                                 let slot = EDGE_VOICE_DRAFT.get_or_init(|| Mutex::new(None));
                                 let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -1522,7 +1544,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 }
                             });
                         } else if active_eng == "piper" {
-                            label_row(ui, tokens, "Piper binary", |ui| {
+                            label_row(ui, tokens, &app.t("settings.ttsPiperBinary"), |ui| {
                                 let w = ui.available_width().min(240.0).max(120.0);
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut app.data.prefs.tts_piper_path)
@@ -1533,7 +1555,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     app.save();
                                 }
                             });
-                            label_row(ui, tokens, "Piper .onnx model", |ui| {
+                            label_row(ui, tokens, &app.t("settings.ttsPiperModel"), |ui| {
                                 let w = ui.available_width().min(240.0).max(120.0);
                                 let r = ui.add(
                                     egui::TextEdit::singleline(
@@ -1547,7 +1569,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 }
                             });
                         } else if active_eng == "openai_compat" {
-                            label_row(ui, tokens, "TTS endpoint", |ui| {
+                            label_row(ui, tokens, &app.t("settings.ttsEndpoint"), |ui| {
                                 let w = ui.available_width().min(240.0).max(120.0);
                                 let r = ui.add(
                                     egui::TextEdit::singleline(
@@ -1560,7 +1582,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     app.save();
                                 }
                             });
-                            label_row(ui, tokens, "Model / Voice", |ui| {
+                            label_row(ui, tokens, &app.t("settings.ttsModelVoice"), |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     let avail = ui.available_width();
                                     let rm = ui.add(
@@ -1585,7 +1607,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     }
                                 });
                             });
-                            label_row(ui, tokens, "API key (optional)", |ui| {
+                            label_row(ui, tokens, &app.t("settings.ttsApiKeyOptional"), |ui| {
                                 let w = ui.available_width().min(240.0).max(120.0);
                                 let r = ui.add(
                                     egui::TextEdit::singleline(
@@ -1599,7 +1621,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 }
                             });
                         }
-                        if ui.small_button("Test voice").clicked() {
+                        if ui.small_button(app.t("settings.ttsTestVoice")).clicked() {
                             let cfg = crate::tts::TtsConfig::from_prefs(&app.data.prefs);
                             let sample_lang = app.current_lang();
                             let sample = match sample_lang.split(['-', '_']).next().unwrap_or("en") {
@@ -1670,12 +1692,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             );
 
             // --- Anki export ----------------------------------------------------------
-            section_card(ui, tokens, "Anki export", false, |ui| {
-                muted_note(
-                    ui,
-                    tokens,
-                    "Statuses included in the Anki TSV export:".to_string(),
-                );
+            section_card(ui, tokens, &app.t("settings.ankiTitle"), false, |ui| {
+                muted_note(ui, tokens, app.t("settings.ankiExportStatusesHint"));
                 ui.add_space(4.0);
                 // Enforce >= 1 selected status (classic parity).
                 let mut selected: Vec<String> = Vec::new();
@@ -1725,8 +1743,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             });
 
             // --- Dictionary URL -------------------------------------------------------
-            section_card(ui, tokens, "Dictionary", false, |ui| {
-                label_row(ui, tokens, "Dictionary URL", |ui| {
+            section_card(ui, tokens, &app.t("settings.wordPanelItems.dictionary"), false, |ui| {
+                label_row(ui, tokens, &app.t("settings.dictionaryUrl"), |ui| {
                     let mut draft = dictionary_url_draft()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
@@ -1735,22 +1753,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ui.add(
                         egui::TextEdit::singleline(buf)
                             .desired_width(field_w)
-                            .hint_text("https://…/{{word}}"),
+                            .hint_text(app.t("settings.dictionaryUrlPlaceholder")),
                     );
                     let typed = buf.clone();
                     drop(draft);
-                    if ui.button("Save").clicked() {
+                    if ui.button(app.t("editBook.save")).clicked() {
                         app.data.prefs.dictionary_url = typed.clone();
                         app.data.profile_mut().dictionary_url = typed;
                         app.save();
-                        app.set_status("Dictionary URL saved.");
+                        app.set_status(app.t("settings.dictionaryUrlSaved"));
                     }
                 });
-                muted_note(
-                    ui,
-                    tokens,
-                    "Use {{word}} as the placeholder for the looked-up word.".to_string(),
-                );
                 // Open-dictionary mode (production `dictionaryMode`).
                 label_row(ui, tokens, &app.t("settings.dictionaryMode"), |ui| {
                     let current = app.data.prefs.dictionary_mode.clone();
@@ -1779,23 +1792,25 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
-                muted_note(
-                    ui,
-                    tokens,
-                    "Note: Native egui opens external dictionary/YouGlish links in your OS browser (press Ctrl+Shift+M anywhere or M with Offline/Argos enabled for the built-in Quick Translator popup).".to_string(),
-                );
+                muted_note(ui, tokens, app.t("settings.dictionaryNativeNote"));
                 // YouGlish open mode (production `youglishMode`).
                 label_row(ui, tokens, &tr(app, "settings.youglishMode", "YouGlish mode"), |ui| {
                     let cur = app.data.prefs.youglish_mode.clone();
-                    let label = if cur == "internal" { "In-app (when supported)" } else { "External browser" };
+                    let ext_lbl = app.t("settings.dictModeExternal");
+                    let int_lbl = app.t("settings.dictModeInternal");
+                    let label = if cur == "internal" {
+                        int_lbl.as_str()
+                    } else {
+                        ext_lbl.as_str()
+                    };
                     let mut next: Option<String> = None;
                     egui::ComboBox::from_id_salt("settings-youglish-mode")
                         .selected_text(label)
                         .show_ui(ui, |ui| {
-                            if ui.selectable_label(cur == "external", "External browser").clicked() {
+                            if ui.selectable_label(cur == "external", ext_lbl.as_str()).clicked() {
                                 next = Some("external".to_string());
                             }
-                            if ui.selectable_label(cur == "internal", "In-app (when supported)").clicked() {
+                            if ui.selectable_label(cur == "internal", int_lbl.as_str()).clicked() {
                                 next = Some("internal".to_string());
                             }
                         });
@@ -1807,21 +1822,23 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
                 // Flashcards swipe gesture mode.
-                label_row(ui, tokens, "Flashcard swipe gesture", |ui| {
+                label_row(ui, tokens, &app.t("settings.flashcardSwipeGesture"), |ui| {
                     let cur = app.data.prefs.flashcard_swipe_mode.clone();
+                    let grade_lbl = app.t("settings.flashcardSwipeGrade");
+                    let nav_lbl = app.t("settings.flashcardSwipeNavigate");
                     let label = if cur == "navigate_only" {
-                        "Always navigate (Prev / Next)"
+                        nav_lbl.as_str()
                     } else {
-                        "Grade when revealed (Again / Good)"
+                        grade_lbl.as_str()
                     };
                     let mut next: Option<String> = None;
                     egui::ComboBox::from_id_salt("settings-flashcard-swipe")
                         .selected_text(label)
                         .show_ui(ui, |ui| {
-                            if ui.selectable_label(cur != "navigate_only", "Grade when revealed (Again / Good)").clicked() {
+                            if ui.selectable_label(cur != "navigate_only", grade_lbl.as_str()).clicked() {
                                 next = Some("grade_when_revealed".to_string());
                             }
-                            if ui.selectable_label(cur == "navigate_only", "Always navigate (Prev / Next)").clicked() {
+                            if ui.selectable_label(cur == "navigate_only", nav_lbl.as_str()).clicked() {
                                 next = Some("navigate_only".to_string());
                             }
                         });
@@ -1836,7 +1853,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
             // --- AI explanations --------------------------------------------------------
             maybe_scroll(ui, "ai");
-            section_card(ui, tokens, "AI explanations", false, |ui| {
+            section_card(ui, tokens, &app.t("settings.aiEyebrow"), false, |ui| {
                 let mut endpoint_typed = String::new();
                 let mut model_typed = String::new();
                 let mut key_typed = String::new();
@@ -1861,7 +1878,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
                 if app.data.prefs.ai_explanations_enabled {
-                    label_row(ui, tokens, "Endpoint", |ui| {
+                    label_row(ui, tokens, &app.t("settings.aiEndpoint"), |ui| {
                         let mut draft = ai_endpoint_draft()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
@@ -1876,16 +1893,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 );
                                 if ui
                                     .button("Ollama")
-                                    .on_hover_text("Fill local Ollama endpoint")
+                                    .on_hover_text(app.t("settings.aiOllamaTooltip"))
                                     .clicked()
                                 {
                                     *buf = "http://localhost:11434/v1/chat/completions".to_string();
                                 }
                             });
                             ui.label(
-                                egui::RichText::new(
-                                    "Ollama: http://localhost:11434/v1/chat/completions (base URLs auto-append /v1/chat/completions)",
-                                )
+                                egui::RichText::new(app.t("settings.aiOllamaHint"))
                                 .small()
                                 .color(tokens.muted),
                             );
@@ -1893,7 +1908,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         endpoint_typed = buf.clone();
                         drop(draft);
                     });
-                    label_row(ui, tokens, "Model", |ui| {
+                    label_row(ui, tokens, &app.t("settings.aiModel"), |ui| {
                         // Poll in-flight AI model discovery worker and persist cache.
                         let mut fetched_cache: Option<(String, Vec<String>)> = None;
                         let (loading, models_for_cur, err_msg) = {
@@ -1945,13 +1960,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         ui.add(
                             egui::TextEdit::singleline(buf)
                                 .desired_width(ui.available_width().min(220.0).max(120.0))
-                                .hint_text("gpt-4o-mini"),
+                                .hint_text(app.t("settings.aiModelPlaceholder")),
                         );
                         model_typed = buf.clone();
                         let fetch_label = if loading {
-                            "Fetching…"
+                            app.t("settings.aiModelsLoading")
                         } else {
-                            "Fetch models"
+                            app.t("settings.aiModelsRefresh")
                         };
                         let can_fetch = !loading && !endpoint_typed.trim().is_empty();
                         if ui
@@ -1972,7 +1987,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 _ => String::new(),
                             };
                             if !crate::app::is_safe_ai_endpoint(&ai_models_url(&ep)) {
-                                app.set_status("Rejected unsafe AI endpoint URL.");
+                                app.set_status(app.t("settings.aiUnsafeEndpoint"));
                             } else {
                                 let (tx, rx) = mpsc::channel();
                                 {
@@ -2011,7 +2026,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .collect();
                             let mut picked: Option<String> = None;
                             egui::ComboBox::from_id_salt("settings-ai-model-picked")
-                                .selected_text("Pick model…")
+                                .selected_text(app.t("settings.aiPickModel"))
                                 .show_ui(ui, |ui| {
                                     if filtered.is_empty() {
                                         ui.label(tr(
@@ -2047,7 +2062,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             ui.label(egui::RichText::new(err).small().color(tokens.red));
                         }
                     });
-                    label_row(ui, tokens, "API key", |ui| {
+                    label_row(ui, tokens, &app.t("settings.aiApiKey"), |ui| {
                         let mut draft =
                             ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner());
                         let buf = draft.get_or_insert_with(|| app.data.prefs.ai_api_key.clone());
@@ -2056,17 +2071,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             egui::TextEdit::singleline(buf)
                                 .desired_width(field_w)
                                 .password(true)
-                                .hint_text("sk-…"),
+                                .hint_text(app.t("settings.aiApiKeyPlaceholder")),
                         );
                         key_typed = buf.clone();
                         drop(draft);
                     });
-                    if ui.button("Save").clicked() {
+                    if ui.button(app.t("editBook.save")).clicked() {
                         app.data.prefs.ai_endpoint = endpoint_typed;
                         app.data.prefs.ai_model = model_typed;
                         app.data.prefs.ai_api_key = key_typed;
                         app.save();
-                        app.set_status("AI settings saved.");
+                        app.set_status(app.t("settings.aiSaved"));
                     }
                     // Auto-trigger AI explanations for words without one
                     // (production `aiExplanationAutoTrigger`, default off).
@@ -2080,21 +2095,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     muted_note(ui, tokens, app.t("settings.aiAutoTriggerHint"));
                     label_row(ui, tokens, &app.t("settings.aiEffort"), |ui| {
                         let current = app.data.prefs.ai_explanation_effort.clone();
+                        let effort_label = |code: &str| match code {
+                            "minimal" => app.t("settings.aiEffortMinimal"),
+                            "low" => app.t("settings.aiEffortLow"),
+                            "medium" => app.t("settings.aiEffortMedium"),
+                            "high" => app.t("settings.aiEffortHigh"),
+                            "max" => app.t("settings.aiEffortMax"),
+                            _ => app.t("settings.aiEffortAuto"),
+                        };
                         let mut chosen: Option<String> = None;
                         egui::ComboBox::from_id_salt("settings-ai-effort")
-                            .selected_text(if current.is_empty() {
-                                "Default".to_string()
-                            } else {
-                                current.clone()
-                            })
+                            .selected_text(effort_label(&current))
                             .show_ui(ui, |ui| {
                                 for code in ["", "minimal", "low", "medium", "high", "max"] {
-                                    let label = if code.is_empty() {
-                                        "Default".to_string()
-                                    } else {
-                                        code.to_string()
-                                    };
-                                    if ui.selectable_label(current == code, label).clicked() {
+                                    if ui.selectable_label(current == code, effort_label(code)).clicked() {
                                         chosen = Some(code.to_string());
                                     }
                                 }
@@ -2108,48 +2122,46 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     });
                     muted_note(ui, tokens, app.t("settings.aiEffortHint"));
                     ui.add_space(4.0);
-                    muted_note(
-                        ui,
-                        tokens,
-                        "Sent from this device to the endpoint above by the reader's \
-             “Explain with AI” button."
-                            .to_string(),
-                    );
+                    muted_note(ui, tokens, app.t("settings.aiExplanationsHint"));
                 }
             });
 
             // --- Translator -----------------------------------------------------------
             maybe_scroll(ui, "translator");
-            section_card(ui, tokens, "Translator", false, |ui| {
+            section_card(ui, tokens, &app.t("settings.translatorEyebrow"), false, |ui| {
                 // Provider: immediate-save ComboBox, like theme/SRS above.
-                label_row(ui, tokens, "Translation provider", |ui| {
+                label_row(ui, tokens, &app.t("settings.translationProvider"), |ui| {
                     let current = app.data.prefs.translation_provider.clone();
+                    let google_lbl = app.t("settings.translationProviderGoogle");
+                    let deepl_lbl = app.t("settings.translationProviderDeepL");
+                    let lm_lbl = app.t("settings.translationProviderLmStudio");
+                    let off_lbl = app.t("settings.translationProviderOffline");
                     let selected_label = match current.as_str() {
-                        "deepl" => "DeepL".to_string(),
-                        "lmstudio" => "LM Studio".to_string(),
-                        "offline" => "Offline (Argos / CTranslate2)".to_string(),
-                        "google" => "Google".to_string(),
-                        other => other.to_string(),
+                        "deepl" => deepl_lbl.as_str(),
+                        "lmstudio" => lm_lbl.as_str(),
+                        "offline" => off_lbl.as_str(),
+                        "google" => google_lbl.as_str(),
+                        other => other,
                     };
                     let mut chosen: Option<String> = None;
                     egui::ComboBox::from_id_salt("settings-translation-provider")
                         .selected_text(selected_label)
                         .show_ui(ui, |ui| {
-                            let providers: &[(&str, &str)] = if cfg!(target_os = "android") {
-                                &[
-                                    ("google", "Google"),
-                                    ("deepl", "DeepL"),
-                                    ("lmstudio", "LM Studio"),
+                            let providers: Vec<(&str, &str)> = if cfg!(target_os = "android") {
+                                vec![
+                                    ("google", google_lbl.as_str()),
+                                    ("deepl", deepl_lbl.as_str()),
+                                    ("lmstudio", lm_lbl.as_str()),
                                 ]
                             } else {
-                                &[
-                                    ("google", "Google"),
-                                    ("deepl", "DeepL"),
-                                    ("lmstudio", "LM Studio"),
-                                    ("offline", "Offline (Argos / CTranslate2)"),
+                                vec![
+                                    ("google", google_lbl.as_str()),
+                                    ("deepl", deepl_lbl.as_str()),
+                                    ("lmstudio", lm_lbl.as_str()),
+                                    ("offline", off_lbl.as_str()),
                                 ]
                             };
-                            for &(code, label) in providers {
+                            for (code, label) in providers {
                                 if ui.selectable_label(current == code, label).clicked() {
                                     chosen = Some(code.to_string());
                                 }
@@ -2162,12 +2174,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
-                label_row(ui, tokens, "Auto-translate words", |ui| {
+                label_row(ui, tokens, &app.t("settings.autoTranslate"), |ui| {
                     let r = ui.checkbox(&mut app.data.prefs.auto_translate_words, "");
                     if r.changed() {
                         app.save();
                     }
                 });
+                muted_note(ui, tokens, app.t("settings.autoTranslateHint"));
                 // Offline translator (production `offlineTranslator`):
                 // no native Argos engine exists, so the toggle is
                 // preserved for round-trip fidelity; turning it off
@@ -2237,14 +2250,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("Offline Language Packs (Argos / CTranslate2)")
+                        egui::RichText::new(app.t("settings.offlinePacksHeading"))
                             .small()
                             .strong()
                             .color(tokens.ink),
                     );
                     let packs = crate::offline_translator::installed_packs();
                     if packs.is_empty() {
-                        muted_note(ui, tokens, "No offline packs installed yet.".to_string());
+                        muted_note(ui, tokens, app.t("settings.offlinePacksEmpty"));
                     } else {
                         let mut del_pair: Option<(String, String)> = None;
                         ui.horizontal_wrapped(|ui| {
@@ -2258,7 +2271,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         .small()
                                         .color(tokens.ink),
                                     );
-                                    if ui.small_button("Delete").clicked() {
+                                    if ui.small_button(app.t("vocab.btnDelete")).clicked() {
                                         del_pair = Some((pack.from.clone(), pack.to.clone()));
                                     }
                                 });
@@ -2266,26 +2279,41 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         });
                         if let Some((f, t)) = del_pair {
                             match crate::offline_translator::delete_pack(&f, &t) {
-                                Ok(()) => app.set_status(format!("Deleted offline pack {f}→{t}.")),
-                                Err(e) => app.set_status(format!("Could not delete pack: {e}")),
+                                Ok(()) => app.set_status(
+                                    app.t("settings.offlinePackDeleted")
+                                        .replace("{from}", &f)
+                                        .replace("{to}", &t),
+                                ),
+                                Err(e) => app.set_status(
+                                    app.t("settings.offlinePackDeleteFailed")
+                                        .replace("{error}", &e),
+                                ),
                             }
                         }
                     }
                     ui.horizontal(|ui| {
                         let mut f = from_slot.lock().unwrap_or_else(|e| e.into_inner());
-                        ui.add(egui::TextEdit::singleline(&mut *f).desired_width(48.0).hint_text("from"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut *f)
+                                .desired_width(48.0)
+                                .hint_text(app.t("settings.offlinePackFrom")),
+                        );
                         let from_code = f.trim().to_ascii_lowercase();
                         drop(f);
                         ui.label("→");
                         let mut t = to_slot.lock().unwrap_or_else(|e| e.into_inner());
-                        ui.add(egui::TextEdit::singleline(&mut *t).desired_width(48.0).hint_text("to"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut *t)
+                                .desired_width(48.0)
+                                .hint_text(app.t("settings.offlinePackTo")),
+                        );
                         let to_code = t.trim().to_ascii_lowercase();
                         drop(t);
                         if dl_busy {
                             ui.spinner();
-                            ui.label("Downloading pack…");
+                            ui.label(app.t("settings.offlinePackDownloading"));
                             ui.ctx().request_repaint_after_secs(0.2);
-                        } else if ui.small_button("Download pack").clicked()
+                        } else if ui.small_button(app.t("settings.offlinePackDownload")).clicked()
                             && !from_code.is_empty()
                             && !to_code.is_empty()
                         {
@@ -2293,11 +2321,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             *dl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
                             let fc = from_code.clone();
                             let tc = to_code.clone();
+                            let msg_installed = app.t("settings.offlinePackInstalled");
+                            let msg_exists = app.t("settings.offlinePackAlreadyInstalled");
+                            let msg_fail = app.t("settings.offlinePackInstallFailed");
                             std::thread::spawn(move || {
                                 let res = match crate::offline_translator::install_pair(&fc, &tc) {
-                                    Ok(true) => Ok(format!("Installed offline pack {fc}→{tc}.")),
-                                    Ok(false) => Ok(format!("Offline pack {fc}→{tc} already installed.")),
-                                    Err(e) => Err(format!("Offline pack install failed: {e}")),
+                                    Ok(true) => Ok(msg_installed
+                                        .replace("{from}", &fc)
+                                        .replace("{to}", &tc)),
+                                    Ok(false) => Ok(msg_exists
+                                        .replace("{from}", &fc)
+                                        .replace("{to}", &tc)),
+                                    Err(e) => Err(msg_fail.replace("{error}", &e)),
                                 };
                                 let _ = tx.send(res);
                             });
@@ -2311,7 +2346,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 let mut lm_endpoint_typed = String::new();
                 let mut lm_model_typed = String::new();
                 if is_deepl {
-                    label_row(ui, tokens, "DeepL API key", |ui| {
+                    label_row(ui, tokens, &app.t("settings.deeplApiKey"), |ui| {
                         let mut draft = deepl_api_key_draft()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
@@ -2320,14 +2355,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             egui::TextEdit::singleline(buf)
                                 .desired_width(ui.available_width().min(320.0).max(120.0))
                                 .password(true)
-                                .hint_text("DeepL-Auth-Key …"),
+                                .hint_text(app.t("settings.deeplApiKeyPlaceholder")),
                         );
                         deepl_key_typed = buf.clone();
                         drop(draft);
                     });
                 }
                 if is_lmstudio {
-                    label_row(ui, tokens, "LM Studio endpoint", |ui| {
+                    label_row(ui, tokens, &app.t("settings.lmStudioEndpoint"), |ui| {
                         let mut draft = lmstudio_endpoint_draft()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
@@ -2365,7 +2400,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         },
                     );
                 }
-                if (is_deepl || is_lmstudio) && ui.button("Save").clicked() {
+                if (is_deepl || is_lmstudio) && ui.button(app.t("editBook.save")).clicked() {
                     if is_deepl {
                         app.data.prefs.deepl_api_key = deepl_key_typed;
                     }
@@ -2374,17 +2409,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         app.data.prefs.lmstudio_model = lm_model_typed;
                     }
                     app.save();
-                    app.set_status("Translator settings saved.");
+                    app.set_status(app.t("settings.translatorSaved"));
                 }
                 ui.add_space(4.0);
-                muted_note(
-                    ui,
-                    tokens,
-                    "Used by the reader word panel's Auto-translate button (and \
-             automatically for words without a translation when \
-             “Auto-translate words” is on)."
-                        .to_string(),
-                );
+                muted_note(ui, tokens, app.t("settings.autoTranslateHint"));
             });
 
             // --- Privacy and network --------------------------------------------------
@@ -2394,7 +2422,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 &tr(app, "settings.privacyHeading", "Privacy and network"),
                 false,
                 |ui| {
-                    muted_note(ui, tokens, app.t("settings.privacyDisclosure"));
+                    let disclosure = app
+                        .t("settings.privacyDisclosure")
+                        .replace("<strong>", "")
+                        .replace("</strong>", "");
+                    muted_note(ui, tokens, disclosure);
                     ui.add_space(6.0);
                     if ui
                         .button(tr(
@@ -2430,13 +2462,26 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 let path = app.store.path().display().to_string();
                 let words_count = app.data.profile().map(|p| p.vocab.len()).unwrap_or(0);
                 let texts_count = app.data.texts.len();
-                muted_note(ui, tokens, format!("Learning language: {current}"));
-                muted_note(ui, tokens, format!("Data file: {path}"));
+                muted_note(
+                    ui,
+                    tokens,
+                    format!(
+                        "{}: {}",
+                        app.t("settings.learningLanguageTitle"),
+                        locale_display_name(&current)
+                    ),
+                );
+                muted_note(
+                    ui,
+                    tokens,
+                    app.t("settings.dataFolderPath").replace("{path}", &path),
+                );
                 #[cfg(not(target_os = "android"))]
                 muted_note(
                     ui,
                     tokens,
-                    format!("OCR engine: {}", crate::import_formats::detected_ocr_status()),
+                    app.t("settings.ocrEngine")
+                        .replace("{status}", &crate::import_formats::detected_ocr_status()),
                 );
                 muted_note(
                     ui,
@@ -2483,10 +2528,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 app.store = new_store;
                                 clear_all_drafts();
                                 app.reload_from_disk();
+                                let path_str = target_dir.display().to_string();
                                 app.set_status(if copy_flag {
-                                    format!("Data relocated to {}.", target_dir.display())
+                                    app.t("settings.relocatedTo").replace("{path}", &path_str)
                                 } else {
-                                    format!("Switched data folder to {}.", target_dir.display())
+                                    app.t("settings.switchedDataFolder")
+                                        .replace("{path}", &path_str)
                                 });
                             }
                             Err(e) => app.set_status(format!(
@@ -2503,7 +2550,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     if relocate_busy {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Relocating local data…");
+                            ui.label(app.t("settings.relocatingData"));
                         });
                         ui.ctx().request_repaint_after_secs(0.15);
                     } else if let Some(target_dir) = pending_dir {
@@ -2513,12 +2560,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             .corner_radius(egui::CornerRadius::same(6))
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
-                                ui.label(format!(
-                                    "Relocate local data to {}?",
-                                    target_dir.display()
-                                ));
+                                ui.label(
+                                    app.t("settings.relocateConfirm")
+                                        .replace("{path}", &target_dir.display().to_string()),
+                                );
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.button("Copy & switch now").clicked() {
+                                    if ui.button(app.t("settings.relocateCopySwitch")).clicked() {
                                         *pending_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                         let mut worker_store = app.store.clone_for_relocate();
                                         let target_bg = target_dir.clone();
@@ -2532,7 +2579,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             let _ = tx.send(res);
                                         });
                                     }
-                                    if ui.button("Switch without copying").clicked() {
+                                    if ui.button(app.t("settings.relocateSwitchOnly")).clicked() {
                                         *pending_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                         let mut worker_store = app.store.clone_for_relocate();
                                         let target_bg = target_dir.clone();
@@ -2546,7 +2593,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             let _ = tx.send(res);
                                         });
                                     }
-                                    if ui.button("Cancel").clicked() {
+                                    if ui.button(app.t("dialog.cancel")).clicked() {
                                         *pending_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                     }
                                 });
@@ -2575,16 +2622,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
                             ui.label(
-                                egui::RichText::new("Recovery & Sync diagnostics")
+                                egui::RichText::new(app.t("settings.recoveryDiagnosticsHeading"))
                                     .small()
                                     .strong()
                                     .color(tokens.ink),
                             );
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "Skipped future/corrupt records: {} · Sync conflicts merged: {}",
-                                    diag.skipped_records, diag.sync_conflicts
-                                ))
+                                egui::RichText::new(
+                                    app.t("settings.recoveryDiagnosticsSummary")
+                                        .replace("{skipped}", &diag.skipped_records.to_string())
+                                        .replace("{conflicts}", &diag.sync_conflicts.to_string()),
+                                )
                                 .small()
                                 .color(tokens.muted),
                             );
@@ -2622,7 +2670,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
                 muted_note(ui, tokens, app.t("update.checkHint"));
-                label_row(ui, tokens, "Disable update checks", |ui| {
+                label_row(ui, tokens, &app.t("settings.disableUpdateChecks"), |ui| {
                     let r = ui.checkbox(&mut app.data.prefs.disable_update_check, "");
                     if r.changed() {
                         app.save();
@@ -2635,16 +2683,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .unwrap_or(0);
                 if hidden_count > 0 {
                     ui.add_space(6.0);
-                    label_row(ui, tokens, "Built-in starter books", |ui| {
+                    label_row(ui, tokens, &app.t("settings.starterBooksLabel"), |ui| {
                         if ui
-                            .button(format!("Restore hidden built-in books ({hidden_count})"))
+                            .button(
+                                app.t("settings.restoreStarterBooks")
+                                    .replace("{count}", &hidden_count.to_string()),
+                            )
                             .clicked()
                         {
                             app.data.profile_mut().hidden_built_in_books.clear();
                             app.save();
-                            app.set_status(format!(
-                                "Restored {hidden_count} hidden built-in book(s)."
-                            ));
+                            app.set_status(
+                                app.t("settings.restoredStarterBooks")
+                                    .replace("{count}", &hidden_count.to_string()),
+                            );
                         }
                     });
                 }
@@ -2652,9 +2704,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
             // --- Production data import (desktop only) -------------------------------
             #[cfg(not(target_os = "android"))]
-            section_card(ui, tokens, "Production data", false, |ui| {
+            section_card(ui, tokens, &app.t("settings.productionDataHeading"), false, |ui| {
                 let mut path_str = String::new();
-                label_row(ui, tokens, "Production data directory", |ui| {
+                label_row(ui, tokens, &app.t("settings.productionDataDir"), |ui| {
                     let mut draft = production_dir_draft()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
@@ -2664,35 +2716,26 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ui.add(
                         egui::TextEdit::singleline(buf)
                             .desired_width(field_w)
-                            .hint_text("Production data directory"),
+                            .hint_text(app.t("settings.productionDataDir")),
                     );
                     path_str = buf.clone();
                     drop(draft);
                 });
-                muted_note(
-                    ui,
-                    tokens,
-                    "Desktop uses the shared WordHunter records/v1 store by default. \
-                     Use this button to manually re-import from any records/v1 directory."
-                        .to_string(),
-                );
+                muted_note(ui, tokens, app.t("settings.productionDataHint"));
                 ui.add_space(6.0);
                 let mut do_import = false;
                 {
                     let mut armed = import_armed().lock().unwrap_or_else(|e| e.into_inner());
                     if *armed {
-                        ui.label(
-                            "This replaces ALL local Word Hunter data with the \
-                             imported production store.",
-                        );
-                        do_import = ui.button("Confirm import").clicked();
-                        if ui.button("Cancel").clicked() {
+                        ui.label(app.t("settings.productionImportWarn"));
+                        do_import = ui.button(app.t("settings.productionImportConfirm")).clicked();
+                        if ui.button(app.t("dialog.cancel")).clicked() {
                             *armed = false;
                         }
                         if do_import {
                             *armed = false;
                         }
-                    } else if ui.button("Import production data").clicked() {
+                    } else if ui.button(app.t("settings.productionImportButton")).clicked() {
                         *armed = true;
                     }
                 }
@@ -2710,13 +2753,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             app.notify_data_replaced();
                             app.save();
                             clear_all_drafts();
-                            app.set_status(format!(
-                                "Imported {} texts, {} words ({} profiles).",
-                                report.texts, report.vocab_words, report.profiles
-                            ));
+                            app.set_status(
+                                app.t("settings.productionImportDone")
+                                    .replace("{texts}", &report.texts.to_string())
+                                    .replace("{words}", &report.vocab_words.to_string())
+                                    .replace("{profiles}", &report.profiles.to_string()),
+                            );
                         }
                         Err(e) => {
-                            app.set_status(format!("Production import failed: {e}"));
+                            app.set_status(
+                                app.t("settings.productionImportFailed").replace("{error}", &e),
+                            );
                         }
                     }
                 }
@@ -2783,7 +2830,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 if ui
                     .add(
                         egui::Button::new(
-                            egui::RichText::new("Open Help & Guide")
+                            egui::RichText::new(app.t("settings.openHelpGuide"))
                                 .strong()
                                 .color(tokens.ink),
                         )
