@@ -243,7 +243,7 @@ impl UiIcon {
 /// Map a theme id to its production icon (verbatim from `THEME_ICONS` in `src/web/js/icons.ts`).
 pub fn theme_icon(theme: &str) -> UiIcon {
     match theme {
-        "alternative-familiar" => UiIcon::ThemeAlternativeFamiliar,
+        "alt" | "alternative-familiar" => UiIcon::ThemeAlternativeFamiliar,
         "classic-auto" => UiIcon::ThemeClassicAuto,
         "classic-light" => UiIcon::ThemeClassicLight,
         "classic-dark" => UiIcon::ThemeClassicDark,

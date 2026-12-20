@@ -6040,6 +6040,7 @@ dependencies = [
 name = "wordhunter-native"
 version = "1.2.0-rc.2"
 dependencies = [
+ "chrono",
  "edge-tts-rust",
  "eframe",
  "image",

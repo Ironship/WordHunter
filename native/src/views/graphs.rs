@@ -61,10 +61,29 @@ fn ai_summary_state() -> &'static Mutex<AiSummaryState> {
     })
 }
 
+/// Merge recorded `reviews_by_day` with vocab `last_reviewed_at` and `added_at`
+/// (for days absent from `reviews_by_day`) so the heatmap and AI stats remain
+/// informative when words exist without counter records.
+pub(crate) fn merged_activity_by_day(profile: &crate::model::Profile) -> BTreeMap<String, i64> {
+    let mut merged = profile.reviews_by_day.clone();
+    for w in profile.vocab.values() {
+        if let Some(d) = w.last_reviewed_at.get(..10) {
+            if iso_to_days(d).is_some() && !profile.reviews_by_day.contains_key(d) {
+                *merged.entry(d.to_string()).or_insert(0) += 1;
+            }
+        }
+        if let Some(d) = w.added_at.get(..10) {
+            if iso_to_days(d).is_some() && !profile.reviews_by_day.contains_key(d) {
+                *merged.entry(d.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+    merged
+}
+
 /// Resolve a range to a day count. `Recent` is the production 52-week
-/// heatmap (364 days); `All` spans from the earliest recorded day
-/// (reviews or word additions) up to today, floored at 364 and capped
-/// at 730 days.
+/// heatmap (364 days); `All` spans uncapped from the earliest recorded valid
+/// day (>= 2000-01-01) up to today, floored at 364 days.
 fn resolve_range_days(
     range: GraphRange,
     reviews_by_day: &BTreeMap<String, i64>,
@@ -74,15 +93,17 @@ fn resolve_range_days(
     match range {
         GraphRange::Recent => 364,
         GraphRange::All => {
+            let min_valid = iso_to_days("2000-01-01").unwrap_or(10957);
             let earliest = reviews_by_day
                 .keys()
                 .chain(added_by_day.keys())
                 .filter_map(|iso| iso_to_days(iso))
+                .filter(|d| *d >= min_valid && *d <= today_days)
                 .min();
             let span = earliest
                 .map(|first| (today_days - first + 1).max(1))
                 .unwrap_or(364);
-            span.max(364).min(730)
+            span.max(364)
         }
     }
 }
@@ -252,7 +273,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut potential_added_undated: i64 = 0;
 
     if let Some(profile) = app.data.profile() {
-        reviews_by_day = profile.reviews_by_day.clone();
+        reviews_by_day = merged_activity_by_day(profile);
         for w in profile.vocab.values() {
             entries_snapshot.push(w.clone());
             if let Some(prefix) = w.added_at.get(..10) {
@@ -261,10 +282,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             let day_of = |s: &str| -> Option<i64> {
                 s.get(..10).and_then(iso_to_days)
             };
-            // Production knownAt/progressAt fallback chains (no knownAt
-            // field natively): known uses updated→lastReviewed→added,
-            // progress uses updated→added→lastReviewed.
-            let known_day = day_of(&w.updated_at)
+            // Prioritize `known_at` first for known entries, then updated→lastReviewed→added.
+            let known_day = day_of(&w.known_at)
+                .or_else(|| day_of(&w.updated_at))
                 .or_else(|| day_of(&w.last_reviewed_at))
                 .or_else(|| day_of(&w.added_at));
             let progress_day = day_of(&w.updated_at)
@@ -423,31 +443,40 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 GraphRange::Recent => app.t("graphs.rangeRecent"),
                                                 GraphRange::All => app.t("graphs.rangeAll"),
                                             };
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        egui::RichText::new(format!(
-                                                            "{range_label} ▾"
-                                                        ))
-                                                        .strong()
-                                                        .color(tokens.ink),
-                                                    )
-                                                    .fill(tokens.panel_strong)
-                                                    .stroke(egui::Stroke::new(1.0, tokens.line))
-                                                    .min_size(egui::vec2(118.0, 0.0)),
-                                                )
-                                                .clicked()
-                                            {
-                                                selected_range = match selected_range {
-                                                    GraphRange::Recent => GraphRange::All,
-                                                    GraphRange::All => GraphRange::Recent,
-                                                };
-                                                app.data.prefs.graph_range = match selected_range {
-                                                    GraphRange::Recent => "recent",
-                                                    GraphRange::All => "all",
+                                            let mut chosen: Option<GraphRange> = None;
+                                            egui::ComboBox::from_id_salt("graphs-range")
+                                                .selected_text(range_label)
+                                                .width(118.0)
+                                                .show_ui(ui, |ui| {
+                                                    if ui
+                                                        .selectable_label(
+                                                            selected_range == GraphRange::Recent,
+                                                            app.t("graphs.rangeRecent"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        chosen = Some(GraphRange::Recent);
+                                                    }
+                                                    if ui
+                                                        .selectable_label(
+                                                            selected_range == GraphRange::All,
+                                                            app.t("graphs.rangeAll"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        chosen = Some(GraphRange::All);
+                                                    }
+                                                });
+                                            if let Some(next) = chosen {
+                                                if next != selected_range {
+                                                    selected_range = next;
+                                                    app.data.prefs.graph_range = match next {
+                                                        GraphRange::Recent => "recent",
+                                                        GraphRange::All => "all",
+                                                    }
+                                                    .to_string();
+                                                    app.save();
                                                 }
-                                                .to_string();
-                                                app.save();
                                             }
                                         },
                                     );
@@ -458,12 +487,30 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         ui.separator();
 
                         if total == 0 {
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new(app.t("graphs.empty")).color(tokens.muted),
-                            );
-                        }
-
+                            ui.add_space(18.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new(app.t("graphs.empty"))
+                                        .size(15.0)
+                                        .color(tokens.muted),
+                                );
+                                ui.add_space(10.0);
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Open Library")
+                                                .strong()
+                                                .color(tokens.accent_ink),
+                                        )
+                                        .fill(tokens.accent),
+                                    )
+                                    .clicked()
+                                {
+                                    app.goto(crate::app::View::Library);
+                                }
+                            });
+                            ui.add_space(18.0);
+                        } else {
                         // --- Stats row: 5 columns separated by vertical hairlines ---------
                         ui.add_space(10.0);
                         let stats: [(i64, egui::Color32, String); 5] = [
@@ -537,7 +584,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             month_labels.get(10).map(|s| s.as_str()).unwrap_or("Nov"),
                             month_labels.get(11).map(|s| s.as_str()).unwrap_or("Dec"),
                         ];
-                        heatmap(ui, &reviews_by_day, today_days, range_days, &months);
+                        heatmap(ui, &reviews_by_day, today_days, range_days, &months, tokens.accent);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.label(
@@ -546,12 +593,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     .color(tokens.muted),
                             );
                             let painter = ui.painter().clone();
-                            for count in 1..=5 {
+                            for count in 0..=4 {
                                 let (_, swatch) = ui.allocate_space(egui::vec2(14.0, 14.0));
                                 painter.rect_filled(
                                     swatch,
                                     3.0,
-                                    heat_color(count, tokens.panel_strong),
+                                    heat_color(count, tokens.panel_strong, tokens.accent),
                                 );
                             }
                             ui.label(
@@ -599,6 +646,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         ui.separator();
                         ui.add_space(10.0);
                         ai_summary_section(app, ui, &tokens, &ai_stats_text);
+                        }
                     });
                 });
             });
@@ -706,6 +754,7 @@ fn ai_summary_section(
     stats_text: &str,
 ) {
     let configured = app.data.prefs.ai_explanations_configured();
+    let ai_shortcut = std::mem::take(&mut app.global_ai_explain_requested);
     let (loading, text, error) = {
         let state = ai_summary_state().lock().unwrap_or_else(|e| e.into_inner());
         (state.loading, state.text.clone(), state.error.clone())
@@ -714,7 +763,7 @@ fn ai_summary_section(
     let button = ui.add_enabled(
         configured && !loading,
         egui::Button::new(
-            egui::RichText::new(app.t("reader.aiExplain"))
+            egui::RichText::new(format!("{} [Ctrl+E]", app.t("reader.aiExplain")))
                 .strong()
                 .color(tokens.ink),
         )
@@ -723,10 +772,10 @@ fn ai_summary_section(
     );
     let clicked = button.clicked();
     if !configured {
-        button.on_hover_text(app.t("graphs.aiExplainNotConfigured"));
+        button.on_disabled_hover_text(app.t("graphs.aiExplainNotConfigured"));
     }
 
-    if clicked && configured && !loading {
+    if (clicked || ai_shortcut) && configured && !loading {
         let endpoint = app.data.prefs.ai_endpoint.clone();
         let model = if app.data.prefs.ai_model.trim().is_empty() {
             "gpt-4o-mini".to_string()
@@ -787,7 +836,7 @@ fn ai_summary_section(
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
-                ui.label(egui::RichText::new(text.clone()).color(tokens.ink));
+                crate::views::reader::render_simple_markdown(ui, text, tokens);
             });
     }
 }
@@ -849,17 +898,18 @@ fn cefr_section(
         app,
     );
 
-    // --- Data table (production "Show data table" collapsible) --------
+    // --- CEFR breakdown collapsible data table ----------------------
     ui.add_space(10.0);
     egui::CollapsingHeader::new(
         egui::RichText::new(app.t("graphs.dataTableSummary"))
             .strong()
             .color(tokens.accent),
     )
+    .id_salt("graphs-cefr-table")
     .show(ui, |ui| {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            for (label, w) in [("Date", 130.0), ("Reviews", 110.0), ("Added", 110.0)] {
+            for (label, w) in [("CEFR", 70.0), ("Threshold", 100.0), ("Known", 90.0), ("Remaining", 100.0)] {
                 ui.allocate_ui_with_layout(
                     egui::vec2(w, 18.0),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -875,36 +925,57 @@ fn cefr_section(
             }
         });
         ui.separator();
-        // Last 30 days: reviews (reviews_by_day) + words added that day.
-        for back in (0..30).rev() {
-            let iso = days_to_iso(today_days - back);
-            let reviews = reviews_by_day.get(&iso).copied().unwrap_or(0);
-            let added = added_by_day.get(&iso).copied().unwrap_or(0);
+        for (i, threshold) in thresholds.iter().enumerate() {
+            let remaining = (*threshold - known_count).max(0);
+            let reached = remaining == 0;
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(
-                    egui::vec2(130.0, 18.0),
+                    egui::vec2(70.0, 18.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.label(egui::RichText::new(iso.clone()).color(tokens.ink));
+                        ui.label(
+                            egui::RichText::new(CEFR_LEVELS[i])
+                                .strong()
+                                .color(if reached { tokens.green } else { tokens.ink }),
+                        );
                     },
                 );
                 ui.allocate_ui_with_layout(
-                    egui::vec2(110.0, 18.0),
+                    egui::vec2(100.0, 18.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.label(egui::RichText::new(reviews.to_string()).color(tokens.muted));
+                        ui.label(egui::RichText::new(format_thousands(*threshold)).color(tokens.muted));
                     },
                 );
                 ui.allocate_ui_with_layout(
-                    egui::vec2(110.0, 18.0),
+                    egui::vec2(90.0, 18.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.label(egui::RichText::new(added.to_string()).color(tokens.muted));
+                        ui.label(egui::RichText::new(format_thousands(known_count.min(*threshold))).color(tokens.ink));
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(100.0, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let txt = if reached {
+                            "✓".to_string()
+                        } else {
+                            format_thousands(remaining)
+                        };
+                        ui.label(
+                            egui::RichText::new(txt).color(if reached {
+                                tokens.green
+                            } else {
+                                tokens.muted
+                            }),
+                        );
                     },
                 );
             });
         }
     });
+    let _ = added_by_day;
 }
 
 /// Build a cumulative-count series (day -> count) from entry added days.
@@ -972,7 +1043,7 @@ fn cefr_chart(
     const PAD_BOTTOM: f32 = 34.0;
     let width = ui.available_width().max(160.0);
     let height: f32 = 230.0;
-    let (_, rect) = ui.allocate_space(egui::vec2(width, height));
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let painter = ui.painter().clone();
 
     let plot = egui::Rect::from_min_max(
@@ -1190,6 +1261,67 @@ fn cefr_chart(
             egui::FontId::proportional(10.0),
             tokens.muted,
         );
+    }
+
+    // Interactive hover tooltip: vertical cursor line + counts at hovered day.
+    if let Some(pos) = response.hover_pos() {
+        if plot.contains(pos) {
+            let ratio = ((pos.x - plot.min.x) / plot.width()).clamp(0.0, 1.0);
+            let hover_day = start_day + (ratio * span_days).round() as i64;
+            let sample_at = |series: &[(i64, i64)]| -> i64 {
+                let mut val = 0i64;
+                for &(d, v) in series {
+                    if d <= hover_day {
+                        val = v;
+                    } else {
+                        break;
+                    }
+                }
+                val
+            };
+            let k_val = sample_at(known_series);
+            let p_val = sample_at(potential_series);
+            let cx = x_for(hover_day).clamp(plot.min.x, plot.max.x);
+            painter.line_segment(
+                [egui::pos2(cx, plot.min.y), egui::pos2(cx, plot.max.y)],
+                egui::Stroke::new(1.0, tokens.accent.gamma_multiply(0.75)),
+            );
+            let tip_text = format!(
+                "{}\n{}: {}\n{} + {}: {}",
+                days_to_iso(hover_day),
+                app.t("vocab.statusKnown"),
+                format_thousands(k_val),
+                app.t("vocab.statusKnown"),
+                app.t("vocab.statusLearning"),
+                format_thousands(p_val),
+            );
+            let galley = painter.layout_no_wrap(
+                tip_text.clone(),
+                egui::FontId::proportional(11.0),
+                tokens.ink,
+            );
+            let mut tip_rect = egui::Rect::from_min_size(
+                egui::pos2(cx + 10.0, pos.y.clamp(plot.min.y, plot.max.y - 54.0)),
+                galley.size() + egui::vec2(14.0, 10.0),
+            );
+            if tip_rect.max.x > rect.max.x {
+                tip_rect = tip_rect.translate(egui::vec2(rect.max.x - tip_rect.max.x, 0.0));
+            }
+            painter.rect_filled(tip_rect, 4.0, tokens.panel_strong);
+            painter.rect_stroke(
+                tip_rect,
+                4.0,
+                egui::Stroke::new(1.0, tokens.line),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                tip_rect.left_center() + egui::vec2(7.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                tip_text,
+                egui::FontId::proportional(11.0),
+                tokens.ink,
+            );
+        }
     }
 }
 
@@ -2053,14 +2185,18 @@ fn charts_grid(
         .t("graphs.totalReviews")
         .replace("{n}", &due_total.to_string())
         .replace("{overdue}", &due_overdue.to_string());
+    let color_new = crate::app::parse_hex_color(&app.data.prefs.color_new, tokens.red);
+    let color_learning =
+        crate::app::parse_hex_color(&app.data.prefs.color_learning, tokens.amber);
+    let color_known = crate::app::parse_hex_color(&app.data.prefs.color_known, tokens.green);
     let status_slices: Vec<(String, i64, egui::Color32)> = [
-        (app.t("vocab.statusNew"), VocabStatus::New, tokens.red),
+        (app.t("vocab.statusNew"), VocabStatus::New, color_new),
         (
             app.t("vocab.statusLearning"),
             VocabStatus::Learning,
-            tokens.amber,
+            color_learning,
         ),
-        (app.t("vocab.statusKnown"), VocabStatus::Known, tokens.green),
+        (app.t("vocab.statusKnown"), VocabStatus::Known, color_known),
     ]
     .iter()
     .map(|(label, status, color)| {
@@ -2118,12 +2254,48 @@ fn charts_grid(
 
     let cols = if ui.available_width() < 760.0 { 1 } else { 2 };
     let mut status_clicked: Option<usize> = None;
+    let table_summary_label = app.t("graphs.dataTableSummary");
+    let show_bins_table = |ui: &mut egui::Ui, id_salt: &str, bins: &[ChartBin]| {
+        egui::CollapsingHeader::new(
+            egui::RichText::new(&table_summary_label)
+                .small()
+                .color(tokens.accent),
+        )
+        .id_salt(id_salt)
+        .default_open(false)
+        .show(ui, |ui| {
+            for b in bins {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&b.label).small().color(tokens.muted));
+                    ui.label(egui::RichText::new(b.val.to_string()).small().color(tokens.ink));
+                });
+            }
+        });
+    };
+    let show_slices_table = |ui: &mut egui::Ui, id_salt: &str, slices: &[(String, i64, egui::Color32)]| {
+        egui::CollapsingHeader::new(
+            egui::RichText::new(&table_summary_label)
+                .small()
+                .color(tokens.accent),
+        )
+        .id_salt(id_salt)
+        .default_open(false)
+        .show(ui, |ui| {
+            for (label, val, _) in slices {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(label).small().color(tokens.muted));
+                    ui.label(egui::RichText::new(val.to_string()).small().color(tokens.ink));
+                });
+            }
+        });
+    };
     ui.columns(cols, |columns| {
         for (col_offset, ui) in columns.iter_mut().enumerate().take(cols) {
             for idx in (0..9).filter(|i| i % cols == col_offset) {
                 match idx {
                     0 => chart_cell(ui, tokens, &due_title, Some(due_subtitle.clone()), |ui| {
                         paint_bar_chart(ui, tokens, &due_bins, 190.0);
+                        show_bins_table(ui, "tbl-due", &due_bins);
                     }),
                     1 => {
                         let slices = status_slices.clone();
@@ -2145,12 +2317,14 @@ fn charts_grid(
                                     190.0,
                                 );
                                 donut_legend(ui, tokens, &slices);
+                                show_slices_table(ui, "tbl-status", &slices);
                             },
                         );
                         status_clicked = clicked_here;
                     }
                     2 => chart_cell(ui, tokens, &app.t("graphs.intervals"), None, |ui| {
                         paint_bar_chart(ui, tokens, &interval_data, 190.0);
+                        show_bins_table(ui, "tbl-intervals", &interval_data);
                     }),
                     3 => {
                         let title = app.t("graphs.easeDistribution");
@@ -2168,14 +2342,17 @@ fn charts_grid(
                         } else {
                             chart_cell(ui, tokens, &title, None, |ui| {
                                 paint_bar_chart(ui, tokens, &ease_data, 190.0);
+                                show_bins_table(ui, "tbl-ease", &ease_data);
                             });
                         }
                     }
                     4 => chart_cell(ui, tokens, &app.t("graphs.repetitions"), None, |ui| {
                         paint_bar_chart(ui, tokens, &rep_data, 190.0);
+                        show_bins_table(ui, "tbl-reps", &rep_data);
                     }),
                     5 => chart_cell(ui, tokens, &added_title, None, |ui| {
                         paint_bar_chart(ui, tokens, &added_data, 190.0);
+                        show_bins_table(ui, "tbl-added", &added_data);
                     }),
                     6 => {
                         let day_keys = [
@@ -2198,6 +2375,7 @@ fn charts_grid(
                             .collect();
                         chart_cell(ui, tokens, &app.t("graphs.dayOfWeek"), None, |ui| {
                             paint_bar_chart(ui, tokens, &day_bins, 190.0);
+                            show_bins_table(ui, "tbl-weekday", &day_bins);
                         });
                     }
                     7 => {
@@ -2217,6 +2395,7 @@ fn charts_grid(
                                 190.0,
                             );
                             donut_legend(ui, tokens, &slices);
+                            show_slices_table(ui, "tbl-mature", &slices);
                         });
                     }
                     _ => {
@@ -2234,6 +2413,11 @@ fn charts_grid(
                             });
                         } else {
                             chart_cell(ui, tokens, &title, None, |ui| {
+                                ui.label(
+                                    egui::RichText::new(app.t("graphs.stability"))
+                                        .small()
+                                        .color(tokens.muted),
+                                );
                                 paint_scatter(ui, tokens, &scatter, 190.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
@@ -2241,6 +2425,22 @@ fn charts_grid(
                                             .small()
                                             .color(tokens.muted),
                                     );
+                                });
+                                egui::CollapsingHeader::new(
+                                    egui::RichText::new(&table_summary_label)
+                                        .small()
+                                        .color(tokens.accent),
+                                )
+                                .id_salt("tbl-fsrs")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    for (s, d) in scatter.iter().take(40) {
+                                        ui.label(
+                                            egui::RichText::new(format!("S: {s:.1}d · D: {d:.2}"))
+                                                .small()
+                                                .color(tokens.muted),
+                                        );
+                                    }
                                 });
                             });
                         }
@@ -2260,35 +2460,36 @@ fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 + (b as f32 - a as f32) * t).round() as u8
 }
 
-/// Heat color for a day: empty = faint panel color, otherwise green
-/// intensifying with the count (saturated at 5+ reviews).
-fn heat_color(count: i64, empty: egui::Color32) -> egui::Color32 {
+/// Heat color for a day: empty = faint panel color, otherwise blending
+/// smoothly toward the active theme `accent` (saturated at 4+ events).
+fn heat_color(count: i64, empty: egui::Color32, accent: egui::Color32) -> egui::Color32 {
     if count <= 0 {
         return empty;
     }
-    let t = (count.min(5) as f32) / 5.0;
+    let t = (0.28 + 0.18 * (count.min(4) as f32)).clamp(0.0, 1.0);
     egui::Color32::from_rgb(
-        lerp_u8(0x2e, 0x46, t),
-        lerp_u8(0x5a, 0xc8, t),
-        lerp_u8(0x3c, 0x78, t),
+        lerp_u8(empty.r(), accent.r(), t),
+        lerp_u8(empty.g(), accent.g(), t),
+        lerp_u8(empty.b(), accent.b(), t),
     )
 }
 
-/// Heatmap over the last `days` days (`ceil(days / 7)` columns) with a
-/// month-label row above the grid. Hover is resolved manually against
-/// the allocated grid rect and rendered as a small painted tooltip.
-/// The cell shrinks to fit the available width.
+/// Sunday-aligned heatmap over the last `days` days with a month-label row
+/// above the grid. Hover is resolved manually against the allocated grid rect.
 pub(crate) fn heatmap(
     ui: &mut egui::Ui,
     reviews: &BTreeMap<String, i64>,
     today_days: i64,
     days: i64,
     month_labels: &[&str; 12],
+    accent: egui::Color32,
 ) {
     let days = days.max(1);
-    let cols = ((days + 6) / 7) as f32;
-    // Preferred 11px cells with 3px gaps; shrink the step so the whole
-    // grid fits the available width (narrow windows / long `All` range).
+    let first_day = today_days - (days - 1);
+    let start_sunday = first_day - weekday_sun0(first_day);
+    let total_slots = (today_days - start_sunday + 1).max(1);
+    let n_cols = ((total_slots + 6) / 7).max(1);
+    let cols = n_cols as f32;
     let desired_step: f32 = 14.0;
     let fit_step = ((ui.available_width() + 3.0) / cols).max(2.5);
     let step = desired_step.min(fit_step);
@@ -2305,21 +2506,16 @@ pub(crate) fn heatmap(
     let labels_h: f32 = 16.0;
     let size = egui::vec2(cols * step - gap, labels_h + 7.0 * step - gap);
     let (_, outer) = ui.allocate_space(size);
-    // Grid rect sits below the month-label row.
     let rect = egui::Rect::from_min_max(outer.min + egui::vec2(0.0, labels_h), outer.max);
     let empty = ui.visuals().faint_bg_color;
     let hover = ui.ctx().input(|i| i.pointer.hover_pos());
     let painter = ui.painter().clone();
     let mut tooltip: Option<String> = None;
 
-    // Month labels: label the month of each column's first day, skipping
-    // labels that would crowd the previous drawn one.
-    let start_day = today_days - (days - 1);
     let mut last_label_x: f32 = f32::NEG_INFINITY;
     let mut last_month: Option<usize> = None;
-    let n_cols = ((days + 6) / 7) as i64;
     for col in 0..n_cols {
-        let day_days = start_day + col * 7;
+        let day_days = (start_sunday + col * 7).max(first_day);
         let iso = days_to_iso(day_days);
         let month: usize = iso.get(5..7).and_then(|m| m.parse().ok()).unwrap_or(1);
         if last_month == Some(month) {
@@ -2346,17 +2542,20 @@ pub(crate) fn heatmap(
         }
     }
 
-    for idx in 0..days {
-        let day_days = start_day + idx;
+    for slot in 0..total_slots {
+        let day_days = start_sunday + slot;
+        if day_days < first_day || day_days > today_days {
+            continue;
+        }
         let iso = days_to_iso(day_days);
         let count = reviews.get(&iso).copied().unwrap_or(0);
-        let col = (idx / 7) as f32;
-        let row = (idx % 7) as f32;
+        let col = (slot / 7) as f32;
+        let row = weekday_sun0(day_days) as f32;
         let cell_rect = egui::Rect::from_min_max(
             rect.min + egui::vec2(col * step, row * step),
             rect.min + egui::vec2(col * step + cell, row * step + cell),
         );
-        painter.rect_filled(cell_rect, 2.0, heat_color(count, empty));
+        painter.rect_filled(cell_rect, 2.0, heat_color(count, empty, accent));
         if let Some(pos) = hover {
             if cell_rect.contains(pos) {
                 tooltip = Some(format!("{iso}: {count}"));

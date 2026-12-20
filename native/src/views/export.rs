@@ -30,6 +30,12 @@ const TRANSFER_FORMAT: &str = "wordhunter-native-transfer";
 const TRANSFER_DEFAULT_NAME: &str = "wordhunter-native-transfer.zip";
 const PRODUCTION_DEFAULT_NAME: &str = "wordhunter-desktop-transfer.zip";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingClear {
+    Words,
+    Library,
+}
+
 #[derive(Default)]
 struct ExportState {
     /// Two-step import confirm: a parsed package waiting for confirmation.
@@ -47,9 +53,14 @@ struct ExportState {
     /// Target status assigned to newly created entries during Anki TSV import
     /// (discussion #279: allows importing core vocabulary lists directly as Known).
     anki_import_status: VocabStatus,
+    /// Armed two-step clear action (words or library) awaiting confirmation.
+    clear_armed: Option<PendingClear>,
     /// Pending bytes + status message for Android `CREATE_DOCUMENT` save.
     #[cfg(target_os = "android")]
     pending_android_export: Option<(Vec<u8>, String)>,
+    /// Pending pre-clear backup bytes + clear action for Android SAF save.
+    #[cfg(target_os = "android")]
+    pending_android_preclear: Option<(Vec<u8>, PendingClear)>,
 }
 
 static STATE: OnceLock<Mutex<ExportState>> = OnceLock::new();
@@ -381,10 +392,46 @@ fn open_zip_path() -> Option<PathBuf> {
         .pick_file()
 }
 
+fn clear_words_for_profile(app: &mut WordHunterApp) {
+    let profile = app.data.profile_mut();
+    profile.vocab.clear();
+    profile.reviews_by_day.clear();
+    app.notify_data_replaced();
+    app.save();
+}
+
+fn clear_library_data(app: &mut WordHunterApp) {
+    app.data.texts.clear();
+    let profile = app.data.profile_mut();
+    profile.archived_book_ids.clear();
+    profile.hidden_built_in_books.clear();
+    app.data.prefs.last_read_text_ids.clear();
+    app.data.prefs.builtin_positions.clear();
+    app.notify_data_replaced();
+    app.save();
+}
+
+fn apply_clear(app: &mut WordHunterApp, kind: PendingClear) {
+    match kind {
+        PendingClear::Words => clear_words_for_profile(app),
+        PendingClear::Library => clear_library_data(app),
+    }
+    let backup_msg = tr(app, "toast.backupCreated", "Backup created before clearing data.");
+    let cleared_msg = tr(app, "toast.dataCleared", "Local data cleared.");
+    app.set_status(format!("{backup_msg} {cleared_msg}"));
+}
+
 #[cfg(not(target_os = "android"))]
 fn open_tsv_path() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter("Anki TSV", &["tsv", "txt"])
+        .pick_file()
+}
+
+#[cfg(not(target_os = "android"))]
+fn open_lua_path() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("WordHunterWoW SavedVariables", &["lua"])
         .pick_file()
 }
 
@@ -461,7 +508,7 @@ fn poll_android_pickers(app: &mut WordHunterApp) {
                                 let _ = std::fs::remove_dir_all(dir);
                             }
                             app.set_status(format!(
-                                "Loaded {name} ({} profiles · {} texts · {} words). Confirm to replace current data.",
+                                "Loaded {name} ({} profiles · {} texts · {} words). Confirm to merge with current data.",
                                 report.profiles, report.texts, report.vocab_words
                             ));
                         }
@@ -496,6 +543,38 @@ fn poll_android_pickers(app: &mut WordHunterApp) {
                 Err(e) => app.set_status(format!("Could not import file: {e}")),
             },
             Err(_) => {}
+        }
+    }
+    if let Some(outcome) = crate::android_jni::poll_document_picker_for("export-import-wow") {
+        match outcome {
+            Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
+                Ok(path) => {
+                    crate::views::library::import_wow_addon_file(app, &path);
+                    let _ = std::fs::remove_file(&path);
+                }
+                Err(e) => app.set_status(format!("Could not import file: {e}")),
+            },
+            Err(_) => {}
+        }
+    }
+    if let Some(outcome) = crate::android_jni::poll_document_picker_for("export-save-preclear") {
+        let pending = state_lock().pending_android_preclear.take();
+        if let Some((bytes, kind)) = pending {
+            match outcome {
+                Ok(uri) => match crate::android_jni::write_bytes_to_picker_uri(&uri, &bytes) {
+                    Ok(()) => apply_clear(app, kind),
+                    Err(_) => app.set_status(tr(
+                        app,
+                        "toast.backupRequired",
+                        "Backup was cancelled or failed, so data was not cleared.",
+                    )),
+                },
+                Err(_) => app.set_status(tr(
+                    app,
+                    "toast.backupRequired",
+                    "Backup was cancelled or failed, so data was not cleared.",
+                )),
+            }
         }
     }
     if let Some(outcome) = crate::android_jni::poll_document_picker_for("export-save") {
@@ -604,21 +683,36 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut cancel_clicked = false;
     if let Some((name, texts, words, profiles, production)) = pending_info {
         ui.add_space(6.0);
+        let border_color = if production { tokens.accent } else { tokens.red };
+        let heading_text = if production {
+            "Merge production package?"
+        } else {
+            "Replace current data?"
+        };
+        let confirm_label = if production {
+            "Confirm merge"
+        } else {
+            "Confirm import — replace current data"
+        };
         egui::Frame::new()
             .fill(tokens.panel_strong)
-            .stroke(egui::Stroke::new(1.0, tokens.red))
+            .stroke(egui::Stroke::new(1.0, border_color))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.label(
-                    egui::RichText::new("Replace current data?")
+                    egui::RichText::new(heading_text)
                         .strong()
-                        .color(tokens.red),
+                        .color(border_color),
                 );
                 if production {
                     ui.label(format!(
-                        "{name}: {profiles} profiles · {texts} texts · {words} words. \
-                         Importing replaces all current native data."
+                        "{name}: {profiles} profiles · {texts} texts · {words} words. {}",
+                        tr(
+                            app,
+                            "transfer.mergeHint",
+                            "Import keeps other data. If the same record exists on both devices, Word Hunter keeps the one with the newer updatedAt stored in YAML."
+                        )
                     ));
                 } else {
                     ui.label(format!(
@@ -629,7 +723,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     if ui
                         .add(
                             egui::Button::new(
-                                egui::RichText::new("Confirm import — replace current data")
+                                egui::RichText::new(confirm_label)
                                     .strong()
                                     .color(tokens.accent_ink),
                             )
@@ -738,23 +832,35 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let (pending, production, staged_dir) = {
             let mut st = state_lock();
             st.armed = false;
-            st.pending_production = false;
-            (st.pending.take(), st.pending_production, st.pending_staged_dir.take())
+            let production = std::mem::take(&mut st.pending_production);
+            (st.pending.take(), production, st.pending_staged_dir.take())
         };
-        let _ = production;
         if let Some(dir) = staged_dir {
             crate::store::commit_staged_zip_images(&dir);
         }
         if let Some(data) = pending {
-            let texts = data.texts.len();
-            let words = total_words(&data);
-            let profiles = data.profiles.len();
-            app.data = data;
-            app.notify_data_replaced();
-            app.save();
-            app.set_status(format!(
-                "Package imported: {profiles} profiles · {texts} texts · {words} words. Previous data replaced."
-            ));
+            if production {
+                let summary = crate::store::merge_production_data(&mut app.data, data);
+                app.notify_data_replaced();
+                app.save();
+                app.set_status(format!(
+                    "Merged package: +{} words ({} updated), +{} books ({} updated).",
+                    summary.words_added,
+                    summary.words_updated,
+                    summary.books_added,
+                    summary.books_updated
+                ));
+            } else {
+                let texts = data.texts.len();
+                let words = total_words(&data);
+                let profiles = data.profiles.len();
+                app.data = data;
+                app.notify_data_replaced();
+                app.save();
+                app.set_status(format!(
+                    "Package imported: {profiles} profiles · {texts} texts · {words} words. Previous data replaced."
+                ));
+            }
         }
     }
     if cancel_clicked {
@@ -780,13 +886,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         full_width_spacer(ui);
         section_heading(ui, tokens, "Production format (desktop-compatible)");
         ui.label(
-            egui::RichText::new(
-                "The production WordHunter transfer ZIP (manifest.yaml plus per-record \
-                 YAML files). Importing replaces all current native data, including \
-                 profiles, texts, vocabulary and preferences; book images in the \
-                 package are imported into the local books folder. \
-                 Export writes the production layout including book images.",
-            )
+            egui::RichText::new(format!(
+                "The production WordHunter transfer ZIP (manifest.yaml plus per-record YAML files and book images). {}",
+                tr(
+                    app,
+                    "transfer.mergeHint",
+                    "Import keeps other data. If the same record exists on both devices, Word Hunter keeps the one with the newer updatedAt stored in YAML."
+                )
+            ))
             .size(13.0)
             .color(tokens.muted),
         );
@@ -904,7 +1011,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                         app.set_status(format!(
                             "Loaded {name} ({} profiles · {} texts · {} words). \
-                             Confirm to replace current data.",
+                             Confirm to merge with current data.",
                             report.profiles, report.texts, report.vocab_words
                         ));
                     }
@@ -928,13 +1035,157 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     ui.add_space(14.0);
 
-    // --- Words only (YAML) ---------------------------------------------------
+    // --- Words only (ZIP + legacy single-profile YAML) -----------------------
     card_frame(tokens).show(ui, |ui| {
         full_width_spacer(ui);
         section_heading(ui, tokens, &tr(app, "transfer.wordsTitle", "Words only"));
         ui.label(
             egui::RichText::new(format!(
-                "Exports the current profile ({current_lang}) vocabulary as a YAML file: {profile_words} words."
+                "{} ({current_lang}: {profile_words} words.)",
+                tr(
+                    app,
+                    "transfer.wordsHint",
+                    "A small package with words, translations, statuses and change dates, without books or images."
+                )
+            ))
+            .size(13.0)
+            .color(tokens.muted),
+        );
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(tr(app, "transfer.exportWords", "Export words"))
+                            .strong()
+                            .font(crate::app::heading_font(13.0, &app.data.prefs.theme))
+                            .color(tokens.accent_ink),
+                    )
+                    .fill(tokens.accent),
+                )
+                .clicked()
+            {
+                #[cfg(target_os = "android")]
+                {
+                    let data_dir = app.store.path().parent().map(|p| p.to_path_buf());
+                    let tmp_zip = data_dir
+                        .as_deref()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join("tmp-words-export.zip");
+                    let built = crate::store::export_production_words_zip(&tmp_zip, &app.data)
+                        .and_then(|count| {
+                            let bytes = std::fs::read(&tmp_zip).map_err(|e| e.to_string())?;
+                            Ok((count, bytes))
+                        });
+                    let _ = std::fs::remove_file(&tmp_zip);
+                    match built {
+                        Ok((count, bytes)) => {
+                            state_lock().pending_android_export = Some((
+                                bytes,
+                                format!("Exported words-only ZIP ({count} files)."),
+                            ));
+                            if !crate::android_jni::create_document_picker_for(
+                                "export-save",
+                                "wordhunter-words.zip",
+                                "application/zip",
+                            ) {
+                                state_lock().pending_android_export = None;
+                                app.set_status("Could not open the save dialog.");
+                            }
+                        }
+                        Err(e) => app.set_status(format!("Could not export words ZIP: {e}")),
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    if let Some(path) = save_path("wordhunter-words.zip", &["zip"]) {
+                        match crate::store::export_production_words_zip(&path, &app.data) {
+                            Ok(count) => app.set_status(format!(
+                                "Exported words-only ZIP ({count} files) to {}",
+                                path.display()
+                            )),
+                            Err(e) => app.set_status(format!("Could not export words ZIP: {e}")),
+                        }
+                    }
+                }
+            }
+            if ui
+                .add(egui::Button::new("Export profile YAML").fill(tokens.panel_strong))
+                .clicked()
+            {
+                #[cfg(target_os = "android")]
+                {
+                    let exported = app
+                        .data
+                        .profile()
+                        .map(|p| serde_yaml_ng::to_string(&p.vocab).map_err(|e| e.to_string()))
+                        .transpose();
+                    match exported {
+                        Ok(Some(yaml)) => {
+                            let default_name = format!("wordhunter-words-{current_lang}.yaml");
+                            state_lock().pending_android_export = Some((
+                                yaml.into_bytes(),
+                                format!("Exported {profile_words} words."),
+                            ));
+                            if !crate::android_jni::create_document_picker_for(
+                                "export-save",
+                                &default_name,
+                                "application/x-yaml",
+                            ) {
+                                state_lock().pending_android_export = None;
+                                app.set_status("Could not open the save dialog.");
+                            }
+                        }
+                        Ok(None) => {
+                            app.set_status(format!("No vocabulary profile for {current_lang} yet."))
+                        }
+                        Err(e) => app.set_status(format!("Could not export words: {e}")),
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    let exported = app
+                        .data
+                        .profile()
+                        .map(|p| serde_yaml_ng::to_string(&p.vocab).map_err(|e| e.to_string()))
+                        .transpose();
+                    match exported {
+                        Ok(Some(yaml)) => {
+                            let default_name = format!("wordhunter-words-{current_lang}.yaml");
+                            if let Some(path) = save_path(&default_name, &["yaml", "yml"]) {
+                                match std::fs::write(&path, yaml) {
+                                    Ok(()) => app.set_status(format!(
+                                        "Exported {profile_words} words to {}",
+                                        path.display()
+                                    )),
+                                    Err(e) => app.set_status(format!("Could not export words: {e}")),
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            app.set_status(format!("No vocabulary profile for {current_lang} yet."))
+                        }
+                        Err(e) => app.set_status(format!("Could not export words: {e}")),
+                    }
+                }
+            }
+        });
+    });
+    ui.add_space(14.0);
+
+    // --- WordHunterWoW addon import ------------------------------------------
+    card_frame(tokens).show(ui, |ui| {
+        full_width_spacer(ui);
+        section_heading(
+            ui,
+            tokens,
+            &tr(app, "transfer.wowTitle", "World of Warcraft quests"),
+        );
+        ui.label(
+            egui::RichText::new(tr(
+                app,
+                "transfer.wowHint",
+                "Import German words, meanings, statuses, and quest context from the WordHunterWoW SavedVariables file. Select the German learning profile first.",
             ))
             .size(13.0)
             .color(tokens.muted),
@@ -942,70 +1193,25 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         if ui
             .add(
-                egui::Button::new(
-                    egui::RichText::new(tr(app, "transfer.exportWords", "Export words"))
-                        .strong().font(crate::app::heading_font(13.0, &app.data.prefs.theme))
-                        .color(tokens.accent_ink),
-                )
-                .fill(tokens.accent),
+                egui::Button::new(tr(
+                    app,
+                    "transfer.importWow",
+                    "Import from WordHunterWoW",
+                ))
+                .fill(tokens.panel_strong),
             )
             .clicked()
         {
-        #[cfg(target_os = "android")]
-        {
-            let exported = app
-                .data
-                .profile()
-                .map(|p| serde_yaml_ng::to_string(&p.vocab).map_err(|e| e.to_string()))
-                .transpose();
-            match exported {
-                Ok(Some(yaml)) => {
-                    let default_name = format!("wordhunter-words-{current_lang}.yaml");
-                    state_lock().pending_android_export = Some((
-                        yaml.into_bytes(),
-                        format!("Exported {profile_words} words."),
-                    ));
-                    if !crate::android_jni::create_document_picker_for(
-                        "export-save",
-                        &default_name,
-                        "application/x-yaml",
-                    ) {
-                        state_lock().pending_android_export = None;
-                        app.set_status("Could not open the save dialog.");
-                    }
-                }
-                Ok(None) => {
-                    app.set_status(format!("No vocabulary profile for {current_lang} yet."))
-                }
-                Err(e) => app.set_status(format!("Could not export words: {e}")),
+            #[cfg(target_os = "android")]
+            if !crate::android_jni::open_document_picker_for("export-import-wow", "*/*") {
+                app.set_status("Could not open the file picker.");
             }
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let exported = app
-                .data
-                .profile()
-                .map(|p| serde_yaml_ng::to_string(&p.vocab).map_err(|e| e.to_string()))
-                .transpose();
-            match exported {
-                Ok(Some(yaml)) => {
-                    let default_name = format!("wordhunter-words-{current_lang}.yaml");
-                    if let Some(path) = save_path(&default_name, &["yaml", "yml"]) {
-                        match std::fs::write(&path, yaml) {
-                            Ok(()) => app.set_status(format!(
-                                "Exported {profile_words} words to {}",
-                                path.display()
-                            )),
-                            Err(e) => app.set_status(format!("Could not export words: {e}")),
-                        }
-                    }
+            #[cfg(not(target_os = "android"))]
+            {
+                if let Some(path) = open_lua_path() {
+                    crate::views::library::import_wow_addon_file(app, &path);
                 }
-                Ok(None) => {
-                    app.set_status(format!("No vocabulary profile for {current_lang} yet."))
-                }
-                Err(e) => app.set_status(format!("Could not export words: {e}")),
             }
-        }
         }
     });
     ui.add_space(14.0);
@@ -1013,7 +1219,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // --- Anki ------------------------------------------------------------------
     card_frame(tokens).show(ui, |ui| {
         full_width_spacer(ui);
-        section_heading(ui, tokens, "Anki");
+        section_heading(
+            ui,
+            tokens,
+            &tr(app, "settings.ankiTitle", "Exchange vocabulary with Anki"),
+        );
         ui.label(
             egui::RichText::new(format!(
                 "Exports {selected_words} words with selected statuses ({}) as TSV \
@@ -1027,6 +1237,53 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .size(13.0)
             .color(tokens.muted),
         );
+        ui.add_space(4.0);
+        {
+            let mut next_selected: Vec<String> = Vec::new();
+            let mut any_changed = false;
+            let checked_count = VocabStatus::all()
+                .iter()
+                .filter(|st| {
+                    app.data
+                        .prefs
+                        .anki_export_statuses
+                        .iter()
+                        .any(|s| s == st.as_str())
+                })
+                .count();
+            ui.horizontal_wrapped(|ui| {
+                for status in VocabStatus::all() {
+                    let code = status.as_str();
+                    let label = match status {
+                        VocabStatus::New => tr(app, "vocab.statusNew", "New"),
+                        VocabStatus::Learning => tr(app, "vocab.statusLearning", "Learning"),
+                        VocabStatus::Known => tr(app, "vocab.statusKnown", "Known"),
+                        VocabStatus::Ignored => tr(app, "vocab.statusIgnored", "Ignored"),
+                    };
+                    let was_checked = app
+                        .data
+                        .prefs
+                        .anki_export_statuses
+                        .iter()
+                        .any(|s| s == code);
+                    let mut checked = was_checked;
+                    let enabled = !was_checked || checked_count > 1;
+                    if ui
+                        .add_enabled(enabled, egui::Checkbox::new(&mut checked, label))
+                        .changed()
+                    {
+                        any_changed = true;
+                    }
+                    if checked {
+                        next_selected.push(code.to_string());
+                    }
+                }
+            });
+            if any_changed && !next_selected.is_empty() {
+                app.data.prefs.anki_export_statuses = next_selected;
+                app.save();
+            }
+        }
         ui.label(
             egui::RichText::new(tr(
                 app,
@@ -1040,9 +1297,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         if ui
             .add(
                 egui::Button::new(
-                    egui::RichText::new("Export words to Anki (TSV)")
-                        .strong()
-                        .color(tokens.accent_ink),
+                    egui::RichText::new(tr(
+                        app,
+                        "settings.exportAnkiTsv",
+                        "Export to Anki (TSV)",
+                    ))
+                    .strong()
+                    .color(tokens.accent_ink),
                 )
                 .fill(tokens.accent),
             )
@@ -1141,6 +1402,200 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         }
     });
+
+    ui.add_space(14.0);
+
+    // --- Danger zone: Clear word database / Clear library (mandatory backup) --
+    let mut run_preclear: Option<PendingClear> = None;
+    egui::Frame::new()
+        .fill(tokens.panel)
+        .stroke(egui::Stroke::new(1.0, tokens.red.gamma_multiply(0.6)))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            full_width_spacer(ui);
+            ui.label(
+                egui::RichText::new("Danger zone")
+                    .strong()
+                    .font(crate::app::heading_font(16.0, tokens.name))
+                    .size(16.0)
+                    .color(tokens.red),
+            );
+            ui.add_space(8.0);
+            let armed_now = state_lock().clear_armed;
+            ui.label(
+                egui::RichText::new(tr(app, "settings.clearWordsTitle", "Clear word database"))
+                    .strong()
+                    .color(tokens.ink),
+            );
+            ui.label(
+                egui::RichText::new(tr(
+                    app,
+                    "settings.clearWordsHint",
+                    "Removes all saved words, translations, and learning progress for this language.",
+                ))
+                .small()
+                .color(tokens.muted),
+            );
+            ui.add_space(4.0);
+            if armed_now == Some(PendingClear::Words) {
+                ui.label(
+                    egui::RichText::new(tr(
+                        app,
+                        "toast.confirmClearWords",
+                        "Delete all words and learning progress for this language?",
+                    ))
+                    .color(tokens.red),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Backup & clear words")
+                                    .strong()
+                                    .color(tokens.accent_ink),
+                            )
+                            .fill(tokens.red),
+                        )
+                        .clicked()
+                    {
+                        run_preclear = Some(PendingClear::Words);
+                        state_lock().clear_armed = None;
+                    }
+                    if ui.button(tr(app, "library.moveCancel", "Cancel")).clicked() {
+                        state_lock().clear_armed = None;
+                    }
+                });
+            } else if ui
+                .button(tr(app, "settings.clearWords", "Clear words"))
+                .clicked()
+            {
+                state_lock().clear_armed = Some(PendingClear::Words);
+            }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(10.0);
+
+            ui.label(
+                egui::RichText::new(tr(app, "settings.clearLibraryTitle", "Clear library"))
+                    .strong()
+                    .color(tokens.ink),
+            );
+            ui.label(
+                egui::RichText::new(tr(
+                    app,
+                    "settings.clearLibraryHint",
+                    "Removes all custom texts and resets the book list while keeping your word database.",
+                ))
+                .small()
+                .color(tokens.muted),
+            );
+            ui.add_space(4.0);
+            if armed_now == Some(PendingClear::Library) {
+                ui.label(
+                    egui::RichText::new(tr(
+                        app,
+                        "toast.confirmClearLibrary",
+                        "Delete all custom texts and reset the library while keeping words?",
+                    ))
+                    .color(tokens.red),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Backup & clear library")
+                                    .strong()
+                                    .color(tokens.accent_ink),
+                            )
+                            .fill(tokens.red),
+                        )
+                        .clicked()
+                    {
+                        run_preclear = Some(PendingClear::Library);
+                        state_lock().clear_armed = None;
+                    }
+                    if ui.button(tr(app, "library.moveCancel", "Cancel")).clicked() {
+                        state_lock().clear_armed = None;
+                    }
+                });
+            } else if ui
+                .button(tr(app, "settings.clearLibrary", "Clear library"))
+                .clicked()
+            {
+                state_lock().clear_armed = Some(PendingClear::Library);
+            }
+        });
+
+    if let Some(kind) = run_preclear {
+        #[cfg(target_os = "android")]
+        {
+            let data_dir = app.store.path().parent().map(|p| p.to_path_buf());
+            let tmp_zip = data_dir
+                .as_deref()
+                .unwrap_or_else(|| Path::new("."))
+                .join("tmp-preclear-backup.zip");
+            let built = crate::store::export_production_zip(
+                &tmp_zip,
+                &app.data,
+                data_dir.as_deref(),
+            )
+            .and_then(|_| std::fs::read(&tmp_zip).map_err(|e| e.to_string()));
+            let _ = std::fs::remove_file(&tmp_zip);
+            match built {
+                Ok(bytes) => {
+                    let fname = "wordhunter-backup-before-clear.zip";
+                    state_lock().pending_android_preclear = Some((bytes, kind));
+                    if !crate::android_jni::create_document_picker_for(
+                        "export-save-preclear",
+                        fname,
+                        "application/zip",
+                    ) {
+                        state_lock().pending_android_preclear = None;
+                        app.set_status(tr(
+                            app,
+                            "toast.backupRequired",
+                            "Backup was cancelled or failed, so data was not cleared.",
+                        ));
+                    }
+                }
+                Err(_) => app.set_status(tr(
+                    app,
+                    "toast.backupRequired",
+                    "Backup was cancelled or failed, so data was not cleared.",
+                )),
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let default_name = match kind {
+                PendingClear::Words => "wordhunter-backup-before-clear-words.zip",
+                PendingClear::Library => "wordhunter-backup-before-clear-library.zip",
+            };
+            if let Some(path) = save_path(default_name, &["zip"]) {
+                let data_dir = app.store.path().parent().map(|p| p.to_path_buf());
+                match crate::store::export_production_zip(
+                    &path,
+                    &app.data,
+                    data_dir.as_deref(),
+                ) {
+                    Ok(_) => apply_clear(app, kind),
+                    Err(_) => app.set_status(tr(
+                        app,
+                        "toast.backupRequired",
+                        "Backup was cancelled or failed, so data was not cleared.",
+                    )),
+                }
+            } else {
+                app.set_status(tr(
+                    app,
+                    "toast.backupRequired",
+                    "Backup was cancelled or failed, so data was not cleared.",
+                ));
+            }
+        }
+    }
                 });
             });
     });

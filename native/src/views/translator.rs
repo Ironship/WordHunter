@@ -9,8 +9,8 @@ use eframe::egui;
 use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-const LANG_CODES: [&str; 13] = [
-    "en", "de", "es", "fr", "it", "pl", "uk", "ru", "ja", "zh", "la", "grc", "other",
+const LANG_CODES: [&str; 12] = [
+    "en", "de", "es", "fr", "it", "pl", "uk", "ru", "ja", "zh", "la", "grc",
 ];
 
 #[derive(Default)]
@@ -21,8 +21,57 @@ struct TranslatorState {
     to_lang: Option<String>,
     last_profile_lang: String,
     last_reset_epoch: u64,
-    receiver: Option<mpsc::Receiver<Result<String, String>>>,
+    receiver: Option<mpsc::Receiver<(u64, Result<String, String>)>>,
     loading: bool,
+    generation: u64,
+    debounce_at: Option<std::time::Instant>,
+    retry_at: Option<std::time::Instant>,
+    retry_done: bool,
+    ai_loading: bool,
+    ai_text: Option<String>,
+    ai_error: Option<String>,
+    ai_receiver: Option<mpsc::Receiver<Result<crate::app::AiStreamMsg, String>>>,
+}
+
+fn tr(app: &WordHunterApp, key: &str, fallback: &str) -> String {
+    let s = app.t(key);
+    if s == key {
+        fallback.to_string()
+    } else {
+        s
+    }
+}
+
+fn spawn_translation(app: &WordHunterApp, text: String, src: String, tgt: String, is_retry: bool) {
+    let provider = app.data.prefs.translation_provider.clone();
+    let deepl_key = app.data.prefs.deepl_api_key.clone();
+    let lm_endpoint = app.data.prefs.lmstudio_endpoint.clone();
+    let lm_model = app.data.prefs.lmstudio_model.clone();
+    let generation = {
+        let mut st = state_lock();
+        st.generation = st.generation.wrapping_add(1).max(1);
+        st.debounce_at = None;
+        st.retry_at = None;
+        if !is_retry {
+            st.retry_done = false;
+        }
+        st.loading = true;
+        st.generation
+    };
+    let (tx, rx) = mpsc::channel();
+    state_lock().receiver = Some(rx);
+    std::thread::spawn(move || {
+        let result = crate::views::reader::translate_text(
+            &provider,
+            &deepl_key,
+            &lm_endpoint,
+            &lm_model,
+            &text,
+            &src,
+            &tgt,
+        );
+        let _ = tx.send((generation, result));
+    });
 }
 
 fn state_lock() -> MutexGuard<'static, TranslatorState> {
@@ -116,30 +165,40 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // Page title/eyebrow come from the app shell header.
     let tokens = tokens_for(&app.data.prefs.theme);
 
-    // Poll the translation worker.
+    // Poll the translation worker with generation guard and 1 automatic retry.
+    let mut retry_request: Option<(String, String, String)> = None;
+    let mut tx_error_msg: Option<String> = None;
     {
         let mut st = state_lock();
         if st.loading {
             if let Some(rx) = &st.receiver {
                 match rx.try_recv() {
-                    Ok(Ok(result)) => {
-                        st.output = result;
-                        st.loading = false;
-                        st.receiver = None;
+                    Ok((reply_gen, Ok(result))) => {
+                        if reply_gen == st.generation {
+                            st.output = result;
+                            st.loading = false;
+                            st.receiver = None;
+                            st.retry_at = None;
+                        }
                     }
-                    Ok(Err(e)) => {
-                        st.loading = false;
-                        st.receiver = None;
-                        drop(st);
-                        app.set_status(e);
-                        ui.ctx().request_repaint();
-                        return show_panels(app, ui, &tokens);
+                    Ok((reply_gen, Err(e))) => {
+                        if reply_gen == st.generation {
+                            st.loading = false;
+                            st.receiver = None;
+                            if !st.retry_done {
+                                st.retry_done = true;
+                                st.retry_at = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_secs(1),
+                                );
+                            } else {
+                                tx_error_msg = Some(e);
+                            }
+                        }
                     }
                     Err(mpsc::TryRecvError::Empty) => {
-                        drop(st);
                         ui.ctx()
                             .request_repaint_after(std::time::Duration::from_millis(100));
-                        return show_panels(app, ui, &tokens);
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         st.loading = false;
@@ -148,7 +207,74 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
             }
         }
+        if let Some(due) = st.retry_at {
+            if std::time::Instant::now() >= due {
+                st.retry_at = None;
+                let text = st.input.trim().to_string();
+                if !text.is_empty() {
+                    let src = st
+                        .from_lang
+                        .clone()
+                        .unwrap_or_else(|| crate::model::effective_learning_language(&app.data.prefs));
+                    let tgt = st
+                        .to_lang
+                        .clone()
+                        .unwrap_or_else(|| app.data.prefs.locale.clone());
+                    retry_request = Some((text, src, tgt));
+                }
+            } else {
+                ui.ctx()
+                    .request_repaint_after(due.saturating_duration_since(std::time::Instant::now()));
+            }
+        }
     }
+    if let Some((text, src, tgt)) = retry_request {
+        spawn_translation(app, text, src, tgt, true);
+        ui.ctx().request_repaint();
+    }
+    if let Some(e) = tx_error_msg {
+        app.set_status(e);
+    }
+
+    // Poll AI explanation streaming worker.
+    let mut ai_status_error: Option<String> = None;
+    {
+        let mut st = state_lock();
+        if let Some(rx) = st.ai_receiver.take() {
+            match rx.try_recv() {
+                Ok(Ok(crate::app::AiStreamMsg::Partial(text))) => {
+                    st.ai_text = Some(text);
+                    st.ai_error = None;
+                    st.ai_receiver = Some(rx);
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Ok(Ok(crate::app::AiStreamMsg::Done(text))) => {
+                    st.ai_text = Some(text);
+                    st.ai_error = None;
+                    st.ai_loading = false;
+                }
+                Ok(Err(err)) => {
+                    st.ai_loading = false;
+                    st.ai_error = Some(app.t("reader.aiExplainError"));
+                    ai_status_error = Some(format!("AI explain failed: {err}"));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    st.ai_receiver = Some(rx);
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    st.ai_loading = false;
+                    st.ai_error = Some(app.t("reader.aiExplainError"));
+                }
+            }
+        }
+    }
+    if let Some(msg) = ai_status_error {
+        app.set_status(msg);
+    }
+
     show_panels(app, ui, &tokens);
 }
 
@@ -188,6 +314,10 @@ fn show_panels_inner(
                 .show(ui, |ui| {
                     // Language controls row (production translator-controls).
                     let current_lang = app.current_lang();
+                    let is_other_profile = app.data.prefs.learning_language == "other";
+                    let effective_src = crate::model::effective_learning_language(&app.data.prefs);
+                    let auto_allowed = app.data.prefs.online_auto_allowed()
+                        || app.data.prefs.translation_provider == "lmstudio";
                     let (mut from_lang, mut to_lang, loading) = {
                         let mut st = state_lock();
                         if st.last_profile_lang != current_lang
@@ -199,20 +329,24 @@ fn show_panels_inner(
                             st.to_lang = None;
                         }
                         if st.from_lang.is_none() {
-                            st.from_lang =
-                                Some(if app.data.prefs.translation_source_language.is_empty() {
-                                    current_lang.clone()
-                                } else {
-                                    app.data.prefs.translation_source_language.clone()
-                                });
+                            let src = if app.data.prefs.translation_source_language.is_empty()
+                                || app.data.prefs.translation_source_language == "other"
+                            {
+                                effective_src.clone()
+                            } else {
+                                app.data.prefs.translation_source_language.clone()
+                            };
+                            st.from_lang = Some(src);
                         }
                         if st.to_lang.is_none() {
-                            st.to_lang =
-                                Some(if app.data.prefs.translation_target_language.is_empty() {
-                                    app.data.prefs.locale.clone()
-                                } else {
-                                    app.data.prefs.translation_target_language.clone()
-                                });
+                            let tgt = if app.data.prefs.translation_target_language.is_empty()
+                                || app.data.prefs.translation_target_language == "other"
+                            {
+                                app.data.prefs.locale.clone()
+                            } else {
+                                app.data.prefs.translation_target_language.clone()
+                            };
+                            st.to_lang = Some(tgt);
                         }
                         (
                             st.from_lang.clone().unwrap(),
@@ -220,6 +354,7 @@ fn show_panels_inner(
                             st.loading,
                         )
                     };
+                    let mut trigger_immediate = false;
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new("FROM")
@@ -230,8 +365,11 @@ fn show_panels_inner(
                         if let Some(picked) = lang_combo(ui, "translator-from", &from_lang) {
                             from_lang = picked;
                             state_lock().from_lang = Some(from_lang.clone());
-                            app.data.prefs.translation_source_language = from_lang.clone();
-                            app.save();
+                            if is_other_profile {
+                                app.data.prefs.translation_source_language = from_lang.clone();
+                                app.save();
+                            }
+                            trigger_immediate = true;
                         }
                         if ui.button("<->").clicked() {
                             std::mem::swap(&mut from_lang, &mut to_lang);
@@ -239,9 +377,12 @@ fn show_panels_inner(
                             st.from_lang = Some(from_lang.clone());
                             st.to_lang = Some(to_lang.clone());
                             drop(st);
-                            app.data.prefs.translation_source_language = from_lang.clone();
-                            app.data.prefs.translation_target_language = to_lang.clone();
-                            app.save();
+                            if is_other_profile {
+                                app.data.prefs.translation_source_language = from_lang.clone();
+                                app.data.prefs.translation_target_language = to_lang.clone();
+                                app.save();
+                            }
+                            trigger_immediate = true;
                         }
                         ui.label(
                             egui::RichText::new("TO")
@@ -252,8 +393,11 @@ fn show_panels_inner(
                         if let Some(picked) = lang_combo(ui, "translator-to", &to_lang) {
                             to_lang = picked;
                             state_lock().to_lang = Some(to_lang.clone());
-                            app.data.prefs.translation_target_language = to_lang.clone();
-                            app.save();
+                            if is_other_profile {
+                                app.data.prefs.translation_target_language = to_lang.clone();
+                                app.save();
+                            }
+                            trigger_immediate = true;
                         }
                     });
                     ui.add_space(10.0);
@@ -297,10 +441,13 @@ fn show_panels_inner(
                             ui.add(edit);
                         });
                     };
+                    let source_heading = tr(app, "translator.sourceLabel", "Source Text").to_uppercase();
+                    let target_heading = tr(app, "translator.targetLabel", "Translation").to_uppercase();
+                    let target_hint = tr(app, "translator.targetPlaceholder", "Translation will appear here...");
                     let output_ro = |ui: &mut egui::Ui, value: &str| {
                         ui.vertical(|ui| {
                             ui.label(
-                                egui::RichText::new("TRANSLATION")
+                                egui::RichText::new(target_heading.clone())
                                     .small()
                                     .strong()
                                     .color(tokens.muted),
@@ -313,14 +460,15 @@ fn show_panels_inner(
                                     } else {
                                         cell_w
                                     })
-                                    .desired_rows(rows),
+                                    .desired_rows(rows)
+                                    .hint_text(target_hint.clone()),
                             );
                         });
                     };
                     if stacked {
                         field(
                             ui,
-                            "SOURCE TEXT",
+                            &source_heading,
                             &mut input_text,
                             app.t("translator.sourcePlaceholder"),
                             true,
@@ -338,7 +486,7 @@ fn show_panels_inner(
                                 |ui| {
                                     field(
                                         ui,
-                                        "SOURCE TEXT",
+                                        &source_heading,
                                         &mut input_text,
                                         app.t("translator.sourcePlaceholder"),
                                         true,
@@ -354,18 +502,54 @@ fn show_panels_inner(
                             );
                         });
                     }
+                    let mut fire_debounced = false;
                     {
                         let mut st = state_lock();
                         if st.input != input_text {
                             st.input = input_text.clone();
+                            st.retry_at = None;
+                            st.retry_done = false;
+                            if input_text.trim().is_empty() {
+                                st.output.clear();
+                                st.generation = st.generation.wrapping_add(1).max(1);
+                                st.loading = false;
+                                st.receiver = None;
+                                st.debounce_at = None;
+                            } else if auto_allowed {
+                                st.debounce_at = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_millis(450),
+                                );
+                                ui.ctx().request_repaint_after(
+                                    std::time::Duration::from_millis(460),
+                                );
+                            }
+                        } else if let Some(due) = st.debounce_at {
+                            if std::time::Instant::now() >= due {
+                                st.debounce_at = None;
+                                if auto_allowed && !st.input.trim().is_empty() {
+                                    fire_debounced = true;
+                                }
+                            } else {
+                                ui.ctx().request_repaint_after(
+                                    due.saturating_duration_since(std::time::Instant::now()),
+                                );
+                            }
                         }
-                        // Output field is display-only; state stays authoritative.
                         let _ = &output_text;
                     }
 
                     ui.add_space(10.0);
                     let trimmed = input_text.trim().to_string();
                     let can_translate = !trimmed.is_empty() && !loading;
+                    let ai_configured = app.data.prefs.ai_explanations_configured();
+                    let (ai_loading, ai_text, ai_error) = {
+                        let st = state_lock();
+                        (st.ai_loading, st.ai_text.clone(), st.ai_error.clone())
+                    };
+                    let ai_shortcut = std::mem::take(&mut app.global_ai_explain_requested);
+                    let mut ai_explain_clicked = false;
+                    let mut manual_translate_clicked = false;
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
@@ -380,29 +564,25 @@ fn show_panels_inner(
                             )
                             .clicked()
                         {
-                            let provider = app.data.prefs.translation_provider.clone();
-                            let deepl_key = app.data.prefs.deepl_api_key.clone();
-                            let lm_endpoint = app.data.prefs.lmstudio_endpoint.clone();
-                            let lm_model = app.data.prefs.lmstudio_model.clone();
-                            let src = from_lang.clone();
-                            let tgt = to_lang.clone();
-                            let text = trimmed.clone();
-                            let (tx, rx) = mpsc::channel();
-                            std::thread::spawn(move || {
-                                let _ = tx.send(crate::views::reader::translate_text(
-                                    &provider,
-                                    &deepl_key,
-                                    &lm_endpoint,
-                                    &lm_model,
-                                    &text,
-                                    &src,
-                                    &tgt,
-                                ));
-                            });
-                            let mut st = state_lock();
-                            st.receiver = Some(rx);
-                            st.loading = true;
-                            ui.ctx().request_repaint();
+                            manual_translate_clicked = true;
+                        }
+                        let ai_btn = ui.add_enabled(
+                            ai_configured && !ai_loading && !trimmed.is_empty(),
+                            egui::Button::new(format!(
+                                "{} [Ctrl+E]",
+                                tr(app, "reader.aiExplain", "Explain with AI")
+                            ))
+                            .fill(tokens.panel_strong)
+                            .min_size(egui::vec2(0.0, 34.0)),
+                        );
+                        if !ai_configured {
+                            ai_btn.on_hover_text(tr(
+                                app,
+                                "graphs.aiExplainNotConfigured",
+                                "AI is not configured. Add your API settings first.",
+                            ));
+                        } else if ai_btn.clicked() {
+                            ai_explain_clicked = true;
                         }
                         if loading {
                             ui.spinner();
@@ -420,6 +600,83 @@ fn show_panels_inner(
                                 .color(tokens.muted),
                         );
                     });
+                    if manual_translate_clicked
+                        || fire_debounced
+                        || (trigger_immediate && auto_allowed && !trimmed.is_empty())
+                    {
+                        if !trimmed.is_empty() {
+                            spawn_translation(
+                                app,
+                                trimmed.clone(),
+                                from_lang.clone(),
+                                to_lang.clone(),
+                                false,
+                            );
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    if (ai_explain_clicked || ai_shortcut)
+                        && ai_configured
+                        && !ai_loading
+                        && !trimmed.is_empty()
+                    {
+                        let endpoint = app.data.prefs.ai_endpoint.clone();
+                        let model = if app.data.prefs.ai_model.trim().is_empty() {
+                            "gpt-4o-mini".to_string()
+                        } else {
+                            app.data.prefs.ai_model.clone()
+                        };
+                        let api_key = app.data.prefs.ai_api_key.clone();
+                        let effort = app.data.prefs.ai_explanation_effort.clone();
+                        let target_locale = app.data.prefs.locale.clone();
+                        let src_name = locale_display_name(&from_lang);
+                        let tgt_name = locale_display_name(&to_lang);
+                        let system = format!(
+                            "You are an expert language-learning assistant. Explain the provided text, \
+                             grammar, idioms, and nuances clearly. Always reply in {target_locale}. Keep it concise."
+                        );
+                        let prompt = format!(
+                            "Explain and analyze this {src_name} text for a learner translating into {tgt_name}:\n\n{trimmed}"
+                        );
+                        let (tx, rx) = mpsc::channel();
+                        {
+                            let mut st = state_lock();
+                            st.ai_loading = true;
+                            st.ai_text = None;
+                            st.ai_error = None;
+                            st.ai_receiver = Some(rx);
+                        }
+                        std::thread::spawn(move || {
+                            crate::app::ai_explain_worker(
+                                &endpoint, &model, &api_key, &effort, &system, &prompt, &tx,
+                            );
+                        });
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(100));
+                    }
+
+                    if ai_loading {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(egui::RichText::new("Asking AI…").small().color(tokens.muted));
+                        });
+                    }
+                    if let Some(err) = ai_error {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(err).color(tokens.red));
+                    }
+                    if let Some(text) = ai_text {
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(tokens.panel_strong)
+                            .stroke(egui::Stroke::new(1.0, tokens.line))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(12))
+                            .show(ui, |ui| {
+                                crate::views::reader::render_simple_markdown(ui, &text, tokens);
+                            });
+                    }
 
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
@@ -431,12 +688,21 @@ fn show_panels_inner(
                             .clicked()
                         {
                             ui.ctx().copy_text(output_text.clone());
-                            app.set_status("Copied translation to clipboard.");
+                            app.set_status(tr(
+                                app,
+                                "translator.copyDone",
+                                "Copied to clipboard.",
+                            ));
                         }
                         if ui
                             .add_enabled(
                                 !trimmed.is_empty(),
-                                egui::Button::new("Open dictionary").fill(tokens.panel_strong),
+                                egui::Button::new(tr(
+                                    app,
+                                    "vocab.openDictionary",
+                                    "Open dictionary",
+                                ))
+                                .fill(tokens.panel_strong),
                             )
                             .clicked()
                         {

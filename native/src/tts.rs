@@ -603,7 +603,7 @@ mod audio_worker {
     }
 
     pub fn speak_word_async(text: String, lang: String, rate: String, use_edge: bool) {
-        if !use_edge || text.trim().is_empty() {
+        if text.trim().is_empty() {
             return;
         }
         let generation = SPEECH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
@@ -613,12 +613,117 @@ mod audio_worker {
                 if generation != SPEECH_GEN.load(Ordering::Acquire) {
                     return;
                 }
+                if !use_edge {
+                    speak_system_fallback(&text, &rate, generation);
+                    return;
+                }
                 if let Ok(mp3) = super::synthesize(&text, &lang, &rate, use_edge) {
                     if generation == SPEECH_GEN.load(Ordering::Acquire) {
                         let _ = sender().send(Msg::Speech { generation, mp3 });
                     }
+                    return;
+                }
+                if generation == SPEECH_GEN.load(Ordering::Acquire) {
+                    speak_system_fallback(&text, &rate, generation);
                 }
             });
+    }
+
+    static ACTIVE_PROC: OnceLock<std::sync::Mutex<Option<std::process::Child>>> = OnceLock::new();
+
+    fn active_proc() -> &'static std::sync::Mutex<Option<std::process::Child>> {
+        ACTIVE_PROC.get_or_init(|| std::sync::Mutex::new(None))
+    }
+
+    pub fn stop_system_fallback() {
+        SPEECH_GEN.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = active_proc().lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn speak_system_fallback(text: &str, rate_percent: &str, generation: u64) {
+        if generation != SPEECH_GEN.load(Ordering::Acquire) || text.trim().is_empty() {
+            return;
+        }
+        let child = {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt as _;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let rate = if rate_percent.starts_with('-') {
+                    "-2"
+                } else if rate_percent.starts_with("+2") || rate_percent.starts_with("+3") {
+                    "2"
+                } else {
+                    "0"
+                };
+                std::process::Command::new("powershell")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = [int]$env:WH_TTS_RATE; $s.Speak($env:WH_TTS_TEXT)",
+                    ])
+                    .env("WH_TTS_TEXT", text)
+                    .env("WH_TTS_RATE", rate)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .ok()
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = rate_percent;
+                std::process::Command::new("say")
+                    .arg("--")
+                    .arg(text)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .ok()
+            }
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+            {
+                let _ = rate_percent;
+                ["spd-say", "espeak-ng", "espeak"]
+                    .iter()
+                    .find_map(|bin| {
+                        std::process::Command::new(bin)
+                            .arg("--")
+                            .arg(text)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn()
+                            .ok()
+                    })
+            }
+        };
+        let Some(mut child) = child else {
+            return;
+        };
+        {
+            let mut guard = active_proc().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut old) = guard.take() {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
+            if generation != SPEECH_GEN.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            *guard = Some(child);
+        }
     }
 }
 
@@ -628,6 +733,15 @@ mod audio_worker {
 fn play_tones(tones: &'static [ToneSpec]) {
     audio_worker::play_tones(tones);
 }
+
+/// Cancel any pending or running async word speech (Edge or OS fallback).
+#[cfg(not(target_os = "android"))]
+pub fn stop_word_async() {
+    audio_worker::stop_system_fallback();
+}
+
+#[cfg(target_os = "android")]
+pub fn stop_word_async() {}
 
 /// Speak a single word asynchronously via Edge TTS on the shared audio worker.
 /// Calling it again cancels any earlier pending/active word utterance so rapid

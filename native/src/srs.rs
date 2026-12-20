@@ -289,6 +289,64 @@ pub fn schedule_first_learning_review(entry: &mut WordEntry) {
     entry.next_date = add_days_iso(1);
 }
 
+/// Canonical status transition matching classic `setEntryStatus`
+/// (`src/web/js/vocabulary/entry-state.ts`).
+pub fn set_entry_status(entry: &mut WordEntry, status: VocabStatus) -> VocabStatus {
+    let previous = entry.status;
+    let now = now_iso();
+    entry.status = status;
+    if previous != status {
+        entry.status_updated_at = now.clone();
+    }
+    if status == VocabStatus::Learning && previous != VocabStatus::Learning {
+        entry.learning_started_at = now.clone();
+        schedule_first_learning_review(entry);
+    }
+    if status == VocabStatus::Known && previous != VocabStatus::Known {
+        entry.known_at = now.clone();
+    }
+    entry.updated_at = now;
+    previous
+}
+
+/// Apply an SRS review grade AND apply classic status graduation/promotion
+/// (`review-card.ts`: graduate `quality >= 4 && interval >= 21` to Known;
+/// promote `quality < 3` or `New` to Learning) without clobbering the
+/// newly computed `next_date`.
+pub fn apply_review_with_status(entry: &mut WordEntry, quality: i32, algorithm: &str) {
+    apply_review(entry, quality, algorithm);
+    let computed_next_date = entry.next_date.clone();
+    if quality >= 4 && entry.interval >= 21 {
+        set_entry_status(entry, VocabStatus::Known);
+    } else if quality < 3 || entry.status == VocabStatus::New {
+        set_entry_status(entry, VocabStatus::Learning);
+    }
+    entry.next_date = computed_next_date;
+}
+
+/// Classic `isInTextReviewDue`: true only for Learning entries that are due
+/// today AND started learning strictly before today.
+pub fn is_in_text_review_due(entry: &WordEntry) -> bool {
+    if entry.status != VocabStatus::Learning || !is_due(entry) {
+        return false;
+    }
+    let today = today_iso();
+    let started = entry
+        .learning_started_at
+        .split('T')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if !started.is_empty() {
+        return started < today.as_str();
+    }
+    if entry.repetition > 0 {
+        return true;
+    }
+    let added = entry.added_at.split('T').next().unwrap_or("").trim();
+    !added.is_empty() && added < today.as_str()
+}
+
 pub fn ensure_srs_fields(entry: &mut WordEntry) {
     // `interval`/`repetition` are typed `i64` natively (always finite, and
     // their serde/default value is already the TS default 0), so only the

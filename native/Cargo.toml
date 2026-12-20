@@ -33,6 +33,7 @@ sha2 = "0.10"
 pdf-extract = "0.12"
 roxmltree = "0.20"
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [build-dependencies]
 zip = { version = "2", default-features = false, features = ["deflate"] }

@@ -959,6 +959,8 @@ fn hash_word_entry(map_key: &str, entry: &WordEntry) -> u64 {
     entry.source_title.hash(&mut h);
     entry.known_at.hash(&mut h);
     entry.status_updated_at.hash(&mut h);
+    entry.last_seen_at.hash(&mut h);
+    entry.encounter_count.hash(&mut h);
     entry.article.hash(&mut h);
     entry.image_url.len().hash(&mut h);
     if !entry.image_url.is_empty() {
@@ -1033,6 +1035,10 @@ fn hash_text_doc(text: &TextDoc) -> u64 {
     text.created_at.hash(&mut h);
     text.updated_at.hash(&mut h);
     text.position_chars.hash(&mut h);
+    text.source_url.hash(&mut h);
+    text.page_url.hash(&mut h);
+    text.blurb.hash(&mut h);
+    text.gutenberg_id.hash(&mut h);
     text.pdf_ocr_engine.hash(&mut h);
     text.pdf_ocr_pages.len().hash(&mut h);
     for p in &text.pdf_ocr_pages {
@@ -2372,6 +2378,225 @@ pub fn import_production_zip(zip_path: &Path) -> Result<(AppData, ImportReport),
 /// `dictionary_url`, so it is mirrored into every profile's
 /// `preferences.dictionaryUrl` and also exported as `pref:dictionaryUrl`.
 #[allow(dead_code)] // desktop-only caller (export view); unused on Android
+#[derive(Debug, Clone, Default)]
+pub struct MergeSummary {
+    pub words_added: usize,
+    pub words_updated: usize,
+    pub books_added: usize,
+    pub books_updated: usize,
+}
+
+/// Non-destructively merge an imported production dataset into `dest`,
+/// preferring newer `updated_at` timestamps and never deleting local words
+/// or books absent from `incoming`.
+pub fn merge_production_data(dest: &mut AppData, incoming: AppData) -> MergeSummary {
+    let mut summary = MergeSummary::default();
+    for (lang, inc_profile) in incoming.profiles {
+        let dst_profile = dest
+            .profiles
+            .entry(lang.clone())
+            .or_insert_with(|| Profile::new(&lang, &inc_profile.name));
+        if dst_profile.name.trim().is_empty() && !inc_profile.name.trim().is_empty() {
+            dst_profile.name = inc_profile.name.clone();
+        }
+        if dst_profile.dictionary_url.trim().is_empty() && !inc_profile.dictionary_url.trim().is_empty() {
+            dst_profile.dictionary_url = inc_profile.dictionary_url.clone();
+        }
+        if dst_profile.dictionary_mode.trim().is_empty() && !inc_profile.dictionary_mode.trim().is_empty() {
+            dst_profile.dictionary_mode = inc_profile.dictionary_mode.clone();
+        }
+        for (day, count) in inc_profile.reviews_by_day {
+            let entry = dst_profile.reviews_by_day.entry(day).or_insert(0);
+            if count > *entry {
+                *entry = count;
+            }
+        }
+        for bid in inc_profile.archived_book_ids {
+            if !dst_profile.archived_book_ids.contains(&bid) {
+                dst_profile.archived_book_ids.push(bid);
+            }
+        }
+        for bid in inc_profile.hidden_built_in_books {
+            if !dst_profile.hidden_built_in_books.contains(&bid) {
+                dst_profile.hidden_built_in_books.push(bid);
+            }
+        }
+        for (key, mut inc_word) in inc_profile.vocab {
+            if inc_word.context.trim().is_empty() && !inc_word.example.trim().is_empty() {
+                inc_word.context = inc_word.example.clone();
+            } else if inc_word.example.trim().is_empty() && !inc_word.context.trim().is_empty() {
+                inc_word.example = inc_word.context.clone();
+            }
+            match dst_profile.vocab.get_mut(&key) {
+                None => {
+                    dst_profile.vocab.insert(key, inc_word);
+                    summary.words_added += 1;
+                }
+                Some(existing) => {
+                    if !inc_word.updated_at.is_empty() && inc_word.updated_at > existing.updated_at {
+                        *existing = inc_word;
+                        summary.words_updated += 1;
+                    }
+                }
+            }
+        }
+    }
+    for inc_text in incoming.texts {
+        if let Some(existing) = dest.texts.iter_mut().find(|t| t.id == inc_text.id) {
+            if !inc_text.updated_at.is_empty() && inc_text.updated_at > existing.updated_at {
+                let keep_source_path = if inc_text.source_path.is_empty() {
+                    existing.source_path.clone()
+                } else {
+                    inc_text.source_path.clone()
+                };
+                *existing = inc_text;
+                existing.source_path = keep_source_path;
+                summary.books_updated += 1;
+            }
+        } else {
+            dest.texts.push(inc_text);
+            summary.books_added += 1;
+        }
+    }
+    for (text_id, inc_bookmarks) in incoming.prefs.reader_bookmarks {
+        let list = dest.prefs.reader_bookmarks.entry(text_id).or_default();
+        for bm in inc_bookmarks {
+            if !list.iter().any(|existing| existing.id == bm.id) {
+                list.push(bm);
+            }
+        }
+        list.sort_by_key(|b| (b.offset, b.page));
+    }
+    for (lang, text_id) in incoming.prefs.last_read_text_ids {
+        dest.prefs.last_read_text_ids.entry(lang).or_insert(text_id);
+    }
+    for (id, pos) in incoming.prefs.builtin_positions {
+        let slot = dest.prefs.builtin_positions.entry(id).or_insert(0);
+        if pos > *slot {
+            *slot = pos;
+        }
+    }
+    summary
+}
+
+/// Export a classic-compatible words-only transfer ZIP (`scope: "vocabulary"`),
+/// omitting books and images so it can be merged safely across devices.
+pub fn export_production_words_zip(zip_path: &Path, data: &AppData) -> Result<usize, String> {
+    if let Some(parent) = zip_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let mut tmp_zip_os = zip_path.as_os_str().to_os_string();
+    tmp_zip_os.push(format!(".{}.tmp", std::process::id()));
+    let tmp_zip_path = PathBuf::from(tmp_zip_os);
+    let file = std::fs::File::create(&tmp_zip_path)
+        .map_err(|e| format!("could not create export {}: {e}", zip_path.display()))?;
+    let mut zip = zip::ZipWriter::new(file);
+    let mut entries = 0usize;
+
+    let mut manifest = Mapping::new();
+    manifest.insert("format".into(), "wordhunter-transfer".into());
+    manifest.insert("schemaVersion".into(), 1i64.into());
+    manifest.insert("appVersion".into(), env!("CARGO_PKG_VERSION").into());
+    manifest.insert("exportedAt".into(), now_millis().to_string().into());
+    manifest.insert("scope".into(), "vocabulary".into());
+    write_export_zip_yaml(&mut zip, "manifest.yaml", &Value::Mapping(manifest))?;
+    entries += 1;
+
+    for (lang, profile) in &data.profiles {
+        let key = format!("profile:{lang}");
+        let envelope = export_envelope(
+            &key,
+            "profile",
+            profile_export_payload(
+                profile,
+                &data.prefs.dictionary_url,
+                &data.prefs.dictionary_mode,
+            ),
+            now_millis(),
+        );
+        write_export_zip_yaml(
+            &mut zip,
+            &format!("records/{}.yaml", stable_hash_hex(&key)),
+            &envelope,
+        )?;
+        entries += 1;
+        for (map_key, entry) in &profile.vocab {
+            let vkey = format!("vocab:{lang}:{map_key}");
+            let envelope = export_envelope(
+                &vkey,
+                "vocab",
+                vocab_export_payload(map_key, entry),
+                now_millis(),
+            );
+            write_export_zip_yaml(
+                &mut zip,
+                &format!("words/{}.yaml", stable_hash_hex(&vkey)),
+                &envelope,
+            )?;
+            entries += 1;
+        }
+    }
+
+    zip.finish().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_zip_path);
+        format!("could not finish export {}: {e}", zip_path.display())
+    })?;
+    if std::fs::rename(&tmp_zip_path, zip_path).is_err() {
+        let _ = std::fs::remove_file(zip_path);
+        std::fs::rename(&tmp_zip_path, zip_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_zip_path);
+            format!("could not finalize export {}: {e}", zip_path.display())
+        })?;
+    }
+    Ok(entries)
+}
+
+/// Write Tauri's `<config_dir>/WordHunter-data-dir.txt` relocation pointer.
+pub fn write_custom_data_dir_override(dir: &Path) -> Result<(), String> {
+    if !dir.is_absolute() {
+        return Err("Data folder path must be absolute.".to_string());
+    }
+    let config_dir = {
+        #[cfg(windows)]
+        {
+            std::env::var("APPDATA")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::env::var("HOME")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|h| PathBuf::from(h).join("Library/Application Support"))
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::env::var("XDG_CONFIG_HOME")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var("HOME")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .map(|h| PathBuf::from(h).join(".config"))
+                })
+        }
+    }
+    .ok_or_else(|| "Could not determine OS configuration directory.".to_string())?;
+    std::fs::create_dir_all(&config_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    write_file_atomic(
+        &config_dir.join("WordHunter-data-dir.txt"),
+        &dir.to_string_lossy(),
+    )
+    .map_err(|e| e.to_string())
+}
+
 pub fn export_production_zip(
     zip_path: &Path,
     data: &AppData,
@@ -2818,12 +3043,17 @@ fn vocab_export_payload(map_key: &str, entry: &WordEntry) -> Value {
     payload.insert("translation".into(), entry.translation.clone().into());
     payload.insert("note".into(), entry.note.clone().into());
     let mut examples: Vec<String> = Vec::new();
-    if !entry.example.is_empty() {
-        examples.push(entry.example.clone());
+    let primary = entry.primary_context();
+    if !primary.is_empty() {
+        examples.push(primary.to_string());
     }
     for ex in &entry.extra_examples {
-        if !ex.is_empty() {
-            examples.push(ex.clone());
+        let t = ex.trim();
+        if !t.is_empty() && !examples.iter().any(|e| e == t) {
+            examples.push(t.to_string());
+        }
+        if examples.len() >= 3 {
+            break;
         }
     }
     if !examples.is_empty() {
@@ -2834,6 +3064,12 @@ fn vocab_export_payload(map_key: &str, entry: &WordEntry) -> Value {
     }
     if !entry.status_updated_at.is_empty() {
         payload.insert("statusUpdatedAt".into(), entry.status_updated_at.clone().into());
+    }
+    if !entry.last_seen_at.is_empty() {
+        payload.insert("lastSeenAt".into(), entry.last_seen_at.clone().into());
+    }
+    if entry.encounter_count > 0 {
+        payload.insert("encounterCount".into(), (entry.encounter_count as i64).into());
     }
     payload.insert("repetition".into(), entry.repetition.into());
     payload.insert("interval".into(), entry.interval.into());
@@ -3258,6 +3494,18 @@ fn text_export_payload_preserving(text: &TextDoc, preserved_raw_text: Option<&st
     }
     if !text.pdf_ocr_engine.is_empty() {
         payload.insert("pdfOcrEngine".into(), text.pdf_ocr_engine.clone().into());
+    }
+    if !text.source_url.is_empty() {
+        payload.insert("sourceUrl".into(), text.source_url.clone().into());
+    }
+    if !text.page_url.is_empty() {
+        payload.insert("pageUrl".into(), text.page_url.clone().into());
+    }
+    if !text.blurb.is_empty() {
+        payload.insert("blurb".into(), text.blurb.clone().into());
+    }
+    if let Some(gid) = text.gutenberg_id {
+        payload.insert("gutenbergId".into(), (gid as i64).into());
     }
     Value::Mapping(payload)
 }
@@ -4114,7 +4362,18 @@ fn map_word_entry(data: &Value, identity_fallback: &str) -> WordEntry {
     }
     entry.known_at = first_nonempty(data, &["knownAt", "known_at"]);
     entry.status_updated_at = first_nonempty(data, &["statusUpdatedAt", "status_updated_at"]);
+    entry.last_seen_at = first_nonempty(data, &["lastSeenAt", "last_seen_at"]);
+    entry.encounter_count = yget(data, "encounterCount")
+        .or_else(|| yget(data, "encounter_count"))
+        .and_then(yi64)
+        .map(|v| v.max(0) as u32)
+        .unwrap_or(0);
     entry.context = ystr(data, "context");
+    if entry.context.trim().is_empty() && !entry.example.trim().is_empty() {
+        entry.context = entry.example.clone();
+    } else if entry.example.trim().is_empty() && !entry.context.trim().is_empty() {
+        entry.example = entry.context.clone();
+    }
     entry.source_title = first_nonempty(data, &["sourceTitle", "source_title", "textTitle"]);
     entry.article = ystr(data, "article");
     entry.image_url = first_nonempty(data, &["imageUrl", "image_url"]);
@@ -4234,6 +4493,16 @@ fn map_text_doc(record: &ParsedRecord) -> Option<TextDoc> {
         // Local-only PDF source path (native model); production records
         // carry no such path, so imported texts start without one.
         source_path: String::new(),
+        source_url: first_nonempty(data, &["sourceUrl", "source_url"]),
+        page_url: first_nonempty(data, &["pageUrl", "page_url"]),
+        blurb: ystr(data, "blurb"),
+        gutenberg_id: yget(data, "gutenbergId")
+            .or_else(|| yget(data, "gutenberg_id"))
+            .and_then(|v| match v {
+                Value::Number(n) => n.as_u64(),
+                Value::String(s) => s.trim().parse::<u64>().ok(),
+                _ => None,
+            }),
         kind: if record.kind == "book" {
             "book".to_string()
         } else {

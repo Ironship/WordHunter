@@ -138,8 +138,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
-                    // Pocket guidance (production shows this panel on Pocket only).
-                    if ui.available_width() < 700.0 {
+                    // Pocket guidance (Android only).
+                    if cfg!(target_os = "android") {
                         section(
                             ui,
                             app,
@@ -153,11 +153,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 subheading(ui, &tokens, app, "help.pocketTransferTitle");
                                 para(ui, &tokens, app, "help.pocketTransferBody");
                                 ui.label(
-                                    egui::RichText::new(
-                                        "Note: importing a backup ZIP replaces the current library and vocabulary.",
-                                    )
-                                    .size(13.0)
-                                    .color(tokens.muted),
+                                    egui::RichText::new(app.t("transfer.mergeHint"))
+                                        .size(13.0)
+                                        .color(tokens.muted),
                                 );
                                 ui.add_space(6.0);
                                 subheading(ui, &tokens, app, "help.pocketLimitsTitle");
@@ -391,7 +389,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             link_bullet(
                                 ui,
                                 &tokens,
-                                "License (MIT):",
+                                "License (AGPL-3.0-or-later):",
                                 "https://github.com/Ironship/WordHunter/blob/main/LICENSE",
                             );
                             bullets(

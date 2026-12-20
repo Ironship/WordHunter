@@ -30,6 +30,11 @@ struct LibraryState {
     new_tags: String,
     new_level: String,
     new_content: String,
+    new_cover_url: String,
+    new_kind: String,
+    pending_source_path: String,
+    pending_ocr_pages: Vec<crate::model::PdfOcrPage>,
+    pending_ocr_engine: String,
     import_type: String,
     mobile_import_open: bool,
     mobile_filters_open: bool,
@@ -41,6 +46,9 @@ struct LibraryState {
     cached_rows: Vec<RowData>,
     file_import_rx: Option<mpsc::Receiver<BgFileImportOutcome>>,
     file_import_label: String,
+    file_import_started: Option<std::time::Instant>,
+    file_import_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pending_ocr_confirm: Option<(std::path::PathBuf, String, String, String)>,
     youtube_url: String,
     confirming_delete: Option<String>,
     /// In-flight WoW post-import auto-translation batch (key -> translation).
@@ -114,8 +122,11 @@ struct RowData {
     title: String,
     author: String,
     level: String,
+    tags: Vec<String>,
     cover_url: String,
     kind: String,
+    page_url: String,
+    gutenberg_id: Option<u64>,
     is_builtin: bool,
     description: String,
     words: usize,
@@ -181,6 +192,10 @@ fn add_text(
         cover_url: cover_url.to_string(),
         content: content.to_string(),
         source_path: source_path.to_string(),
+        source_url: String::new(),
+        page_url: String::new(),
+        blurb: String::new(),
+        gutenberg_id: None,
         kind: kind.to_string(),
         created_at: now.clone(),
         updated_at: now,
@@ -200,18 +215,14 @@ fn add_text(
     app.goto(View::Reader);
 }
 
-/// Cap for the post-import auto-translation batch (production translates
-/// every collected entry; native bounds the background work).
-const WOW_AUTO_TRANSLATE_CAP: usize = 50;
+/// Import a WordHunterWoW SavedVariables (.lua) file (also reused from Export view).
+pub(crate) fn import_wow_addon_file(app: &mut WordHunterApp, path: &Path) {
+    import_wow_addon(app, path);
+}
 
 /// Import a WordHunterWoW SavedVariables (.lua) file: vocabulary rows merged
 /// into the current (German-only, as in production) profile following
-/// `mergeWordHunterWowEntry` in `wow-addon-format.ts`. Existing entries keep
-/// their SRS scheduling; status/translation/note are only taken from the
-/// import when the imported change is at least as new as the local one (or
-/// the local field is empty). The row's quest context becomes the entry's
-/// `example` sentence (production prepends it to `examples`, which the
-/// native store maps onto the single `example` field).
+/// `mergeWordHunterWowEntry` in `wow-addon-format.ts`.
 fn import_wow_addon(app: &mut WordHunterApp, path: &Path) {
     // Production checks the size before the German-profile gate.
     if let Ok(meta) = std::fs::metadata(path) {
@@ -306,18 +317,26 @@ fn import_wow_addon(app: &mut WordHunterApp, path: &Path) {
         } else {
             0
         };
-        let local_status_ms = local_updated_ms;
+        let local_status_ms = if existed && !entry.status_updated_at.is_empty() {
+            wow_iso_ms(&entry.status_updated_at)
+        } else {
+            local_updated_ms
+        };
 
         let imported_status_ms = row.status_changed_at.saturating_mul(1000);
         if imported_status_ms >= local_status_ms {
             let status_iso = wow_unix_iso(row.status_changed_at);
             if entry.status == row.status {
+                if imported_status_ms > local_status_ms {
+                    entry.status_updated_at = status_iso.clone();
+                }
                 if imported_status_ms > local_updated_ms {
                     entry.updated_at = status_iso;
                 }
             } else {
                 let previous = entry.status;
                 entry.status = row.status;
+                entry.status_updated_at = status_iso.clone();
                 if row.status == VocabStatus::Learning && previous != VocabStatus::Learning {
                     entry.learning_started_at = status_iso.clone();
                     // setEntryStatus -> scheduleFirstLearningReview(entry, statusIso)
@@ -334,6 +353,9 @@ fn import_wow_addon(app: &mut WordHunterApp, path: &Path) {
                 || entry.translation.is_empty())
         {
             entry.translation = row.translation.clone();
+            entry.translation_source.clear();
+            entry.translation_language.clear();
+            entry.translation_auto_rejected = false;
             entry.updated_at = wow_unix_iso(row.updated_at);
         }
         if !row.note.is_empty()
@@ -349,7 +371,14 @@ fn import_wow_addon(app: &mut WordHunterApp, path: &Path) {
         {
             entry.added_at = wow_unix_iso(row.first_seen_at);
         }
-        // lastSeenAt/encounterCount have no native WordEntry fields.
+        if row.last_seen_at > 0
+            && row.last_seen_at.saturating_mul(1000) >= wow_iso_ms(&entry.last_seen_at)
+        {
+            entry.last_seen_at = wow_unix_iso(row.last_seen_at);
+        }
+        if row.encounter_count > 0 {
+            entry.encounter_count = entry.encounter_count.max(row.encounter_count as u32);
+        }
 
         let source_context = if !row.context.is_empty() && !row.quest_title.is_empty() {
             format!("[WoW: {}] {}", row.quest_title, row.context)
@@ -358,8 +387,7 @@ fn import_wow_addon(app: &mut WordHunterApp, path: &Path) {
         };
         if let Some(sentence) = wow_sentence_for_word(&source_context, &row.word, &canonical, "de")
         {
-            if entry.example != sentence {
-                entry.example = sentence;
+            if entry.record_context(&sentence) {
                 entry.updated_at = now_iso();
             }
         }
@@ -368,12 +396,10 @@ fn import_wow_addon(app: &mut WordHunterApp, path: &Path) {
         if row_changed {
             changed += 1;
         }
-        // Production collects every non-ignored entry without a translation
-        // after the merge; ignored entries stay untranslated.
+        // Production collects every non-ignored entry without a translation after merge.
         if (row_changed || !existed)
             && entry.status != VocabStatus::Ignored
             && entry.translation.trim().is_empty()
-            && translate_candidates.len() < WOW_AUTO_TRANSLATE_CAP
             && translate_seen.insert(key.clone())
         {
             let word = if entry.word.trim().is_empty() {
@@ -729,11 +755,7 @@ fn open_edit_book(app: &mut WordHunterApp, id: &str) {
         return;
     };
     let readonly_text = !doc.pdf_ocr_pages.is_empty()
-        || doc.id.starts_with("mw-")
-        || matches!(
-            doc.kind.to_ascii_lowercase().as_str(),
-            "gutenberg" | "wikipedia" | "wikinews" | "book"
-        );
+        || matches!(doc.kind.to_ascii_lowercase().as_str(), "gutenberg" | "book");
     let tags_joined = crate::model::clean_tag_list(&doc.tags).join(", ");
     let original = edit_snapshot(
         &doc.title,
@@ -849,7 +871,7 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             level.clone()
                         })
                         .show_ui(ui, |ui| {
-                            for option in ["", "A1", "A2", "B1", "B2", "C1", "C2"] {
+                            for option in ["", "Beginner", "A1", "A2", "B1", "B2", "C1", "C2"] {
                                 let label = if option.is_empty() {
                                     tr(app, "discover.levelAny", "Any")
                                 } else {
@@ -1092,6 +1114,11 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         st.edit_cover = cover.clone();
         st.edit_text = text.clone();
     }
+    if ui.ctx().input(|i| {
+        i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::S)
+    }) {
+        save_clicked = true;
+    }
     if save_clicked {
         if title.trim().is_empty() || (!readonly_text && text.trim().is_empty()) {
             app.set_status(tr(app, "toast.emptyFields", "Fill in the title and text."));
@@ -1328,25 +1355,23 @@ fn poll_youtube_captions(app: &mut WordHunterApp) -> bool {
                         (title, String::new(), String::new())
                     }
                 };
-                let lang = if captured_lang.trim().is_empty() {
+                let _lang = if captured_lang.trim().is_empty() {
                     app.current_lang()
                 } else {
                     captured_lang
                 };
-                add_text(
-                    app,
+                add_text_to_import_form(
                     &title,
                     &author,
-                    &lang,
                     &text,
-                    "youtube",
-                    "",
                     &cover,
+                    "youtube",
                     "",
                     Vec::new(),
                     "",
                 );
                 state_lock().youtube_url.clear();
+                app.set_status(format!("Loaded YouTube captions into Import form: {title}"));
             }
             false
         }
@@ -2005,7 +2030,58 @@ fn read_plain_text_capped(path: &Path) -> Result<String, String> {
     if meta.len() > MAX_PLAIN_TEXT_IMPORT_BYTES {
         return Err("Text file exceeds the 32 MiB import limit.".to_string());
     }
-    std::fs::read_to_string(path).map_err(|e| format!("Could not import file: {e}"))
+    let bytes = std::fs::read(path).map_err(|e| format!("Could not import file: {e}"))?;
+    Ok(crate::import_formats::decode_text_bytes(&bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_text_to_import_form(
+    title: &str,
+    author: &str,
+    content: &str,
+    cover_url: &str,
+    kind: &str,
+    source_path: &str,
+    ocr_pages: Vec<crate::model::PdfOcrPage>,
+    ocr_engine: &str,
+) {
+    let mut st = state_lock();
+    st.import_type = "files".to_string();
+    st.new_title = title.to_string();
+    st.new_author = author.to_string();
+    st.new_content = content.to_string();
+    st.new_cover_url = cover_url.to_string();
+    st.new_kind = kind.to_string();
+    st.pending_source_path = source_path.to_string();
+    st.pending_ocr_pages = ocr_pages;
+    st.pending_ocr_engine = ocr_engine.to_string();
+    st.mobile_import_open = true;
+}
+
+fn fold_diacritics(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars().flat_map(|c| c.to_lowercase()) {
+        let mapped = match c {
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' | 'ą' => 'a',
+            'ć' | 'č' | 'ç' => 'c',
+            'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ę' | 'ě' => 'e',
+            'í' | 'ì' | 'î' | 'ï' | 'ī' => 'i',
+            'ł' => 'l',
+            'ń' | 'ň' | 'ñ' => 'n',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ō' => 'o',
+            'ř' | 'ś' | 'š' | 'ş' => 's',
+            'ú' | 'ù' | 'û' | 'ü' | 'ū' | 'ů' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'ź' | 'ż' | 'ž' => 'z',
+            'ß' => {
+                out.push_str("ss");
+                continue;
+            }
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
 }
 
 fn poll_bg_file_import(app: &mut WordHunterApp) -> bool {
@@ -2014,10 +2090,20 @@ fn poll_bg_file_import(app: &mut WordHunterApp) -> bool {
     };
     match rx.try_recv() {
         Ok(outcome) => {
-            state_lock().file_import_label.clear();
+            let cancelled = {
+                let mut st = state_lock();
+                st.file_import_label.clear();
+                st.file_import_started = None;
+                st.file_import_cancel
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+            };
             #[cfg(target_os = "android")]
             if outcome.extension != "pdf" && !outcome.source_path.is_empty() {
                 let _ = std::fs::remove_file(&outcome.source_path);
+            }
+            if cancelled {
+                app.set_status(tr(app, "import.ocrCancelled", "Import cancelled."));
+                return false;
             }
             match outcome.result {
                 Ok((content, _cover, _author, _pages, _engine)) if content.trim().is_empty() => {
@@ -2029,19 +2115,20 @@ fn poll_bg_file_import(app: &mut WordHunterApp) -> bool {
                     } else {
                         ""
                     };
-                    add_text(
-                        app,
+                    add_text_to_import_form(
                         &outcome.title,
                         &author,
-                        &outcome.lang,
                         &content,
-                        "file",
-                        "",
                         cover.as_deref().unwrap_or(""),
+                        "file",
                         keep_source_path,
                         ocr_pages,
                         &ocr_engine,
                     );
+                    app.set_status(format!(
+                        "Loaded '{}' into Import form — review and click Add to library.",
+                        outcome.title
+                    ));
                 }
                 Err(e) => app.set_status(e),
             }
@@ -2052,7 +2139,9 @@ fn poll_bg_file_import(app: &mut WordHunterApp) -> bool {
             true
         }
         Err(mpsc::TryRecvError::Disconnected) => {
-            state_lock().file_import_label.clear();
+            let mut st = state_lock();
+            st.file_import_label.clear();
+            st.file_import_started = None;
             app.set_status("File import stopped unexpectedly.");
             false
         }
@@ -2080,52 +2169,27 @@ fn import_picked_file(app: &mut WordHunterApp, path: &Path) {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Untitled".to_string());
     let path_owned = path.to_path_buf();
-    let source_path = path.to_string_lossy().into_owned();
+    let _source_path = path.to_string_lossy().into_owned();
+    let is_ocr_file = matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp" | "pdf");
     let is_heavy = matches!(
         extension.as_str(),
         "epub" | "pdf" | "jpg" | "jpeg" | "png" | "webp" | "mobi" | "azw" | "azw3"
     );
-    if is_heavy {
-        if state_lock().file_import_rx.is_some() {
+    if is_ocr_file && !cfg!(target_os = "android") {
+        let mut st = state_lock();
+        if st.file_import_rx.is_some() {
             app.set_status("Another file import is already running.");
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        {
-            let mut st = state_lock();
-            st.file_import_rx = Some(rx);
-            st.file_import_label = format!("Importing {title}…");
-        }
-        app.set_status(format!("Importing {title}…"));
-        let ext_bg = extension.clone();
-        let lang_bg = lang.clone();
-        std::thread::spawn(move || {
-            let result: FileImportResult = match ext_bg.as_str() {
-                "epub" => crate::import_formats::epub_text_and_cover(&path_owned)
-                    .map(|(text, cover, author)| (text, cover, author, Vec::new(), String::new())),
-                "pdf" => crate::import_formats::pdf_import(&path_owned, &lang_bg)
-                    .map(|(text, pages, engine)| (text, None, String::new(), pages, engine)),
-                "jpg" | "jpeg" | "png" | "webp" => {
-                    crate::import_formats::image_ocr_import(&path_owned, &lang_bg)
-                        .map(|(text, pages, engine)| (text, None, String::new(), pages, engine))
-                }
-                "mobi" | "azw" | "azw3" => crate::import_formats::mobi_text_and_cover(&path_owned)
-                    .map(|(text, cover, author)| (text, cover, author, Vec::new(), String::new())),
-                _ => read_plain_text_capped(&path_owned)
-                    .map(|text| (text, None, String::new(), Vec::new(), String::new())),
-            };
-            let _ = tx.send(BgFileImportOutcome {
-                title,
-                lang: lang_bg,
-                extension: ext_bg,
-                source_path,
-                result,
-            });
-        });
+        st.pending_ocr_confirm = Some((path_owned, title, lang, extension));
+        return;
+    }
+    if is_heavy {
+        start_bg_heavy_import(app, path_owned, title, lang, extension);
         return;
     }
     let imported: FileImportResult = match extension.as_str() {
-        "srt" | "vtt" => crate::import_formats::subtitle_text(path)
+        "srt" | "vtt" | "ass" | "ssa" => crate::import_formats::subtitle_text(path)
             .map(|text| (text, None, String::new(), Vec::new(), String::new())),
         _ => read_plain_text_capped(path)
             .map(|text| (text, None, String::new(), Vec::new(), String::new())),
@@ -2137,24 +2201,80 @@ fn import_picked_file(app: &mut WordHunterApp, path: &Path) {
             app.set_status("Imported file is empty.");
         }
         Ok((content, cover, author, ocr_pages, ocr_engine)) => {
-            add_text(
-                app,
+            add_text_to_import_form(
                 &title,
                 &author,
-                &lang,
                 &content,
-                "file",
-                "",
                 cover.as_deref().unwrap_or(""),
+                "file",
                 "",
                 ocr_pages,
                 &ocr_engine,
             );
+            app.set_status(format!(
+                "Loaded '{title}' into Import form — review and click Add to library."
+            ));
         }
         Err(e) => {
             app.set_status(e);
         }
     }
+}
+
+fn start_bg_heavy_import(
+    app: &mut WordHunterApp,
+    path_owned: std::path::PathBuf,
+    title: String,
+    lang: String,
+    extension: String,
+) {
+    if state_lock().file_import_rx.is_some() {
+        app.set_status("Another file import is already running.");
+        return;
+    }
+    let source_path = path_owned.to_string_lossy().into_owned();
+    let (tx, rx) = mpsc::channel();
+    {
+        let mut st = state_lock();
+        st.file_import_cancel
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        st.file_import_rx = Some(rx);
+        st.file_import_label = format!("Importing {title}…");
+        st.file_import_started = Some(std::time::Instant::now());
+    }
+    app.set_status(format!("Importing {title}…"));
+    let ext_bg = extension.clone();
+    let lang_bg = lang.clone();
+    std::thread::spawn(move || {
+        let mut resolved_title = title;
+        let result: FileImportResult = match ext_bg.as_str() {
+            "epub" => {
+                let opf_title = crate::import_formats::epub_title(&path_owned);
+                if !opf_title.trim().is_empty() {
+                    resolved_title = opf_title;
+                }
+                crate::import_formats::epub_text_and_cover(&path_owned)
+                    .map(|(text, cover, author)| (text, cover, author, Vec::new(), String::new()))
+            }
+            "pdf" => crate::import_formats::pdf_import(&path_owned, &lang_bg)
+                .map(|(text, pages, engine)| (text, None, String::new(), pages, engine)),
+            "jpg" | "jpeg" | "png" | "webp" => {
+                crate::import_formats::image_ocr_import(&path_owned, &lang_bg)
+                    .map(|(text, pages, engine)| (text, None, String::new(), pages, engine))
+            }
+            "mobi" | "azw" | "azw3" => crate::import_formats::mobi_text_and_cover(&path_owned)
+                .map(|(text, cover, author)| (text, cover, author, Vec::new(), String::new())),
+            _ => read_plain_text_capped(&path_owned)
+                .map(|text| (text, None, String::new(), Vec::new(), String::new())),
+        };
+        let _ = tx.send(BgFileImportOutcome {
+            title: resolved_title,
+            lang: lang_bg,
+            extension: ext_bg,
+            source_path,
+            result,
+        });
+    });
 }
 
 fn paint_segmented_bar(
@@ -2309,6 +2429,10 @@ fn show_move_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     }
     if do_move {
+        app.data
+            .prefs
+            .last_read_text_ids
+            .retain(|_, v| v != &book_id);
         if let Some(old_profile) = app.data.profiles.get_mut(&book_lang) {
             old_profile.archived_book_ids.retain(|id| id != &book_id);
         }
@@ -2360,7 +2484,7 @@ fn show_import_card(
                     .color(tokens.muted),
             );
             ui.label(
-                egui::RichText::new("Import")
+                egui::RichText::new(tr(app, "import.heading", "Import"))
                     .size(22.0)
                     .strong()
                     .font(crate::app::heading_font(22.0, &app.data.prefs.theme))
@@ -2565,17 +2689,16 @@ fn show_import_card(
                 #[cfg(not(target_os = "android"))]
                 {
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Text", &["txt", "md"])
+                        .add_filter("Text", &["txt", "md", "markdown"])
                         .add_filter("EPUB", &["epub"])
                         .add_filter("PDF", &["pdf"])
-                        .add_filter("Subtitles", &["srt", "vtt"])
+                        .add_filter("Subtitles", &["srt", "vtt", "ass", "ssa"])
                         .add_filter("Images (OCR)", &["jpg", "jpeg", "png", "webp"])
                         .add_filter("Ebooks", &["mobi", "azw", "azw3"])
                         .add_filter("WordHunterWoW SavedVariables", &["lua"])
                         .pick_file()
                     {
                         import_picked_file(app, &path);
-                        imported_file_ok = true;
                     }
                 }
                 #[cfg(target_os = "android")]
@@ -2593,24 +2716,29 @@ fn show_import_card(
                 .small()
                 .color(tokens.muted),
             );
-            ui.add_space(8.0);
-            egui::Frame::new()
-                .fill(tokens.panel_strong.gamma_multiply(0.85))
-                .stroke(egui::Stroke::new(1.0, tokens.line))
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(
-                            "OCR supports Chinese, English, Japanese, Latin, East Slavic and Greek scripts via tesseract/pdftoppm or the PaddleOCR runner.",
-                        )
-                        .small()
-                        .color(tokens.ink),
-                    );
-                });
+            #[cfg(not(target_os = "android"))]
+            {
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(tokens.panel_strong.gamma_multiply(0.85))
+                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "OCR supports Chinese, English, Japanese, Latin, East Slavic and Greek scripts via tesseract/pdftoppm or the PaddleOCR runner.",
+                            )
+                            .small()
+                            .color(tokens.ink),
+                        );
+                    });
+            }
             ui.add_space(10.0);
 
             // --- Paste-to-add fields ---
+            let mut pick_import_cover = false;
+            let mut clear_import_cover = false;
             let mut st = state_lock();
             let active_lang = app.current_lang();
             let field_label = |ui: &mut egui::Ui, text: String| {
@@ -2638,11 +2766,49 @@ fn show_import_card(
             );
             ui.add_space(4.0);
             field_label(ui, tr(app, "import.level", "Level (optional)"));
-            ui.add(
-                egui::TextEdit::singleline(&mut st.new_level)
-                    .hint_text("A1, B1…")
-                    .desired_width(ui.available_width()),
-            );
+            egui::ComboBox::from_id_salt("import-level-select")
+                .selected_text(if st.new_level.is_empty() {
+                    tr(app, "discover.levelAny", "Any")
+                } else {
+                    st.new_level.clone()
+                })
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    for opt in ["", "Beginner", "A1", "A2", "B1", "B2", "C1", "C2"] {
+                        let lbl = if opt.is_empty() {
+                            tr(app, "discover.levelAny", "Any")
+                        } else {
+                            opt.to_string()
+                        };
+                        if ui.selectable_label(st.new_level == opt, lbl).clicked() {
+                            st.new_level = opt.to_string();
+                        }
+                    }
+                });
+            ui.add_space(4.0);
+            field_label(ui, tr(app, "import.cover", "Cover (optional)"));
+            ui.horizontal(|ui| {
+                if !st.new_cover_url.trim().is_empty() {
+                    let (crect, _) =
+                        ui.allocate_exact_size(egui::vec2(48.0, 68.0), egui::Sense::hover());
+                    crate::views::flashcards::paint_cover_image(ui, &st.new_cover_url, crect);
+                }
+                ui.vertical(|ui| {
+                    if ui
+                        .small_button(tr(app, "editBook.changeCover", "Choose cover…"))
+                        .clicked()
+                    {
+                        pick_import_cover = true;
+                    }
+                    if !st.new_cover_url.trim().is_empty()
+                        && ui
+                            .small_button(tr(app, "editBook.deleteCover", "Remove cover"))
+                            .clicked()
+                    {
+                        clear_import_cover = true;
+                    }
+                });
+            });
             ui.add_space(4.0);
             field_label(ui, tr(app, "import.text", "Text"));
             ui.add(
@@ -2677,6 +2843,34 @@ fn show_import_card(
                     st.new_tags.clone(),
                 ));
             }
+            if clear_import_cover {
+                st.new_cover_url.clear();
+            }
+            drop(st);
+            if pick_import_cover {
+                #[cfg(not(target_os = "android"))]
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Cover image", &["jpg", "jpeg", "png", "webp", "gif"])
+                    .pick_file()
+                {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        if (bytes.len() as u64) <= crate::import_formats::EPUB_COVER_MAX_BYTES {
+                            let path_str = path.to_string_lossy();
+                            state_lock().new_cover_url = format!(
+                                "data:{};base64,{}",
+                                crate::import_formats::mime_from_path(&path_str),
+                                crate::import_formats::base64_encode(&bytes)
+                            );
+                        } else {
+                            app.set_status(tr(
+                                app,
+                                "toast.coverTooBig",
+                                "Cover is too large (max ~1.5 MB).",
+                            ));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2697,8 +2891,58 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     if poll_bg_file_import(app) {
         ui.ctx().request_repaint_after_secs(0.15);
     }
-    let bg_import_label = state_lock().file_import_label.clone();
+    let (bg_import_label, bg_started, ocr_confirm) = {
+        let st = state_lock();
+        (
+            st.file_import_label.clone(),
+            st.file_import_started,
+            st.pending_ocr_confirm.clone(),
+        )
+    };
+    if let Some((path, title, lang, ext)) = ocr_confirm {
+        let mut start_now = false;
+        let mut cancel_now = false;
+        egui::Window::new(tr(app, "import.ocrWholeBookTitle", "Import PDF / Image?"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(400.0)
+            .show(ui.ctx(), |ui| {
+                ui.set_width(380.0);
+                ui.label(format!(
+                    "Start importing '{title}' (.{ext})? Scanned PDFs and images run OCR in the background and may take a moment."
+                ));
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(tr(app, "import.ocrWholeBookStart", "Start"))
+                                    .color(tokens.accent_ink),
+                            )
+                            .fill(tokens.accent),
+                        )
+                        .clicked()
+                    {
+                        start_now = true;
+                    }
+                    if ui
+                        .button(tr(app, "import.ocrWholeBookCancel", "Cancel"))
+                        .clicked()
+                    {
+                        cancel_now = true;
+                    }
+                });
+            });
+        if start_now {
+            state_lock().pending_ocr_confirm = None;
+            start_bg_heavy_import(app, path, title, lang, ext);
+        } else if cancel_now {
+            state_lock().pending_ocr_confirm = None;
+        }
+    }
     if !bg_import_label.is_empty() {
+        let elapsed_secs = bg_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
         egui::Frame::new()
             .fill(tokens.panel_strong)
             .stroke(egui::Stroke::new(1.0, tokens.accent))
@@ -2707,10 +2951,26 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(egui::RichText::new(&bg_import_label).color(tokens.ink));
+                    ui.label(
+                        egui::RichText::new(format!("{bg_import_label} ({elapsed_secs}s)"))
+                            .color(tokens.ink),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(tr(app, "import.ocrCancel", "Cancel"))
+                            .clicked()
+                        {
+                            let mut st = state_lock();
+                            st.file_import_cancel
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            st.file_import_label =
+                                tr(app, "import.ocrCancelling", "Cancelling…");
+                        }
+                    });
                 });
             });
         ui.add_space(6.0);
+        ui.ctx().request_repaint_after_secs(0.5);
     }
     if poll_youtube_captions(app) {
         ui.ctx().request_repaint_after_secs(0.15);
@@ -2799,13 +3059,33 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             let (known_pct, learning_pct, new_pct) = if occurrences == 0 {
                 (0, 0, 0)
             } else {
-                let known_pct = known * 100 / occurrences;
-                let learning_pct = learning * 100 / occurrences;
-                (
-                    known_pct,
-                    learning_pct,
-                    100usize.saturating_sub(known_pct + learning_pct),
-                )
+                // Largest-remainder rounding so Known + Learning + New always sum to 100%.
+                let new_c = occurrences.saturating_sub(known + learning);
+                let exact = [
+                    known as f64 * 100.0 / occurrences as f64,
+                    learning as f64 * 100.0 / occurrences as f64,
+                    new_c as f64 * 100.0 / occurrences as f64,
+                ];
+                let mut floors = [
+                    exact[0].floor() as usize,
+                    exact[1].floor() as usize,
+                    exact[2].floor() as usize,
+                ];
+                let mut rem = 100usize.saturating_sub(floors[0] + floors[1] + floors[2]);
+                let mut order = [0usize, 1, 2];
+                order.sort_by(|&a, &b| {
+                    (exact[b] - floors[b] as f64)
+                        .partial_cmp(&(exact[a] - floors[a] as f64))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                for &idx in &order {
+                    if rem == 0 {
+                        break;
+                    }
+                    floors[idx] += 1;
+                    rem -= 1;
+                }
+                (floors[0], floors[1], floors[2])
             };
             let stats = CachedCardStats {
                 words: occurrences,
@@ -2851,11 +3131,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             if level_want != "all" && meta.level != level_want {
                 continue;
             }
-            let matched_query = query.is_empty()
-                || meta.title.to_lowercase().contains(&query)
-                || meta.author.to_lowercase().contains(&query)
-                || meta.level.to_lowercase().contains(&query)
-                || meta.blurb.to_lowercase().contains(&query);
+            let q_fold = fold_diacritics(&query);
+            let matched_query = q_fold.is_empty()
+                || fold_diacritics(&meta.title).contains(&q_fold)
+                || fold_diacritics(&meta.author).contains(&q_fold)
+                || fold_diacritics(&meta.level).contains(&q_fold)
+                || fold_diacritics(&meta.blurb).contains(&q_fold);
             if !matched_query {
                 continue;
             }
@@ -2872,8 +3153,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 title: meta.title.clone(),
                 author: meta.author.clone(),
                 level: meta.level.clone(),
+                tags: Vec::new(),
                 cover_url,
                 kind: "builtin".to_string(),
+                page_url: String::new(),
+                gutenberg_id: None,
                 is_builtin: true,
                 description: meta.blurb.clone(),
                 words: stats.words,
@@ -2903,21 +3187,26 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             if level_want != "all" && t.level != level_want {
                 continue;
             }
-            let matched_query = query.is_empty()
-                || t.title.to_lowercase().contains(&query)
-                || t.author.to_lowercase().contains(&query)
-                || t.level.to_lowercase().contains(&query)
-                || t.content.to_lowercase().contains(&query)
-                || t.tags.iter().any(|tag| tag.to_lowercase().contains(&query));
+            let q_fold = fold_diacritics(&query);
+            let matched_query = q_fold.is_empty()
+                || fold_diacritics(&t.title).contains(&q_fold)
+                || fold_diacritics(&t.author).contains(&q_fold)
+                || fold_diacritics(&t.level).contains(&q_fold)
+                || t.tags.iter().any(|tag| fold_diacritics(tag).contains(&q_fold));
             if !matched_query {
                 continue;
             }
-            let has_more = t.content.chars().nth(160).is_some();
-            let truncated: String = t.content.chars().take(160).collect();
-            let mut description = truncated.split_whitespace().collect::<Vec<_>>().join(" ");
-            if has_more && !description.is_empty() {
-                description.push('…');
-            }
+            let description = if !t.blurb.trim().is_empty() {
+                t.blurb.trim().to_string()
+            } else {
+                let has_more = t.content.chars().nth(160).is_some();
+                let truncated: String = t.content.chars().take(160).collect();
+                let mut desc = truncated.split_whitespace().collect::<Vec<_>>().join(" ");
+                if has_more && !desc.is_empty() {
+                    desc.push('…');
+                }
+                desc
+            };
             let t_lang = if t.language.trim().is_empty() {
                 current_lang.as_str()
             } else {
@@ -2933,8 +3222,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 },
                 author: t.author.clone(),
                 level: t.level.clone(),
+                tags: t.tags.clone(),
                 cover_url: t.cover_url.clone(),
                 kind: t.kind.clone(),
+                page_url: t.page_url.clone(),
+                gutenberg_id: t.gutenberg_id,
                 is_builtin: false,
                 description,
                 words: stats.words,
@@ -3082,22 +3374,39 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     };
 
     if let Some((title, author, language, content, level, tags_raw)) = add_request {
-        if content.trim().is_empty() {
+        if title.trim().is_empty() || content.trim().is_empty() {
             app.set_status(tr(app, "toast.emptyFields", "Fill in the title and text."));
         } else {
             let parsed_tags = crate::model::parse_tag_list_str(&tags_raw);
+            let (cover_url, kind, source_path, ocr_pages, ocr_engine) = {
+                let mut st = state_lock();
+                (
+                    std::mem::take(&mut st.new_cover_url),
+                    {
+                        let k = std::mem::take(&mut st.new_kind);
+                        if k.is_empty() {
+                            "paste".to_string()
+                        } else {
+                            k
+                        }
+                    },
+                    std::mem::take(&mut st.pending_source_path),
+                    std::mem::take(&mut st.pending_ocr_pages),
+                    std::mem::take(&mut st.pending_ocr_engine),
+                )
+            };
             add_text(
                 app,
                 &title,
                 &author,
                 &language,
                 &content,
-                "paste",
+                &kind,
                 &level,
-                "",
-                "",
-                Vec::new(),
-                "",
+                &cover_url,
+                &source_path,
+                ocr_pages,
+                &ocr_engine,
             );
             if !parsed_tags.is_empty() {
                 if let Some(id) = app.selected_text_id.clone() {
@@ -3222,6 +3531,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 })
                                 .desired_width(ui.available_width()),
                         );
+                        if !st.edit_open
+                            && !st.youtube_picker_open
+                            && !st.move_open
+                            && !ui.ctx().egui_wants_keyboard_input()
+                            && ui.input(|i| {
+                                i.key_pressed(egui::Key::Slash)
+                                    && !i.modifiers.ctrl
+                                    && !i.modifiers.command
+                                    && !i.modifiers.alt
+                            })
+                        {
+                            search_resp.request_focus();
+                        }
+                        if search_resp.has_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        {
+                            ui.ctx().memory_mut(|m| m.surrender_focus(search_resp.id));
+                        }
                         crate::app::paint_search_slash_badge(ui, search_resp.rect, &tokens);
                         library_filter_row(ui, app, &tokens, &mut st);
                     }
@@ -3273,6 +3600,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     })
                                     .desired_width(ui.available_width().min(260.0)),
                             );
+                            if !st.edit_open
+                                && !st.youtube_picker_open
+                                && !st.move_open
+                                && !ui.ctx().egui_wants_keyboard_input()
+                                && ui.input(|i| {
+                                    i.key_pressed(egui::Key::Slash)
+                                        && !i.modifiers.ctrl
+                                        && !i.modifiers.command
+                                        && !i.modifiers.alt
+                                })
+                            {
+                                search_resp.request_focus();
+                            }
+                            if search_resp.has_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            {
+                                ui.ctx().memory_mut(|m| m.surrender_focus(search_resp.id));
+                            }
                             crate::app::paint_search_slash_badge(ui, search_resp.rect, &tokens);
                             library_filter_row(ui, app, &tokens, &mut st);
                         });
@@ -3320,7 +3665,23 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if rows.is_empty() {
-                ui.label(&empty_msg);
+                ui.vertical_centered(|ui| {
+                    ui.add_space(32.0);
+                    ui.label(egui::RichText::new(&empty_msg).color(tokens.muted));
+                    ui.add_space(10.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(tr(app, "nav.discover", "Discover"))
+                                    .color(tokens.accent_ink),
+                            )
+                            .fill(tokens.accent),
+                        )
+                        .clicked()
+                    {
+                        app.goto(View::Discover);
+                    }
+                });
                 return;
             }
             // Equal columns (production book-card grid at desktop widths; a
@@ -3404,20 +3765,58 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         ui.add_space(12.0);
                                     }
                                     ui.vertical(|ui| {
-                                        if !row.level.trim().is_empty() {
-                                            egui::Frame::new()
-                                                .fill(tokens.panel_strong)
-                                                .stroke(egui::Stroke::new(1.0, tokens.line))
-                                                .corner_radius(egui::CornerRadius::same(4))
-                                                .inner_margin(egui::Margin::symmetric(8, 2))
-                                                .show(ui, |ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(row.level.clone())
-                                                            .size(11.0)
-                                                            .strong()
-                                                            .color(tokens.ink),
-                                                    );
-                                                });
+                                        let show_level = !row.level.trim().is_empty()
+                                            && !row.level.trim().eq_ignore_ascii_case("custom");
+                                        let has_gut = row.gutenberg_id.is_some();
+                                        if show_level || has_gut || !row.tags.is_empty() {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
+                                                if show_level {
+                                                    egui::Frame::new()
+                                                        .fill(tokens.panel_strong)
+                                                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                                                        .corner_radius(egui::CornerRadius::same(4))
+                                                        .inner_margin(egui::Margin::symmetric(8, 2))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(row.level.clone())
+                                                                    .size(11.0)
+                                                                    .strong()
+                                                                    .color(tokens.ink),
+                                                            );
+                                                        });
+                                                }
+                                                if let Some(gid) = row.gutenberg_id {
+                                                    egui::Frame::new()
+                                                        .fill(tokens.accent.gamma_multiply(0.14))
+                                                        .stroke(egui::Stroke::new(
+                                                            1.0,
+                                                            tokens.accent.gamma_multiply(0.5),
+                                                        ))
+                                                        .corner_radius(egui::CornerRadius::same(4))
+                                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(format!("Gutenberg #{gid}"))
+                                                                    .size(10.5)
+                                                                    .color(tokens.accent),
+                                                            );
+                                                        });
+                                                }
+                                                for tag in row.tags.iter().take(4) {
+                                                    egui::Frame::new()
+                                                        .fill(tokens.panel_strong)
+                                                        .corner_radius(egui::CornerRadius::same(4))
+                                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(tag)
+                                                                    .size(10.5)
+                                                                    .color(tokens.muted),
+                                                            );
+                                                        });
+                                                }
+                                            });
                                             ui.add_space(4.0);
                                         }
                                         ui.label(
@@ -3548,36 +3947,50 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 // Footer: Read button + overflow menu strictly on ONE row.
                                 ui.horizontal(|ui| {
                                     if armed {
-                                        let half = ((ui.available_width() - 8.0) / 2.0).max(80.0);
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new(tr(
-                                                        app,
-                                                        "library.removeConfirmButton",
-                                                        "Confirm delete?",
-                                                    ))
-                                                    .color(tokens.red),
-                                                )
-                                                .min_size(egui::vec2(half, 38.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            confirm_clicked.set(true);
-                                        }
-                                        if ui
-                                            .add(
-                                                egui::Button::new(tr(
-                                                    app,
-                                                    "library.moveCancel",
-                                                    "Cancel",
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Remove '{}'?",
+                                                    row.title
                                                 ))
-                                                .min_size(egui::vec2(half, 38.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            cancel_clicked.set(true);
-                                        }
+                                                .small()
+                                                .strong()
+                                                .color(tokens.ink),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                let half =
+                                                    ((ui.available_width() - 8.0) / 2.0).max(80.0);
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new(tr(
+                                                                app,
+                                                                "library.removeConfirmButton",
+                                                                "Confirm delete?",
+                                                            ))
+                                                            .color(tokens.red),
+                                                        )
+                                                        .min_size(egui::vec2(half, 36.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    confirm_clicked.set(true);
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(tr(
+                                                            app,
+                                                            "library.moveCancel",
+                                                            "Cancel",
+                                                        ))
+                                                        .min_size(egui::vec2(half, 36.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    cancel_clicked.set(true);
+                                                }
+                                            });
+                                        });
                                     } else {
                                         let menu_size = if cfg!(target_os = "android") {
                                             44.0
@@ -3641,12 +4054,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         egui::Popup::menu(&menu_resp).show(|ui| {
                                             ui.set_min_width(140.0);
                                             let archive_label = if row.archived {
-                                                tr(app, "library.unarchiveBook", "Unarchive")
+                                                tr(app, "library.unarchiveTitle", "Unarchive")
                                             } else {
-                                                tr(app, "library.archiveBook", "Archive")
+                                                tr(app, "library.archiveTitle", "Archive")
                                             };
                                             if ui.button(archive_label).clicked() {
                                                 archive_clicked.set(true);
+                                            }
+                                            let gut_url = if !row.page_url.trim().is_empty() {
+                                                Some(row.page_url.clone())
+                                            } else {
+                                                row.gutenberg_id.map(|id| {
+                                                    format!("https://www.gutenberg.org/ebooks/{id}")
+                                                })
+                                            };
+                                            if let Some(url) = gut_url {
+                                                if ui.button("Project Gutenberg ↗").clicked() {
+                                                    crate::views::reader::open_url(&url);
+                                                }
                                             }
                                             if !row.is_builtin {
                                                 if ui
@@ -3698,11 +4123,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             let was_selected =
                                 app.selected_text_id.as_deref() == Some(row.id.as_str());
                             if row.is_builtin {
+                                app.data
+                                    .prefs
+                                    .last_read_text_ids
+                                    .retain(|_, v| v != &row.id);
                                 let profile = app.data.profile_mut();
+                                profile.archived_book_ids.retain(|id| id != &row.id);
                                 if !profile.hidden_built_in_books.iter().any(|id| id == &row.id) {
                                     profile.hidden_built_in_books.push(row.id.clone());
                                 }
                             } else {
+                                app.data
+                                    .prefs
+                                    .last_read_text_ids
+                                    .retain(|_, v| v != &row.id);
                                 app.data.remove_text(&row.id);
                             }
                             if was_selected {
@@ -3715,15 +4149,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 }
                             }
                             app.save();
-                            app.set_status(tr(
-                                app,
-                                "toast.textRemoved",
-                                if row.is_builtin {
-                                    "Built-in book hidden (restore in Settings)."
-                                } else {
-                                    "Text removed."
-                                },
-                            ));
+                            app.set_status(if row.is_builtin {
+                                tr(
+                                    app,
+                                    "toast.bookHidden",
+                                    "Built-in book hidden (restore in Settings).",
+                                )
+                            } else {
+                                tr(app, "toast.userBookRemoved", "Text removed.")
+                            });
                         } else if archive_clicked.get() {
                             let now_archived = !row.archived;
                             let profile = app.data.profile_mut();

@@ -51,10 +51,10 @@ const MEDIAWIKI_PAGE_SIZE: usize = 10;
 struct GutendexAuthor {
     #[serde(default)]
     name: String,
-    /// Only used by the client-side author-year sorts (production
-    /// `yearOf` in `gutendex.ts`).
     #[serde(default)]
     birth_year: Option<i64>,
+    #[serde(default)]
+    death_year: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -69,6 +69,8 @@ struct GutendexBook {
     formats: BTreeMap<String, String>,
     #[serde(default)]
     languages: Vec<String>,
+    #[serde(default)]
+    summaries: Vec<String>,
     #[serde(default)]
     download_count: i64,
 }
@@ -217,6 +219,8 @@ struct MediaWikiResponse {
 struct MediaWikiContinue {
     #[serde(default)]
     grccontinue: Option<String>,
+    #[serde(default)]
+    gsroffset: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -310,6 +314,9 @@ struct DiscoverState {
     /// queue (poll runs under an immutable borrow).
     bulk_failed_pending: bool,
     last_lang: String,
+    error_message: String,
+    retry_done: bool,
+    confirm_remove_id: Option<String>,
 }
 
 /// One queued bulk-add download (book snapshot + learning lang).
@@ -360,10 +367,82 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
-/// Gutendex language code for the current learning language
-/// (production: `effectiveLearningLanguage(...).split("-")[0]`).
+/// Strip Project Gutenberg header/footer boilerplate markers.
+fn clean_gutenberg_text(raw: &str) -> String {
+    let text = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let start_idx = text
+        .lines()
+        .scan(0usize, |pos, line| {
+            let start = *pos;
+            *pos += line.len() + 1;
+            Some((start, line))
+        })
+        .find(|(_, line)| {
+            let u = line.trim().to_ascii_uppercase();
+            u.starts_with("*** START OF") && u.contains("PROJECT GUTENBERG")
+        })
+        .map(|(start, line)| (start + line.len() + 1).min(text.len()))
+        .unwrap_or(0);
+    let after_start = &text[start_idx..];
+    let end_idx = after_start
+        .lines()
+        .scan(0usize, |pos, line| {
+            let start = *pos;
+            *pos += line.len() + 1;
+            Some((start, line))
+        })
+        .find(|(_, line)| {
+            let u = line.trim().to_ascii_uppercase();
+            u.starts_with("*** END OF") && u.contains("PROJECT GUTENBERG")
+        })
+        .map(|(start, _)| start)
+        .unwrap_or(after_start.len());
+    after_start[..end_idx].trim().to_string()
+}
+
+/// Normalize catalog titles (collapse whitespace, strip trailing punctuation).
+fn clean_catalog_title(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.trim().trim_end_matches(';').trim().to_string()
+}
+
+fn author_display_with_years(book: &GutendexBook) -> String {
+    book.authors
+        .iter()
+        .filter_map(|a| {
+            let name = a.name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let years = match (a.birth_year, a.death_year) {
+                (Some(b), Some(d)) => format!(" ({b}–{d})"),
+                (Some(b), None) => format!(" ({b}–)"),
+                (None, Some(d)) => format!(" (–{d})"),
+                (None, None) => String::new(),
+            };
+            Some(format!("{name}{years}"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn book_blurb(book: &GutendexBook) -> String {
+    let raw = book.summaries.first().map(|s| s.trim()).unwrap_or("");
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw.chars().count() > 200 {
+        let mut s: String = raw.chars().take(200).collect();
+        s.push('…');
+        s
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Gutendex language code for the current effective learning language.
 fn gutendex_language(app: &WordHunterApp) -> String {
-    app.current_lang()
+    crate::model::effective_learning_language(&app.data.prefs)
         .split('-')
         .next()
         .unwrap_or("")
@@ -739,29 +818,40 @@ fn discover_http_get(url: &str, allowed_suffixes: &[&str]) -> Result<ureq::Respo
 /// No explicit headers, mirroring the existing native requests (production
 /// browser fetches likewise set no User-Agent).
 fn fetch_search(url: String, sort: DiscoverSort, page: u32) -> Result<SearchOutcome, String> {
-    let resp = discover_http_get(&url, GUTENBERG_ALLOWED_HOSTS)?;
-    let body = resp.into_string().map_err(|e| e.to_string())?;
-    let parsed: GutendexResponse =
-        serde_json::from_str(&body).map_err(|e| format!("Invalid Gutendex response: {e}"))?;
-    let count = parsed.count.unwrap_or_else(|| parsed.results.len());
-    let GutendexResponse {
-        results: mut books,
-        next,
-        ..
-    } = parsed;
-    if sort.is_year() {
-        sort_by_author_year(&mut books, sort == DiscoverSort::YearDesc);
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        match discover_http_get(&url, GUTENBERG_ALLOWED_HOSTS) {
+            Ok(resp) => {
+                let body = resp.into_string().map_err(|e| e.to_string())?;
+                let parsed: GutendexResponse = serde_json::from_str(&body)
+                    .map_err(|e| format!("Invalid Gutendex response: {e}"))?;
+                let count = parsed.count.unwrap_or_else(|| parsed.results.len());
+                let GutendexResponse {
+                    results: mut books,
+                    next,
+                    ..
+                } = parsed;
+                if sort.is_year() {
+                    sort_by_author_year(&mut books, sort == DiscoverSort::YearDesc);
+                }
+                let has_more =
+                    !sort.is_year() && (next.is_some() || books.len() >= GUTENDEX_PAGE_SIZE);
+                return Ok(SearchOutcome::Gutendex {
+                    count,
+                    results: books,
+                    page,
+                    has_more,
+                });
+            }
+            Err(e) => {
+                last_err = e;
+                if attempt == 0 {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
+        }
     }
-    // A full page (or an explicit next URL) means more may follow — except
-    // for author-year sorts, which reorder only the current page and so
-    // disable paging entirely (production `next: false` there).
-    let has_more = !sort.is_year() && (next.is_some() || books.len() >= GUTENDEX_PAGE_SIZE);
-    Ok(SearchOutcome::Gutendex {
-        count,
-        results: books,
-        page,
-        has_more,
-    })
+    Err(last_err)
 }
 
 /// Runs on a background thread: GET one MediaWiki search page and map it
@@ -774,24 +864,42 @@ fn fetch_mediawiki_search(
     page: u32,
     query_empty: bool,
 ) -> Result<SearchOutcome, String> {
-    let resp = discover_http_get(&url, MEDIAWIKI_ALLOWED_HOSTS)?;
-    let body = resp.into_string().map_err(|e| e.to_string())?;
-    let parsed: MediaWikiResponse =
-        serde_json::from_str(&body).map_err(|e| format!("Invalid MediaWiki response: {e}"))?;
-    // Recentchanges continuation for the next page (empty-query `newest`).
+    let mut last_err = String::new();
+    let mut parsed_opt = None;
+    for attempt in 0..2 {
+        match discover_http_get(&url, MEDIAWIKI_ALLOWED_HOSTS) {
+            Ok(resp) => {
+                let body = resp.into_string().map_err(|e| e.to_string())?;
+                let parsed: MediaWikiResponse = serde_json::from_str(&body)
+                    .map_err(|e| format!("Invalid MediaWiki response: {e}"))?;
+                parsed_opt = Some(parsed);
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+                if attempt == 0 {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
+        }
+    }
+    let parsed = parsed_opt.ok_or(last_err)?;
     let continue_token = parsed
         .cont
         .as_ref()
         .and_then(|cont| cont.grccontinue.as_deref())
         .filter(|token| !token.is_empty())
         .map(str::to_string);
+    let has_gsr_continue = parsed
+        .cont
+        .as_ref()
+        .and_then(|cont| cont.gsroffset)
+        .is_some();
     let mut pages: Vec<MediaWikiRawPage> = parsed
         .query
         .and_then(|q| q.pages)
         .map(|map| map.into_values().collect())
         .unwrap_or_default();
-    // query.pages is keyed by page id; generator=search puts the relevance
-    // rank in each page's `index` (production sorts ascending by it).
     pages.sort_by_key(|p| p.index.unwrap_or(i64::MAX));
     let results = pages
         .into_iter()
@@ -824,11 +932,14 @@ fn fetch_mediawiki_search(
         })
         .collect::<Vec<_>>();
     let count = results.len();
-    // A full page may have a next page, except the empty-query recentchanges
-    // branch which additionally needs its continuation token to advance.
     let uses_recentchanges = query_empty && sort.mediawiki_sort() == "newest";
-    let has_more =
-        count >= MEDIAWIKI_PAGE_SIZE && (!uses_recentchanges || continue_token.is_some());
+    let has_more = if uses_recentchanges {
+        continue_token.is_some()
+    } else if !query_empty {
+        has_gsr_continue || count >= MEDIAWIKI_PAGE_SIZE
+    } else {
+        count >= MEDIAWIKI_PAGE_SIZE
+    };
     Ok(SearchOutcome::MediaWiki {
         results,
         page,
@@ -854,8 +965,8 @@ fn fetch_book_text(
     if bytes.len() as u64 > MAX_TEXT_BYTES {
         bytes.truncate(MAX_TEXT_BYTES as usize);
     }
-    // Lossy: a truncated multi-byte character at the cap boundary is fine.
-    let content = String::from_utf8_lossy(&bytes).into_owned();
+    let raw_content = String::from_utf8_lossy(&bytes).into_owned();
+    let content = clean_gutenberg_text(&raw_content);
     if content.trim().is_empty() {
         return Err("Downloaded text is empty.".to_string());
     }
@@ -936,6 +1047,7 @@ fn start_search(
         st.searched = false;
     }
     st.status.clear();
+    st.error_message.clear();
 }
 
 fn start_mediawiki_search(
@@ -982,6 +1094,7 @@ fn start_mediawiki_search(
         st.mw_searched = false;
     }
     st.status.clear();
+    st.error_message.clear();
 }
 
 fn start_download(book: GutendexBook, learning_language: String) {
@@ -1013,7 +1126,7 @@ fn start_mediawiki_download(book: MediaWikiBook, learning_language: String) {
 /// Stored text id for a queued bulk item (dedupe check).
 fn bulk_item_book_id(item: &BulkDownload) -> String {
     match item {
-        BulkDownload::Gutendex(book, _) => format!("gutendex-{}", book.id),
+        BulkDownload::Gutendex(book, _) => format!("user-{}", book.id),
         BulkDownload::MediaWiki(book, learning_language) => {
             mediawiki_book_id(book.source, &book.api_lang, &book.mw_id, learning_language)
         }
@@ -1045,15 +1158,18 @@ fn start_bulk(app: &mut WordHunterApp) {
         return;
     }
     let mut queue: VecDeque<BulkDownload> = VecDeque::new();
-    let learning_language = app.current_lang();
+    let learning_language = crate::model::effective_learning_language(&app.data.prefs);
+    let active_source = state_lock().source;
     for key in &selected {
-        if let Some(id) = key.strip_prefix("gut:") {
-            if let Ok(n) = id.parse::<i64>() {
-                if let Some(book) = results.iter().find(|b| b.id == n) {
-                    queue.push_back(BulkDownload::Gutendex(
-                        book.clone(),
-                        learning_language.clone(),
-                    ));
+        if active_source == DiscoverSource::Gutenberg {
+            if let Some(id) = key.strip_prefix("gut:") {
+                if let Ok(n) = id.parse::<i64>() {
+                    if let Some(book) = results.iter().find(|b| b.id == n) {
+                        queue.push_back(BulkDownload::Gutendex(
+                            book.clone(),
+                            learning_language.clone(),
+                        ));
+                    }
                 }
             }
         } else if let Some(id) = key.strip_prefix("mw:") {
@@ -1087,7 +1203,26 @@ fn process_next_bulk(app: &mut WordHunterApp) {
             return;
         };
         let book_id = bulk_item_book_id(&item);
-        if app.data.texts.iter().any(|t| t.id == book_id) {
+        let already = match &item {
+            BulkDownload::Gutendex(b, _) => app.data.texts.iter().any(|t| {
+                t.id == book_id
+                    || t.id == format!("gutendex-{}", b.id)
+                    || t.gutenberg_id == Some(b.id as u64)
+            }),
+            BulkDownload::MediaWiki(b, _) => {
+                let src_url = format!(
+                    "https://{}.{}/?curid={}",
+                    b.api_lang,
+                    mediawiki_domain(b.source),
+                    b.mw_id
+                );
+                app.data
+                    .texts
+                    .iter()
+                    .any(|t| t.id == book_id || t.id == b.id || (!t.source_url.is_empty() && t.source_url == src_url))
+            }
+        };
+        if already {
             continue;
         }
         match item {
@@ -1232,10 +1367,12 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
                     st.results.clear();
                     st.searched = true;
                 }
-                st.status = format!(
+                let msg = format!(
                     "{} {e}",
                     tr(app, "discover.error", "Could not fetch results. Try again.")
                 );
+                st.error_message = msg.clone();
+                st.status = msg;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 state_lock().pending_search = Some(rx);
@@ -1338,21 +1475,25 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             } => {
                 bulk_sel_key = Some(bulk_selection_key_gut(book.id));
                 let lang = learning_language;
-                let book_id = format!("gutendex-{}", book.id);
-                if app.data.texts.iter().any(|t| t.id == book_id) {
+                let book_id = format!("user-{}", book.id);
+                let legacy_id = format!("gutendex-{}", book.id);
+                let gid_u64 = book.id.max(0) as u64;
+                if app.data.texts.iter().any(|t| {
+                    t.id == book_id || t.id == legacy_id || t.gutenberg_id == Some(gid_u64)
+                }) {
                     state_lock().status = tr(app, "discover.added", "In library");
                 } else {
-                    let title = book.title.clone();
+                    let title = clean_catalog_title(&book.title);
                     let cover_url = gutendex_cover_url(&book);
+                    let page_url = format!("https://www.gutenberg.org/ebooks/{}", book.id);
+                    let blurb = book_blurb(&book);
                     let now = now_iso();
                     app.data.ensure_profile(&lang, &lang);
                     app.data.texts.push(TextDoc {
-                        id: book_id.clone(),
+                        id: book_id,
                         title: title.clone(),
                         author: first_author(&book),
                         language: lang,
-                        // Production stores discovered books as
-                        // level "custom" regardless of the CEFR filter.
                         level: "custom".to_string(),
                         tags: Vec::new(),
                         cover_url,
@@ -1362,21 +1503,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         updated_at: now,
                         position_chars: 0,
                         source_path: String::new(),
+                        source_url: String::new(),
+                        page_url,
+                        blurb,
+                        gutenberg_id: Some(gid_u64),
                         pdf_ocr_pages: Vec::new(),
                         pdf_ocr_engine: String::new(),
                     });
                     bulk_inserted = true;
                     app.save();
                     if state_lock().bulk_total == 0 {
-                        app.selected_text_id = Some(book_id);
                         app.set_status(format!(
                             "{}: {}",
                             tr(app, "toast.textAdded", "Text added to library")
                                 .trim_end_matches('.'),
                             title
                         ));
-                        app.goto(View::Reader);
-                        return;
                     }
                 }
             }
@@ -1386,24 +1528,32 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 learning_language,
             } => {
                 bulk_sel_key = Some(bulk_selection_key_mw(&book.id));
-                // Production `addMediaWikiArticle`/`importMediaWikiArticle`:
-                // source name fills both author and source (native `kind`).
                 let source_name = mediawiki_source_name(app, book.source);
                 let book_id =
                     mediawiki_book_id(book.source, &book.api_lang, &book.mw_id, &learning_language);
-                if app.data.texts.iter().any(|t| t.id == book_id) {
+                let src_url = format!(
+                    "https://{}.{}/?curid={}",
+                    book.api_lang,
+                    mediawiki_domain(book.source),
+                    book.mw_id
+                );
+                if app.data.texts.iter().any(|t| {
+                    t.id == book_id
+                        || t.id == book.id
+                        || (!t.source_url.is_empty() && t.source_url == src_url)
+                }) {
                     state_lock().status = tr(app, "discover.added", "In library");
                 } else {
                     let title = if book.title.trim().is_empty() {
                         tr(app, "library.untitled", "Untitled")
                     } else {
-                        book.title.clone()
+                        clean_catalog_title(&book.title)
                     };
                     let now = now_iso();
                     app.data
                         .ensure_profile(&learning_language, &learning_language);
                     app.data.texts.push(TextDoc {
-                        id: book_id.clone(),
+                        id: book_id,
                         title: title.clone(),
                         author: source_name.clone(),
                         language: learning_language,
@@ -1416,21 +1566,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         updated_at: now,
                         position_chars: 0,
                         source_path: String::new(),
+                        source_url: src_url.clone(),
+                        page_url: src_url,
+                        blurb: book.summary.clone(),
+                        gutenberg_id: None,
                         pdf_ocr_pages: Vec::new(),
                         pdf_ocr_engine: String::new(),
                     });
                     bulk_inserted = true;
                     app.save();
                     if state_lock().bulk_total == 0 {
-                        app.selected_text_id = Some(book_id);
                         app.set_status(format!(
                             "{}: {}",
                             tr(app, "toast.textAdded", "Text added to library")
                                 .trim_end_matches('.'),
                             title
                         ));
-                        app.goto(View::Reader);
-                        return;
                     }
                 }
             }
@@ -1472,13 +1623,23 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut download_request: Option<GutendexBook> = None;
     let mut mw_download_request: Option<(MediaWikiBook, String)> = None;
     let mut load_more_clicked = false;
-    let learning_language_now = app.current_lang();
+    let learning_language_now = crate::model::effective_learning_language(&app.data.prefs);
+    let show_added_sidebar = avail_discover >= 980.0;
+    let sidebar_w = if show_added_sidebar { 276.0 } else { 0.0 };
+    let main_w = if show_added_sidebar {
+        (max_discover_w - sidebar_w - 14.0).max(400.0)
+    } else {
+        max_discover_w
+    };
+    let mut open_added_id: Option<String> = None;
+    let mut remove_added_id: Option<String> = None;
+    let error_banner = state_lock().error_message.clone();
     ui.horizontal(|ui| {
         if discover_pad > 0.0 {
             ui.add_space(discover_pad);
         }
         ui.vertical(|ui| {
-            ui.set_width(max_discover_w);
+            ui.set_width(main_w);
             egui::Frame::new()
         .fill(tokens.panel)
         .stroke(egui::Stroke::new(1.0, tokens.line))
@@ -1881,11 +2042,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             // results page only, like production toggleAll.
             let (sel_count, bulk_running, has_any_results) = {
                 let st = state_lock();
-                (
-                    st.selected.len(),
-                    st.bulk_total > 0,
-                    !st.results.is_empty() || !st.mw_results.is_empty(),
-                )
+                let prefix = if active_source == DiscoverSource::Gutenberg {
+                    "gut:"
+                } else {
+                    "mw:"
+                };
+                let scoped_sel = st.selected.iter().filter(|k| k.starts_with(prefix)).count();
+                let has_res = if active_source == DiscoverSource::Gutenberg {
+                    !st.results.is_empty()
+                } else {
+                    !st.mw_results.is_empty()
+                };
+                (scoped_sel, st.bulk_total > 0, has_res)
             };
             if has_any_results {
                 ui.add_space(6.0);
@@ -2010,6 +2178,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .id_salt("discover-results-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            if !error_banner.is_empty() && !is_searching {
+                egui::Frame::new()
+                    .fill(tokens.red.gamma_multiply(0.14))
+                    .stroke(egui::Stroke::new(1.0, tokens.red.gamma_multiply(0.6)))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&error_banner).color(tokens.ink));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Retry").clicked() {
+                                    search_clicked = true;
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(10.0);
+            }
             if current_source != DiscoverSource::Gutenberg {
                 let source = if current_source == DiscoverSource::Wikipedia {
                     MediaWikiSource::Wikipedia
@@ -2046,11 +2232,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         &book.mw_id,
                         &learning_language_now,
                     );
-                    let in_library = app
-                        .data
-                        .texts
-                        .iter()
-                        .any(|t| t.id == stored_id || t.id == book.id);
+                    let src_url = format!(
+                        "https://{}.{}/?curid={}",
+                        book.api_lang,
+                        mediawiki_domain(book.source),
+                        book.mw_id
+                    );
+                    let in_library = app.data.texts.iter().any(|t| {
+                        t.id == stored_id
+                            || t.id == book.id
+                            || (!t.source_url.is_empty() && t.source_url == src_url)
+                    });
                     let this_downloading =
                         mw_downloading_id.as_deref() == Some(book.id.as_str());
                     let source_name = mediawiki_source_name(app, book.source);
@@ -2219,12 +2411,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 return;
             }
             for book in &results {
+                let user_id = format!("user-{}", book.id);
                 let gutendex_id = format!("gutendex-{}", book.id);
                 let sel_key = bulk_selection_key_gut(book.id);
                 let mut checked = selected_snapshot.contains(&sel_key);
-                let in_library = app.data.texts.iter().any(|t| t.id == gutendex_id);
+                let in_library = app.data.texts.iter().any(|t| {
+                    t.id == user_id
+                        || t.id == gutendex_id
+                        || t.gutenberg_id == Some(book.id.max(0) as u64)
+                });
                 let this_downloading = downloading_id == Some(book.id);
-                let authors = author_names(book);
+                let authors = author_display_with_years(book);
+                let blurb = book_blurb(book);
+                let display_title = clean_catalog_title(&book.title);
                 let downloads_text = tr(app, "discover.downloads", "{n} downloads")
                     .replace("{n}", &book.download_count.to_string());
                 let languages = book.languages.join(", ");
@@ -2270,10 +2469,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             ui.vertical(|ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(if book.title.trim().is_empty() {
+                                        egui::RichText::new(if display_title.is_empty() {
                                             "—".to_string()
                                         } else {
-                                            book.title.clone()
+                                            display_title.clone()
                                         })
                                         .strong()
                                         .font(crate::app::heading_font(16.0, &app.data.prefs.theme))
@@ -2302,6 +2501,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 ui.label(
                                     egui::RichText::new(meta).small().color(tokens.muted),
                                 );
+                                if !blurb.is_empty() {
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&blurb)
+                                                .small()
+                                                .color(tokens.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
                                 ui.add_space(6.0);
                                 if in_library {
                                     ui.add_enabled(
@@ -2375,7 +2585,47 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         });
         });
+        if show_added_sidebar {
+            ui.add_space(14.0);
+            ui.vertical(|ui| {
+                ui.set_width(sidebar_w);
+                show_added_books_sidebar(
+                    app,
+                    ui,
+                    &tokens,
+                    &learning_language_now,
+                    &mut open_added_id,
+                    &mut remove_added_id,
+                );
+            });
+        }
     });
+    if !show_added_sidebar {
+        ui.add_space(12.0);
+        show_added_books_sidebar(
+            app,
+            ui,
+            &tokens,
+            &learning_language_now,
+            &mut open_added_id,
+            &mut remove_added_id,
+        );
+    }
+    if let Some(id) = open_added_id {
+        app.selected_text_id = Some(id);
+        app.goto(View::Reader);
+        return;
+    }
+    if let Some(id) = remove_added_id {
+        app.data.prefs.last_read_text_ids.retain(|_, v| v != &id);
+        app.data.remove_text(&id);
+        if app.selected_text_id.as_deref() == Some(id.as_str()) {
+            app.selected_text_id = None;
+        }
+        state_lock().confirm_remove_id = None;
+        app.save();
+        app.set_status(tr(app, "toast.userBookRemoved", "Book removed."));
+    }
 
     if load_more_clicked {
         let (query, source, sort, gut_page, mw_page, mw_token, level) = {
@@ -2425,4 +2675,137 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     if let Some((book, learning_language)) = mw_download_request {
         start_mediawiki_download(book, learning_language);
     }
+}
+
+fn show_added_books_sidebar(
+    app: &WordHunterApp,
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+    learning_language: &str,
+    open_id: &mut Option<String>,
+    remove_id: &mut Option<String>,
+) {
+    let added: Vec<&TextDoc> = app
+        .data
+        .texts
+        .iter()
+        .filter(|t| {
+            t.language.trim().is_empty() || t.language.eq_ignore_ascii_case(learning_language)
+        })
+        .collect();
+    let confirm_id = state_lock().confirm_remove_id.clone();
+    egui::Frame::new()
+        .fill(tokens.panel)
+        .stroke(egui::Stroke::new(1.0, tokens.line))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new("HOW IT WORKS")
+                    .size(10.5)
+                    .strong()
+                    .color(tokens.muted),
+            );
+            ui.label(
+                egui::RichText::new(tr(app, "discover.addedHeading", "Your added books"))
+                    .size(16.0)
+                    .strong()
+                    .font(crate::app::heading_font(16.0, &app.data.prefs.theme))
+                    .color(tokens.ink),
+            );
+            ui.add_space(6.0);
+            if added.is_empty() {
+                ui.label(
+                    egui::RichText::new(tr(
+                        app,
+                        "discover.addedEmpty",
+                        "Books and articles you add appear here.",
+                    ))
+                    .small()
+                    .color(tokens.muted),
+                );
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("discover-added-sidebar-scroll")
+                .max_height(460.0)
+                .show(ui, |ui| {
+                    for doc in &added {
+                        let armed = confirm_id.as_deref() == Some(doc.id.as_str());
+                        egui::Frame::new()
+                            .fill(tokens.panel_strong)
+                            .stroke(egui::Stroke::new(1.0, tokens.line))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if app.data.prefs.show_covers
+                                        && !doc.cover_url.trim().is_empty()
+                                    {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(34.0, 48.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        crate::views::flashcards::paint_cover_image(
+                                            ui,
+                                            &doc.cover_url,
+                                            rect,
+                                        );
+                                        ui.add_space(6.0);
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&doc.title)
+                                                    .strong()
+                                                    .small()
+                                                    .color(tokens.ink),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if !doc.author.trim().is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(&doc.author)
+                                                    .size(11.0)
+                                                    .color(tokens.muted),
+                                            );
+                                        }
+                                        ui.horizontal(|ui| {
+                                            if armed {
+                                                if ui
+                                                    .small_button(
+                                                        egui::RichText::new("Confirm")
+                                                            .color(tokens.red),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    *remove_id = Some(doc.id.clone());
+                                                }
+                                                if ui.small_button("Cancel").clicked() {
+                                                    state_lock().confirm_remove_id = None;
+                                                }
+                                            } else {
+                                                if ui.small_button("Open").clicked() {
+                                                    *open_id = Some(doc.id.clone());
+                                                }
+                                                if ui
+                                                    .small_button(
+                                                        egui::RichText::new("Remove")
+                                                            .color(tokens.red),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    state_lock().confirm_remove_id =
+                                                        Some(doc.id.clone());
+                                                }
+                                            }
+                                        });
+                                    });
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
+        });
 }

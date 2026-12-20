@@ -101,6 +101,108 @@ pub fn epub_text_and_cover(path: &Path) -> Result<(String, Option<String>, Strin
     Ok((chapters.join("\n\n"), cover, author))
 }
 
+/// Decode text bytes accepting UTF-8, UTF-16LE/BE (with BOM), and falling
+/// back to Windows-1252 for legacy subtitle/book files.
+pub(crate) fn decode_text_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    // Windows-1252 fallback (0x80..=0x9F mapped per CP1252, rest ISO-8859-1).
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let ch = match b {
+            0x80 => '\u{20AC}',
+            0x82 => '\u{201A}',
+            0x83 => '\u{0192}',
+            0x84 => '\u{201E}',
+            0x85 => '\u{2026}',
+            0x86 => '\u{2020}',
+            0x87 => '\u{2021}',
+            0x88 => '\u{02C6}',
+            0x89 => '\u{2030}',
+            0x8A => '\u{0160}',
+            0x8B => '\u{2039}',
+            0x8C => '\u{0152}',
+            0x8E => '\u{017D}',
+            0x91 => '\u{2018}',
+            0x92 => '\u{2019}',
+            0x93 => '\u{201C}',
+            0x94 => '\u{201D}',
+            0x95 => '\u{2022}',
+            0x96 => '\u{2013}',
+            0x97 => '\u{2014}',
+            0x98 => '\u{02DC}',
+            0x99 => '\u{2122}',
+            0x9A => '\u{0161}',
+            0x9B => '\u{203A}',
+            0x9C => '\u{0153}',
+            0x9E => '\u{017E}',
+            0x9F => '\u{0178}',
+            other => other as char,
+        };
+        out.push(ch);
+    }
+    out
+}
+
+/// Extract OPF `<dc:title>` from an EPUB (empty if missing/unreadable).
+pub fn epub_title(path: &Path) -> String {
+    let Ok(file) = File::open(path) else {
+        return String::new();
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return String::new();
+    };
+    let Some(container) = read_zip_text(&mut archive, "META-INF/container.xml") else {
+        return String::new();
+    };
+    let Ok(container_doc) = roxmltree::Document::parse(&container) else {
+        return String::new();
+    };
+    let Some(rootfile) = container_doc
+        .descendants()
+        .find(|node| node.has_tag_name("rootfile"))
+        .and_then(|node| node.attribute("full-path"))
+        .filter(|path| !path.trim().is_empty())
+    else {
+        return String::new();
+    };
+    let Some(rootfile_path) = normalize_zip_path("", rootfile) else {
+        return String::new();
+    };
+    let Some(opf) = read_zip_text(&mut archive, &rootfile_path) else {
+        return String::new();
+    };
+    let Ok(opf_doc) = roxmltree::Document::parse(&opf) else {
+        return String::new();
+    };
+    opf_doc
+        .descendants()
+        .find(|node| node.has_tag_name("title") && node.text().is_some())
+        .and_then(|node| node.text())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
 /// First non-empty `dc:creator` text in the OPF metadata (production
 /// `find_xml_text(&opf_doc, "creator")`), or empty when the container/OPF
 /// cannot be followed or declares no creator. Failures are never fatal.
@@ -2755,12 +2857,65 @@ pub fn subtitle_text(path: &Path) -> Result<String, String> {
         return Err("Subtitle file exceeds the 32 MiB limit.".to_string());
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let raw = String::from_utf8_lossy(&bytes).into_owned();
-    let text = parse_subtitle_text(&raw);
+    let raw = decode_text_bytes(&bytes);
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let text = if matches!(ext.as_str(), "ass" | "ssa") {
+        parse_ass_subtitle_text(&raw)
+    } else {
+        parse_subtitle_text(&raw)
+    };
     if text.is_empty() {
         return Err("No readable text found in subtitle file".to_string());
     }
     Ok(text)
+}
+
+fn parse_ass_subtitle_text(raw: &str) -> String {
+    let body = raw
+        .trim_start_matches('\u{FEFF}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_events = false;
+    let mut text_col_idx: Option<usize> = None;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_events = trimmed.eq_ignore_ascii_case("[events]");
+            continue;
+        }
+        if !in_events {
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("Format:")
+            .or_else(|| trimmed.strip_prefix("format:"))
+        {
+            text_col_idx = rest
+                .split(',')
+                .position(|c| c.trim().eq_ignore_ascii_case("text"));
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("Dialogue:")
+            .or_else(|| trimmed.strip_prefix("dialogue:"))
+        {
+            let col = text_col_idx.unwrap_or(9);
+            let mut parts = rest.splitn(col + 1, ',');
+            let payload = parts.nth(col).unwrap_or("");
+            let cleaned = normalize_subtitle_line(payload);
+            if !cleaned.is_empty() && lines.last() != Some(&cleaned) {
+                lines.push(cleaned);
+            }
+        }
+    }
+    lines.join("\n")
 }
 
 fn parse_subtitle_text(raw: &str) -> String {

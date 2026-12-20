@@ -357,6 +357,26 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
             &loaded_cjk,
         ),
     );
+    insert_named(
+        &mut fonts,
+        "reader-atkinson",
+        named_family(
+            &["atkinson"],
+            &[serif_fallback.clone()],
+            &default_proportional_chain,
+            &loaded_cjk,
+        ),
+    );
+    insert_named(
+        &mut fonts,
+        "reader-atkinson-bold",
+        named_family(
+            &["atkinson-bold", "atkinson"],
+            &[serif_fallback.clone()],
+            &default_proportional_chain,
+            &loaded_cjk,
+        ),
+    );
     let dyslexia_middle = vec!["atkinson".to_string(), serif_fallback.clone()];
     let dyslexia_family = named_family(
         &["opendyslexic"],

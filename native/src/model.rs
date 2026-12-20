@@ -19,6 +19,13 @@ pub fn add_days_iso(days: i64) -> String {
 }
 
 pub fn days_since_epoch() -> i64 {
+    use chrono::Datelike as _;
+    let local = chrono::Local::now().date_naive();
+    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1);
+    if let Some(ep) = epoch {
+        return (local - ep).num_days();
+    }
+    let _ = local.year();
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -43,6 +50,7 @@ pub fn days_to_iso(z_in: i64) -> String {
 
 /// Days-from-civil for a `YYYY-MM-DD` string; `None` when malformed.
 pub fn iso_to_days(iso: &str) -> Option<i64> {
+    let iso = iso.split('T').next().unwrap_or(iso).trim();
     let mut parts = iso.split('-');
     let y: i64 = parts.next()?.parse().ok()?;
     let m: i64 = parts.next()?.parse().ok()?;
@@ -154,6 +162,12 @@ pub struct WordEntry {
     /// Timestamp when the word's status last changed (Tauri `statusUpdatedAt`).
     #[serde(default)]
     pub status_updated_at: String,
+    /// WoW addon last encounter timestamp (production `lastSeenAt`).
+    #[serde(default)]
+    pub last_seen_at: String,
+    /// WoW addon encounter count (production `encounterCount`).
+    #[serde(default)]
+    pub encounter_count: u32,
     /// German article (der/die/das) when known (production `article`).
     #[serde(default)]
     pub article: String,
@@ -219,6 +233,8 @@ impl Default for WordEntry {
             source_title: String::new(),
             known_at: String::new(),
             status_updated_at: String::new(),
+            last_seen_at: String::new(),
+            encounter_count: 0,
             article: String::new(),
             image_url: String::new(),
             translation_source: String::new(),
@@ -265,6 +281,18 @@ pub struct TextDoc {
     /// desktop reader renders the matching page image above the text.
     #[serde(default)]
     pub source_path: String,
+    /// External source URL (e.g. MediaWiki article URL).
+    #[serde(default)]
+    pub source_url: String,
+    /// External catalog page URL (e.g. Project Gutenberg page URL).
+    #[serde(default)]
+    pub page_url: String,
+    /// Short description/blurb shown on Library & Discover cards.
+    #[serde(default)]
+    pub blurb: String,
+    /// Project Gutenberg book ID when added from Gutendex/Gutenberg.
+    #[serde(default)]
+    pub gutenberg_id: Option<u64>,
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
@@ -1543,11 +1571,11 @@ impl Default for Prefs {
             ui_scale: 100.0,
             last_read_text_ids: BTreeMap::new(),
             graph_range: "recent".to_string(),
-            dictionary_url: "https://en.wiktionary.org/wiki/{{word}}".to_string(),
+            dictionary_url: default_dictionary_url("de").to_string(),
             ai_explanations_enabled: false,
             ai_explanations_enabled_migrated: false,
-            ai_endpoint: String::new(),
-            ai_model: String::new(),
+            ai_endpoint: "https://opencode.ai/zen/go/v1/chat/completions".to_string(),
+            ai_model: "deepseek-v4-flash".to_string(),
             ai_api_key: String::new(),
             translation_provider: default_translation_provider(),
             deepl_api_key: String::new(),
@@ -1598,7 +1626,130 @@ impl Default for Prefs {
     }
 }
 
+impl WordEntry {
+    /// Canonical primary example sentence across both classic (`examples[0]` ->
+    /// `example`) and native Reader (`context`) representations.
+    pub fn primary_context(&self) -> &str {
+        let ex = self.example.trim();
+        if !ex.is_empty() {
+            ex
+        } else {
+            self.context.trim()
+        }
+    }
+
+    /// Prepend a context sentence (deduplicated, capped at 3 total) matching
+    /// classic `getOrCreateEntry` (`[context, ...examples].slice(0, 3)`), and
+    /// keep `example` and `context` in sync. Returns `true` if modified.
+    pub fn record_context(&mut self, sentence: &str) -> bool {
+        let s = sentence.trim();
+        if s.is_empty() {
+            let sync_needed = !self.example.trim().is_empty() && self.context != self.example;
+            if sync_needed {
+                self.context = self.example.clone();
+            }
+            return sync_needed;
+        }
+        let mut changed = false;
+        let existing_primary = self.primary_context().to_string();
+        let already_stored = existing_primary == s
+            || self.extra_examples.iter().any(|x| x.trim() == s);
+        if !already_stored {
+            let mut list: Vec<String> = Vec::with_capacity(3);
+            list.push(s.to_string());
+            if !existing_primary.is_empty() {
+                list.push(existing_primary);
+            }
+            for extra in &self.extra_examples {
+                let t = extra.trim();
+                if !t.is_empty() && !list.iter().any(|x| x == t) {
+                    list.push(t.to_string());
+                }
+                if list.len() >= 3 {
+                    break;
+                }
+            }
+            self.example = list[0].clone();
+            self.extra_examples = list.into_iter().skip(1).collect();
+            self.context = self.example.clone();
+            changed = true;
+        } else if !existing_primary.is_empty()
+            && (self.example.trim().is_empty() || self.context.trim().is_empty())
+        {
+            self.example = existing_primary.clone();
+            self.context = existing_primary;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Set the primary example sentence from an editor while keeping `context`
+    /// synced and `extra_examples` deduplicated (max 2 extras).
+    pub fn set_primary_example(&mut self, value: String) {
+        let trimmed = value.trim().to_string();
+        self.example = trimmed.clone();
+        self.context = trimmed.clone();
+        self.extra_examples.retain(|ex| {
+            let t = ex.trim();
+            !t.is_empty() && t != trimmed
+        });
+        self.extra_examples.truncate(2);
+    }
+}
+
+/// Language-appropriate default dictionary template matching classic
+/// `getDefaultDictionaryUrl` (`src/web/js/state/defaults.ts`).
+pub fn default_dictionary_url(lang: &str) -> &'static str {
+    let base = lang.trim().to_ascii_lowercase();
+    let code = base.split(['-', '_']).next().unwrap_or("");
+    match code {
+        "en" => "https://en.wiktionary.org/wiki/{{word}}",
+        "de" => "https://de.wiktionary.org/wiki/{{word}}",
+        "es" => "https://es.wiktionary.org/wiki/{{word}}",
+        "it" => "https://it.wiktionary.org/wiki/{{word}}",
+        "fr" => "https://fr.wiktionary.org/wiki/{{word}}",
+        "pl" => "https://pl.wiktionary.org/wiki/{{word}}",
+        "uk" => "https://uk.wiktionary.org/wiki/{{word}}",
+        "ru" => "https://ru.wiktionary.org/wiki/{{word}}",
+        "ja" => "https://jisho.org/search/{{word}}",
+        "zh" => "https://www.mdbg.net/chinese/dictionary?page=worddict&wdrst=0&wdqb={{word}}",
+        "la" | "grc" => "https://logeion.uchicago.edu/{{word}}",
+        _ => "https://en.wiktionary.org/wiki/{{word}}",
+    }
+}
+
+/// Resolve `"other"` custom profile to its configured source language code.
+pub fn effective_learning_language(prefs: &Prefs) -> String {
+    let lang = prefs.learning_language.trim();
+    if lang.eq_ignore_ascii_case("other") {
+        let src = prefs.translation_source_language.trim();
+        if !src.is_empty() {
+            return src.to_ascii_lowercase();
+        }
+        return "en".to_string();
+    }
+    if lang.is_empty() {
+        "de".to_string()
+    } else {
+        lang.to_ascii_lowercase()
+    }
+}
+
 impl Prefs {
+    /// Reset visual/reader/TTS/SRS/translator/AI preferences to defaults while
+    /// preserving user data pointers, bookmarks, onboarding, and privacy choice.
+    pub fn reset_to_defaults_preserving_user_state(&mut self) {
+        let mut next = Prefs::default();
+        next.learning_language = self.learning_language.clone();
+        next.dictionary_url = default_dictionary_url(&self.learning_language).to_string();
+        next.reader_bookmarks = std::mem::take(&mut self.reader_bookmarks);
+        next.last_read_text_ids = std::mem::take(&mut self.last_read_text_ids);
+        next.builtin_positions = std::mem::take(&mut self.builtin_positions);
+        next.language_onboarding_done = self.language_onboarding_done;
+        next.privacy_choice_made = self.privacy_choice_made;
+        *self = next;
+    }
+
     /// Whether AI explanations may fire: enabled flag + endpoint.
     /// Production's `aiExplanationConfigured` also requires a
     /// non-empty model, but native dispatchers fall back to a

@@ -59,18 +59,18 @@ impl View {
     }
 
     /// Small-caps section label above the page title (production eyebrow).
-    pub fn eyebrow(self) -> &'static str {
+    pub fn eyebrow_key(self) -> &'static str {
         match self {
-            View::Library => "CATALOGUE",
-            View::Reader => "READING",
-            View::Translator => "TRANSLATOR",
-            View::Discover => "DISCOVER",
-            View::Vocabulary => "VOCABULARY",
-            View::Flashcards => "REVIEW",
-            View::Graphs => "PROGRESS",
-            View::Export => "EXPORT",
-            View::Settings => "SETTINGS",
-            View::Help => "HELP",
+            View::Library => "topbar.sectionLibrary",
+            View::Reader => "topbar.sectionReader",
+            View::Translator => "topbar.sectionTranslator",
+            View::Discover => "topbar.sectionDiscover",
+            View::Vocabulary => "topbar.sectionVocabulary",
+            View::Flashcards => "topbar.sectionFlashcards",
+            View::Graphs => "topbar.sectionGraphs",
+            View::Export => "topbar.sectionExport",
+            View::Settings => "topbar.sectionSettings",
+            View::Help => "topbar.sectionHelp",
         }
     }
 
@@ -186,8 +186,24 @@ pub fn heading_font(size: f32, theme: &str) -> egui::FontId {
     }
 }
 
+static SYSTEM_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 pub fn tokens_for(theme: &str) -> ThemeTokens {
-    let mut tokens = match theme {
+    let sys_dark = SYSTEM_DARK.load(std::sync::atomic::Ordering::Relaxed);
+    tokens_for_with_system(theme, sys_dark)
+}
+
+pub fn tokens_for_with_system(theme: &str, system_dark: bool) -> ThemeTokens {
+    let resolved = if theme == "classic-auto" {
+        if system_dark {
+            "classic-dark"
+        } else {
+            "classic-light"
+        }
+    } else {
+        theme
+    };
+    let mut tokens = match resolved {
         "alt" => ThemeTokens {
             bg: c(0x160b13),
             panel: c(0x21101c),
@@ -285,7 +301,7 @@ pub fn tokens_for(theme: &str) -> ThemeTokens {
             name: "",
         },
     };
-    tokens.name = match theme {
+    tokens.name = match resolved {
         "alt" => "alt",
         "classic-light" => "classic-light",
         "classic-dark" => "classic-dark",
@@ -295,8 +311,40 @@ pub fn tokens_for(theme: &str) -> ThemeTokens {
     tokens
 }
 
-pub fn theme_names() -> [&'static str; 5] {
-    ["familiar", "alt", "classic-light", "classic-dark", "pixel"]
+pub fn theme_names() -> [&'static str; 6] {
+    [
+        "familiar",
+        "alt",
+        "classic-auto",
+        "classic-light",
+        "classic-dark",
+        "pixel",
+    ]
+}
+
+pub fn theme_display_name(app: &WordHunterApp, theme: &str) -> String {
+    let key = match theme {
+        "alt" | "alternative-familiar" => "settings.themeAlternativeFamiliar",
+        "classic-auto" => "settings.themeClassicAuto",
+        "classic-light" => "settings.themeClassicLight",
+        "classic-dark" => "settings.themeClassicDark",
+        "pixel" => "settings.themePixel",
+        _ => "settings.themeFamiliar",
+    };
+    let label = app.t(key);
+    if label == key {
+        match theme {
+            "alt" | "alternative-familiar" => "Alternative Familiar",
+            "classic-auto" => "Classic (Auto)",
+            "classic-light" => "Classic Light",
+            "classic-dark" => "Classic Dark",
+            "pixel" => "Pixel Art",
+            _ => "Familiar",
+        }
+        .to_string()
+    } else {
+        label
+    }
 }
 
 fn apply_theme(ctx: &egui::Context, theme: &str, touch_controls: bool) {
@@ -404,9 +452,15 @@ pub struct WordHunterApp {
     pub data_rev: u64,
     /// Last applied `(theme, touch_controls)` so `apply_theme` skips
     /// `ctx.global_style_mut` on unchanged frames.
-    last_applied_theme: Option<(String, bool)>,
-    /// Cached topbar vocabulary summary `(lang, data_rev, total, known, learning, new)`.
+    pub(crate) last_applied_theme: Option<(String, bool)>,
+    /// Cached topbar vocabulary summary `(lang, data_rev, total_non_ignored, known, learning, session_added)`.
     topbar_counts_cache: Option<(String, u64, usize, usize, usize, usize)>,
+    /// Vocabulary keys already present at app boot / last full data replace (used by
+    /// the topbar ☆ session counter and Vocabulary session-added highlight).
+    pub initial_vocab_keys: std::collections::HashSet<(String, String)>,
+    /// Set by global `Ctrl+E` (consumed by Reader, Flashcards, Translator, or Graphs).
+    pub global_ai_explain_requested: bool,
+    /// Set by global `F5` or explicit reload requests.
     strings: HashMap<String, String>,
     /// Pending GitHub latest-release check (background thread, polled
     /// every frame like the Discover view's workers).
@@ -902,6 +956,16 @@ pub enum AiNotePersist {
     NotFound,
 }
 
+pub fn snapshot_vocab_keys(data: &AppData) -> std::collections::HashSet<(String, String)> {
+    let mut set = std::collections::HashSet::new();
+    for (lang, profile) in &data.profiles {
+        for key in profile.vocab.keys() {
+            set.insert((lang.clone(), key.clone()));
+        }
+    }
+    set
+}
+
 pub fn resolve_selected_text_for_lang(data: &AppData, lang: &str) -> Option<String> {
     if let Some(last_id) = data.prefs.last_read_text_ids.get(lang) {
         let exists = data.text(last_id).is_some() || AppData::is_builtin_text(last_id);
@@ -936,6 +1000,7 @@ impl WordHunterApp {
         let onboarding_lang_draft = data.prefs.learning_language.clone();
         let lang = data.current_lang();
         let selected_text_id = resolve_selected_text_for_lang(&data, &lang);
+        let initial_vocab_keys = snapshot_vocab_keys(&data);
         let mut app = WordHunterApp {
             data,
             store,
@@ -957,6 +1022,8 @@ impl WordHunterApp {
             data_rev: 1,
             last_applied_theme: None,
             topbar_counts_cache: None,
+            initial_vocab_keys,
+            global_ai_explain_requested: false,
             strings,
             pending_update_check: None,
             update_check_manual: false,
@@ -1396,6 +1463,91 @@ impl WordHunterApp {
         self.data_rev = self.data_rev.wrapping_add(1).max(1);
     }
 
+    pub fn is_session_added(&self, lang: &str, key: &str) -> bool {
+        !self.initial_vocab_keys.contains(&(lang.to_string(), key.to_string()))
+    }
+
+    pub fn session_added_count(&self, lang: &str) -> usize {
+        self.data
+            .profiles
+            .get(lang)
+            .map(|p| {
+                p.vocab
+                    .keys()
+                    .filter(|k| self.is_session_added(lang, k))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Switch active learning profile while persisting/restoring per-profile
+    /// dictionary URL & mode (matching classic `preferences.ts`).
+    pub fn switch_learning_language(&mut self, next_lang: &str) {
+        let prev_lang = self.current_lang();
+        if next_lang == prev_lang {
+            return;
+        }
+        let cur_url = self.data.prefs.dictionary_url.clone();
+        let cur_mode = self.data.prefs.dictionary_mode.clone();
+        if let Some(prev) = self.data.profiles.get_mut(&prev_lang) {
+            if !cur_url.trim().is_empty() {
+                prev.dictionary_url = cur_url;
+            }
+            if !cur_mode.trim().is_empty() {
+                prev.dictionary_mode = cur_mode;
+            }
+        }
+        self.data
+            .ensure_profile(next_lang, locale_display_name(next_lang));
+        self.data.prefs.learning_language = next_lang.to_string();
+        let (next_url, next_mode) = self
+            .data
+            .profiles
+            .get(next_lang)
+            .map(|p| (p.dictionary_url.clone(), p.dictionary_mode.clone()))
+            .unwrap_or_default();
+        self.data.prefs.dictionary_url = if next_url.trim().is_empty() {
+            crate::model::default_dictionary_url(next_lang).to_string()
+        } else {
+            next_url
+        };
+        if !next_mode.trim().is_empty() {
+            self.data.prefs.dictionary_mode = next_mode;
+        }
+        self.notify_data_replaced();
+        self.save();
+        let msg = self
+            .t("toast.learningLanguageChanged")
+            .replace("{lang}", locale_display_name(next_lang));
+        self.set_status(if msg == "toast.learningLanguageChanged" {
+            format!("Learning language: {}", locale_display_name(next_lang))
+        } else {
+            msg
+        });
+    }
+
+    pub fn reload_from_disk(&mut self) {
+        self.store.flush();
+        match self.store.load() {
+            Ok(data) => {
+                self.data = data;
+                self.load_error = None;
+                self.reload_locale();
+                self.initial_vocab_keys = snapshot_vocab_keys(&self.data);
+                self.notify_data_replaced();
+                let msg = self.t("toast.reloaded");
+                self.set_status(if msg == "toast.reloaded" {
+                    "Data reloaded".to_string()
+                } else {
+                    msg
+                });
+            }
+            Err(e) => {
+                self.set_status(format!("Reload failed: {e}"));
+            }
+        }
+    }
+
     pub fn notify_data_replaced(&mut self) {
         self.reset_epoch = self.reset_epoch.wrapping_add(1).max(1);
         self.bump_data_rev();
@@ -1443,11 +1595,66 @@ impl WordHunterApp {
             .iter()
             .position(|n| *n == self.data.prefs.theme)
             .unwrap_or(0);
-        self.data.prefs.theme = names[(cur + 1) % names.len()].to_string();
+        let next = names[(cur + 1) % names.len()];
+        self.data.prefs.theme = next.to_string();
+        self.last_applied_theme = None;
         self.save();
+        let label = theme_display_name(self, next);
+        let msg = self.t("toast.themeChanged").replace("{theme}", &label);
+        self.set_status(if msg == "toast.themeChanged" {
+            format!("Theme: {label}")
+        } else {
+            msg
+        });
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // Universal Ctrl+E (AI explain) and F5 (reload) work even inside text inputs.
+        let (ai_explain_key, reload_key, cycle_theme_key, scale_delta) = ctx.input(|i| {
+            let cmd = i.modifiers.ctrl || i.modifiers.mac_cmd || i.modifiers.command;
+            let ai = cmd && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::E);
+            let f5 = !cmd && !i.modifiers.alt && i.key_pressed(egui::Key::F5);
+            let theme_k = cmd && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::T);
+            let scale = if cmd && i.modifiers.alt && !i.modifiers.shift {
+                if i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus) {
+                    Some(10.0_f64)
+                } else if i.key_pressed(egui::Key::Minus) {
+                    Some(-10.0_f64)
+                } else if i.key_pressed(egui::Key::Num0) {
+                    Some(0.0_f64)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (ai, f5, theme_k, scale)
+        });
+        if ai_explain_key {
+            self.global_ai_explain_requested = true;
+            return;
+        }
+        if reload_key {
+            self.reload_from_disk();
+            return;
+        }
+        if cycle_theme_key {
+            self.cycle_theme();
+            return;
+        }
+        if let Some(delta) = scale_delta {
+            let next = if delta == 0.0 {
+                100.0
+            } else {
+                (self.data.prefs.ui_scale + delta).clamp(80.0, 150.0)
+            };
+            if (next - self.data.prefs.ui_scale).abs() > 0.01 {
+                self.data.prefs.ui_scale = next;
+                self.save_without_vocab_rev();
+                self.set_status(format!("UI scale: {:.0}%", next));
+            }
+            return;
+        }
         // Ignore AltGr (Ctrl+Alt on European keyboards, e.g. Polish `ś` = AltGr+S)
         // and avoid stealing keys while typing in text inputs.
         if ctx.egui_wants_keyboard_input() {
@@ -1546,9 +1753,17 @@ impl WordHunterApp {
                 });
                 if let Some(code) = picked_locale {
                     if code != self.data.prefs.locale {
-                        self.data.prefs.locale = code;
+                        self.data.prefs.locale = code.clone();
                         self.reload_locale();
                         self.save();
+                        let msg = self
+                            .t("toast.languageChanged")
+                            .replace("{lang}", locale_display_name(&code));
+                        self.set_status(if msg == "toast.languageChanged" {
+                            format!("Interface language: {}", locale_display_name(&code))
+                        } else {
+                            msg
+                        });
                     }
                 }
 
@@ -1610,10 +1825,7 @@ impl WordHunterApp {
                 });
                 if let Some(code) = picked_lang {
                     if code != lang {
-                        self.data.ensure_profile(&code, locale_display_name(&code));
-                        self.data.prefs.learning_language = code.clone();
-                        self.notify_data_replaced();
-                        self.save();
+                        self.switch_learning_language(&code);
                     }
                 }
             });
@@ -1735,7 +1947,15 @@ impl eframe::App for WordHunterApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         crate::profiler::begin_frame();
         let ctx = ui.ctx().clone();
+        let os_dark = ctx
+            .system_theme()
+            .map(|t| t == egui::Theme::Dark)
+            .unwrap_or(true);
+        let prev_sys_dark = SYSTEM_DARK.swap(os_dark, std::sync::atomic::Ordering::Relaxed);
         let theme = self.data.prefs.theme.clone();
+        if prev_sys_dark != os_dark && theme == "classic-auto" {
+            self.last_applied_theme = None;
+        }
         let want_pixel = theme == "pixel";
         if want_pixel != self.last_pixel_font {
             crate::set_app_fonts(&ctx, want_pixel);
@@ -1850,20 +2070,26 @@ impl eframe::App for WordHunterApp {
                             (*w, *k, *l, *n)
                         }
                         _ => {
-                            let computed = match self.data.profile() {
+                            let computed = match self.data.profiles.get(&cur_lang) {
                                 Some(p) => {
                                     let mut known = 0usize;
                                     let mut learning = 0usize;
-                                    let mut new_words = 0usize;
-                                    for w in p.vocab.values() {
+                                    let mut non_ignored = 0usize;
+                                    let mut session_added = 0usize;
+                                    for (k, w) in &p.vocab {
+                                        if w.status != crate::model::VocabStatus::Ignored {
+                                            non_ignored += 1;
+                                        }
+                                        if self.is_session_added(&cur_lang, k) {
+                                            session_added += 1;
+                                        }
                                         match w.status.as_str() {
                                             "known" => known += 1,
                                             "learning" => learning += 1,
-                                            "new" => new_words += 1,
                                             _ => {}
                                         }
                                     }
-                                    (p.vocab.len(), known, learning, new_words)
+                                    (non_ignored, known, learning, session_added)
                                 }
                                 None => (0, 0, 0, 0),
                             };
@@ -1902,6 +2128,47 @@ impl eframe::App for WordHunterApp {
                         resp.clicked()
                     };
                     let active_theme_icon = crate::svg_assets::theme_icon(&theme);
+                    let total_label = {
+                        let s = self.t("topbar.total").replace("{count}", &words.to_string()).replace("{n}", &words.to_string());
+                        if s == "topbar.total" {
+                            format!("{words} in vocab")
+                        } else {
+                            s
+                        }
+                    };
+                    let reload_tip = {
+                        let s = self.t("topbar.reload");
+                        if s == "topbar.reload" { "Reload data (F5)".to_string() } else { s }
+                    };
+                    let theme_tip = {
+                        let s = self.t("topbar.themeToggle");
+                        if s == "topbar.themeToggle" { "Switch theme (Ctrl+Shift+T)".to_string() } else { s }
+                    };
+                    let known_tip = self.t("topbar.knownTooltip");
+                    let learning_tip = self.t("topbar.learningTooltip");
+                    let new_tip = self.t("topbar.newTooltip");
+                    let total_tip = self.t("topbar.totalTooltip");
+                    let eyebrow_text = {
+                        let key = self.view.eyebrow_key();
+                        let s = self.t(key);
+                        if s == key {
+                            match self.view {
+                                View::Library => "CATALOGUE",
+                                View::Reader => "READING",
+                                View::Translator => "TRANSLATOR",
+                                View::Discover => "DISCOVER",
+                                View::Vocabulary => "VOCABULARY",
+                                View::Flashcards => "REVIEW",
+                                View::Graphs => "PROGRESS",
+                                View::Export => "EXPORT",
+                                View::Settings => "SETTINGS",
+                                View::Help => "HELP",
+                            }
+                            .to_string()
+                        } else {
+                            s.to_uppercase()
+                        }
+                    };
                     if compact {
                         // Pocket header: hamburger + title on row 1, counts +
                         // circular refresh/theme buttons on row 2 (matching
@@ -1935,10 +2202,10 @@ impl eframe::App for WordHunterApp {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            for (icon, count, color) in [
-                                (crate::svg_assets::UiIcon::Check, known, tokens.green),
-                                (crate::svg_assets::UiIcon::Pencil, learning, tokens.blue),
-                                (crate::svg_assets::UiIcon::Star, new_words, tokens.muted),
+                            for (icon, count, color, tip) in [
+                                (crate::svg_assets::UiIcon::Check, known, tokens.green, known_tip.as_str()),
+                                (crate::svg_assets::UiIcon::Pencil, learning, tokens.blue, learning_tip.as_str()),
+                                (crate::svg_assets::UiIcon::Star, new_words, tokens.muted, new_tip.as_str()),
                             ] {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 3.0;
@@ -1947,36 +2214,26 @@ impl eframe::App for WordHunterApp {
                                         egui::RichText::new(format!("{count}"))
                                             .small()
                                             .color(color),
-                                    );
+                                    )
+                                    .on_hover_text(tip);
                                 });
                             }
                             ui.label(
-                                egui::RichText::new(format!("{words} in vocab"))
+                                egui::RichText::new(&total_label)
                                     .small()
                                     .strong()
                                     .color(tokens.ink),
-                            );
+                            )
+                            .on_hover_text(total_tip.as_str());
                             if circle_icon_btn(
                                 ui,
                                 crate::svg_assets::UiIcon::Reload,
                                 16.0,
-                                "Reload data",
+                                &reload_tip,
                             ) {
-                                self.store.flush();
-                                match self.store.load() {
-                                    Ok(data) => {
-                                        self.data = data;
-                                        self.load_error = None;
-                                        self.reload_locale();
-                                        self.notify_data_replaced();
-                                        self.set_status("Data reloaded");
-                                    }
-                                    Err(e) => {
-                                        self.set_status(format!("Reload failed: {e}"));
-                                    }
-                                }
+                                self.reload_from_disk();
                             }
-                            if circle_icon_btn(ui, active_theme_icon, 17.0, "Theme") {
+                            if circle_icon_btn(ui, active_theme_icon, 17.0, &theme_tip) {
                                 self.cycle_theme();
                             }
                         });
@@ -1984,7 +2241,7 @@ impl eframe::App for WordHunterApp {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.label(
-                                    egui::RichText::new(self.view.eyebrow())
+                                    egui::RichText::new(&eyebrow_text)
                                         .small()
                                         .strong()
                                         .color(tokens.muted),
@@ -2003,40 +2260,30 @@ impl eframe::App for WordHunterApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if circle_icon_btn(ui, active_theme_icon, 17.0, "Theme") {
+                                    if circle_icon_btn(ui, active_theme_icon, 17.0, &theme_tip) {
                                         self.cycle_theme();
                                     }
                                     if circle_icon_btn(
                                         ui,
                                         crate::svg_assets::UiIcon::Reload,
                                         16.0,
-                                        "Reload data",
+                                        &reload_tip,
                                     ) {
-                                        self.store.flush();
-                                        match self.store.load() {
-                                            Ok(data) => {
-                                                self.data = data;
-                                                self.load_error = None;
-                                                self.reload_locale();
-                                                self.notify_data_replaced();
-                                                self.set_status("Data reloaded");
-                                            }
-                                            Err(e) => {
-                                                self.set_status(format!("Reload failed: {e}"));
-                                            }
-                                        }
+                                        self.reload_from_disk();
                                     }
                                     ui.add_space(8.0);
                                     ui.label(
-                                        egui::RichText::new(format!("{words} in vocab"))
+                                        egui::RichText::new(&total_label)
                                             .strong()
                                             .color(tokens.ink),
-                                    );
+                                    )
+                                    .on_hover_text(total_tip.as_str());
                                     ui.add_space(12.0);
                                     ui.label(
                                         egui::RichText::new(format!("{new_words}"))
                                             .color(tokens.muted),
-                                    );
+                                    )
+                                    .on_hover_text(new_tip.as_str());
                                     crate::svg_assets::inline_icon(
                                         ui,
                                         14.0,
@@ -2047,7 +2294,8 @@ impl eframe::App for WordHunterApp {
                                     ui.label(
                                         egui::RichText::new(format!("{learning}"))
                                             .color(tokens.blue),
-                                    );
+                                    )
+                                    .on_hover_text(learning_tip.as_str());
                                     crate::svg_assets::inline_icon(
                                         ui,
                                         14.0,
@@ -2057,7 +2305,8 @@ impl eframe::App for WordHunterApp {
                                     ui.add_space(12.0);
                                     ui.label(
                                         egui::RichText::new(format!("{known}")).color(tokens.green),
-                                    );
+                                    )
+                                    .on_hover_text(known_tip.as_str());
                                     crate::svg_assets::inline_icon(
                                         ui,
                                         14.0,
@@ -2261,6 +2510,7 @@ impl eframe::App for WordHunterApp {
                     View::Settings => crate::views::settings::show(self, ui),
                     View::Help => crate::views::help::show(self, ui),
                 }
+                self.global_ai_explain_requested = false;
             });
 
         // Transient floating toast overlay (replaces the permanent status bar).
