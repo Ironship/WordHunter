@@ -1435,6 +1435,16 @@ pub struct PersistedUiState {
     pub pocket_sheet_height_frac: f32,
     #[serde(default)]
     pub library_sidebar_width: Option<f32>,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    #[serde(default)]
+    pub smooth_animations: Option<bool>,
+}
+
+impl PersistedUiState {
+    pub fn animations_enabled(&self) -> bool {
+        self.smooth_animations.unwrap_or(true)
+    }
 }
 
 fn default_pocket_sheet_frac() -> f32 {

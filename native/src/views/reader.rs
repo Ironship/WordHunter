@@ -252,6 +252,8 @@ pub struct ReaderState {
     pub last_scrolled_sub_frac: f32,
     /// Single-fire guard so holding a long-press only triggers once per touch.
     pub long_press_fired: bool,
+    /// Smoothly animated Pocket Word Sheet height fraction.
+    pub pocket_sheet_frac_anim: crate::anim::Tween,
 }
 
 impl ReaderState {
@@ -473,6 +475,7 @@ impl Default for ReaderState {
             pocket_sheet_touch_dragging_height: false,
             last_scrolled_sub_frac: 0.0,
             long_press_fired: false,
+            pocket_sheet_frac_anim: crate::anim::Tween::new(0.44),
         }
     }
 }
@@ -5967,16 +5970,36 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 .or(app.reader.pocket_sheet_drag_dy)
                 .unwrap_or(0.0)
                 .clamp(min_dy, max_dy);
-            let live_h = (avail_h * cur_frac - active_dy).clamp(avail_h * 0.14, avail_h * 0.90);
+            let sheet_now = ui.ctx().input(|i| i.time);
+            let sheet_dragging =
+                touch_sheet_dy.is_some() || app.reader.pocket_sheet_drag_dy.is_some();
+            if sheet_dragging {
+                let drag_frac = ((avail_h * cur_frac - active_dy) / avail_h).clamp(0.14, 0.90);
+                app.reader.pocket_sheet_frac_anim.snap(drag_frac);
+            } else {
+                app.reader
+                    .pocket_sheet_frac_anim
+                    .set_target(cur_frac, sheet_now, crate::anim::LONG_DUR);
+            }
+            let anim_frac = app.reader.pocket_sheet_frac_anim.value(ui.ctx(), sheet_now);
+            let sheet_open_t = crate::anim::bool_t(
+                ui.ctx(),
+                egui::Id::unique("anim-pocket-sheet-open"),
+                true,
+                crate::anim::MED_DUR,
+            );
+            let live_h = (avail_h * anim_frac).clamp(avail_h * 0.14, avail_h * 0.90);
+            let open_slide_y = (1.0 - sheet_open_t) * 80.0;
             let sheet_area = egui::Area::new(egui::Id::unique("pocket-word-sheet"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(egui::pos2(
                     base_sheet_x + sheet_drag_dx,
-                    sheet_bottom_y - live_h,
+                    sheet_bottom_y - live_h + open_slide_y,
                 ))
                 .constrain(false)
                 .movable(false)
                 .show(ui.ctx(), |ui| {
+                    ui.multiply_opacity(0.35 + 0.65 * sheet_open_t);
                     let inner_w = (sheet_w - 30.0).max(220.0);
                     let inner_h = (live_h - 30.0).max(120.0);
                     let frame_resp = word_panel_frame()
@@ -6200,6 +6223,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 app.reader.pocket_sheet_touch_dragging_height = false;
             }
         } else {
+            let _ = crate::anim::bool_t(
+                ui.ctx(),
+                egui::Id::unique("anim-pocket-sheet-open"),
+                false,
+                0.0,
+            );
             app.reader.pocket_sheet_rect = None;
             app.reader.pocket_sheet_drag_dy = None;
             app.reader.pocket_sheet_touch_start_scroll = None;
@@ -6332,17 +6361,28 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let total_avail_w = ui.available_width();
-            let splitter_w = if desktop_panel { 10.0 } else { 0.0 };
-            let effective_panel_w = if desktop_panel {
-                word_panel_width
-                    .max(300.0)
-                    .min((total_avail_w * 0.42).max(300.0))
+            let panel_t = if compact_reader {
+                0.0
+            } else {
+                crate::anim::bool_t(
+                    ui.ctx(),
+                    egui::Id::unique("anim-reader-word-panel"),
+                    desktop_panel,
+                    crate::anim::LONG_DUR,
+                )
+            };
+            let target_panel_w = word_panel_width
+                .max(300.0)
+                .min((total_avail_w * 0.42).max(300.0));
+            let effective_panel_w = (target_panel_w * panel_t).round();
+            let splitter_w = if panel_t > 0.02 {
+                (10.0 * panel_t).round().max(1.0)
             } else {
                 0.0
             };
             // Outer document card spans 100% of remaining row width (flush with top);
             // Word Panel starts flush at the very top so it gets 100% of Reader height.
-            let doc_width_raw = if desktop_panel {
+            let doc_width_raw = if panel_t > 0.002 {
                 (total_avail_w - effective_panel_w - splitter_w).max(240.0)
             } else {
                 total_avail_w
@@ -6637,6 +6677,37 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 app.reader.show_word_panel;
                                             app.save_without_vocab_rev();
                                         }
+                                        if !compact_reader && focus_mode {
+                                            let exit_label = {
+                                                let s = app.t("reader.exitFocus");
+                                                if s == "reader.exitFocus" {
+                                                    "Exit focus".to_string()
+                                                } else {
+                                                    s
+                                                }
+                                            };
+                                            let exit_btn = ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new(exit_label)
+                                                            .small()
+                                                            .strong()
+                                                            .color(theme_tokens.accent_ink),
+                                                    )
+                                                    .corner_radius(egui::CornerRadius::same(13))
+                                                    .fill(theme_tokens.accent)
+                                                    .min_size(egui::vec2(0.0, 26.0)),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text("Exit focus mode (Esc / F11)");
+                                            if exit_btn.clicked() {
+                                                app.data.prefs.reader_focus_mode = false;
+                                                app.ui_state.sidebar_collapsed = false;
+                                                app.save_without_vocab_rev();
+                                                app.store.save_ui_state(&app.ui_state);
+                                                app.set_status("Exited focus mode");
+                                            }
+                                        }
                                         let opt_btn = tb_icon_btn(
                                             ui,
                                             crate::svg_assets::UiIcon::MoreHorizontal,
@@ -6693,10 +6764,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             if ui
                                                 .checkbox(
                                                     &mut app.data.prefs.reader_focus_mode,
-                                                    "Focus mode (compact header)",
+                                                    "Focus mode (Esc)",
                                                 )
                                                 .changed()
                                             {
+                                                if !app.data.prefs.reader_focus_mode {
+                                                    app.ui_state.sidebar_collapsed = false;
+                                                    app.store.save_ui_state(&app.ui_state);
+                                                }
                                                 app.save_without_vocab_rev();
                                             }
                                         });
@@ -8502,7 +8577,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     },
                 )
                 .inner;
-            if desktop_panel {
+            if panel_t > 0.002 {
                 // Draggable vertical resizer between reading pane and word panel.
                 let (split_rect, split_resp) =
                     ui.allocate_exact_size(egui::vec2(splitter_w, row_height), egui::Sense::drag());
@@ -8510,14 +8585,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 if split_hovered {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 }
-                let grip_color = if split_hovered {
-                    theme_tokens.accent
-                } else {
-                    theme_tokens.line.gamma_multiply(0.55)
-                };
+                let grip_t = crate::anim::hover_t(
+                    ui.ctx(),
+                    egui::Id::unique("anim-reader-splitter"),
+                    split_hovered,
+                );
+                let grip_color = crate::anim::lerp_color(
+                    theme_tokens.line.gamma_multiply(0.55),
+                    theme_tokens.accent,
+                    grip_t,
+                );
                 let grip = egui::Rect::from_center_size(
                     split_rect.center(),
-                    egui::vec2(if split_hovered { 3.0 } else { 1.5 }, 56.0),
+                    egui::vec2(crate::anim::lerp(1.5, 3.5, grip_t), 56.0),
                 );
                 ui.painter()
                     .rect_filled(grip, egui::CornerRadius::same(2), grip_color);
@@ -8532,28 +8612,41 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     app.save();
                 }
 
-                // Right column: flush word panel card + collapsible keyboard shortcuts footer.
-                ui.allocate_ui_with_layout(
+                // Right column: smoothly sliding rigid word panel + collapsible keyboard shortcuts footer.
+                let (col_clip_rect, _) = ui.allocate_exact_size(
                     egui::vec2(effective_panel_w, row_height),
-                    egui::Layout::top_down(egui::Align::Min),
+                    egui::Sense::hover(),
+                );
+                let slide_col_rect = egui::Rect::from_min_size(
+                    col_clip_rect.min,
+                    egui::vec2(target_panel_w, row_height),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(slide_col_rect),
                     |ui| {
+                        ui.set_clip_rect(col_clip_rect);
+                        ui.multiply_opacity(panel_t.powf(0.55));
+                        let sc_t = crate::anim::bool_t(
+                            ui.ctx(),
+                            egui::Id::unique("anim-reader-shortcuts"),
+                            app.reader.shortcuts_expanded,
+                            crate::anim::MED_DUR,
+                        );
                         let shortcuts_card_h = if focus_mode || row_height <= 420.0 {
                             0.0
-                        } else if app.reader.shortcuts_expanded {
-                            150.0
                         } else {
-                            36.0
+                            crate::anim::lerp(36.0, 150.0, sc_t).round()
                         };
                         let gap_h = if shortcuts_card_h > 0.0 { 8.0 } else { 0.0 };
                         let panel_h = (row_height - shortcuts_card_h - gap_h).max(200.0);
                         // Inner margin: 14 top + 14 bottom + 2 border = 30 px.
                         let inner_panel_h = (panel_h - 30.0).max(120.0);
                         ui.allocate_ui_with_layout(
-                            egui::vec2(effective_panel_w, panel_h),
+                            egui::vec2(target_panel_w, panel_h),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 let panel_resp = word_panel_frame().show(ui, |ui| {
-                                    ui.set_width((effective_panel_w - 30.0).max(220.0));
+                                    ui.set_width((target_panel_w - 30.0).max(220.0));
                                     ui.set_min_height(inner_panel_h);
                                     ui.set_max_height(inner_panel_h);
                                     show_word_panel_with_sticky_header(
@@ -8595,7 +8688,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .inner_margin(egui::Margin::symmetric(14, 7))
                                 .outer_margin(egui::Margin::ZERO)
                                 .show(ui, |ui| {
-                                    ui.set_width((effective_panel_w - 30.0).max(220.0));
+                                    ui.set_width((target_panel_w - 30.0).max(220.0));
                                     let toggle_resp = ui
                                         .horizontal(|ui| {
                                             ui.label(

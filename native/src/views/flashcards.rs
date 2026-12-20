@@ -54,6 +54,9 @@ pub struct FlashcardState {
     pub inline_translation_draft: String,
     pub inline_translation_key: Option<String>,
     pub last_card_rect: Option<egui::Rect>,
+    pub card_anim_dx: crate::anim::Tween,
+    pub last_card_key: Option<String>,
+    pub last_card_dir: i32,
 }
 
 /// One xorshift64* step; used as a tiny shuffle RNG (no `rand` dependency).
@@ -1994,6 +1997,7 @@ fn show_column(
     if app.flashcards.revealed {
         if let Some(grade) = digit_grade {
             pending_grade = Some(grade);
+            app.flashcards.last_card_dir = 1;
         }
     }
     if enter_pressed {
@@ -2002,9 +2006,11 @@ fn show_column(
     let queue_pos_now = queue.iter().position(|k| k == &current_key).unwrap_or(0);
     if left_pressed && queue_pos_now > 0 {
         prev_clicked = true;
+        app.flashcards.last_card_dir = -1;
     }
     if right_pressed && queue_pos_now + 1 < queue.len() {
         next_clicked = true;
+        app.flashcards.last_card_dir = 1;
     }
 
     let reverse = app.data.prefs.review_reverse;
@@ -2124,6 +2130,29 @@ fn show_column(
         };
         (raw_drag_dx * factor).clamp(-140.0, 140.0)
     };
+    let card_anim_now = ui.ctx().input(|i| i.time);
+    if app.flashcards.last_card_key.as_deref() != Some(current_key.as_str()) {
+        if app.flashcards.last_card_key.is_some() {
+            let enter_from = if app.flashcards.last_card_dir < 0 {
+                -56.0
+            } else {
+                56.0
+            };
+            app.flashcards.card_anim_dx.snap(enter_from);
+            app.flashcards
+                .card_anim_dx
+                .set_target(0.0, card_anim_now, crate::anim::MED_DUR);
+        }
+        app.flashcards.last_card_key = Some(current_key.clone());
+    }
+    if raw_drag_dx.abs() > 0.5 {
+        app.flashcards.card_anim_dx.snap(damped_drag_dx);
+    } else {
+        app.flashcards
+            .card_anim_dx
+            .set_target(0.0, card_anim_now, crate::anim::MED_DUR);
+    }
+    let visual_dx = app.flashcards.card_anim_dx.value(ui.ctx(), card_anim_now);
     let pad = ((avail_w - col_w) / 2.0).max(0.0);
     ui.horizontal(|ui| {
         if pad > 0.0 {
@@ -2175,7 +2204,7 @@ fn show_column(
                         let fixed_card_w = (col_w - 72.0).max(200.0);
                         let card_origin = ui.cursor().min;
                         let shifted_max_rect = egui::Rect::from_min_size(
-                            card_origin + egui::vec2(damped_drag_dx, 0.0),
+                            card_origin + egui::vec2(visual_dx, 0.0),
                             egui::vec2(col_w, ui.available_height().max(420.0)),
                         );
                         let mut card_ui =
@@ -2521,11 +2550,13 @@ fn show_column(
                                                 "Add translation…",
                                             );
                                             ui.horizontal(|ui| {
+                                                let edit_w =
+                                                    (ui.available_width() - 78.0).clamp(110.0, 220.0);
                                                 let resp = ui.add(
                                                     egui::TextEdit::singleline(
                                                         &mut app.flashcards.inline_translation_draft,
                                                     )
-                                                    .desired_width(220.0)
+                                                    .desired_width(edit_w)
                                                     .hint_text(tx_hint),
                                                 );
                                                 let enter = resp.lost_focus()
@@ -2638,20 +2669,26 @@ fn show_column(
                             if swipe_grade_active {
                                 // `dir > 0` = swiped left (negative dx) => Again (1); `dir < 0` = swiped right => Good (4).
                                 pending_grade = Some(if dir > 0 { 1 } else { 4 });
+                                app.flashcards.last_card_dir = if dir > 0 { 1 } else { -1 };
                             } else if dir > 0 && can_next {
                                 next_clicked = true;
+                                app.flashcards.last_card_dir = 1;
                             } else if dir < 0 && can_prev {
                                 prev_clicked = true;
+                                app.flashcards.last_card_dir = -1;
                             }
                             ui.ctx().request_repaint();
                         } else if let Some(dx) = ptr_release_dx {
                             app.gestures.suppress_clicks(0.25);
                             if swipe_grade_active {
                                 pending_grade = Some(if dx > 0.0 { 4 } else { 1 });
+                                app.flashcards.last_card_dir = if dx > 0.0 { -1 } else { 1 };
                             } else if dx < 0.0 && can_next {
                                 next_clicked = true;
+                                app.flashcards.last_card_dir = 1;
                             } else if dx > 0.0 && can_prev {
                                 prev_clicked = true;
+                                app.flashcards.last_card_dir = -1;
                             }
                             ui.ctx().request_repaint();
                         }
@@ -2816,6 +2853,7 @@ fn show_column(
                             .clicked()
                             {
                                 prev_clicked = true;
+                                app.flashcards.last_card_dir = -1;
                             }
                             if action_btn_with_icon_kbd(
                                 ui,
@@ -2830,6 +2868,7 @@ fn show_column(
                             .clicked()
                             {
                                 next_clicked = true;
+                                app.flashcards.last_card_dir = 1;
                             }
                         });
                     } else {
@@ -2907,6 +2946,7 @@ fn show_column(
                             .clicked()
                             {
                                 prev_clicked = true;
+                                app.flashcards.last_card_dir = -1;
                             }
                             if action_btn_with_icon_kbd(
                                 ui,
@@ -2921,6 +2961,7 @@ fn show_column(
                             .clicked()
                             {
                                 next_clicked = true;
+                                app.flashcards.last_card_dir = 1;
                             }
                         });
                     }
@@ -3190,6 +3231,7 @@ fn show_column(
                                         .clicked()
                                     {
                                         pending_grade = Some(quality);
+                                        app.flashcards.last_card_dir = 1;
                                     }
                                     col.add_space(2.0);
                                     col.add(

@@ -963,6 +963,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
                 muted_note(ui, tokens, app.t("settings.touchControlsHint"));
+                // Smooth KDE-style UI transitions (persisted in native-ui-state.json).
+                label_row(ui, tokens, "Smooth animations", |ui| {
+                    let mut enabled = app.ui_state.animations_enabled();
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        app.ui_state.smooth_animations = Some(enabled);
+                        crate::anim::set_enabled(enabled);
+                        app.store.save_ui_state(&app.ui_state);
+                    }
+                });
+                muted_note(
+                    ui,
+                    tokens,
+                    "Smooth KDE-style transitions for sidebar, panels, views, and cards. Turn off for instant motion.".to_string(),
+                );
                 // Panel widths (production `readerSidebarWidth` /
                 // `librarySidebarWidth`; production adjusts these by
                 // dragging splitters — native exposes sliders).

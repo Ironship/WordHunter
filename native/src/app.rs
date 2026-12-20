@@ -491,6 +491,12 @@ pub struct WordHunterApp {
     pub update_available: Option<String>,
     /// Quick Translator popup state (`Ctrl+Shift+M` globally; `M` in Reader when offline/Argos).
     pub quick_translator: QuickTranslatorState,
+    /// KDE Breeze gliding sidebar active-row indicator position.
+    nav_indicator_y: crate::anim::Tween,
+    /// Last view rendered for Kirigami-style entrance transition.
+    last_animated_view: View,
+    /// Timestamp (`ctx.input(|i| i.time)`) of the last view change.
+    view_transition_at: f64,
 }
 
 #[derive(Default)]
@@ -1147,6 +1153,9 @@ impl WordHunterApp {
             update_check_manual: false,
             update_available: None,
             quick_translator: QuickTranslatorState::default(),
+            nav_indicator_y: crate::anim::Tween::new(0.0),
+            last_animated_view: restored_view,
+            view_transition_at: -10.0,
         };
         // Word-panel visibility is persisted (production
         // readerWordPanelVisible); seed the session state from it.
@@ -1972,6 +1981,70 @@ impl WordHunterApp {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        if !cfg!(target_os = "android") {
+            let (sidebar_toggle_key, f11_key) = ctx.input(|i| {
+                let cmd = i.modifiers.ctrl || i.modifiers.mac_cmd || i.modifiers.command;
+                let toggle_sb = (cmd
+                    && !i.modifiers.alt
+                    && !i.modifiers.shift
+                    && i.key_pressed(egui::Key::Backslash))
+                    || (cmd
+                        && i.modifiers.shift
+                        && !i.modifiers.alt
+                        && i.key_pressed(egui::Key::B));
+                let f11 = !cmd && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::F11);
+                (toggle_sb, f11)
+            });
+            if sidebar_toggle_key {
+                if self.view == View::Reader && self.data.prefs.reader_focus_mode {
+                    self.data.prefs.reader_focus_mode = false;
+                    self.ui_state.sidebar_collapsed = false;
+                    self.save_without_vocab_rev();
+                    self.store.save_ui_state(&self.ui_state);
+                    self.set_status("Exited focus mode");
+                } else {
+                    self.ui_state.sidebar_collapsed = !self.ui_state.sidebar_collapsed;
+                    self.store.save_ui_state(&self.ui_state);
+                }
+                return;
+            }
+            if f11_key {
+                if self.view == View::Reader {
+                    self.data.prefs.reader_focus_mode = !self.data.prefs.reader_focus_mode;
+                    if !self.data.prefs.reader_focus_mode {
+                        self.ui_state.sidebar_collapsed = false;
+                        self.store.save_ui_state(&self.ui_state);
+                        self.set_status("Exited focus mode");
+                    }
+                    self.save_without_vocab_rev();
+                } else {
+                    self.ui_state.sidebar_collapsed = !self.ui_state.sidebar_collapsed;
+                    self.store.save_ui_state(&self.ui_state);
+                }
+                return;
+            }
+            let reader_modal_open = self.reader.bookmarks_modal_open
+                || self.reader.edit_modal_open
+                || self.reader.delete_confirm_open
+                || self.reader.ocr_correction_open
+                || self.reader.image_picker_open
+                || self.reader.ai_note_choice.is_some();
+            if esc_key
+                && self.view == View::Reader
+                && self.data.prefs.reader_focus_mode
+                && !self.reader.find_open
+                && !reader_modal_open
+                && self.selected_word_key.is_none()
+                && self.reader.transient_range.is_none()
+            {
+                self.data.prefs.reader_focus_mode = false;
+                self.ui_state.sidebar_collapsed = false;
+                self.save_without_vocab_rev();
+                self.store.save_ui_state(&self.ui_state);
+                self.set_status("Exited focus mode");
+                return;
+            }
+        }
         let (reload_key, scale_delta) = ctx.input(|i| {
             let cmd = i.modifiers.ctrl || i.modifiers.mac_cmd || i.modifiers.command;
             let f5 = !cmd && !i.modifiers.alt && i.key_pressed(egui::Key::F5);
@@ -2181,42 +2254,54 @@ impl WordHunterApp {
                 }
             });
             ui.add_space(14.0);
+            let active_bg_slot = ui.painter().add(egui::Shape::Noop);
+            let active_bar_slot = ui.painter().add(egui::Shape::Noop);
+            let mut selected_rect: Option<egui::Rect> = None;
             for view in View::all() {
                 let selected = self.view == view;
                 let (rect, response) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 42.0),
                     egui::Sense::click(),
                 );
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                let h_t = crate::anim::hover_t(
+                    ui.ctx(),
+                    ui.scope_id().with(("nav-row-hover", view as u8)),
+                    response.hovered(),
+                );
                 let painter = ui.painter().clone();
                 if selected {
-                    painter.rect_filled(rect, egui::CornerRadius::same(6), tokens.sidebar_active);
-                    painter.rect_stroke(
-                        rect,
-                        egui::CornerRadius::same(6),
-                        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(140)),
-                        egui::StrokeKind::Inside,
-                    );
-                } else if response.hovered() {
+                    selected_rect = Some(rect);
+                } else if h_t > 0.005 {
                     painter.rect_filled(
                         rect,
                         egui::CornerRadius::same(6),
-                        tokens.sidebar_active.gamma_multiply(0.45),
+                        tokens.sidebar_active.gamma_multiply(0.45 * h_t),
                     );
                 }
+                let ink_color = if selected {
+                    tokens.sidebar_ink
+                } else {
+                    crate::anim::lerp_color(
+                        tokens.sidebar_ink.gamma_multiply(0.84),
+                        tokens.sidebar_ink,
+                        h_t,
+                    )
+                };
                 // 20px panel padding + ~6px to the center of the 30px icon
                 // column (production sidebar metrics).
                 paint_nav_icon(
                     &painter,
                     rect.min + egui::vec2(26.0, 21.0),
                     view,
-                    tokens.sidebar_ink,
+                    ink_color,
                 );
                 painter.text(
                     rect.min + egui::vec2(52.0, 21.0),
                     egui::Align2::LEFT_CENTER,
                     self.t(view.i18n_key()),
                     egui::FontId::proportional(15.0),
-                    tokens.sidebar_ink,
+                    ink_color,
                 );
                 if !compact && !cfg!(target_os = "android") {
                     // Shortcut chip: translucent rounded rect sized to the text,
@@ -2253,6 +2338,36 @@ impl WordHunterApp {
                     self.sidebar_open = false;
                 }
                 ui.add_space(5.0);
+            }
+            if let Some(sr) = selected_rect {
+                let now = ui.ctx().input(|i| i.time);
+                self.nav_indicator_y
+                    .set_target(sr.min.y, now, crate::anim::LONG_DUR);
+                let anim_y = self.nav_indicator_y.value(ui.ctx(), now);
+                let pill_rect = egui::Rect::from_min_size(egui::pos2(sr.min.x, anim_y), sr.size());
+                let painter = ui.painter();
+                painter.set(
+                    active_bg_slot,
+                    egui::epaint::RectShape::new(
+                        pill_rect,
+                        egui::CornerRadius::same(6),
+                        tokens.sidebar_active,
+                        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(120)),
+                        egui::StrokeKind::Inside,
+                    ),
+                );
+                let bar_rect = egui::Rect::from_center_size(
+                    egui::pos2(pill_rect.min.x + 2.0, pill_rect.center().y),
+                    egui::vec2(3.5, 24.0),
+                );
+                painter.set(
+                    active_bar_slot,
+                    egui::epaint::RectShape::filled(
+                        bar_rect,
+                        egui::CornerRadius::same(2),
+                        tokens.accent,
+                    ),
+                );
             }
         });
     }
@@ -2310,6 +2425,8 @@ impl eframe::App for WordHunterApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         crate::profiler::begin_frame();
         let ctx = ui.ctx().clone();
+        crate::anim::set_enabled(self.ui_state.animations_enabled());
+        let anim_now = ctx.input(|i| i.time);
         #[cfg(target_os = "android")]
         crate::android_jni::register_repaint_ctx(ctx.clone());
         let os_dark = ctx
@@ -2423,77 +2540,215 @@ impl eframe::App for WordHunterApp {
         let focus_reader = (self.view == View::Reader)
             && (compact || (!cfg!(target_os = "android") && self.data.prefs.reader_focus_mode));
 
-        // ---- Left sidebar (desktop column; hamburger drawer when compact) ----
-        if !compact && !focus_reader {
+        // ---- Left sidebar (desktop animated column + Breeze edge chevron; Pocket drawer when compact) ----
+        let sidebar_target_open = !compact && !self.ui_state.sidebar_collapsed && !focus_reader;
+        let sidebar_t = if compact {
+            0.0
+        } else {
+            crate::anim::bool_t(
+                &ctx,
+                egui::Id::unique("anim-desktop-sidebar"),
+                sidebar_target_open,
+                crate::anim::LONG_DUR,
+            )
+        };
+        let sidebar_full_w = 240.0_f32;
+        let sidebar_visible_w = (sidebar_full_w * sidebar_t).round();
+        if !compact && sidebar_visible_w >= 1.0 {
             egui::Panel::left("sidebar")
-                .default_size(240.0)
+                .exact_size(sidebar_visible_w)
                 .resizable(false)
                 .frame(
                     egui::Frame::new()
                         .fill(tokens.sidebar_bg)
-                        .inner_margin(egui::Margin::same(20)),
+                        .inner_margin(egui::Margin::ZERO),
                 )
                 .show(ui, |ui| {
-                    self.sidebar_content(ui, &tokens, compact);
-                });
-        } else if self.sidebar_open {
-            // Pocket drawer: an overlay area on top of the content (like the
-            // production Android drawer), not a space-reserving panel — a
-            // panel would push/clip the main content instead of covering it.
-            let screen = ctx.content_rect();
-            let drag_dx = self
-                .gestures
-                .live_horizontal_drag(screen, 1.1)
-                .map(|dx| dx.clamp(-264.0, 0.0))
-                .unwrap_or(0.0);
-            let (safe_top_d, safe_bot_d, safe_left_d, _, _) = self.safe_insets;
-            let drawer = egui::Area::new(egui::Id::unique("pocket-drawer"))
-                .fixed_pos(egui::pos2(screen.min.x + drag_dx, screen.min.y))
-                .constrain(false)
-                .order(egui::Order::Foreground)
-                .movable(false)
-                .sense(egui::Sense::click())
-                .show(&ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(tokens.sidebar_bg)
-                        .inner_margin(egui::Margin {
-                            left: (12.0 + safe_left_d).round().clamp(0.0, 127.0) as i8,
-                            right: 12,
-                            top: (12.0 + safe_top_d).round().clamp(0.0, 127.0) as i8,
-                            bottom: (12.0 + safe_bot_d).round().clamp(0.0, 127.0) as i8,
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width(264.0);
-                            ui.set_height(
-                                (screen.height() - 24.0 - safe_top_d - safe_bot_d).max(0.0),
-                            );
-                            egui::ScrollArea::vertical()
-                                .id_salt("pocket-drawer-scroll")
-                                .show(ui, |ui| self.sidebar_content(ui, &tokens, compact));
-                        })
-                });
-            // Swipe left closes the open Pocket drawer (matches classic Android).
-            if self.gestures.horizontal_swipe_dir(screen, 48.0, 1.15, 150.0) == Some(1) {
-                self.gestures.take_completed();
-                self.gestures.suppress_clicks(0.25);
-                self.sidebar_open = false;
-                ctx.request_repaint();
-            } else {
-                // Tap outside the drawer closes it (the press that opened it via
-                // the hamburger is inside the drawer rect, so it cannot
-                // immediately re-close it; nav selection also closes — see
-                // sidebar_content).
-                let drawer_rect = drawer.response.rect;
-                let outside_press = !self.gestures.clicks_suppressed()
-                    && ctx.input(|i| {
-                        i.pointer.primary_pressed()
-                            && i.pointer
-                                .interact_pos()
-                                .or_else(|| i.pointer.press_origin())
-                                .map_or(false, |pos| !drawer_rect.contains(pos))
+                    let panel_rect = ui.max_rect();
+                    ui.set_clip_rect(panel_rect);
+                    let slide_rect = egui::Rect::from_min_size(
+                        egui::pos2(panel_rect.min.x - (sidebar_full_w - sidebar_visible_w), panel_rect.min.y),
+                        egui::vec2(sidebar_full_w, panel_rect.height()),
+                    );
+                    let inner_rect = slide_rect.shrink(20.0);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+                        ui.set_clip_rect(panel_rect);
+                        ui.multiply_opacity(sidebar_t.powf(0.55));
+                        self.sidebar_content(ui, &tokens, false);
                     });
-                if outside_press {
-                    self.sidebar_open = false;
+                    ui.painter().vline(
+                        panel_rect.right() - 0.5,
+                        panel_rect.y_range(),
+                        egui::Stroke::new(1.0, tokens.line.gamma_multiply(0.7)),
+                    );
+                });
+        }
+        if !compact {
+            let screen = ctx.content_rect();
+            let toggle_tip = if focus_reader {
+                "Exit focus mode & show sidebar (Ctrl+\\ / Esc)"
+            } else if self.ui_state.sidebar_collapsed {
+                "Show sidebar (Ctrl+\\)"
+            } else {
+                "Hide sidebar (Ctrl+\\)"
+            };
+            let handle_area = egui::Area::new(egui::Id::unique("desktop-sidebar-toggle"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(sidebar_visible_w, screen.min.y + 24.0))
+                .movable(false)
+                .constrain(false)
+                .show(&ctx, |ui| {
+                    let (hit_rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(22.0, 38.0),
+                        egui::Sense::click(),
+                    );
+                    let resp = resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(toggle_tip);
+                    let ht = crate::anim::hover_t(
+                        &ctx,
+                        egui::Id::unique("anim-sidebar-handle-hover"),
+                        resp.hovered(),
+                    );
+                    let tab_w = crate::anim::lerp(16.0, 20.0, ht);
+                    let tab_rect = egui::Rect::from_min_size(
+                        hit_rect.min,
+                        egui::vec2(tab_w, hit_rect.height()),
+                    );
+                    let alpha = if sidebar_target_open {
+                        crate::anim::lerp(0.88, 1.0, ht)
+                    } else {
+                        crate::anim::lerp(0.84, 1.0, ht)
+                    };
+                    let fill = crate::anim::lerp_color(
+                        tokens.panel_strong,
+                        tokens.sidebar_active,
+                        ht * 0.45,
+                    )
+                    .gamma_multiply(alpha);
+                    let stroke_c =
+                        crate::anim::lerp_color(tokens.line, tokens.accent, ht).gamma_multiply(alpha);
+                    let cr = egui::CornerRadius {
+                        nw: 0,
+                        sw: 0,
+                        ne: 7,
+                        se: 7,
+                    };
+                    ui.painter().rect_filled(tab_rect, cr, fill);
+                    ui.painter()
+                        .rect_stroke(tab_rect, cr, egui::Stroke::new(1.0, stroke_c), egui::StrokeKind::Inside);
+                    let icon = if sidebar_target_open {
+                        crate::svg_assets::UiIcon::ChevronLeft
+                    } else {
+                        crate::svg_assets::UiIcon::ChevronRight
+                    };
+                    let icon_c = crate::anim::lerp_color(tokens.muted, tokens.ink, ht);
+                    crate::svg_assets::paint_icon_at(
+                        &ctx,
+                        ui.painter(),
+                        tab_rect.center(),
+                        12.5,
+                        icon,
+                        icon_c,
+                    );
+                    resp.clicked()
+                });
+            if handle_area.inner {
+                if focus_reader {
+                    self.data.prefs.reader_focus_mode = false;
+                    self.ui_state.sidebar_collapsed = false;
+                    self.save_without_vocab_rev();
+                    self.store.save_ui_state(&self.ui_state);
+                    self.set_status("Exited focus mode");
+                } else {
+                    self.ui_state.sidebar_collapsed = !self.ui_state.sidebar_collapsed;
+                    self.store.save_ui_state(&self.ui_state);
+                }
+            }
+        } else {
+            let drawer_t = crate::anim::bool_t(
+                &ctx,
+                egui::Id::unique("anim-pocket-drawer"),
+                self.sidebar_open,
+                crate::anim::LONG_DUR,
+            );
+            if drawer_t > 0.002 {
+                // Pocket drawer: overlay area with smooth fade scrim and slide-in motion.
+                let screen = ctx.content_rect();
+                let drag_dx = if self.sidebar_open {
+                    self.gestures
+                        .live_horizontal_drag(screen, 1.1)
+                        .map(|dx| dx.clamp(-264.0, 0.0))
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                let scrim = egui::Area::new(egui::Id::unique("pocket-drawer-scrim"))
+                    .fixed_pos(screen.min)
+                    .constrain(false)
+                    .order(egui::Order::Foreground)
+                    .movable(false)
+                    .show(&ctx, |ui| {
+                        let (sr, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                        ui.painter().rect_filled(
+                            sr,
+                            egui::CornerRadius::ZERO,
+                            egui::Color32::from_black_alpha((125.0 * drawer_t).round() as u8),
+                        );
+                        resp.clicked()
+                    });
+                let (safe_top_d, safe_bot_d, safe_left_d, _, _) = self.safe_insets;
+                let drawer = egui::Area::new(egui::Id::unique("pocket-drawer"))
+                    .fixed_pos(egui::pos2(
+                        screen.min.x - 288.0 * (1.0 - drawer_t) + drag_dx,
+                        screen.min.y,
+                    ))
+                    .constrain(false)
+                    .order(egui::Order::Foreground)
+                    .movable(false)
+                    .sense(egui::Sense::click())
+                    .show(&ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(tokens.sidebar_bg)
+                            .inner_margin(egui::Margin {
+                                left: (12.0 + safe_left_d).round().clamp(0.0, 127.0) as i8,
+                                right: 12,
+                                top: (12.0 + safe_top_d).round().clamp(0.0, 127.0) as i8,
+                                bottom: (12.0 + safe_bot_d).round().clamp(0.0, 127.0) as i8,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(264.0);
+                                ui.set_height(
+                                    (screen.height() - 24.0 - safe_top_d - safe_bot_d).max(0.0),
+                                );
+                                egui::ScrollArea::vertical()
+                                    .id_salt("pocket-drawer-scroll")
+                                    .show(ui, |ui| self.sidebar_content(ui, &tokens, compact));
+                            })
+                    });
+                if self.sidebar_open {
+                    // Swipe left closes the open Pocket drawer (matches classic Android).
+                    if self.gestures.horizontal_swipe_dir(screen, 48.0, 1.15, 150.0) == Some(1) {
+                        self.gestures.take_completed();
+                        self.gestures.suppress_clicks(0.25);
+                        self.sidebar_open = false;
+                        ctx.request_repaint();
+                    } else if scrim.inner && !self.gestures.clicks_suppressed() {
+                        self.sidebar_open = false;
+                    } else {
+                        let drawer_rect = drawer.response.rect;
+                        let outside_press = !self.gestures.clicks_suppressed()
+                            && ctx.input(|i| {
+                                i.pointer.primary_pressed()
+                                    && i.pointer
+                                        .interact_pos()
+                                        .or_else(|| i.pointer.press_origin())
+                                        .map_or(false, |pos| !drawer_rect.contains(pos))
+                            });
+                        if outside_press {
+                            self.sidebar_open = false;
+                        }
+                    }
                 }
             }
         }
@@ -2505,6 +2760,7 @@ impl eframe::App for WordHunterApp {
         // ---- Main column: page header + active view ----
         let (safe_top, safe_bot, safe_left, safe_right, ime_bot) = self.safe_insets;
         let base_pad = if compact && focus_reader { 6.0 } else { 18.0 };
+        let desktop_left_pad = if compact { base_pad } else { 28.0 };
         // Reserve full Android soft-keyboard height without egui::Margin's i8 (127pt) cap!
         if ime_bot > 0.0 {
             egui::Panel::bottom("ime-spacer")
@@ -2517,7 +2773,7 @@ impl eframe::App for WordHunterApp {
                 egui::Frame::new()
                     .fill(tokens.bg)
                     .inner_margin(egui::Margin {
-                        left: (base_pad + safe_left).round().clamp(0.0, 127.0) as i8,
+                        left: (desktop_left_pad + safe_left).round().clamp(0.0, 127.0) as i8,
                         right: (base_pad + safe_right).round().clamp(0.0, 127.0) as i8,
                         top: (base_pad + safe_top).round().clamp(0.0, 127.0) as i8,
                         bottom: (if compact && focus_reader { 0.0 } else { base_pad }
@@ -2527,7 +2783,17 @@ impl eframe::App for WordHunterApp {
                     }),
             )
             .show(ui, |ui| {
-                if !focus_reader {
+                let topbar_t = if compact {
+                    if focus_reader { 0.0 } else { 1.0 }
+                } else {
+                    crate::anim::bool_t(
+                        &ctx,
+                        egui::Id::unique("anim-desktop-topbar"),
+                        !focus_reader,
+                        crate::anim::LONG_DUR,
+                    )
+                };
+                if (!compact && topbar_t > 0.002) || (compact && !focus_reader) {
                     let cur_lang = self.current_lang();
                     let (words, known, learning, new_words) = match &self.topbar_counts_cache {
                         Some((cached_lang, cached_rev, w, k, l, n))
@@ -2574,19 +2840,36 @@ impl eframe::App for WordHunterApp {
                                            icon: crate::svg_assets::UiIcon,
                                            size: f32,
                                            hover: &str| {
-                        let resp = ui
-                            .add(
-                                egui::Button::new("")
-                                    .corner_radius(egui::CornerRadius::same(16))
-                                    .min_size(egui::vec2(32.0, 32.0))
-                                    .fill(tokens.panel_strong)
-                                    .stroke(egui::Stroke::new(1.0, tokens.line)),
-                            )
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(32.0, 32.0),
+                            egui::Sense::click(),
+                        );
+                        let resp = resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(hover);
+                        let ht = crate::anim::hover_t(
+                            ui.ctx(),
+                            ui.scope_id().with(("topbar-circle-hover", icon as u8)),
+                            resp.hovered(),
+                        );
+                        let fill = crate::anim::lerp_color(
+                            tokens.panel_strong,
+                            tokens.sidebar_active,
+                            ht * 0.45,
+                        );
+                        let stroke = crate::anim::lerp_color(tokens.line, tokens.accent, ht);
+                        ui.painter()
+                            .rect_filled(rect, egui::CornerRadius::same(16), fill);
+                        ui.painter().rect_stroke(
+                            rect,
+                            egui::CornerRadius::same(16),
+                            egui::Stroke::new(1.0, stroke),
+                            egui::StrokeKind::Inside,
+                        );
                         crate::svg_assets::paint_icon_at(
                             ui.ctx(),
                             ui.painter(),
-                            resp.rect.center(),
+                            rect.center(),
                             size,
                             icon,
                             tokens.ink,
@@ -2704,88 +2987,123 @@ impl eframe::App for WordHunterApp {
                             }
                         });
                     } else {
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    egui::RichText::new(&eyebrow_text)
-                                        .small()
-                                        .strong()
-                                        .color(tokens.muted),
-                                );
-                                ui.label(
-                                    egui::RichText::new(self.t(self.view.i18n_key()))
-                                        .size(26.0)
-                                        .strong()
-                                        .font(crate::app::heading_font(
-                                            26.0,
-                                            &self.data.prefs.theme,
-                                        ))
-                                        .color(tokens.ink),
+                        let mut topbar_reload = false;
+                        let mut topbar_theme = false;
+                        let mut render_desktop_topbar = |ui: &mut egui::Ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&eyebrow_text)
+                                            .small()
+                                            .strong()
+                                            .color(tokens.muted),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(self.t(self.view.i18n_key()))
+                                            .size(26.0)
+                                            .strong()
+                                            .font(crate::app::heading_font(
+                                                26.0,
+                                                &self.data.prefs.theme,
+                                            ))
+                                            .color(tokens.ink),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if circle_icon_btn(ui, active_theme_icon, 17.0, &theme_tip) {
+                                            topbar_theme = true;
+                                        }
+                                        if circle_icon_btn(
+                                            ui,
+                                            crate::svg_assets::UiIcon::Reload,
+                                            16.0,
+                                            &reload_tip,
+                                        ) {
+                                            topbar_reload = true;
+                                        }
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            egui::RichText::new(&total_label)
+                                                .strong()
+                                                .color(tokens.ink),
+                                        )
+                                        .on_hover_text(total_tip.as_str());
+                                        ui.add_space(12.0);
+                                        ui.label(
+                                            egui::RichText::new(format!("{new_words}"))
+                                                .color(tokens.muted),
+                                        )
+                                        .on_hover_text(new_tip.as_str());
+                                        crate::svg_assets::inline_icon(
+                                            ui,
+                                            14.0,
+                                            crate::svg_assets::UiIcon::Star,
+                                            tokens.muted,
+                                        );
+                                        ui.add_space(12.0);
+                                        ui.label(
+                                            egui::RichText::new(format!("{learning}"))
+                                                .color(tokens.blue),
+                                        )
+                                        .on_hover_text(learning_tip.as_str());
+                                        crate::svg_assets::inline_icon(
+                                            ui,
+                                            14.0,
+                                            crate::svg_assets::UiIcon::Pencil,
+                                            tokens.blue,
+                                        );
+                                        ui.add_space(12.0);
+                                        ui.label(
+                                            egui::RichText::new(format!("{known}")).color(tokens.green),
+                                        )
+                                        .on_hover_text(known_tip.as_str());
+                                        crate::svg_assets::inline_icon(
+                                            ui,
+                                            14.0,
+                                            crate::svg_assets::UiIcon::Check,
+                                            tokens.green,
+                                        );
+                                    },
                                 );
                             });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if circle_icon_btn(ui, active_theme_icon, 17.0, &theme_tip) {
-                                        self.cycle_theme();
-                                    }
-                                    if circle_icon_btn(
-                                        ui,
-                                        crate::svg_assets::UiIcon::Reload,
-                                        16.0,
-                                        &reload_tip,
-                                    ) {
-                                        self.reload_from_disk();
-                                    }
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        egui::RichText::new(&total_label)
-                                            .strong()
-                                            .color(tokens.ink),
-                                    )
-                                    .on_hover_text(total_tip.as_str());
-                                    ui.add_space(12.0);
-                                    ui.label(
-                                        egui::RichText::new(format!("{new_words}"))
-                                            .color(tokens.muted),
-                                    )
-                                    .on_hover_text(new_tip.as_str());
-                                    crate::svg_assets::inline_icon(
-                                        ui,
-                                        14.0,
-                                        crate::svg_assets::UiIcon::Star,
-                                        tokens.muted,
-                                    );
-                                    ui.add_space(12.0);
-                                    ui.label(
-                                        egui::RichText::new(format!("{learning}"))
-                                            .color(tokens.blue),
-                                    )
-                                    .on_hover_text(learning_tip.as_str());
-                                    crate::svg_assets::inline_icon(
-                                        ui,
-                                        14.0,
-                                        crate::svg_assets::UiIcon::Pencil,
-                                        tokens.blue,
-                                    );
-                                    ui.add_space(12.0);
-                                    ui.label(
-                                        egui::RichText::new(format!("{known}")).color(tokens.green),
-                                    )
-                                    .on_hover_text(known_tip.as_str());
-                                    crate::svg_assets::inline_icon(
-                                        ui,
-                                        14.0,
-                                        crate::svg_assets::UiIcon::Check,
-                                        tokens.green,
-                                    );
-                                },
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+                        };
+                        if topbar_t >= 0.999 {
+                            render_desktop_topbar(ui);
+                        } else {
+                            let full_h = 66.0_f32;
+                            let vis_h = (full_h * topbar_t).round();
+                            let avail_w = ui.available_width();
+                            let (clip_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(avail_w, vis_h),
+                                egui::Sense::hover(),
                             );
-                        });
+                            let child_rect = egui::Rect::from_min_size(
+                                egui::pos2(clip_rect.min.x, clip_rect.min.y - (full_h - vis_h)),
+                                egui::vec2(avail_w, full_h),
+                            );
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(child_rect), |ui| {
+                                ui.set_clip_rect(clip_rect);
+                                ui.multiply_opacity(topbar_t.powf(0.6));
+                                render_desktop_topbar(ui);
+                            });
+                        }
+                        if topbar_reload {
+                            self.reload_from_disk();
+                        }
+                        if topbar_theme {
+                            self.cycle_theme();
+                        }
                     }
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(10.0);
+                    if compact {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                    }
                 }
 
                 // Read-only recovery banner if store.load() failed (blocks destructive saves).
@@ -2970,6 +3288,22 @@ impl eframe::App for WordHunterApp {
                 crate::views::flashcards::set_allow_online_images(
                     self.data.prefs.online_auto_allowed(),
                 );
+                if self.view != self.last_animated_view {
+                    self.last_animated_view = self.view;
+                    self.view_transition_at = anim_now;
+                }
+                let view_dur = crate::anim::dur(crate::anim::MED_DUR);
+                let v_t = if view_dur <= 0.0 {
+                    1.0
+                } else {
+                    ((anim_now - self.view_transition_at) as f32 / view_dur).clamp(0.0, 1.0)
+                };
+                if v_t < 1.0 {
+                    ctx.request_repaint();
+                    let e = crate::anim::ease_out_cubic(v_t);
+                    ui.add_space((1.0 - e) * 8.0);
+                    ui.multiply_opacity(0.50 + 0.50 * e);
+                }
                 match self.view {
                     View::Library => crate::views::library::show(self, ui),
                     View::Reader => crate::views::reader::show(self, ui),
@@ -2985,7 +3319,7 @@ impl eframe::App for WordHunterApp {
                 self.global_ai_explain_requested = false;
             });
 
-        // Transient floating toast overlay (replaces the permanent status bar).
+        // Transient floating toast overlay (KDE Plasma pop-in/fade-out).
         let toast_ttl = std::time::Duration::from_millis(4500);
         if let (Some(msg), Some(shown_at)) = (self.status.clone(), self.status_at) {
             let elapsed = shown_at.elapsed();
@@ -2994,21 +3328,43 @@ impl eframe::App for WordHunterApp {
                 self.status_at = None;
             } else {
                 let remaining = toast_ttl - elapsed;
-                ctx.request_repaint_after(remaining);
-                let align = if compact {
-                    egui::Align2::CENTER_BOTTOM
+                let enter_dur = crate::anim::dur(0.18);
+                let exit_dur = crate::anim::dur(0.25);
+                let in_t = if enter_dur <= 0.0 {
+                    1.0
                 } else {
-                    egui::Align2::RIGHT_BOTTOM
+                    (elapsed.as_secs_f32() / enter_dur).clamp(0.0, 1.0)
                 };
-                let offset = if compact {
-                    egui::vec2(0.0, -64.0)
+                let out_t = if exit_dur <= 0.0 {
+                    1.0
                 } else {
-                    egui::vec2(-20.0, -20.0)
+                    (remaining.as_secs_f32() / exit_dur).clamp(0.0, 1.0)
+                };
+                if in_t < 1.0 || out_t < 1.0 {
+                    ctx.request_repaint();
+                } else {
+                    let next_wake = remaining.saturating_sub(std::time::Duration::from_millis(260));
+                    ctx.request_repaint_after(next_wake.max(std::time::Duration::from_millis(16)));
+                }
+                let alpha = crate::anim::ease_out_cubic(in_t) * crate::anim::ease_out_cubic(out_t);
+                let slide_y = (1.0 - alpha) * 12.0;
+                let pocket_sheet_open =
+                    compact && self.view == View::Reader && self.reader.pocket_sheet_rect.is_some();
+                let (align, offset) = if pocket_sheet_open {
+                    (
+                        egui::Align2::CENTER_TOP,
+                        egui::vec2(0.0, self.safe_insets.0 + 12.0 - slide_y),
+                    )
+                } else if compact {
+                    (egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -64.0 + slide_y))
+                } else {
+                    (egui::Align2::RIGHT_BOTTOM, egui::vec2(-20.0, -20.0 + slide_y))
                 };
                 let toast_area = egui::Area::new(egui::Id::unique("toast-overlay"))
                     .order(egui::Order::Foreground)
                     .anchor(align, offset)
                     .show(&ctx, |ui| {
+                        ui.multiply_opacity(alpha);
                         egui::Frame::new()
                             .fill(tokens.panel_strong)
                             .stroke(egui::Stroke::new(1.0, tokens.accent))
