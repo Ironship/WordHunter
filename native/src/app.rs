@@ -891,7 +891,7 @@ pub(crate) fn ai_explain_worker(
             return Err("AI endpoint must use https:// (or http:// on localhost/127.0.0.1/[::1]).".to_string());
         }
         let agent = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(90))
+            .timeout(std::time::Duration::from_secs(180))
             .redirects(0)
             .build();
         let mut body = serde_json::json!({

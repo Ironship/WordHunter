@@ -101,65 +101,19 @@ pub fn epub_text_and_cover(path: &Path) -> Result<(String, Option<String>, Strin
     Ok((chapters.join("\n\n"), cover, author))
 }
 
-/// Decode text bytes accepting UTF-8, UTF-16LE/BE (with BOM), and falling
-/// back to Windows-1252 for legacy subtitle/book files.
+/// Decode text bytes using `encoding_rs`: BOM (UTF-8 / UTF-16LE / UTF-16BE),
+/// strict UTF-8, and Windows-1252 / heuristic fallback for legacy files.
 pub(crate) fn decode_text_bytes(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(&bytes[3..]).into_owned();
-    }
-    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 {
-        let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&u16s);
-    }
-    if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 {
-        let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&u16s);
+    if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
+        let (cow, _, _) = enc.decode(&bytes[bom_len..]);
+        return cow.into_owned();
     }
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_string();
     }
-    // Windows-1252 fallback (0x80..=0x9F mapped per CP1252, rest ISO-8859-1).
-    let mut out = String::with_capacity(bytes.len());
-    for &b in bytes {
-        let ch = match b {
-            0x80 => '\u{20AC}',
-            0x82 => '\u{201A}',
-            0x83 => '\u{0192}',
-            0x84 => '\u{201E}',
-            0x85 => '\u{2026}',
-            0x86 => '\u{2020}',
-            0x87 => '\u{2021}',
-            0x88 => '\u{02C6}',
-            0x89 => '\u{2030}',
-            0x8A => '\u{0160}',
-            0x8B => '\u{2039}',
-            0x8C => '\u{0152}',
-            0x8E => '\u{017D}',
-            0x91 => '\u{2018}',
-            0x92 => '\u{2019}',
-            0x93 => '\u{201C}',
-            0x94 => '\u{201D}',
-            0x95 => '\u{2022}',
-            0x96 => '\u{2013}',
-            0x97 => '\u{2014}',
-            0x98 => '\u{02DC}',
-            0x99 => '\u{2122}',
-            0x9A => '\u{0161}',
-            0x9B => '\u{203A}',
-            0x9C => '\u{0153}',
-            0x9E => '\u{017E}',
-            0x9F => '\u{0178}',
-            other => other as char,
-        };
-        out.push(ch);
-    }
-    out
+    // Try Windows-1252 (also covers ISO-8859-1 cleanly via HTML spec).
+    let (cow, _, _) = encoding_rs::WINDOWS_1252.decode(bytes);
+    cow.into_owned()
 }
 
 /// Extract OPF `<dc:title>` from an EPUB (empty if missing/unreadable).
@@ -429,11 +383,11 @@ fn natural_key(name: &str) -> String {
 
 const EPUB_MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 const EPUB_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-const EPUB_MAX_ENTRIES: usize = 2000;
+const EPUB_MAX_ENTRIES: usize = 10_000;
 const PDF_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const SUBTITLE_MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 #[cfg(not(target_os = "android"))]
-const MAX_OCR_PAGES: usize = 200;
+const MAX_OCR_PAGES: usize = 2_000;
 
 fn read_zip_entry_capped(
     archive: &mut ZipArchive<File>,
@@ -1753,23 +1707,47 @@ const OCR_TOOLS_NOT_FOUND: &str = "OCR tools not found: install poppler-utils \
 /// being imported (the `WORDHUNTER_OCR_LANG` env var, when set, overrides
 /// it for both tools). Errors with [`OCR_TOOLS_NOT_FOUND`] when neither
 /// is available.
+/// Cancel flag polled by active OCR child processes every 50 ms.
+#[cfg(not(target_os = "android"))]
+static OCR_CANCEL_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn cancel_active_ocr() {
+    #[cfg(not(target_os = "android"))]
+    OCR_CANCEL_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(not(target_os = "android"))]
+fn reset_ocr_cancel() {
+    OCR_CANCEL_REQUESTED.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// Human-readable status of the detected desktop OCR engine(s).
+pub fn detected_ocr_status() -> String {
+    #[cfg(target_os = "android")]
+    {
+        return "Desktop only (PaddleOCR / Tesseract)".to_string();
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Some(p) = find_paddle_runner() {
+            return format!("PaddleOCR bundled ({})", p.display());
+        }
+        if tesseract_available() && pdftoppm_available() {
+            return "Tesseract + pdftoppm (system PATH)".to_string();
+        }
+        "No OCR engine found".to_string()
+    }
+}
+
+/// Desktop only: prefers bundled PaddleOCR runner (`wordhunter-paddleocr`),
+/// falling back to system pdftoppm + tesseract.
 #[cfg(not(target_os = "android"))]
 pub fn pdf_ocr_import(
     path: &Path,
     lang: &str,
 ) -> Result<(String, Vec<PdfOcrPage>, String), String> {
-    if tesseract_available() && pdftoppm_available() {
-        let pages = tesseract_pdf_pages(path, lang)?;
-        let text = pages
-            .iter()
-            .map(|page| page.text.clone())
-            .collect::<Vec<_>>()
-            .join(PDF_PAGE_SEPARATOR);
-        if text.trim().is_empty() {
-            return Err("OCR did not find readable text in this PDF".to_string());
-        }
-        return Ok((text, pages, "tesseract".to_string()));
-    }
+    reset_ocr_cancel();
     if let Some(runner) = find_paddle_runner() {
         let pages = run_paddle_runner(&runner, path, 0, lang)?;
         let text = pages
@@ -1781,6 +1759,18 @@ pub fn pdf_ocr_import(
             return Err("OCR did not find readable text in this PDF".to_string());
         }
         return Ok((text, pages, "paddleocr".to_string()));
+    }
+    if tesseract_available() && pdftoppm_available() {
+        let pages = tesseract_pdf_pages(path, lang)?;
+        let text = pages
+            .iter()
+            .map(|page| page.text.clone())
+            .collect::<Vec<_>>()
+            .join(PDF_PAGE_SEPARATOR);
+        if text.trim().is_empty() {
+            return Err("OCR did not find readable text in this PDF".to_string());
+        }
+        return Ok((text, pages, "tesseract".to_string()));
     }
     Err(OCR_TOOLS_NOT_FOUND.to_string())
 }
@@ -2050,7 +2040,15 @@ fn run_command_with_timeout(
     let out_thread = std::thread::spawn(move || read_pipe_capped(out_pipe, max_output_bytes));
     let err_thread = std::thread::spawn(move || read_pipe_capped(err_pipe, err_cap));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(budget_secs);
+    let is_ocr_tool = matches!(tool, "pdftoppm" | "tesseract" | "paddleocr" | "wordhunter-paddleocr");
     let status = loop {
+        if is_ocr_tool && OCR_CANCEL_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_thread.join();
+            let _ = err_thread.join();
+            return Err((false, "OCR cancelled.".to_string()));
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
@@ -2493,26 +2491,23 @@ fn find_paddle_runner() -> Option<PathBuf> {
             candidates.push(dir.join("ocr-runtime").join(name));
         }
     }
-    #[cfg(debug_assertions)]
-    {
-        candidates.push(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("src-tauri")
-                .join("ocr-runtime")
-                .join("bin")
-                .join(name),
-        );
-        if let Ok(cwd) = std::env::current_dir() {
-            for ancestor in cwd.ancestors() {
-                candidates.push(
-                    ancestor
-                        .join("src-tauri")
-                        .join("ocr-runtime")
-                        .join("bin")
-                        .join(name),
-                );
-            }
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("src-tauri")
+            .join("ocr-runtime")
+            .join("bin")
+            .join(name),
+    );
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            candidates.push(
+                ancestor
+                    .join("src-tauri")
+                    .join("ocr-runtime")
+                    .join("bin")
+                    .join(name),
+            );
         }
     }
     candidates.into_iter().find(|path| path.is_file())
@@ -2816,6 +2811,22 @@ fn ebook_convert_candidates() -> Vec<std::ffi::OsString> {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let p = PathBuf::from("/Applications/calibre.app/Contents/MacOS/ebook-convert");
+        if p.is_file() {
+            candidates.push(p.into_os_string());
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for p in ["/run/host/usr/bin/ebook-convert", "/usr/bin/ebook-convert", "/snap/bin/calibre.ebook-convert"] {
+            let pb = PathBuf::from(p);
+            if pb.is_file() {
+                candidates.push(pb.into_os_string());
+            }
+        }
+    }
     candidates
 }
 
@@ -3083,9 +3094,19 @@ pub struct YtVideoInfo {
 
 #[cfg(not(target_os = "android"))]
 fn yt_dlp_bin() -> std::ffi::OsString {
-    std::env::var_os("WORDHUNTER_YTDLP")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "yt-dlp".into())
+    if let Some(v) = std::env::var_os("WORDHUNTER_YTDLP").filter(|value| !value.is_empty()) {
+        return v;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
+            let local = dir.join(name);
+            if local.is_file() {
+                return local.into_os_string();
+            }
+        }
+    }
+    "yt-dlp".into()
 }
 
 /// Run yt-dlp with a deadline budget, capturing stdout/stderr on reader

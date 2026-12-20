@@ -34,6 +34,9 @@ fn ai_models_url(endpoint: &str) -> String {
     if let Some(base) = trimmed.strip_suffix("/chat/completions") {
         return format!("{base}/models");
     }
+    if let Some(base) = trimmed.strip_suffix("/responses") {
+        return format!("{base}/models");
+    }
     if let Some(base) = trimmed.strip_suffix("/completions") {
         return format!("{base}/models");
     }
@@ -2130,6 +2133,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 let texts_count = app.data.texts.len();
                 muted_note(ui, tokens, format!("Learning language: {current}"));
                 muted_note(ui, tokens, format!("Data file: {path}"));
+                #[cfg(not(target_os = "android"))]
+                muted_note(
+                    ui,
+                    tokens,
+                    format!("OCR engine: {}", crate::import_formats::detected_ocr_status()),
+                );
                 muted_note(
                     ui,
                     tokens,

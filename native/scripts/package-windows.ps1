@@ -38,6 +38,12 @@ New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
 Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir "wordhunter-native.exe") -Force
 
+$ocrRuntimeSrc = Join-Path $repoRoot "src-tauri\ocr-runtime"
+if (Test-Path -LiteralPath $ocrRuntimeSrc) {
+    Copy-Item -LiteralPath $ocrRuntimeSrc -Destination (Join-Path $stageDir "ocr-runtime") -Recurse -Force
+    Write-Host "Bundled ocr-runtime from $ocrRuntimeSrc"
+}
+
 . (Join-Path $repoRoot "scripts\windows-runtime.ps1")
 $runtimeDlls = @(Copy-RequiredWindowsRuntimeDlls -ExecutablePath $exePath -DestinationDir $stageDir)
 Write-Host "Bundled runtime DLLs: $($runtimeDlls -join ', ')"

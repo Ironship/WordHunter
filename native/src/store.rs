@@ -1206,6 +1206,8 @@ pub struct PersistedUiState {
     pub ai_explanation_cache: BTreeMap<String, String>,
     #[serde(default = "default_pocket_sheet_frac")]
     pub pocket_sheet_height_frac: f32,
+    #[serde(default)]
+    pub library_sidebar_width: Option<f32>,
 }
 
 fn default_pocket_sheet_frac() -> f32 {

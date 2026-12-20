@@ -232,6 +232,14 @@ pub struct ReaderState {
     pub desktop_word_panel_rect: Option<egui::Rect>,
     pub reader_body_rect: Option<egui::Rect>,
     pub bookmark_tabs_rect: Option<egui::Rect>,
+    /// Arrival pulse highlight `(char_offset, started_at)` after bookmark jump / resume.
+    pub arrival_pulse: Option<(usize, Instant)>,
+    /// Lock scroll overwrite for N frames while virtualized paragraphs measure.
+    pub scroll_restore_lock_frames: u8,
+    /// Non-polluting transient multi-word selection `(start_ord, end_ord)`.
+    pub transient_range: Option<(usize, usize)>,
+    /// 350ms debounced Word Panel save deadline.
+    pub panel_save_due: Option<Instant>,
 }
 
 impl ReaderState {
@@ -269,6 +277,10 @@ impl ReaderState {
         self.pocket_sheet_scroll_max_y = 0.0;
         self.reader_body_rect = None;
         self.bookmark_tabs_rect = None;
+        self.arrival_pulse = None;
+        self.scroll_restore_lock_frames = 2;
+        self.transient_range = None;
+        self.panel_save_due = None;
     }
 }
 
@@ -435,6 +447,10 @@ impl Default for ReaderState {
             desktop_word_panel_rect: None,
             reader_body_rect: None,
             bookmark_tabs_rect: None,
+            arrival_pulse: None,
+            scroll_restore_lock_frames: 2,
+            transient_range: None,
+            panel_save_due: None,
         }
     }
 }
@@ -1328,38 +1344,55 @@ fn google_translate_lang(code: &str) -> &str {
 }
 
 fn translate_google(text: &str, src: &str, target: &str) -> Result<String, String> {
-    let url = format!(
-        "https://translate.googleapis.com/translate_a/single?client=gtx&sl={}&tl={}&dt=t&q={}",
-        percent_encode(google_translate_lang(src)),
-        percent_encode(google_translate_lang(target)),
-        percent_encode(text),
-    );
-    let response = translate_agent(15)
-        .get(&url)
-        .call()
-        .map_err(|error| error.to_string())?;
-    let body = response.into_string().map_err(|error| error.to_string())?;
-    let value: serde_json::Value =
-        serde_json::from_str(&body).map_err(|error| error.to_string())?;
-    // Response shape: [0] is an array of [translated_chunk, src_chunk, ...].
-    let chunks = value
-        .get(0)
-        .and_then(|chunk| chunk.as_array())
-        .ok_or_else(|| "Google Translate returned no translation".to_string())?;
-    let translated: String = chunks
-        .iter()
-        .filter_map(|chunk| {
-            chunk
-                .as_array()
-                .and_then(|parts| parts.first())
-                .and_then(|part| part.as_str())
-        })
-        .collect();
-    if translated.is_empty() {
-        Err("Google Translate returned no translation".to_string())
-    } else {
-        Ok(translated)
+    if text.chars().count() > 5000 {
+        return Err("Text is too long for Google Translate (max 5000 characters).".to_string());
     }
+    let sl = percent_encode(google_translate_lang(src));
+    let tl = percent_encode(google_translate_lang(target));
+    let q = percent_encode(text);
+    let mut last_err = String::new();
+    for client in ["gtx", "dict-chrome-ex"] {
+        let url = format!(
+            "https://translate.googleapis.com/translate_a/single?client={client}&sl={sl}&tl={tl}&dt=t&q={q}"
+        );
+        let response = match translate_agent(15).get(&url).call() {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        let body = match response.into_string() {
+            Ok(b) => b,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        let value: serde_json::Value = match serde_json::from_str(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        if let Some(chunks) = value.get(0).and_then(|chunk| chunk.as_array()) {
+            let translated: String = chunks
+                .iter()
+                .filter_map(|chunk| {
+                    chunk
+                        .as_array()
+                        .and_then(|parts| parts.first())
+                        .and_then(|part| part.as_str())
+                })
+                .collect();
+            if !translated.is_empty() {
+                return Ok(translated);
+            }
+        }
+        last_err = "Google Translate returned no translation".to_string();
+    }
+    Err(last_err)
 }
 
 /// Production `deepl_lang` (external_translator.rs): English targets need
@@ -1476,7 +1509,13 @@ fn translate_lmstudio(
     );
     let body = serde_json::json!({
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.1,
+        "max_tokens": 512,
+        "stream": false,
+        "messages": [
+            {"role": "system", "content": "You are a concise dictionary and translator. Output only the translation with no explanation or quotes."},
+            {"role": "user", "content": prompt}
+        ],
     })
     .to_string();
     // A local model can take minutes before answering (production
@@ -4793,6 +4832,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .reader_bookmarks
                         .entry(text_id.clone())
                         .or_default();
+                    entry.sort_by_key(|item| item.offset);
                     match entry.binary_search_by(|item| item.offset.cmp(&offset)) {
                         Ok(pos) => {
                             entry.remove(pos);
@@ -4935,6 +4975,33 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     // ai-note-append); a non-empty note without the block
                     // defers to the Append/Replace/Cancel dialog.
                     if let (Some(k), Some(l)) = (&for_key, &for_lang) {
+                        let reply_lang = effective_translation_target(&app.data.prefs);
+                        let ctx_text = app
+                            .data
+                            .profiles
+                            .get(l)
+                            .and_then(|p| p.vocab.get(k))
+                            .map(|e| e.primary_context().trim().to_string())
+                            .unwrap_or_default();
+                        let cache_key = format!("{l}|{k}|{reply_lang}|{ctx_text}");
+                        if app.ui_state.ai_explanation_cache.len() >= 300 {
+                            if let Some(oldest) =
+                                app.ui_state.ai_explanation_cache.keys().next().cloned()
+                            {
+                                app.ui_state.ai_explanation_cache.remove(&oldest);
+                            }
+                        }
+                        app.ui_state
+                            .ai_explanation_cache
+                            .insert(cache_key, text.clone());
+                        let word_tag = format!("{l}|{k}");
+                        if !app.ui_state.ai_explained_words.contains(&word_tag) {
+                            if app.ui_state.ai_explained_words.len() >= 1000 {
+                                app.ui_state.ai_explained_words.remove(0);
+                            }
+                            app.ui_state.ai_explained_words.push(word_tag);
+                        }
+                        let _ = app.store.save_ui_state(&app.ui_state);
                         if matches!(
                             app.persist_ai_explanation(l, k, &text),
                             crate::app::AiNotePersist::NeedsChoice
@@ -5333,9 +5400,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     }
 
-    // Apply non-mutating bookmark jump action.
+    // Apply non-mutating bookmark jump action + 1.4s arrival pulse.
     if let Some(offset) = bookmark_jump_offset.take() {
         let dummy = BookmarkItem::new(offset);
+        app.reader.arrival_pulse = Some((offset, Instant::now()));
         jump_to_bookmark(
             app,
             &text_id,
@@ -7509,7 +7577,26 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                     }
                                                                 }
                                                             }
-                                                            if let Some(t0) = _prof_paint_t0 {
+                                                                            if let Some((pulse_off, pulse_started)) = app.reader.arrival_pulse {
+                                                                                let elapsed = pulse_started.elapsed().as_secs_f32();
+                                                                                if elapsed < 1.4 {
+                                                                                    let p_start = paragraph_char_offsets.get(p_idx).copied().unwrap_or(0);
+                                                                                    let p_end = paragraph_char_offsets.get(p_idx + 1).copied().unwrap_or(usize::MAX);
+                                                                                    if pulse_off >= p_start && pulse_off < p_end {
+                                                                                        let fade = (1.0 - elapsed / 1.4).powf(1.5);
+                                                                                        let pulse_rect = egui::Rect::from_min_size(
+                                                                                            galley_pos - egui::vec2(6.0, 2.0),
+                                                                                            galley.size() + egui::vec2(12.0, 4.0),
+                                                                                        );
+                                                                                        ui.painter().rect_filled(
+                                                                                            pulse_rect,
+                                                                                            egui::CornerRadius::same(6),
+                                                                                            theme_tokens.accent.gamma_multiply(0.24 * fade),
+                                                                                        );
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                            if let Some(t0) = _prof_paint_t0 {
                                                                 crate::profiler::add_paint(
                                                                     t0.elapsed().as_micros() as u64,
                                                                 );
@@ -7645,8 +7732,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             != Some(text_id.as_str())
                                     {
                                         app.reader.scroll_restored_for = Some(text_id.clone());
+                                        app.reader.scroll_restore_lock_frames = 2;
                                     }
-                                    if app.reader.scroll_restored_for.as_deref()
+                                    if app.reader.scroll_restore_lock_frames > 0 {
+                                        app.reader.scroll_restore_lock_frames -= 1;
+                                    } else if app.reader.scroll_restored_for.as_deref()
                                         == Some(text_id.as_str())
                                         && nav_scroll_para.is_none()
                                         && !crate::profiler::bench_scroll_active()
@@ -7667,6 +7757,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     let pos = paragraph_char_offsets[p_idx];
                                                     app.reader.position_chars = pos;
                                                     app.data.update_text_position(&text_id, pos);
+                                                    app.ui_state.reader_scrolls.insert(
+                                                        text_id.clone(),
+                                                        crate::store::ReaderScrollAnchor {
+                                                            char_offset: pos,
+                                                            word_ordinal: app.reader.nav_ordinal,
+                                                            para_idx: p_idx,
+                                                            sub_para_fraction: 0.0,
+                                                            page: app.reader.page,
+                                                        },
+                                                    );
                                                     app.reader.scroll_save_due = Some(
                                                         Instant::now()
                                                             + std::time::Duration::from_millis(
@@ -7680,11 +7780,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         }
                                     }
                                 });
+                                if let Some((_pulse_off, started)) = app.reader.arrival_pulse {
+                                    if started.elapsed().as_secs_f32() < 1.4 {
+                                        ui.ctx().request_repaint();
+                                    } else {
+                                        app.reader.arrival_pulse = None;
+                                    }
+                                }
                                 if let Some(due) = app.reader.scroll_save_due {
                                     let now = Instant::now();
                                     if now >= due {
                                         app.reader.scroll_save_due = None;
                                         app.save_without_vocab_rev();
+                                        let _ = app.store.save_ui_state(&app.ui_state);
                                     } else {
                                         ui.ctx().request_repaint_after(due.saturating_duration_since(now));
                                     }
@@ -7696,24 +7804,69 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     ui.horizontal(|ui| {
                                         let bar_w = (ui.available_width() - 180.0).max(80.0);
                                         let (bar_rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(bar_w, 5.0),
+                                            egui::vec2(bar_w, 10.0),
                                             egui::Sense::hover(),
                                         );
+                                        let track_rect = egui::Rect::from_center_size(
+                                            bar_rect.center(),
+                                            egui::vec2(bar_rect.width(), 5.0),
+                                        );
                                         ui.painter().rect_filled(
-                                            bar_rect,
+                                            track_rect,
                                             egui::CornerRadius::same(3),
                                             theme_tokens.line,
                                         );
-                                        let fill_w = bar_rect.width() * (progress_pct / 100.0);
+                                        let fill_w = track_rect.width() * (progress_pct / 100.0);
                                         if fill_w > 0.5 {
                                             ui.painter().rect_filled(
                                                 egui::Rect::from_min_size(
-                                                    bar_rect.min,
-                                                    egui::vec2(fill_w, bar_rect.height()),
+                                                    track_rect.min,
+                                                    egui::vec2(fill_w, track_rect.height()),
                                                 ),
                                                 egui::CornerRadius::same(3),
                                                 theme_tokens.accent,
                                             );
+                                        }
+                                        // Clickable colored bookmark ticks along the progress bar!
+                                        let total_chars = content.chars().count().max(1) as f32;
+                                        if let Some(bms) = app.data.prefs.reader_bookmarks.get(&text_id).cloned() {
+                                            for bm in bms {
+                                                let frac = (bm.offset as f32 / total_chars).clamp(0.0, 1.0);
+                                                let tick_x = track_rect.left() + frac * track_rect.width();
+                                                let tick_rect = egui::Rect::from_center_size(
+                                                    egui::pos2(tick_x, bar_rect.center().y),
+                                                    egui::vec2(5.0, 12.0),
+                                                );
+                                                let tick_color = match bm.color.as_str() {
+                                                    "red" => theme_tokens.red,
+                                                    "green" => theme_tokens.green,
+                                                    "blue" => theme_tokens.blue,
+                                                    "purple" => egui::Color32::from_rgb(168, 85, 247),
+                                                    _ => theme_tokens.amber,
+                                                };
+                                                let r = ui.interact(
+                                                    tick_rect.expand(3.0),
+                                                    ui.scope_id().with(("bm-tick", bm.offset)),
+                                                    egui::Sense::click(),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    tick_rect,
+                                                    egui::CornerRadius::same(2),
+                                                    tick_color,
+                                                );
+                                                let tip = if bm.label.trim().is_empty() {
+                                                    format!("Bookmark (char {})", bm.offset)
+                                                } else {
+                                                    bm.label.clone()
+                                                };
+                                                if r.on_hover_text(tip).clicked() {
+                                                    app.reader.arrival_pulse = Some((bm.offset, Instant::now()));
+                                                    let p_target = paragraph_char_offsets
+                                                        .partition_point(|&o| o <= bm.offset)
+                                                        .saturating_sub(1);
+                                                    app.reader.nav_scroll_para = Some(p_target);
+                                                }
+                                            }
                                         }
                                         ui.label(
                                             egui::RichText::new(format!(
@@ -9636,7 +9789,6 @@ fn show_word_panel(
     let ai_effort = app.data.prefs.ai_explanation_effort.clone();
     let ai_model = app.data.prefs.ai_model.clone();
     let ai_api_key = app.data.prefs.ai_api_key.clone();
-    let ai_locale = app.data.prefs.locale.clone();
     let ai_loading = app.reader.ai_loading;
     let ai_text_snapshot = app.reader.ai_text.clone();
     let translate_loading_snapshot = app.reader.translate_loading;
@@ -9682,6 +9834,8 @@ fn show_word_panel(
     let mut ctx_tx_request: Option<String> = None;
 
     let mut do_save = false;
+    let mut panel_debounce_save = false;
+    let mut cancel_ai_clicked = false;
     // Status set by the status buttons this frame (only when it differs
     // from the entry's previous status, like production `setWordStatus`).
     let mut status_sound: Option<VocabStatus> = None;
@@ -10011,6 +10165,56 @@ fn show_word_panel(
                         entry.updated_at = crate::model::now_iso();
                         do_save = true;
                     }
+                    let quick_articles: &[&str] = match lang
+                        .split(['-', '_'])
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "de" => &["der", "die", "das"],
+                        "fr" => &["le", "la", "l'", "les"],
+                        "es" => &["el", "la", "los", "las"],
+                        "it" => &["il", "la", "lo", "l'"],
+                        "pt" => &["o", "a", "os", "as"],
+                        _ => &[],
+                    };
+                    if !quick_articles.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for &art in quick_articles {
+                                let active = entry.article.trim().eq_ignore_ascii_case(art);
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(art).small().color(if active {
+                                                tokens.accent_ink
+                                            } else {
+                                                tokens.ink
+                                            }),
+                                        )
+                                        .fill(if active {
+                                            tokens.accent
+                                        } else {
+                                            tokens.panel_strong
+                                        })
+                                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                                        .corner_radius(egui::CornerRadius::same(10))
+                                        .min_size(egui::vec2(0.0, 22.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    entry.article = if active {
+                                        String::new()
+                                    } else {
+                                        art.to_string()
+                                    };
+                                    entry.updated_at = crate::model::now_iso();
+                                    do_save = true;
+                                }
+                            }
+                        });
+                    }
                     if let Some(SmartSuggestion::Article { article, word }) = &smart_suggestion {
                         let label = smart_article_button.replace("{article}", article);
                         if ui.button(format!("{label} (5)")).clicked() {
@@ -10122,6 +10326,8 @@ fn show_word_panel(
                             entry.translation_source.clear();
                             entry.translation_language.clear();
                             entry.translation_auto_rejected = cleared_auto;
+                            entry.updated_at = crate::model::now_iso();
+                            panel_debounce_save = true;
                         }
                         if translation_response.lost_focus() {
                             entry.updated_at = crate::model::now_iso();
@@ -10331,6 +10537,9 @@ fn show_word_panel(
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label("Asking AI…");
+                            if ui.small_button("Cancel").clicked() {
+                                cancel_ai_clicked = true;
+                            }
                         });
                     }
                     if let Some(ai_text) = &ai_text_snapshot {
@@ -10349,6 +10558,24 @@ fn show_word_panel(
         }
     }
 
+    if cancel_ai_clicked {
+        app.reader.ai_receiver = None;
+        app.reader.ai_loading = false;
+        app.set_status("AI explanation cancelled.");
+    }
+    if panel_debounce_save {
+        app.reader.panel_save_due =
+            Some(Instant::now() + std::time::Duration::from_millis(350));
+    }
+    if let Some(due) = app.reader.panel_save_due {
+        let now = Instant::now();
+        if now >= due {
+            app.reader.panel_save_due = None;
+            app.save();
+        } else {
+            ui.ctx().request_repaint_after(due.saturating_duration_since(now));
+        }
+    }
     if let Some(sentence) = ctx_tx_request {
         spawn_context_translate(app, lang, &key, &sentence);
         ui.ctx().request_repaint();
@@ -10422,6 +10649,14 @@ fn show_word_panel(
             };
             app.set_status(msg);
         } else if !app.reader.ai_loading {
+            let reply_lang = effective_translation_target(&app.data.prefs);
+            let cache_key = format!("{lang}|{key}|{reply_lang}|{}", context.trim());
+            if let Some(cached) = app.ui_state.ai_explanation_cache.get(&cache_key).cloned() {
+                app.reader.ai_text = Some(cached);
+                app.reader.ai_for_key = Some(key.clone());
+                app.reader.ai_for_lang = Some(lang.to_string());
+                return;
+            }
             let model = if ai_model.trim().is_empty() {
                 "gpt-4o-mini".to_string()
             } else {
@@ -10433,7 +10668,7 @@ fn show_word_panel(
             let system = format!(
                 "You are an expert language-learning assistant. Explain the requested \
                  word or phrase exactly as it is used in the given context, in simple \
-                 language a learner can understand. Always reply in {ai_locale}. Keep the \
+                 language a learner can understand. Always reply in {reply_lang}. Keep the \
                  explanation under 120 words and never repeat the prompt instructions."
             );
             let prompt = format!(
@@ -10441,7 +10676,7 @@ fn show_word_panel(
                  Word or phrase: {word}\n\
                  Context sentence: {context}\n\
                  Word language: {lang}\n\
-                 Explanation language: {ai_locale}\n\n\
+                 Explanation language: {reply_lang}\n\n\
                  Explain what “{word}” means in this exact context, which part of speech \
                  it is, any nuance or idiom it carries here, and give one short example \
                  sentence of your own. Stay focused and learner-friendly."

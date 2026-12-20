@@ -340,6 +340,22 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
 
     insert_named(
         &mut fonts,
+        "reader-serif-bold-italic",
+        named_family(
+            if reader_serif_italic_loaded {
+                &["reader-serif-italic"]
+            } else if reader_serif_bold_loaded {
+                &["reader-serif-bold"]
+            } else {
+                &[]
+            },
+            std::slice::from_ref(&serif_fallback),
+            &default_proportional_chain,
+            &loaded_cjk,
+        ),
+    );
+    insert_named(
+        &mut fonts,
         "atkinson",
         named_family(
             &["atkinson"],
@@ -378,6 +394,34 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
             &loaded_cjk,
         ),
     );
+    insert_named(
+        &mut fonts,
+        "reader-atkinson-italic",
+        named_family(
+            if reader_serif_italic_loaded {
+                &["reader-serif-italic", "atkinson"]
+            } else {
+                &["atkinson"]
+            },
+            &[serif_fallback.clone()],
+            &default_proportional_chain,
+            &loaded_cjk,
+        ),
+    );
+    insert_named(
+        &mut fonts,
+        "reader-atkinson-bold-italic",
+        named_family(
+            if reader_serif_italic_loaded {
+                &["atkinson-bold", "reader-serif-italic", "atkinson"]
+            } else {
+                &["atkinson-bold", "atkinson"]
+            },
+            &[serif_fallback.clone()],
+            &default_proportional_chain,
+            &loaded_cjk,
+        ),
+    );
     let dyslexia_middle = vec!["atkinson".to_string(), serif_fallback.clone()];
     let dyslexia_family = named_family(
         &["opendyslexic"],
@@ -399,6 +443,34 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
         dyslexia_bold_family.clone(),
     );
     insert_named(&mut fonts, "opendyslexic-bold", dyslexia_bold_family);
+    insert_named(
+        &mut fonts,
+        "reader-dyslexia-italic",
+        named_family(
+            if reader_serif_italic_loaded {
+                &["reader-serif-italic", "opendyslexic"]
+            } else {
+                &["opendyslexic"]
+            },
+            &dyslexia_middle,
+            &default_proportional_chain,
+            &loaded_cjk,
+        ),
+    );
+    insert_named(
+        &mut fonts,
+        "reader-dyslexia-bold-italic",
+        named_family(
+            if reader_serif_italic_loaded {
+                &["opendyslexic-bold", "reader-serif-italic", "opendyslexic"]
+            } else {
+                &["opendyslexic-bold", "opendyslexic"]
+            },
+            &dyslexia_middle,
+            &default_proportional_chain,
+            &loaded_cjk,
+        ),
+    );
 
     // The UI faces as named families too (the pixel theme only needs the
     // Proportional swap above, but explicit names cost nothing — epaint

@@ -2577,11 +2577,12 @@ fn show_import_card(
                     .small()
                     .color(tokens.muted),
             );
-            ui.add(
+            let yt_resp = ui.add(
                 egui::TextEdit::singleline(&mut st.youtube_url)
                     .hint_text("https://www.youtube.com/watch?v=…")
                     .desired_width(ui.available_width()),
             );
+            let yt_enter = yt_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.add_space(8.0);
             let youtube_busy = st.youtube_loading || st.youtube_listing;
             let youtube_label = if st.youtube_listing {
@@ -2591,7 +2592,7 @@ fn show_import_card(
             } else {
                 "Import YouTube captions"
             };
-            if ui
+            let btn_clicked = ui
                 .add_enabled(
                     !youtube_busy,
                     egui::Button::new(
@@ -2602,8 +2603,8 @@ fn show_import_card(
                     .fill(tokens.accent)
                     .min_size(egui::vec2(ui.available_width(), 38.0)),
                 )
-                .clicked()
-            {
+                .clicked();
+            if (btn_clicked || yt_enter) && !youtube_busy && !st.youtube_url.trim().is_empty() {
                 youtube_request = Some(st.youtube_url.clone());
             }
             ui.add_space(8.0);
@@ -2969,6 +2970,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             let mut st = state_lock();
                             st.file_import_cancel
                                 .store(true, std::sync::atomic::Ordering::Relaxed);
+                            crate::import_formats::cancel_active_ocr();
                             st.file_import_label =
                                 tr(app, "import.ocrCancelling", "Cancelling…");
                         }

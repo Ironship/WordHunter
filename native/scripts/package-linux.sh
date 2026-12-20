@@ -61,6 +61,10 @@ mkdir -p "$DEB_ROOT/DEBIAN" \
   "$DEB_ROOT/usr/share/doc/word-hunter-native"
 
 install -m 0755 "$BIN" "$DEB_ROOT/usr/bin/wordhunter-native"
+if [[ -d "$REPO_ROOT/src-tauri/ocr-runtime" ]]; then
+  mkdir -p "$DEB_ROOT/usr/lib/wordhunter-native"
+  cp -r "$REPO_ROOT/src-tauri/ocr-runtime" "$DEB_ROOT/usr/lib/wordhunter-native/ocr-runtime"
+fi
 install -m 0644 "$DESKTOP_FILE" "$DEB_ROOT/usr/share/applications/com.wordhunter.native.desktop"
 
 for sz in 32 48 64 128 256; do
