@@ -2297,6 +2297,7 @@ fn show_reader_delete_confirm_modal(
                     word_positions,
                     tokenized,
                     ord,
+                    false,
                 );
             }
         }
@@ -2841,20 +2842,23 @@ fn show_bookmarks_modal(
     }
 }
 
-/// Non-mutating focus on a word ordinal (used by `←`/`→`/`↑`/`↓` and Find).
-/// Displays an existing vocab entry in the Word Panel without creating,
-/// auto-learning, or auto-translating untracked words.
+/// Selects a word ordinal for keyboard/toolbar navigation and Find.
+/// Always selects the word and ensures a `New` vocab entry exists so the
+/// Word Panel immediately shows it (matching Tauri arrow navigation without
+/// triggering `auto_learn_on_click`). Disk writes are debounced via
+/// `scroll_save_due` so rapid arrow stepping stays smooth.
 #[allow(clippy::too_many_arguments)]
 fn focus_ordinal(
     app: &mut WordHunterApp,
     text_id: &str,
-    _title: &str,
+    title: &str,
     lang: &str,
-    _paragraphs: &[&str],
+    paragraphs: &[&str],
     paragraph_char_offsets: &[usize],
     word_positions: &[(usize, usize)],
     tokenized: &[Vec<TokenInfo>],
     ordinal: usize,
+    trigger_auto_actions: bool,
 ) {
     if ordinal >= word_positions.len() {
         return;
@@ -2865,38 +2869,115 @@ fn focus_ordinal(
     app.reader.page_wpp = wpp as i64;
     let (p_idx, t_idx) = word_positions[ordinal];
     let token = &tokenized[p_idx][t_idx];
+    let prev_key = app.selected_word_key.clone();
+    let prev_ordinal = app.reader.nav_ordinal;
+    let saved_phrase = token.phrase_key.as_deref().filter(|pk| {
+        app.data
+            .profiles
+            .get(lang)
+            .is_some_and(|p| p.vocab.contains_key(*pk))
+    });
+    let lookup_key = saved_phrase
+        .map(str::to_string)
+        .or_else(|| token.key.clone())
+        .unwrap_or_else(|| tokenizer::vocabulary_word_key(&token.text, lang));
+    let selection_changed =
+        prev_key.as_deref() != Some(lookup_key.as_str()) || prev_ordinal != Some(ordinal);
+    if prev_key.as_deref() != Some(lookup_key.as_str()) {
+        app.reader.ai_text = None;
+        app.reader.ai_for_key = None;
+        app.reader.ai_for_lang = None;
+        app.reader.context_tx_gen = app.reader.context_tx_gen.wrapping_add(1);
+        app.reader.context_translation = None;
+        app.reader.context_translation_error = None;
+        app.reader.context_translating_for = None;
+        app.reader.context_tx_rx = None;
+    }
+    app.selected_word_key = Some(lookup_key.clone());
     app.reader.nav_ordinal = Some(ordinal);
     app.reader.nav_scroll_para = Some(p_idx);
     app.reader.pending_delete_key = None;
     app.reader.review_revealed_for = None;
     app.reader.review_completed_for = None;
+    app.reader.ai_note_choice = None;
     let pos = paragraph_char_offsets[p_idx] + token.char_start;
     app.reader.position_chars = pos;
-    let lookup_key = token
-        .phrase_key
-        .clone()
-        .or_else(|| token.key.clone())
-        .unwrap_or_else(|| tokenizer::vocabulary_word_key(&token.text, lang));
-    let exists = app
-        .data
-        .profiles
-        .get(lang)
-        .is_some_and(|p| p.vocab.contains_key(&lookup_key));
-    if exists {
-        if app.selected_word_key.as_deref() != Some(lookup_key.as_str()) {
-            app.reader.ai_text = None;
-            app.reader.ai_for_key = None;
-            app.reader.ai_for_lang = None;
-            app.reader.context_tx_gen = app.reader.context_tx_gen.wrapping_add(1);
-            app.reader.context_translation = None;
-            app.reader.context_translation_error = None;
-            app.reader.context_translating_for = None;
-            app.reader.context_tx_rx = None;
+
+    let extracted_sentence = tokenizer::strip_format_markers(&extract_sentence(
+        paragraphs[p_idx],
+        token.byte_start,
+        token.byte_end,
+    ))
+    .plain;
+    let mut entry_mutated = false;
+    {
+        let profile = app
+            .data
+            .profiles
+            .entry(lang.to_string())
+            .or_insert_with(|| Profile::new(lang, lang));
+        if !profile.vocab.contains_key(&lookup_key) {
+            let now = crate::model::now_iso();
+            let mut entry = WordEntry {
+                word: token.text.clone(),
+                status: VocabStatus::New,
+                source_title: title.to_string(),
+                added_at: now.clone(),
+                updated_at: now,
+                next_date: crate::model::today_iso(),
+                ..WordEntry::default()
+            };
+            entry.record_context(&extracted_sentence);
+            profile.vocab.insert(lookup_key.clone(), entry);
+            entry_mutated = true;
+        } else if let Some(entry) = profile.vocab.get_mut(&lookup_key) {
+            if entry.record_context(&extracted_sentence) {
+                entry.updated_at = crate::model::now_iso();
+                entry_mutated = true;
+            }
+            if entry.source_title.trim().is_empty() && !title.trim().is_empty() {
+                entry.source_title = title.to_string();
+            }
         }
-        app.selected_word_key = Some(lookup_key);
-    } else {
-        app.selected_word_key = None;
     }
+    if trigger_auto_actions {
+        let auto_tts_headword = if selection_changed && app.data.prefs.auto_tts_on_word_focus {
+            Some(
+                app.data
+                    .profiles
+                    .get(lang)
+                    .and_then(|p| p.vocab.get(&lookup_key))
+                    .map(|entry| {
+                        crate::views::flashcards::format_headword(&entry.word, &entry.article)
+                    })
+                    .unwrap_or_else(|| token.text.clone()),
+            )
+        } else {
+            None
+        };
+        queue_auto_translate(app, lang, &lookup_key);
+        if let Some(headword) = auto_tts_headword {
+            let eff_lang = crate::model::effective_learning_language(&app.data.prefs);
+            #[cfg(not(target_os = "android"))]
+            {
+                stop_tts(app);
+                let tts_cfg = crate::tts::TtsConfig::from_prefs(&app.data.prefs);
+                crate::tts::speak_word_with_config(headword, eff_lang, tts_cfg);
+            }
+            #[cfg(target_os = "android")]
+            {
+                stop_tts(app);
+                let _ = crate::tts::speak_android(&headword, &eff_lang, &app.data.prefs.tts_rate);
+            }
+        }
+    }
+    app.data
+        .update_text_position(text_id, paragraph_char_offsets[p_idx]);
+    if entry_mutated {
+        app.bump_data_rev();
+    }
+    app.reader.scroll_save_due =
+        Some(Instant::now() + std::time::Duration::from_millis(1200));
 }
 
 /// Ensure the currently focused `nav_ordinal` has a persisted vocab entry
@@ -4698,6 +4779,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     &word_positions,
                     &tokenized,
                     target,
+                    true,
                 );
             } else if keys.shift_left || keys.shift_right {
                 // Non-polluting transient multi-word phrase selection across paragraphs
@@ -4741,6 +4823,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             &word_positions,
                             &tokenized,
                             target,
+                            true,
                         );
                     } else {
                         let (p_idx, t_idx) = word_positions[current];
@@ -4777,6 +4860,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 &word_positions,
                                 &tokenized,
                                 target,
+                                true,
                             );
                         }
                     }
@@ -5033,6 +5117,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             word_positions,
                             tokenized,
                             next,
+                            false,
                         );
                     }
                 }
@@ -5751,6 +5836,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 &word_positions,
                 &tokenized,
                 first,
+                false,
             );
         }
     }
@@ -9589,6 +9675,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 &word_positions,
                 &tokenized,
                 first,
+                false,
             );
         }
         ui.ctx().request_repaint();
@@ -10478,6 +10565,7 @@ fn step_word_nav(
             word_positions,
             tokenized,
             new_ordinal,
+            true,
         );
     }
 }
@@ -12892,6 +12980,7 @@ fn step_find(
         word_positions,
         tokenized,
         ordinal,
+        false,
     );
 }
 
