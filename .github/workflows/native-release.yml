@@ -1,13 +1,14 @@
-name: Native Release (Beta)
+name: Native Release (Pre-release)
 
 on:
   push:
     tags:
       - 'WordHunter*-rc.*'
+      - 'WordHunter*-alpha.*'
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing draft prerelease tag to receive native beta artifacts
+        description: Existing draft prerelease tag to receive native prerelease artifacts
         required: true
         type: string
 

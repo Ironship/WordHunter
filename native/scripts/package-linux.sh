@@ -11,7 +11,7 @@ if [[ -z "$VERSION" ]]; then
   echo "Failed to parse version from native/Cargo.toml" >&2
   exit 1
 fi
-DEB_VERSION="${VERSION/-rc./~rc.}"
+DEB_VERSION="$(printf '%s' "$VERSION" | sed -E 's/-(alpha|beta|rc)\./~\1./')"
 echo "Packaging Word Hunter Native $VERSION (deb $DEB_VERSION) for Linux (x86_64)..."
 
 cargo build --release --bin wordhunter-native --manifest-path "$NATIVE_DIR/Cargo.toml"
@@ -41,7 +41,7 @@ mkdir -p "$OUTPUT_DIR"
 DESKTOP_FILE="$WORK_DIR/com.wordhunter.native.desktop"
 cat > "$DESKTOP_FILE" <<'EOF'
 [Desktop Entry]
-Name=Word Hunter (Native Beta)
+Name=Word Hunter (Native)
 Comment=Read, look up, and learn vocabulary in context
 Exec=wordhunter-native
 Icon=com.wordhunter.native
@@ -85,10 +85,10 @@ Section: education
 Priority: optional
 Architecture: amd64
 Maintainer: Word Hunter maintainers <maintainers@wordhunter.app>
-Depends: libc6, libgcc-s1, libasound2, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, libwayland-cursor0, libwayland-egl1, libgl1, libfontconfig1
+Depends: libc6, libgcc-s1, libstdc++6, libasound2, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, libwayland-cursor0, libwayland-egl1, libgl1, libfontconfig1
 Installed-Size: ${INSTALLED_SIZE}
 Homepage: https://github.com/Ironship/WordHunter
-Description: Word Hunter native desktop app (beta)
+Description: Word Hunter native desktop app (pre-release)
  Read books and articles, look up words in context, and review vocabulary
  with spaced repetition in a standalone native Rust/egui desktop client.
 EOF

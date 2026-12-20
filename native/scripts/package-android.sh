@@ -88,28 +88,61 @@ CLASSES_DIR="$WORK_DIR/classes"
 DEX_DIR="$WORK_DIR/dex"
 mkdir -p "$CLASSES_DIR" "$DEX_DIR"
 JAVA_SRC="$NATIVE_DIR/android-picker/src/com/wordhunter/app/MainActivity.java"
-javac -cp "$ANDROID_JAR" -d "$CLASSES_DIR" "$JAVA_SRC"
+javac -source 8 -target 8 -cp "$ANDROID_JAR" -d "$CLASSES_DIR" "$JAVA_SRC"
 mapfile -t CLASS_FILES < <(find "$CLASSES_DIR" -name '*.class' | sort)
 "$D8" --min-api 24 --lib "$ANDROID_JAR" --output "$DEX_DIR" "${CLASS_FILES[@]}"
 
 DEX_FILE="$DEX_DIR/classes.dex"
+ORIG_MANIFEST="$NATIVE_DIR/target/release/apk/AndroidManifest.xml"
+COMPILED_MANIFEST_BIN=""
+if [[ -f "$ORIG_MANIFEST" ]]; then
+  MANIFEST_SRC_DIR="$WORK_DIR/manifest-src"
+  mkdir -p "$MANIFEST_SRC_DIR"
+  PATCHED_MANIFEST="$MANIFEST_SRC_DIR/AndroidManifest.xml"
+  python3 - "$ORIG_MANIFEST" "$PATCHED_MANIFEST" <<'PY'
+import re, sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, "r", encoding="utf-8") as fh:
+    xml_text = fh.read()
+if "android:allowBackup=" not in xml_text:
+    xml_text = re.sub(r"<application(\s)", r'<application android:allowBackup="false"\1', xml_text, count=1)
+else:
+    xml_text = re.sub(r'android:allowBackup="[^"]*"', 'android:allowBackup="false"', xml_text)
+with open(dst, "w", encoding="utf-8") as fh:
+    fh.write(xml_text)
+PY
+  MANIFEST_APK="$WORK_DIR/manifest-compiled.apk"
+  COMPILED_MANIFEST_BIN="$WORK_DIR/AndroidManifest.bin.xml"
+  "$AAPT" package -f -F "$MANIFEST_APK" -M "$PATCHED_MANIFEST" -I "$ANDROID_JAR" -S "$NATIVE_DIR/android-res"
+  python3 -c 'import sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); open(sys.argv[2],"wb").write(z.read("AndroidManifest.xml"))' "$MANIFEST_APK" "$COMPILED_MANIFEST_BIN"
+  echo "Patched binary AndroidManifest.xml with android:allowBackup=false"
+fi
+
 UNSIGNED_APK="$WORK_DIR/unsigned.apk"
 ALIGNED_APK="$WORK_DIR/aligned.apk"
 
-python3 - "$BUILT_APK" "$DEX_FILE" "$UNSIGNED_APK" <<'PY'
+python3 - "$BUILT_APK" "$DEX_FILE" "$UNSIGNED_APK" "$COMPILED_MANIFEST_BIN" <<'PY'
 import sys, zipfile
-src, dex, out = sys.argv[1], sys.argv[2], sys.argv[3]
+src, dex, out, manifest_bin = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
     for item in zin.infolist():
         name = item.filename
         if name == "classes.dex":
             continue
+        if manifest_bin and name == "AndroidManifest.xml":
+            continue
         if name.startswith("META-INF/") and (
             name.endswith((".SF", ".RSA", ".DSA", ".EC")) or name == "META-INF/MANIFEST.MF"
         ):
             continue
-        zout.writestr(item, zin.read(name))
-    zout.write(dex, "classes.dex")
+        # Preserve original compress_type (resources.arsc MUST remain ZIP_STORED for Android 11+).
+        info = zipfile.ZipInfo(name, date_time=item.date_time)
+        info.compress_type = item.compress_type
+        info.external_attr = item.external_attr
+        zout.writestr(info, zin.read(name))
+    if manifest_bin:
+        zout.write(manifest_bin, "AndroidManifest.xml", compress_type=zipfile.ZIP_DEFLATED)
+    zout.write(dex, "classes.dex", compress_type=zipfile.ZIP_DEFLATED)
 PY
 
 "$ZIPALIGN" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
@@ -144,7 +177,12 @@ echo "$BADGING" | head -n 30
 echo "$BADGING" | grep -q "package: name='com.wordhunter.native'"
 echo "$BADGING" | grep -q "versionName='${VERSION}'"
 echo "$BADGING" | grep -q "uses-permission: name='android.permission.INTERNET'"
+echo "$BADGING" | grep -q "uses-permission: name='android.permission.POST_NOTIFICATIONS'"
 echo "$BADGING" | grep -q "application-icon-"
+if [[ -n "$COMPILED_MANIFEST_BIN" ]]; then
+  "$AAPT" dump xmltree "$OUT_APK" AndroidManifest.xml | grep -q 'allowBackup(0x01010280)=(type 0x12)0x0'
+  echo "Verified android:allowBackup=false in signed APK manifest."
+fi
 
 ZIP_LIST="$(unzip -l "$OUT_APK")"
 echo "$ZIP_LIST" | grep -q "classes.dex"

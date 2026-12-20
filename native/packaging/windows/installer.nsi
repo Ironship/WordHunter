@@ -17,18 +17,18 @@ SetCompressor /SOLID lzma
   !error "REPO_ROOT must be defined via /DREPO_ROOT=..."
 !endif
 
-Name "Word Hunter (Native Beta) ${APP_VERSION}"
+Name "Word Hunter (Native) ${APP_VERSION}"
 OutFile "${OUT_FILE}"
 InstallDir "$LOCALAPPDATA\Word Hunter Native"
 InstallDirRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WordHunterNative" "InstallLocation"
-BrandingText "Word Hunter (Native Beta)"
+BrandingText "Word Hunter (Native)"
 
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\WordHunterNative"
 !define MUI_ICON "${REPO_ROOT}\src\assets\icon.ico"
 !define MUI_UNICON "${REPO_ROOT}\src\assets\icon.ico"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\wordhunter-native.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Launch Word Hunter (Native Beta)"
+!define MUI_FINISHPAGE_RUN_TEXT "Launch Word Hunter (Native)"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${REPO_ROOT}\LICENSE"
@@ -42,23 +42,25 @@ BrandingText "Word Hunter (Native Beta)"
 
 !insertmacro MUI_LANGUAGE "English"
 
-Section "Word Hunter (Native Beta)" SecMain
+Section "Word Hunter (Native)" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
   File /r "${STAGING_DIR}\*.*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
+  Delete "$SMPROGRAMS\Word Hunter Native\Word Hunter (Native Beta).lnk"
+  Delete "$DESKTOP\Word Hunter (Native Beta).lnk"
   CreateDirectory "$SMPROGRAMS\Word Hunter Native"
-  CreateShortcut "$SMPROGRAMS\Word Hunter Native\Word Hunter (Native Beta).lnk" "$INSTDIR\wordhunter-native.exe" "" "$INSTDIR\wordhunter-native.exe" 0
+  CreateShortcut "$SMPROGRAMS\Word Hunter Native\Word Hunter (Native).lnk" "$INSTDIR\wordhunter-native.exe" "" "$INSTDIR\wordhunter-native.exe" 0
   CreateShortcut "$SMPROGRAMS\Word Hunter Native\Uninstall.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\Uninstall.exe" 0
 SectionEnd
 
 Section "Desktop shortcut" SecDesktop
-  CreateShortcut "$DESKTOP\Word Hunter (Native Beta).lnk" "$INSTDIR\wordhunter-native.exe" "" "$INSTDIR\wordhunter-native.exe" 0
+  CreateShortcut "$DESKTOP\Word Hunter (Native).lnk" "$INSTDIR\wordhunter-native.exe" "" "$INSTDIR\wordhunter-native.exe" 0
 SectionEnd
 
 Section -Post
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "Word Hunter (Native Beta)"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "Word Hunter (Native)"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "Ironship"
   WriteRegStr HKCU "${UNINST_KEY}" "URLInfoAbout" "https://github.com/Ironship/WordHunter"
@@ -74,7 +76,9 @@ Section -Post
 SectionEnd
 
 Section "Uninstall"
+  Delete "$DESKTOP\Word Hunter (Native).lnk"
   Delete "$DESKTOP\Word Hunter (Native Beta).lnk"
+  Delete "$SMPROGRAMS\Word Hunter Native\Word Hunter (Native).lnk"
   Delete "$SMPROGRAMS\Word Hunter Native\Word Hunter (Native Beta).lnk"
   Delete "$SMPROGRAMS\Word Hunter Native\Uninstall.lnk"
   RMDir "$SMPROGRAMS\Word Hunter Native"
