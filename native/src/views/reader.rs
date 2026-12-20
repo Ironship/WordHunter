@@ -6494,10 +6494,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut overlay_word_dblclick: Option<usize> = None;
     let bottom_bar_h = if compact_reader { 58.0 } else { 0.0 };
     let row_height = (ui.available_height() - bottom_bar_h).max(120.0);
-    let (clicked, dblclicked, header_page, long_press_ord) = ui
+    let row_origin = ui.cursor().min;
+    let (clicked, dblclicked, header_page, long_press_ord, word_panel_handle_info) = ui
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let total_avail_w = ui.available_width();
+            let row_right = row_origin.x + total_avail_w;
+            let mut word_panel_handle_info: Option<(f32, f32, f32)> = None;
             let panel_t = if compact_reader {
                 0.0
             } else {
@@ -6513,7 +6516,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 .min((total_avail_w * 0.42).max(300.0));
             let effective_panel_w = (target_panel_w * panel_t).round();
             let splitter_w = if panel_t > 0.02 {
-                (10.0 * panel_t).round().max(1.0)
+                (18.0 * panel_t).round().max(1.0)
             } else {
                 0.0
             };
@@ -6581,8 +6584,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 3.0;
                                         // Right-hand fixed controls budget (with 3px gaps):
-                                        // < > A- slider A+ TTS Eye BM Find >> Options ≈ 385px
-                                        let fixed_w = 385.0_f32;
+                                        // < > A- slider A+ TTS Eye BM Find Options ≈ 358px
+                                        let fixed_w = 358.0_f32;
                                         let combo_w = (ui.available_width() - fixed_w).clamp(110.0, 420.0);
                                         let combo_focus_pending = app.reader.book_selector_focus_pending;
                                         app.reader.book_selector_focus_pending = false;
@@ -6802,30 +6805,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             if app.reader.find_open {
                                                 app.reader.find_focus_pending = true;
                                             }
-                                        }
-                                        let panel_label = if app.reader.show_word_panel {
-                                            ">>"
-                                        } else {
-                                            "<<"
-                                        };
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new(panel_label)
-                                                        .size(10.5)
-                                                        .color(theme_tokens.ink),
-                                                )
-                                                .min_size(egui::vec2(24.0, 26.0))
-                                                .fill(theme_tokens.panel_strong)
-                                                .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
-                                            )
-                                            .on_hover_text("Toggle word panel")
-                                            .clicked()
-                                        {
-                                            app.reader.show_word_panel = !app.reader.show_word_panel;
-                                            app.data.prefs.reader_word_panel_visible =
-                                                app.reader.show_word_panel;
-                                            app.save_without_vocab_rev();
                                         }
                                         if !compact_reader && focus_mode {
                                             let exit_label = {
@@ -9196,6 +9175,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     egui::vec2(effective_panel_w, row_height),
                     egui::Sense::hover(),
                 );
+                if !compact_reader {
+                    word_panel_handle_info = Some((panel_t, col_clip_rect.min.x, row_right));
+                }
                 let slide_col_rect = egui::Rect::from_min_size(
                     col_clip_rect.min,
                     egui::vec2(target_panel_w, row_height),
@@ -9352,10 +9334,135 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     },
                 );
+            } else if !compact_reader {
+                word_panel_handle_info = Some((0.0, row_right, row_right));
             }
-            clicked
+            (
+                clicked.0,
+                clicked.1,
+                clicked.2,
+                clicked.3,
+                word_panel_handle_info,
+            )
         })
         .inner;
+
+    if !compact_reader {
+        if let Some((panel_t, panel_left_x, row_right)) = word_panel_handle_info {
+            let screen_right = ui.ctx().content_rect().right();
+            // At panel_t == 1.0: flush against Word Panel's left border (panel_left_x).
+            // At panel_t == 0.0: flush against window's right edge (screen_right, inside the 18px margin).
+            // During slide animation: glides seamlessly along with the Word Panel edge.
+            let handle_right_x = panel_left_x + (screen_right - row_right) * (1.0 - panel_t);
+            let handle_y = row_origin.y + 16.0;
+            let toggle_tip = if desktop_panel {
+                app.t("reader.collapseWordPanel")
+            } else {
+                app.t("reader.expandWordPanel")
+            };
+            let handle_order = if reader_modal_open {
+                egui::Order::Middle
+            } else {
+                egui::Order::Foreground
+            };
+            let handle_area = egui::Area::new(egui::Id::unique("desktop-word-panel-toggle"))
+                .order(handle_order)
+                .interactable(!reader_modal_open)
+                .fixed_pos(egui::pos2(handle_right_x - 22.0, handle_y))
+                .movable(false)
+                .constrain(false)
+                .show(ui.ctx(), |ui| {
+                    let (hit_rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(22.0, 38.0),
+                        egui::Sense::click(),
+                    );
+                    let resp = resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(&toggle_tip);
+                    let ht = crate::anim::hover_t(
+                        ui.ctx(),
+                        egui::Id::unique("anim-word-panel-handle-hover"),
+                        resp.hovered(),
+                    );
+                    let tab_w = crate::anim::lerp(16.0, 20.0, ht);
+                    let tab_rect = egui::Rect::from_min_max(
+                        egui::pos2(hit_rect.max.x - tab_w, hit_rect.min.y),
+                        hit_rect.max,
+                    );
+                    let alpha = if desktop_panel {
+                        crate::anim::lerp(0.88, 1.0, ht)
+                    } else {
+                        crate::anim::lerp(0.84, 1.0, ht)
+                    };
+                    let (fill, stroke_c) = if theme_tokens.glass {
+                        let f = crate::anim::lerp_color(
+                            crate::app::glass_elevated_fill(&theme_tokens, 196),
+                            theme_tokens.sidebar_active,
+                            ht * 0.45,
+                        );
+                        let [sr, sg, sb, sa] = crate::anim::lerp_color(
+                            theme_tokens.line,
+                            theme_tokens.accent,
+                            ht,
+                        )
+                        .to_srgba_unmultiplied();
+                        (
+                            f,
+                            egui::Color32::from_rgba_unmultiplied(sr, sg, sb, sa.max(96)),
+                        )
+                    } else {
+                        (
+                            crate::anim::lerp_color(
+                                theme_tokens.panel_strong,
+                                theme_tokens.sidebar_active,
+                                ht * 0.45,
+                            )
+                            .gamma_multiply(alpha),
+                            crate::anim::lerp_color(
+                                theme_tokens.line,
+                                theme_tokens.accent,
+                                ht,
+                            )
+                            .gamma_multiply(alpha),
+                        )
+                    };
+                    let cr = egui::CornerRadius {
+                        nw: 7,
+                        sw: 7,
+                        ne: 0,
+                        se: 0,
+                    };
+                    ui.painter().rect_filled(tab_rect, cr, fill);
+                    ui.painter().rect_stroke(
+                        tab_rect,
+                        cr,
+                        egui::Stroke::new(1.0, stroke_c),
+                        egui::StrokeKind::Inside,
+                    );
+                    let icon = if desktop_panel {
+                        crate::svg_assets::UiIcon::ChevronRight
+                    } else {
+                        crate::svg_assets::UiIcon::ChevronLeft
+                    };
+                    let icon_c =
+                        crate::anim::lerp_color(theme_tokens.muted, theme_tokens.ink, ht);
+                    crate::svg_assets::paint_icon_at(
+                        ui.ctx(),
+                        ui.painter(),
+                        tab_rect.center(),
+                        12.5,
+                        icon,
+                        icon_c,
+                    );
+                    resp.clicked()
+                });
+            if handle_area.inner {
+                app.reader.show_word_panel = !app.reader.show_word_panel;
+                app.data.prefs.reader_word_panel_visible = app.reader.show_word_panel;
+                app.save_without_vocab_rev();
+            }
+        }
+    }
 
     if let Some(bm) = tab_jump_item {
         jump_to_bookmark(
