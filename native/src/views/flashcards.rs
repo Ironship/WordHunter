@@ -50,6 +50,7 @@ pub struct FlashcardState {
     pub session_reviewed: usize,
     pub session_remembered: usize,
     pub session_completed: bool,
+    pub session_id: u64,
     pub inline_translation_draft: String,
     pub inline_translation_key: Option<String>,
     pub last_card_rect: Option<egui::Rect>,
@@ -892,14 +893,14 @@ pub(crate) fn show_image_picker_window(
             None
         }
     });
-    let mut outcome = if let Some(idx) = ctrl_pick {
-        candidates
+    let mut outcome = match ctrl_pick {
+        Some(3) => ImagePickerOutcome::UploadLocal,
+        Some(idx) => candidates
             .get(idx)
             .cloned()
             .map(ImagePickerOutcome::Pick)
-            .unwrap_or(ImagePickerOutcome::None)
-    } else {
-        ImagePickerOutcome::None
+            .unwrap_or(ImagePickerOutcome::None),
+        None => ImagePickerOutcome::None,
     };
     egui::Window::new(title.to_string())
         .open(open)
@@ -1788,13 +1789,20 @@ fn show_column(
                         ))
                         .clicked()
                 {
-                    let ahead: Vec<String> =
-                        future_cards.into_iter().take(20).map(|(_, k)| k).collect();
+                    let ahead: Vec<String> = match future_cards.first().map(|(d, _)| *d) {
+                        Some(earliest_day) => future_cards
+                            .into_iter()
+                            .filter(|(d, _)| *d == earliest_day)
+                            .map(|(_, k)| k)
+                            .collect(),
+                        None => Vec::new(),
+                    };
                     app.flashcards.order = ahead;
                     app.flashcards.current_key = app.flashcards.order.first().cloned();
                     app.flashcards.revealed = false;
                     app.flashcards.practice_ahead = true;
                     app.flashcards.session_completed = false;
+                    app.flashcards.session_id = app.flashcards.session_id.wrapping_add(1);
                 }
                 if ui.button("Open Reader").clicked() {
                     app.goto(crate::app::View::Reader);
@@ -1931,9 +1939,10 @@ fn show_column(
     if ctrl_space_pressed && !context_text.is_empty() && (!reverse || revealed) {
         speak_request = Some((context_text.clone(), lang.clone()));
     }
+    let reverse_missing_tx = reverse && entry.translation.trim().is_empty();
     let front = if reverse {
-        if entry.translation.is_empty() {
-            word.clone()
+        if entry.translation.trim().is_empty() {
+            String::new()
         } else {
             entry.translation.clone()
         }
@@ -1965,7 +1974,7 @@ fn show_column(
     // lang|key|side so re-renders/hide-reveal cycles stay silent.
     if app.data.prefs.auto_tts_on_flashcard_open && (!reverse || revealed) {
         let side = if reverse { "back" } else { "front" };
-        let dedupe_key = format!("{lang}|{current_key}|{side}");
+        let dedupe_key = format!("{}|{lang}|{current_key}|{side}", app.flashcards.session_id);
         if app.flashcards.last_auto_spoken.as_deref() != Some(dedupe_key.as_str()) {
             app.flashcards.last_auto_spoken = Some(dedupe_key);
             speak_request = Some((display_headword.clone(), lang.clone()));
@@ -2045,50 +2054,106 @@ fn show_column(
                                 ui.set_min_width((col_w - 72.0).max(200.0));
                                 ui.vertical_centered(|ui| {
                                     ui.horizontal(|ui| {
-                                        let word_w = ui
-                                            .painter()
-                                            .layout_no_wrap(
-                                                front.clone(),
-                                                crate::app::heading_font(
-                                                    34.0,
-                                                    &app.data.prefs.theme,
-                                                ),
-                                                tokens.ink,
-                                            )
-                                            .size()
-                                            .x;
-                                        let row_w = word_w + ui.spacing().item_spacing.x + 30.0;
-                                        let lead = ((ui.available_width() - row_w) / 2.0).max(0.0);
-                                        ui.add_space(lead);
-                                        ui.label(
-                                            egui::RichText::new(front.clone())
-                                                .size(34.0)
-                                                .strong()
-                                                .font(crate::app::heading_font(
-                                                    34.0,
-                                                    &app.data.prefs.theme,
-                                                ))
-                                                .color(tokens.ink),
-                                        );
-                                        if !reverse {
-                                            let resp = ui.add(
-                                                egui::Button::new("")
-                                                    .min_size(egui::vec2(30.0, 30.0))
-                                                    .corner_radius(egui::CornerRadius::same(15))
-                                                    .fill(tokens.panel_strong)
-                                                    .stroke(egui::Stroke::new(1.0, tokens.line)),
+                                        if reverse_missing_tx && !revealed {
+                                            let hint_tx = tr(
+                                                app,
+                                                "vocab.addTranslationPlaceholder",
+                                                "Add translation…",
                                             );
-                                            paint_speaker_icon(
-                                                ui.painter(),
-                                                resp.rect,
-                                                tokens.muted,
+                                            let missing_msg = tr(
+                                                app,
+                                                "vocab.reverseMissingTranslation",
+                                                "No translation yet — add one below before revealing:",
                                             );
-                                            if resp.on_hover_text("Speak").clicked() {
-                                                card_inner_btn_clicked = true;
-                                                speak_request = Some((
-                                                    display_headword.clone(),
-                                                    app.current_lang(),
-                                                ));
+                                            ui.vertical_centered(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(missing_msg)
+                                                        .small()
+                                                        .color(tokens.amber),
+                                                );
+                                                ui.add_space(4.0);
+                                                if app.flashcards.inline_translation_key.as_deref()
+                                                    != Some(current_key.as_str())
+                                                {
+                                                    app.flashcards.inline_translation_key =
+                                                        Some(current_key.clone());
+                                                    app.flashcards.inline_translation_draft.clear();
+                                                }
+                                                let max_w = (ui.available_width() * 0.72).clamp(180.0, 340.0);
+                                                let resp = ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut app.flashcards.inline_translation_draft,
+                                                    )
+                                                    .hint_text(hint_tx)
+                                                    .desired_width(max_w),
+                                                );
+                                                if resp.has_focus()
+                                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                                {
+                                                    let val = app.flashcards.inline_translation_draft.trim().to_string();
+                                                    if !val.is_empty() {
+                                                        if let Some(t) = app
+                                                            .data
+                                                            .profile_mut()
+                                                            .vocab
+                                                            .get_mut(&current_key)
+                                                        {
+                                                            t.translation = val;
+                                                            t.translation_source.clear();
+                                                            t.translation_language.clear();
+                                                            t.updated_at = now_iso();
+                                                        }
+                                                        app.save();
+                                                        app.set_status("Translation saved.");
+                                                    }
+                                                }
+                                            });
+                                        } else {
+                                            let word_w = ui
+                                                .painter()
+                                                .layout_no_wrap(
+                                                    front.clone(),
+                                                    crate::app::heading_font(
+                                                        34.0,
+                                                        &app.data.prefs.theme,
+                                                    ),
+                                                    tokens.ink,
+                                                )
+                                                .size()
+                                                .x;
+                                            let row_w = word_w + ui.spacing().item_spacing.x + 30.0;
+                                            let lead = ((ui.available_width() - row_w) / 2.0).max(0.0);
+                                            ui.add_space(lead);
+                                            ui.label(
+                                                egui::RichText::new(front.clone())
+                                                    .size(34.0)
+                                                    .strong()
+                                                    .font(crate::app::heading_font(
+                                                        34.0,
+                                                        &app.data.prefs.theme,
+                                                    ))
+                                                    .color(tokens.ink),
+                                            );
+                                            if !reverse {
+                                                let resp = ui.add(
+                                                    egui::Button::new("")
+                                                        .min_size(egui::vec2(30.0, 30.0))
+                                                        .corner_radius(egui::CornerRadius::same(15))
+                                                        .fill(tokens.panel_strong)
+                                                        .stroke(egui::Stroke::new(1.0, tokens.line)),
+                                                );
+                                                paint_speaker_icon(
+                                                    ui.painter(),
+                                                    resp.rect,
+                                                    tokens.muted,
+                                                );
+                                                if resp.on_hover_text("Speak").clicked() {
+                                                    card_inner_btn_clicked = true;
+                                                    speak_request = Some((
+                                                        display_headword.clone(),
+                                                        app.current_lang(),
+                                                    ));
+                                                }
                                             }
                                         }
                                     });
@@ -2951,13 +3016,14 @@ fn show_column(
         }
         if found {
             app.flashcards.session_reviewed += 1;
-            if quality >= 3 {
+            if quality >= 4 {
                 app.flashcards.session_remembered += 1;
             }
             app.flashcards.order.retain(|k| k != &key);
             if app.flashcards.order.is_empty() {
                 app.flashcards.session_completed = true;
                 app.flashcards.practice_ahead = false;
+                app.flashcards.session_id = app.flashcards.session_id.wrapping_add(1);
             }
             app.flashcards.current_key = None;
             app.flashcards.revealed = false;
@@ -2979,12 +3045,9 @@ fn show_column(
     if let Some((word, speak_lang)) = speak_request {
         #[cfg(not(target_os = "android"))]
         {
-            if app.data.prefs.use_edge_tts && app.data.prefs.online_auto_allowed() {
-                let rate = crate::tts::tts_rate_percent(&app.data.prefs.tts_rate).to_string();
-                crate::tts::speak_word_async(word, speak_lang, rate, true);
-            } else {
-                app.set_status("Online Edge TTS is disabled or offline mode is active.");
-            }
+            let rate = crate::tts::tts_rate_percent(&app.data.prefs.tts_rate).to_string();
+            let use_edge = app.data.prefs.use_edge_tts && app.data.prefs.online_auto_allowed();
+            crate::tts::speak_word_async(word, speak_lang, rate, use_edge);
         }
         #[cfg(target_os = "android")]
         {

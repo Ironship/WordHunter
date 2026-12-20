@@ -316,6 +316,7 @@ struct DiscoverState {
     last_lang: String,
     error_message: String,
     retry_done: bool,
+    retry_requested: bool,
     confirm_remove_id: Option<String>,
 }
 
@@ -684,15 +685,6 @@ fn draw_cover_tile(
     let (cover_rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 88.0), egui::Sense::hover());
     crate::views::flashcards::paint_cover_image(ui, cover_url, cover_rect);
     ui.add_space(12.0);
-}
-
-fn first_author(book: &GutendexBook) -> String {
-    book.authors
-        .iter()
-        .map(|a| a.name.trim())
-        .find(|name| !name.is_empty())
-        .unwrap_or_default()
-        .to_string()
 }
 
 /// Production client-side author-year sort (`gutendex.ts` `yearOf`): by
@@ -1204,22 +1196,25 @@ fn process_next_bulk(app: &mut WordHunterApp) {
         };
         let book_id = bulk_item_book_id(&item);
         let already = match &item {
-            BulkDownload::Gutendex(b, _) => app.data.texts.iter().any(|t| {
-                t.id == book_id
-                    || t.id == format!("gutendex-{}", b.id)
-                    || t.gutenberg_id == Some(b.id as u64)
+            BulkDownload::Gutendex(b, item_lang) => app.data.texts.iter().any(|t| {
+                (t.language.trim().is_empty() || t.language.eq_ignore_ascii_case(item_lang))
+                    && (t.id == book_id
+                        || t.id == format!("gutendex-{}", b.id)
+                        || t.gutenberg_id == Some(b.id as u64))
             }),
-            BulkDownload::MediaWiki(b, _) => {
+            BulkDownload::MediaWiki(b, item_lang) => {
                 let src_url = format!(
                     "https://{}.{}/?curid={}",
                     b.api_lang,
                     mediawiki_domain(b.source),
                     b.mw_id
                 );
-                app.data
-                    .texts
-                    .iter()
-                    .any(|t| t.id == book_id || t.id == b.id || (!t.source_url.is_empty() && t.source_url == src_url))
+                app.data.texts.iter().any(|t| {
+                    (t.language.trim().is_empty() || t.language.eq_ignore_ascii_case(item_lang))
+                        && (t.id == book_id
+                            || t.id == b.id
+                            || (!t.source_url.is_empty() && t.source_url == src_url))
+                })
             }
         };
         if already {
@@ -1244,6 +1239,9 @@ fn finish_bulk(app: &mut WordHunterApp) {
         st.bulk_total = 0;
         st.bulk_added = 0;
         st.bulk_failed = 0;
+        if totals.1 > 0 && totals.2 == 0 {
+            st.selected.clear();
+        }
         totals
     };
     if total == 0 {
@@ -1479,7 +1477,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 let legacy_id = format!("gutendex-{}", book.id);
                 let gid_u64 = book.id.max(0) as u64;
                 if app.data.texts.iter().any(|t| {
-                    t.id == book_id || t.id == legacy_id || t.gutenberg_id == Some(gid_u64)
+                    (t.language.trim().is_empty() || t.language.eq_ignore_ascii_case(&lang))
+                        && (t.id == book_id || t.id == legacy_id || t.gutenberg_id == Some(gid_u64))
                 }) {
                     state_lock().status = tr(app, "discover.added", "In library");
                 } else {
@@ -1492,7 +1491,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     app.data.texts.push(TextDoc {
                         id: book_id,
                         title: title.clone(),
-                        author: first_author(&book),
+                        author: author_names(&book),
                         language: lang,
                         level: "custom".to_string(),
                         tags: Vec::new(),
@@ -1538,9 +1537,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     book.mw_id
                 );
                 if app.data.texts.iter().any(|t| {
-                    t.id == book_id
-                        || t.id == book.id
-                        || (!t.source_url.is_empty() && t.source_url == src_url)
+                    (t.language.trim().is_empty()
+                        || t.language.eq_ignore_ascii_case(&learning_language))
+                        && (t.id == book_id
+                            || t.id == book.id
+                            || (!t.source_url.is_empty() && t.source_url == src_url))
                 }) {
                     state_lock().status = tr(app, "discover.added", "In library");
                 } else {
@@ -2117,6 +2118,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 });
             }
         });
+    if {
+        let mut st = state_lock();
+        let req = st.retry_requested;
+        st.retry_requested = false;
+        req
+    } {
+        search_clicked = true;
+    }
     if search_clicked {
         let (query, source, sort, level) = {
             let st = state_lock();
@@ -2188,8 +2197,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(&error_banner).color(tokens.ink));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("Retry").clicked() {
-                                    search_clicked = true;
+                                if ui.button(tr(app, "discover.retry", "Retry")).clicked() {
+                                    state_lock().retry_requested = true;
                                 }
                             });
                         });
@@ -2239,9 +2248,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         book.mw_id
                     );
                     let in_library = app.data.texts.iter().any(|t| {
-                        t.id == stored_id
-                            || t.id == book.id
-                            || (!t.source_url.is_empty() && t.source_url == src_url)
+                        (t.language.trim().is_empty()
+                            || t.language.eq_ignore_ascii_case(&learning_language_now))
+                            && (t.id == stored_id
+                                || t.id == book.id
+                                || (!t.source_url.is_empty() && t.source_url == src_url))
                     });
                     let this_downloading =
                         mw_downloading_id.as_deref() == Some(book.id.as_str());
@@ -2416,9 +2427,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 let sel_key = bulk_selection_key_gut(book.id);
                 let mut checked = selected_snapshot.contains(&sel_key);
                 let in_library = app.data.texts.iter().any(|t| {
-                    t.id == user_id
-                        || t.id == gutendex_id
-                        || t.gutenberg_id == Some(book.id.max(0) as u64)
+                    (t.language.trim().is_empty()
+                        || t.language.eq_ignore_ascii_case(&learning_language_now))
+                        && (t.id == user_id
+                            || t.id == gutendex_id
+                            || t.gutenberg_id == Some(book.id.max(0) as u64))
                 });
                 let this_downloading = downloading_id == Some(book.id);
                 let authors = author_display_with_years(book);
@@ -2690,7 +2703,14 @@ fn show_added_books_sidebar(
         .texts
         .iter()
         .filter(|t| {
-            t.language.trim().is_empty() || t.language.eq_ignore_ascii_case(learning_language)
+            let lang_ok = t.language.trim().is_empty()
+                || t.language.eq_ignore_ascii_case(learning_language);
+            let is_discover = t.gutenberg_id.is_some()
+                || matches!(
+                    t.kind.to_ascii_lowercase().as_str(),
+                    "gutenberg" | "wikipedia" | "wikinews"
+                );
+            lang_ok && is_discover
         })
         .collect();
     let confirm_id = state_lock().confirm_remove_id.clone();
@@ -2702,7 +2722,7 @@ fn show_added_books_sidebar(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                egui::RichText::new("HOW IT WORKS")
+                egui::RichText::new(tr(app, "discover.infoHeading", "HOW IT WORKS"))
                     .size(10.5)
                     .strong()
                     .color(tokens.muted),

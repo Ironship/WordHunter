@@ -341,6 +341,34 @@ fn muted_note(ui: &mut egui::Ui, tokens: ThemeTokens, text: String) {
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // Page title/eyebrow come from the app shell header.
     let tokens = tokens_for(&app.data.prefs.theme);
+    static SCROLL_TO_SECTION: OnceLock<Mutex<Option<&'static str>>> = OnceLock::new();
+    let jump_slot = SCROLL_TO_SECTION.get_or_init(|| Mutex::new(None));
+    let active_jump: Option<&'static str>;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        for (id, label) in [
+            ("appearance", "Appearance"),
+            ("reader", "Reader"),
+            ("learning", "Learning"),
+            ("translator", "Translator"),
+            ("ai", "AI"),
+            ("data", "Local data"),
+        ] {
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new(label).small().color(tokens.ink))
+                        .fill(tokens.panel_strong)
+                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                        .corner_radius(egui::CornerRadius::same(12)),
+                )
+                .clicked()
+            {
+                *jump_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+            }
+        }
+    });
+    ui.add_space(6.0);
+    active_jump = jump_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
     egui::ScrollArea::vertical()
         .id_salt("settings-scroll")
         .auto_shrink([false, false])
@@ -354,7 +382,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
+            let maybe_scroll = |ui: &mut egui::Ui, target: &str| {
+                if active_jump == Some(target) {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
+            };
             // --- Appearance: theme + interface language ---------------------------
+            maybe_scroll(ui, "appearance");
             section_card(
                 ui,
                 tokens,
@@ -706,6 +740,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             });
 
             // --- Reader -------------------------------------------------------------
+            maybe_scroll(ui, "reader");
             section_card(ui, tokens, &app.t("settings.groupReader"), false, |ui| {
                 // Reader font family (all 5 bundled fonts).
                 label_row(ui, tokens, &tr(app, "settings.font", "Reader font"), |ui| {
@@ -1060,6 +1095,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             });
 
             // --- Learning -----------------------------------------------------------
+            maybe_scroll(ui, "learning");
             section_card(
                 ui,
                 tokens,
@@ -1526,8 +1562,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     "Use {{word}} as the placeholder for the looked-up word.".to_string(),
                 );
                 // Open-dictionary mode (production `dictionaryMode`).
-                // Native has no internal webview window, so both modes
-                // open the OS browser; the pref round-trips verbatim.
                 label_row(ui, tokens, &app.t("settings.dictionaryMode"), |ui| {
                     let current = app.data.prefs.dictionary_mode.clone();
                     let selected_label = match current.as_str() {
@@ -1555,9 +1589,63 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
+                muted_note(
+                    ui,
+                    tokens,
+                    "Note: Native egui opens external dictionary/YouGlish links in your OS browser (use M for the built-in quick translator popup).".to_string(),
+                );
+                // YouGlish open mode (production `youglishMode`).
+                label_row(ui, tokens, &tr(app, "settings.youglishMode", "YouGlish mode"), |ui| {
+                    let cur = app.data.prefs.youglish_mode.clone();
+                    let label = if cur == "internal" { "In-app (when supported)" } else { "External browser" };
+                    let mut next: Option<String> = None;
+                    egui::ComboBox::from_id_salt("settings-youglish-mode")
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(cur == "external", "External browser").clicked() {
+                                next = Some("external".to_string());
+                            }
+                            if ui.selectable_label(cur == "internal", "In-app (when supported)").clicked() {
+                                next = Some("internal".to_string());
+                            }
+                        });
+                    if let Some(v) = next {
+                        if v != cur {
+                            app.data.prefs.youglish_mode = v;
+                            app.save();
+                        }
+                    }
+                });
+                // Flashcards swipe gesture mode.
+                label_row(ui, tokens, "Flashcard swipe gesture", |ui| {
+                    let cur = app.data.prefs.flashcard_swipe_mode.clone();
+                    let label = if cur == "navigate_only" {
+                        "Always navigate (Prev / Next)"
+                    } else {
+                        "Grade when revealed (Again / Good)"
+                    };
+                    let mut next: Option<String> = None;
+                    egui::ComboBox::from_id_salt("settings-flashcard-swipe")
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(cur != "navigate_only", "Grade when revealed (Again / Good)").clicked() {
+                                next = Some("grade_when_revealed".to_string());
+                            }
+                            if ui.selectable_label(cur == "navigate_only", "Always navigate (Prev / Next)").clicked() {
+                                next = Some("navigate_only".to_string());
+                            }
+                        });
+                    if let Some(v) = next {
+                        if v != cur {
+                            app.data.prefs.flashcard_swipe_mode = v;
+                            app.save();
+                        }
+                    }
+                });
             });
 
             // --- AI explanations --------------------------------------------------------
+            maybe_scroll(ui, "ai");
             section_card(ui, tokens, "AI explanations", false, |ui| {
                 let mut endpoint_typed = String::new();
                 let mut model_typed = String::new();
@@ -1841,6 +1929,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             });
 
             // --- Translator -----------------------------------------------------------
+            maybe_scroll(ui, "translator");
             section_card(ui, tokens, "Translator", false, |ui| {
                 // Provider: immediate-save ComboBox, like theme/SRS above.
                 label_row(ui, tokens, "Translation provider", |ui| {
@@ -2033,6 +2122,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             );
 
             // --- Data -----------------------------------------------------------------
+            maybe_scroll(ui, "data");
             section_card(ui, tokens, &app.t("settings.dataEyebrow"), false, |ui| {
                 let current = app.current_lang();
                 let path = app.store.path().display().to_string();
@@ -2054,7 +2144,59 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 #[cfg(not(target_os = "android"))]
                 {
                     ui.add_space(6.0);
-                    if ui
+                    static RELOCATE_PENDING: OnceLock<Mutex<Option<std::path::PathBuf>>> = OnceLock::new();
+                    let pending_slot = RELOCATE_PENDING.get_or_init(|| Mutex::new(None));
+                    let pending_dir = pending_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(target_dir) = pending_dir {
+                        egui::Frame::new()
+                            .fill(tokens.panel_strong)
+                            .stroke(egui::Stroke::new(1.0, tokens.accent))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.label(format!(
+                                    "Relocate local data to {}?",
+                                    target_dir.display()
+                                ));
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Copy & switch now").clicked() {
+                                        *pending_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                        match app.store.relocate(&target_dir, true) {
+                                            Ok(()) => {
+                                                app.reload_from_disk();
+                                                app.set_status(format!(
+                                                    "Data relocated to {}.",
+                                                    target_dir.display()
+                                                ));
+                                            }
+                                            Err(e) => app.set_status(format!(
+                                                "{} {e}",
+                                                tr(app, "settings.dataFolderChangeFailed", "Could not change data folder.")
+                                            )),
+                                        }
+                                    }
+                                    if ui.button("Switch without copying").clicked() {
+                                        *pending_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                        match app.store.relocate(&target_dir, false) {
+                                            Ok(()) => {
+                                                app.reload_from_disk();
+                                                app.set_status(format!(
+                                                    "Switched data folder to {}.",
+                                                    target_dir.display()
+                                                ));
+                                            }
+                                            Err(e) => app.set_status(format!(
+                                                "{} {e}",
+                                                tr(app, "settings.dataFolderChangeFailed", "Could not change data folder.")
+                                            )),
+                                        }
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        *pending_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                    }
+                                });
+                            });
+                    } else if ui
                         .button(tr(
                             app,
                             "settings.chooseDataFolder",
@@ -2063,27 +2205,38 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .clicked()
                     {
                         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            match crate::store::write_custom_data_dir_override(&dir) {
-                                Ok(()) => app.set_status(format!(
-                                    "{} ({}) — restart Word Hunter to apply.",
-                                    tr(
-                                        app,
-                                        "settings.dataFolderChanged",
-                                        "Data folder changed."
-                                    ),
-                                    dir.display()
-                                )),
-                                Err(e) => app.set_status(format!(
-                                    "{} {e}",
-                                    tr(
-                                        app,
-                                        "settings.dataFolderChangeFailed",
-                                        "Could not change data folder."
-                                    )
-                                )),
-                            }
+                            *pending_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
                         }
                     }
+                }
+                // Recovery & Sync diagnostics readout.
+                {
+                    let diag = crate::store::store_diagnostics();
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(tokens.panel_strong)
+                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Recovery & Sync diagnostics")
+                                    .small()
+                                    .strong()
+                                    .color(tokens.ink),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Skipped future/corrupt records: {} · Sync conflicts merged: {}",
+                                    diag.skipped_records, diag.sync_conflicts
+                                ))
+                                .small()
+                                .color(tokens.muted),
+                            );
+                            if let Some(err) = diag.last_error {
+                                ui.label(egui::RichText::new(err).small().color(tokens.red));
+                            }
+                        });
                 }
                 #[cfg(target_os = "android")]
                 {

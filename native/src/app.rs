@@ -432,6 +432,7 @@ pub struct WordHunterApp {
     pub reader: ReaderState,
     pub flashcards: FlashcardState,
     pub gestures: crate::gestures::TouchGestureState,
+    pub ui_state: crate::store::PersistedUiState,
     /// Compact-layout drawer state (hamburger) — ignored on desktop widths.
     pub sidebar_open: bool,
     /// First-run language onboarding (Android/Pocket only, production
@@ -736,8 +737,17 @@ fn normalize_release_version(tag: &str) -> String {
 /// Runs on a background thread: GET the latest GitHub release and
 /// return its normalized `tag_name` (strips leading `v`/`V` to match Tauri).
 fn fetch_latest_release_tag() -> Result<String, String> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((at, tag)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if at.elapsed() < Duration::from_secs(3600) {
+            return Ok(tag.clone());
+        }
+    }
     let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(Duration::from_secs(10))
         .build();
     let resp = agent
         .get(LATEST_RELEASE_URL)
@@ -748,12 +758,18 @@ fn fetch_latest_release_tag() -> Result<String, String> {
     let body = resp.into_string().map_err(|e| e.to_string())?;
     let value: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("Invalid release response: {e}"))?;
-    let tag = value
+    let raw_tag = value
         .get("tag_name")
         .and_then(|v| v.as_str())
-        .map(normalize_release_version)
-        .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing release version".to_string())?;
+    let re = regex::Regex::new(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?").ok();
+    let tag = re
+        .and_then(|r| r.find(raw_tag).map(|m| m.as_str().to_string()))
+        .unwrap_or_else(|| normalize_release_version(raw_tag));
+    if tag.is_empty() {
+        return Err("missing release version".to_string());
+    }
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), tag.clone()));
     Ok(tag)
 }
 
@@ -992,27 +1008,54 @@ impl WordHunterApp {
             Ok(d) => (d, None),
             Err(e) => {
                 eprintln!("failed to load native store: {e}");
+                #[cfg(not(target_os = "android"))]
+                {
+                    let _ = rfd::MessageDialog::new()
+                        .set_level(rfd::MessageLevel::Warning)
+                        .set_title("Word Hunter — Store Load Warning")
+                        .set_description(format!(
+                            "Could not load local data (starting in read-only recovery mode):\n\n{e}"
+                        ))
+                        .show();
+                }
                 (crate::model::seed_data(), Some(e))
             }
         };
+        let ui_state = store.load_ui_state();
         let strings = load_strings(&data.prefs.locale);
         let show_onboarding = cfg!(target_os = "android") && !data.prefs.language_onboarding_done;
         let onboarding_locale_draft = data.prefs.locale.clone();
         let onboarding_lang_draft = data.prefs.learning_language.clone();
         let lang = data.current_lang();
-        let selected_text_id = resolve_selected_text_for_lang(&data, &lang);
+        let selected_text_id = ui_state
+            .current_text_id
+            .clone()
+            .filter(|id| {
+                data.texts.iter().any(|t| &t.id == id)
+                    || crate::starter_books::text_for(id).is_some()
+            })
+            .or_else(|| resolve_selected_text_for_lang(&data, &lang));
+        let restored_view = View::from_name(&ui_state.active_view).unwrap_or(View::Library);
         let initial_vocab_keys = snapshot_vocab_keys(&data);
+        let mut reader = ReaderState::default();
+        if ui_state.pdf_zoom >= 0.75 && ui_state.pdf_zoom <= 3.0 {
+            reader.pdf_zoom = ui_state.pdf_zoom;
+        }
+        if matches!(ui_state.pdf_view_mode.as_str(), "overlay" | "text") {
+            reader.pdf_view_mode = ui_state.pdf_view_mode.clone();
+        }
         let mut app = WordHunterApp {
             data,
             store,
-            view: View::Library,
+            view: restored_view,
             selected_text_id,
             selected_word_key: None,
             status: load_error.as_ref().map(|e| format!("Load failed (read-only): {e}")),
             status_at: load_error.as_ref().map(|_| std::time::Instant::now()),
-            reader: ReaderState::default(),
+            reader,
             flashcards: FlashcardState::default(),
             gestures: crate::gestures::TouchGestureState::default(),
+            ui_state,
             sidebar_open: false,
             show_onboarding,
             onboarding_locale_draft,
@@ -1602,7 +1645,7 @@ impl WordHunterApp {
         self.last_applied_theme = None;
         self.save();
         let label = theme_display_name(self, next);
-        let msg = self.t("toast.themeChanged").replace("{theme}", &label);
+        let msg = self.t("toast.themeChanged").replace("{name}", &label);
         self.set_status(if msg == "toast.themeChanged" {
             format!("Theme: {label}")
         } else {
@@ -1619,9 +1662,9 @@ impl WordHunterApp {
             let theme_k = cmd && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::T);
             let scale = if cmd && i.modifiers.alt && !i.modifiers.shift {
                 if i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus) {
-                    Some(10.0_f64)
+                    Some(5.0_f64)
                 } else if i.key_pressed(egui::Key::Minus) {
-                    Some(-10.0_f64)
+                    Some(-5.0_f64)
                 } else if i.key_pressed(egui::Key::Num0) {
                     Some(0.0_f64)
                 } else {
@@ -1695,6 +1738,10 @@ impl WordHunterApp {
         if help_pressed {
             self.view = View::Help;
         } else if let Some(v) = target_view {
+            if v == View::Reader && self.selected_text_id.is_none() {
+                let lang = self.current_lang();
+                self.selected_text_id = resolve_selected_text_for_lang(&self.data, &lang);
+            }
             self.view = v;
         }
     }
@@ -1760,7 +1807,7 @@ impl WordHunterApp {
                         self.save();
                         let msg = self
                             .t("toast.languageChanged")
-                            .replace("{lang}", locale_display_name(&code));
+                            .replace("{name}", locale_display_name(&code));
                         self.set_status(if msg == "toast.languageChanged" {
                             format!("Interface language: {}", locale_display_name(&code))
                         } else {
@@ -1894,6 +1941,10 @@ impl WordHunterApp {
                     tokens.muted,
                 );
                 if response.clicked() {
+                    if view == View::Reader && self.selected_text_id.is_none() {
+                        let lang = self.current_lang();
+                        self.selected_text_id = resolve_selected_text_for_lang(&self.data, &lang);
+                    }
                     self.view = view;
                     if compact {
                         self.sidebar_open = false;
@@ -1943,6 +1994,23 @@ pub(crate) fn paint_flag(painter: &egui::Painter, rect: egui::Rect, code: &str) 
 
 impl eframe::App for WordHunterApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.ui_state.active_view = match self.view {
+            View::Library => "library",
+            View::Reader => "reader",
+            View::Translator => "translator",
+            View::Discover => "discover",
+            View::Vocabulary => "vocabulary",
+            View::Flashcards => "flashcards",
+            View::Graphs => "graphs",
+            View::Export => "export",
+            View::Settings => "settings",
+            View::Help => "help",
+        }
+        .to_string();
+        self.ui_state.current_text_id = self.selected_text_id.clone();
+        self.ui_state.pdf_zoom = self.reader.pdf_zoom;
+        self.ui_state.pdf_view_mode = self.reader.pdf_view_mode.clone();
+        self.store.save_ui_state(&self.ui_state);
         self.store.flush();
     }
 

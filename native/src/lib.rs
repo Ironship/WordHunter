@@ -666,8 +666,106 @@ fn probe_wgpu_available(power_preference: wgpu::PowerPreference) -> bool {
     .is_ok()
 }
 
+/// Acquire a desktop single-instance lock so two processes never race on the
+/// shared `records/v1/` store. Returns `Some(guard)` to hold until exit, or
+/// `None` if another instance is already running (focusing it on Windows).
+#[cfg(not(target_os = "android"))]
+struct SingleInstanceGuard {
+    #[cfg(windows)]
+    _handle: usize,
+    #[cfg(unix)]
+    path: std::path::PathBuf,
+}
+
+#[cfg(not(target_os = "android"))]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
+                self._handle as *mut core::ffi::c_void,
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    // Allow explicit isolated multi-instance smoke tests via WORDHUNTER_NATIVE_DATA.
+    if std::env::var("WORDHUNTER_NATIVE_DATA")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        #[cfg(windows)]
+        return Some(SingleInstanceGuard { _handle: 0 });
+        #[cfg(unix)]
+        return Some(SingleInstanceGuard {
+            path: std::path::PathBuf::new(),
+        });
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::w;
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+        let handle = CreateMutexW(None, false, w!("Local\\WordHunterNativeSingleInstance")).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let hwnd = FindWindowW(None, w!("Word Hunter"));
+            if let Ok(h) = hwnd {
+                if !h.0.is_null() {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                    let _ = SetForegroundWindow(h);
+                }
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard {
+            _handle: handle.0 as usize,
+        })
+    }
+    #[cfg(unix)]
+    {
+        let dir = std::env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let lock_path = dir.join("wordhunter-native.lock");
+        if let Ok(pid_str) = std::fs::read_to_string(&lock_path) {
+            if let Ok(pid) = pid_str.trim().parse::<u32>() {
+                if std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    return None;
+                }
+            }
+        }
+        let _ = std::fs::write(&lock_path, format!("{}", std::process::id()));
+        Some(SingleInstanceGuard { path: lock_path })
+    }
+}
+
 /// Desktop entry point (called by the thin binary in `main.rs`).
 pub fn run_desktop() -> eframe::Result {
+    #[cfg(not(target_os = "android"))]
+    let _single_instance = match acquire_single_instance() {
+        Some(g) => g,
+        None => {
+            eprintln!("Word Hunter Native is already running.");
+            return Ok(());
+        }
+    };
+    #[cfg(not(target_os = "android"))]
+    let _ = ctrlc::set_handler(|| {
+        store::flush_global_writer();
+        std::process::exit(0);
+    });
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1240.0, 820.0])
         .with_min_inner_size([380.0, 520.0])

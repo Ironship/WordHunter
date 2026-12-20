@@ -34,6 +34,12 @@ const PRODUCTION_DEFAULT_NAME: &str = "wordhunter-desktop-transfer.zip";
 enum PendingClear {
     Words,
     Library,
+    Everything,
+}
+
+enum BgExportOutcome {
+    ExportDone(Result<String, String>),
+    ImportDone(Result<(AppData, crate::store::ImportReport, Option<std::path::PathBuf>, String), String>),
 }
 
 #[derive(Default)]
@@ -53,8 +59,11 @@ struct ExportState {
     /// Target status assigned to newly created entries during Anki TSV import
     /// (discussion #279: allows importing core vocabulary lists directly as Known).
     anki_import_status: VocabStatus,
-    /// Armed two-step clear action (words or library) awaiting confirmation.
+    /// Armed two-step clear action (words, library, or everything) awaiting confirmation.
     clear_armed: Option<PendingClear>,
+    /// Background ZIP export/import worker so large archives never freeze the UI.
+    bg_label: String,
+    bg_rx: Option<std::sync::mpsc::Receiver<BgExportOutcome>>,
     /// Pending bytes + status message for Android `CREATE_DOCUMENT` save.
     #[cfg(target_os = "android")]
     pending_android_export: Option<(Vec<u8>, String)>,
@@ -250,9 +259,8 @@ fn build_anki_tsv(app: &WordHunterApp) -> (String, usize) {
             .cmp(&display_word(b.0, b.1).to_lowercase())
     });
 
-    // DEFAULT_ANKI_HEADER in production tsv.rs, with its Anki directives.
-    let mut out =
-        String::from("#separator:tab\n#html:false\n#columns:word\ttranslation\tcontext\tarticle\n");
+    // DEFAULT_ANKI_HEADER in production tsv.rs, with localized column names.
+    let mut out = export_anki_header(app);
     let mut count = 0usize;
     for (key, entry) in &entries {
         let word = clean_cell(display_word(key, entry));
@@ -400,13 +408,62 @@ fn clear_words_for_profile(app: &mut WordHunterApp) {
     app.save();
 }
 
+fn dated_export_name(prefix: &str, ext: &str) -> String {
+    let today = crate::model::today_iso();
+    format!("{prefix}-{today}.{ext}")
+}
+
+fn export_anki_header(app: &WordHunterApp) -> String {
+    let hdr = app.t("settings.ankiTsvHeader");
+    let cols = if hdr.is_empty() || hdr == "settings.ankiTsvHeader" {
+        "Word\tTranslation\tContext\tArticle".to_string()
+    } else {
+        hdr.replace(',', "\t")
+    };
+    format!("#separator:tab\n#html:false\n#columns:{cols}\n")
+}
+
 fn clear_library_data(app: &mut WordHunterApp) {
-    app.data.texts.clear();
+    let lang = app.current_lang();
+    let mut removed_ids: Vec<String> = Vec::new();
+    app.data.texts.retain(|t| {
+        let belongs = t.language.trim().is_empty() || t.language.eq_ignore_ascii_case(&lang);
+        if belongs {
+            removed_ids.push(t.id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    for id in &removed_ids {
+        app.store.remove_book_images(id);
+        app.data.prefs.reader_bookmarks.remove(id);
+    }
+    let starter_ids: std::collections::HashSet<String> = crate::starter_books::for_lang(&lang)
+        .into_iter()
+        .map(|b| b.id.clone())
+        .collect();
+    app.data.prefs.builtin_positions.retain(|id, _| !starter_ids.contains(id));
+    app.data.prefs.last_read_text_ids.remove(&lang);
     let profile = app.data.profile_mut();
     profile.archived_book_ids.clear();
     profile.hidden_built_in_books.clear();
-    app.data.prefs.last_read_text_ids.clear();
-    app.data.prefs.builtin_positions.clear();
+    app.selected_text_id = None;
+    app.notify_data_replaced();
+    app.save();
+}
+
+fn clear_everything_data(app: &mut WordHunterApp) {
+    let _ = app.store.wipe_all_local_data();
+    let mut fresh = crate::model::seed_data();
+    fresh.prefs.locale = app.data.prefs.locale.clone();
+    fresh.prefs.theme = app.data.prefs.theme.clone();
+    fresh.prefs.learning_language = app.data.prefs.learning_language.clone();
+    fresh.prefs.privacy_choice_made = app.data.prefs.privacy_choice_made;
+    fresh.prefs.language_onboarding_done = app.data.prefs.language_onboarding_done;
+    app.data = fresh;
+    app.selected_text_id = None;
+    app.selected_word_key = None;
     app.notify_data_replaced();
     app.save();
 }
@@ -415,6 +472,7 @@ fn apply_clear(app: &mut WordHunterApp, kind: PendingClear) {
     match kind {
         PendingClear::Words => clear_words_for_profile(app),
         PendingClear::Library => clear_library_data(app),
+        PendingClear::Everything => clear_everything_data(app),
     }
     let backup_msg = tr(app, "toast.backupCreated", "Backup created before clearing data.");
     let cleared_msg = tr(app, "toast.dataCleared", "Local data cleared.");
@@ -594,7 +652,84 @@ fn poll_android_pickers(app: &mut WordHunterApp) {
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     #[cfg(target_os = "android")]
     poll_android_pickers(app);
+    // Poll background desktop ZIP export/import worker.
+    let bg_outcome = {
+        let mut st = state_lock();
+        if let Some(rx) = st.bg_rx.take() {
+            match rx.try_recv() {
+                Ok(out) => {
+                    st.bg_label.clear();
+                    Some(out)
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    st.bg_rx = Some(rx);
+                    ui.ctx().request_repaint_after_secs(0.15);
+                    None
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    st.bg_label.clear();
+                    Some(BgExportOutcome::ExportDone(Err("Background job disconnected.".to_string())))
+                }
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(outcome) = bg_outcome {
+        match outcome {
+            BgExportOutcome::ExportDone(Ok(msg)) => app.set_status(msg),
+            BgExportOutcome::ExportDone(Err(e)) => app.set_status(e),
+            BgExportOutcome::ImportDone(Ok((data, report, staged_dir, name))) => {
+                let old_staged = {
+                    let mut st = state_lock();
+                    st.pending = Some(data);
+                    st.pending_texts = report.texts;
+                    st.pending_words = report.vocab_words;
+                    st.pending_profiles = report.profiles;
+                    st.pending_name = name.clone();
+                    st.pending_production = true;
+                    st.armed = true;
+                    std::mem::replace(&mut st.pending_staged_dir, staged_dir)
+                };
+                if let Some(dir) = old_staged {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                app.set_status(format!(
+                    "Loaded {name} ({} profiles · {} texts · {} words). Confirm to merge with current data.",
+                    report.profiles, report.texts, report.vocab_words
+                ));
+            }
+            BgExportOutcome::ImportDone(Err(e)) => {
+                let old_staged = {
+                    let mut st = state_lock();
+                    st.pending = None;
+                    st.pending_production = false;
+                    st.armed = false;
+                    st.pending_staged_dir.take()
+                };
+                if let Some(dir) = old_staged {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                app.set_status(format!("Could not import production ZIP: {e}"));
+            }
+        }
+    }
     let tokens = tokens_for(&app.data.prefs.theme);
+    let bg_label = state_lock().bg_label.clone();
+    if !bg_label.is_empty() {
+        egui::Frame::new()
+            .fill(tokens.panel_strong)
+            .stroke(egui::Stroke::new(1.0, tokens.accent))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(egui::RichText::new(&bg_label).color(tokens.ink));
+                });
+            });
+        ui.add_space(6.0);
+    }
     egui::ScrollArea::vertical()
         .id_salt("export-scroll")
         .auto_shrink([false, false])
@@ -765,7 +900,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         {
             if let Some(path) = save_path(TRANSFER_DEFAULT_NAME, &["zip"]) {
                 match build_transfer_zip(&app.data)
-                    .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()))
+                    .and_then(|bytes| crate::store::write_bytes_atomic(&path, &bytes))
                 {
                     Ok(()) => app.set_status(format!(
                         "{}: {}",
@@ -960,23 +1095,34 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
         #[cfg(not(target_os = "android"))]
         {
-            if let Some(path) = save_path(PRODUCTION_DEFAULT_NAME, &["zip"]) {
-                let data_dir = app
-                    .store
-                    .path()
-                    .parent()
-                    .map(|p| p.to_path_buf());
-                match crate::store::export_production_zip(
-                    &path,
-                    &app.data,
-                    data_dir.as_deref(),
-                ) {
-                    Ok(count) => app.set_status(format!(
-                        "Exported production ZIP ({count} files) to {}",
-                        path.display()
-                    )),
-                    Err(e) => app.set_status(format!("Could not export production ZIP: {e}")),
+            let default_name = dated_export_name("wordhunter-desktop-transfer", "zip");
+            if let Some(path) = save_path(&default_name, &["zip"]) {
+                let data_dir = app.store.path().parent().map(|p| p.to_path_buf());
+                let data_snap = app.data.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                {
+                    let mut st = state_lock();
+                    st.bg_label = "Exporting production ZIP…".to_string();
+                    st.bg_rx = Some(rx);
                 }
+                let path_clone = path.clone();
+                let _ = std::thread::Builder::new()
+                    .name("wh-zip-export".to_string())
+                    .spawn(move || {
+                        let res = crate::store::export_production_zip(
+                            &path_clone,
+                            &data_snap,
+                            data_dir.as_deref(),
+                        )
+                        .map(|count| {
+                            format!(
+                                "Exported production ZIP ({count} files) to {}",
+                                path_clone.display()
+                            )
+                        })
+                        .map_err(|e| format!("Could not export production ZIP: {e}"));
+                        let _ = tx.send(BgExportOutcome::ExportDone(res));
+                    });
             }
         }
     }
@@ -989,46 +1135,23 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         #[cfg(not(target_os = "android"))]
         {
             if let Some(path) = open_zip_path() {
-                match crate::store::import_production_zip_staged(&path) {
-                    Ok((data, report, staged_dir)) => {
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "package.zip".to_string());
-                        let old_staged = {
-                            let mut st = state_lock();
-                            st.pending = Some(data);
-                            st.pending_texts = report.texts;
-                            st.pending_words = report.vocab_words;
-                            st.pending_profiles = report.profiles;
-                            st.pending_name = name.clone();
-                            st.pending_production = true;
-                            st.armed = true;
-                            std::mem::replace(&mut st.pending_staged_dir, staged_dir)
-                        };
-                        if let Some(dir) = old_staged {
-                            let _ = std::fs::remove_dir_all(dir);
-                        }
-                        app.set_status(format!(
-                            "Loaded {name} ({} profiles · {} texts · {} words). \
-                             Confirm to merge with current data.",
-                            report.profiles, report.texts, report.vocab_words
-                        ));
-                    }
-                    Err(e) => {
-                        let old_staged = {
-                            let mut st = state_lock();
-                            st.pending = None;
-                            st.pending_production = false;
-                            st.armed = false;
-                            st.pending_staged_dir.take()
-                        };
-                        if let Some(dir) = old_staged {
-                            let _ = std::fs::remove_dir_all(dir);
-                        }
-                        app.set_status(format!("Could not import production ZIP: {e}"));
-                    }
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "package.zip".to_string());
+                let (tx, rx) = std::sync::mpsc::channel();
+                {
+                    let mut st = state_lock();
+                    st.bg_label = format!("Reading {name}…");
+                    st.bg_rx = Some(rx);
                 }
+                let _ = std::thread::Builder::new()
+                    .name("wh-zip-import".to_string())
+                    .spawn(move || {
+                        let res = crate::store::import_production_zip_staged(&path)
+                            .map(|(d, r, sd)| (d, r, sd, name));
+                        let _ = tx.send(BgExportOutcome::ImportDone(res));
+                    });
             }
         }
     }
@@ -1098,7 +1221,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
                 #[cfg(not(target_os = "android"))]
                 {
-                    if let Some(path) = save_path("wordhunter-words.zip", &["zip"]) {
+                    let words_name = dated_export_name("wordhunter-words", "zip");
+                    if let Some(path) = save_path(&words_name, &["zip"]) {
                         match crate::store::export_production_words_zip(&path, &app.data) {
                             Ok(count) => app.set_status(format!(
                                 "Exported words-only ZIP ({count} files) to {}",
@@ -1153,7 +1277,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         Ok(Some(yaml)) => {
                             let default_name = format!("wordhunter-words-{current_lang}.yaml");
                             if let Some(path) = save_path(&default_name, &["yaml", "yml"]) {
-                                match std::fs::write(&path, yaml) {
+                                match crate::store::write_bytes_atomic(&path, yaml.as_bytes()) {
                                     Ok(()) => app.set_status(format!(
                                         "Exported {profile_words} words to {}",
                                         path.display()
@@ -1343,7 +1467,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         "No words match the selected export statuses.",
                     ));
                 } else if let Some(path) = save_path("vocab-anki.tsv", &["tsv", "txt"]) {
-                    match std::fs::write(&path, tsv) {
+                    match crate::store::write_bytes_atomic(&path, tsv.as_bytes()) {
                         Ok(()) => {
                             app.set_status(format!("Exported {count} words to {}", path.display()))
                         }
@@ -1526,9 +1650,65 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             {
                 state_lock().clear_armed = Some(PendingClear::Library);
             }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(10.0);
+
+            ui.label(
+                egui::RichText::new(tr(app, "settings.clearEverythingTitle", "Clear everything"))
+                    .strong()
+                    .color(tokens.red),
+            );
+            ui.label(
+                egui::RichText::new(tr(
+                    app,
+                    "settings.clearEverythingHint",
+                    "Removes all words, books, bookmarks, and reading positions across every language profile after creating a backup.",
+                ))
+                .small()
+                .color(tokens.muted),
+            );
+            ui.add_space(4.0);
+            if armed_now == Some(PendingClear::Everything) {
+                ui.label(
+                    egui::RichText::new("Delete ALL local words and books across every language?")
+                        .color(tokens.red),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Backup & wipe everything")
+                                    .strong()
+                                    .color(tokens.accent_ink),
+                            )
+                            .fill(tokens.red),
+                        )
+                        .clicked()
+                    {
+                        run_preclear = Some(PendingClear::Everything);
+                        state_lock().clear_armed = None;
+                    }
+                    if ui.button(tr(app, "library.moveCancel", "Cancel")).clicked() {
+                        state_lock().clear_armed = None;
+                    }
+                });
+            } else if ui
+                .button(tr(app, "settings.clearEverything", "Clear everything"))
+                .clicked()
+            {
+                state_lock().clear_armed = Some(PendingClear::Everything);
+            }
         });
 
     if let Some(kind) = run_preclear {
+        let active_lang = app.current_lang();
+        let clear_meta = match kind {
+            PendingClear::Words => ("words", Some(active_lang.as_str())),
+            PendingClear::Library => ("library", Some(active_lang.as_str())),
+            PendingClear::Everything => ("everything", None),
+        };
         #[cfg(target_os = "android")]
         {
             let data_dir = app.store.path().parent().map(|p| p.to_path_buf());
@@ -1536,20 +1716,21 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 .as_deref()
                 .unwrap_or_else(|| Path::new("."))
                 .join("tmp-preclear-backup.zip");
-            let built = crate::store::export_production_zip(
+            let built = crate::store::export_production_zip_with_clear_backup(
                 &tmp_zip,
                 &app.data,
                 data_dir.as_deref(),
+                Some(clear_meta),
             )
             .and_then(|_| std::fs::read(&tmp_zip).map_err(|e| e.to_string()));
             let _ = std::fs::remove_file(&tmp_zip);
             match built {
                 Ok(bytes) => {
-                    let fname = "wordhunter-backup-before-clear.zip";
+                    let fname = dated_export_name("wordhunter-backup-before-clear", "zip");
                     state_lock().pending_android_preclear = Some((bytes, kind));
                     if !crate::android_jni::create_document_picker_for(
                         "export-save-preclear",
-                        fname,
+                        &fname,
                         "application/zip",
                     ) {
                         state_lock().pending_android_preclear = None;
@@ -1570,15 +1751,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         #[cfg(not(target_os = "android"))]
         {
             let default_name = match kind {
-                PendingClear::Words => "wordhunter-backup-before-clear-words.zip",
-                PendingClear::Library => "wordhunter-backup-before-clear-library.zip",
+                PendingClear::Words => dated_export_name("wordhunter-backup-before-clear-words", "zip"),
+                PendingClear::Library => dated_export_name("wordhunter-backup-before-clear-library", "zip"),
+                PendingClear::Everything => dated_export_name("wordhunter-backup-before-clear-all", "zip"),
             };
-            if let Some(path) = save_path(default_name, &["zip"]) {
+            if let Some(path) = save_path(&default_name, &["zip"]) {
                 let data_dir = app.store.path().parent().map(|p| p.to_path_buf());
-                match crate::store::export_production_zip(
+                match crate::store::export_production_zip_with_clear_backup(
                     &path,
                     &app.data,
                     data_dir.as_deref(),
+                    Some(clear_meta),
                 ) {
                     Ok(_) => apply_clear(app, kind),
                     Err(_) => app.set_status(tr(

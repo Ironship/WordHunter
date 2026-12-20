@@ -1508,7 +1508,7 @@ fn translate_lmstudio(
 /// are filled here. DeepL without a key is not queued (production's
 /// `canUseTranslationProvider` gate) — the manual button still surfaces
 /// the "set a key" error.
-fn effective_translation_target(prefs: &crate::model::Prefs) -> String {
+pub(crate) fn effective_translation_target(prefs: &crate::model::Prefs) -> String {
     let raw = if !prefs.translation_target_language.trim().is_empty() {
         prefs.translation_target_language.trim()
     } else {
@@ -1901,13 +1901,36 @@ fn delete_selected_word(app: &mut WordHunterApp, lang: &str) -> bool {
     let Some(key) = app.selected_word_key.clone() else {
         return false;
     };
-    let (has_progress, word_label) = {
+    let (has_progress, word_label, existing_status) = {
         let profile = app.data.profiles.get(lang);
         match profile.and_then(|p| p.vocab.get(&key)) {
-            Some(entry) => (has_word_progress(entry), entry.word.clone()),
-            None => (false, key.clone()),
+            Some(entry) => (has_word_progress(entry), entry.word.clone(), Some(entry.status)),
+            None => (false, key.clone(), None),
         }
     };
+    let removal_ignored = app
+        .data
+        .prefs
+        .removal_behavior
+        .eq_ignore_ascii_case("ignored");
+    if removal_ignored && existing_status.is_some_and(|s| s != VocabStatus::Ignored) {
+        let mut changed = false;
+        if let Some(entry) = app
+            .data
+            .profiles
+            .get_mut(lang)
+            .and_then(|p| p.vocab.get_mut(&key))
+        {
+            changed = srs::set_entry_status(entry, VocabStatus::Ignored) != VocabStatus::Ignored;
+        }
+        app.reader.pending_delete_key = None;
+        app.save();
+        if changed && app.data.prefs.status_sounds_enabled {
+            crate::tts::play_status_sound(VocabStatus::Ignored);
+        }
+        app.set_status(format!("Moved to Ignored: {word_label}"));
+        return true;
+    }
     if has_progress {
         app.reader.delete_confirm_open = true;
         app.reader.delete_confirm_key = key;

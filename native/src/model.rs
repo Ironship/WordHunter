@@ -1266,6 +1266,33 @@ pub struct Prefs {
     /// avoiding duplicating bundled book text into `state.yaml`.
     #[serde(default)]
     pub builtin_positions: BTreeMap<String, usize>,
+    /// YouGlish open mode: "internal" | "external" (production `youglishMode`).
+    #[serde(default = "default_youglish_mode")]
+    pub youglish_mode: String,
+    /// Flashcards swipe mode: "grade_when_revealed" | "navigate_only".
+    #[serde(default = "default_flashcard_swipe_mode")]
+    pub flashcard_swipe_mode: String,
+    /// Desktop TTS engine: "edge" | "system" | "piper" | "openai_compat".
+    #[serde(default = "default_tts_engine")]
+    pub tts_engine: String,
+    /// Per-language voice overrides (Edge voice id, WinRT voice name, macOS/Linux voice).
+    #[serde(default)]
+    pub tts_voice_overrides: BTreeMap<String, String>,
+    /// Optional Piper CLI executable path (empty = auto-discover on PATH).
+    #[serde(default)]
+    pub tts_piper_path: String,
+    /// Optional Piper ONNX voice model path.
+    #[serde(default)]
+    pub tts_piper_model_path: String,
+    /// Optional OpenAI-compatible TTS endpoint (e.g. Kokoro-FastAPI / Speaches).
+    #[serde(default)]
+    pub tts_custom_endpoint: String,
+    #[serde(default)]
+    pub tts_custom_api_key: String,
+    #[serde(default)]
+    pub tts_custom_model: String,
+    #[serde(default)]
+    pub tts_custom_voice: String,
 }
 
 /// One row of the selected-word panel customization (production
@@ -1449,6 +1476,15 @@ fn default_tts_rate() -> String {
 fn default_words_per_page() -> i64 {
     1000
 }
+fn default_youglish_mode() -> String {
+    "external".to_string()
+}
+fn default_flashcard_swipe_mode() -> String {
+    "grade_when_revealed".to_string()
+}
+fn default_tts_engine() -> String {
+    "edge".to_string()
+}
 fn default_color_new() -> String {
     "#ff6b6b".to_string()
 }
@@ -1622,6 +1658,16 @@ impl Default for Prefs {
             argos_as_dict: false,
             reader_continuous_scroll: false,
             builtin_positions: BTreeMap::new(),
+            youglish_mode: default_youglish_mode(),
+            flashcard_swipe_mode: default_flashcard_swipe_mode(),
+            tts_engine: default_tts_engine(),
+            tts_voice_overrides: BTreeMap::new(),
+            tts_piper_path: String::new(),
+            tts_piper_model_path: String::new(),
+            tts_custom_endpoint: String::new(),
+            tts_custom_api_key: String::new(),
+            tts_custom_model: String::new(),
+            tts_custom_voice: String::new(),
         }
     }
 }

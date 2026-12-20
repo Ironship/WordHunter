@@ -67,13 +67,14 @@ fn ai_summary_state() -> &'static Mutex<AiSummaryState> {
 pub(crate) fn merged_activity_by_day(profile: &crate::model::Profile) -> BTreeMap<String, i64> {
     let mut merged = profile.reviews_by_day.clone();
     for w in profile.vocab.values() {
-        if let Some(d) = w.last_reviewed_at.get(..10) {
-            if iso_to_days(d).is_some() && !profile.reviews_by_day.contains_key(d) {
+        let rev_day = w.last_reviewed_at.get(..10).filter(|d| iso_to_days(d).is_some());
+        if let Some(d) = rev_day {
+            if !profile.reviews_by_day.contains_key(d) {
                 *merged.entry(d.to_string()).or_insert(0) += 1;
             }
         }
-        if let Some(d) = w.added_at.get(..10) {
-            if iso_to_days(d).is_some() && !profile.reviews_by_day.contains_key(d) {
+        if let Some(d) = w.added_at.get(..10).filter(|d| iso_to_days(d).is_some()) {
+            if !profile.reviews_by_day.contains_key(d) && Some(d) != rev_day {
                 *merged.entry(d.to_string()).or_insert(0) += 1;
             }
         }
@@ -598,7 +599,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 painter.rect_filled(
                                     swatch,
                                     3.0,
-                                    heat_color(count, tokens.panel_strong, tokens.accent),
+                                    heat_color(count, 4, tokens.panel_strong, tokens.accent),
                                 );
                             }
                             ui.label(
@@ -2434,7 +2435,7 @@ fn charts_grid(
                                 .id_salt("tbl-fsrs")
                                 .default_open(false)
                                 .show(ui, |ui| {
-                                    for (s, d) in scatter.iter().take(40) {
+                                    for (s, d) in scatter.iter().take(200) {
                                         ui.label(
                                             egui::RichText::new(format!("S: {s:.1}d · D: {d:.2}"))
                                                 .small()
@@ -2460,13 +2461,27 @@ fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 + (b as f32 - a as f32) * t).round() as u8
 }
 
-/// Heat color for a day: empty = faint panel color, otherwise blending
-/// smoothly toward the active theme `accent` (saturated at 4+ events).
-fn heat_color(count: i64, empty: egui::Color32, accent: egui::Color32) -> egui::Color32 {
-    if count <= 0 {
+/// Heat color for a day: empty = faint panel color, otherwise 4 quartile
+/// buckets relative to `max_count` blending toward the active theme `accent`.
+fn heat_color(
+    count: i64,
+    max_count: i64,
+    empty: egui::Color32,
+    accent: egui::Color32,
+) -> egui::Color32 {
+    if count <= 0 || max_count <= 0 {
         return empty;
     }
-    let t = (0.28 + 0.18 * (count.min(4) as f32)).clamp(0.0, 1.0);
+    let ratio = count as f32 / max_count as f32;
+    let t = if ratio <= 0.25 {
+        0.30
+    } else if ratio <= 0.50 {
+        0.52
+    } else if ratio <= 0.75 {
+        0.74
+    } else {
+        1.0
+    };
     egui::Color32::from_rgb(
         lerp_u8(empty.r(), accent.r(), t),
         lerp_u8(empty.g(), accent.g(), t),
@@ -2474,8 +2489,9 @@ fn heat_color(count: i64, empty: egui::Color32, accent: egui::Color32) -> egui::
     )
 }
 
-/// Sunday-aligned heatmap over the last `days` days with a month-label row
-/// above the grid. Hover is resolved manually against the allocated grid rect.
+/// Sunday-aligned heatmap over the last `days` days inside a horizontal
+/// ScrollArea (12px cells + 3px gap, auto-scrolled to latest weeks) with
+/// month/year labels above the grid and quartile intensity scaling.
 pub(crate) fn heatmap(
     ui: &mut egui::Ui,
     reviews: &BTreeMap<String, i64>,
@@ -2490,100 +2506,115 @@ pub(crate) fn heatmap(
     let total_slots = (today_days - start_sunday + 1).max(1);
     let n_cols = ((total_slots + 6) / 7).max(1);
     let cols = n_cols as f32;
-    let desired_step: f32 = 14.0;
-    let fit_step = ((ui.available_width() + 3.0) / cols).max(2.5);
-    let step = desired_step.min(fit_step);
-    let gap: f32 = if step >= 12.0 {
-        3.0
-    } else if step >= 8.0 {
-        2.0
-    } else if step >= 5.0 {
-        1.0
-    } else {
-        0.5
-    };
-    let cell = (step - gap).max(1.0);
+    let cell: f32 = 12.0;
+    let gap: f32 = 3.0;
+    let step: f32 = cell + gap;
     let labels_h: f32 = 16.0;
+    let show_year = total_slots > 420;
     let size = egui::vec2(cols * step - gap, labels_h + 7.0 * step - gap);
-    let (_, outer) = ui.allocate_space(size);
-    let rect = egui::Rect::from_min_max(outer.min + egui::vec2(0.0, labels_h), outer.max);
-    let empty = ui.visuals().faint_bg_color;
-    let hover = ui.ctx().input(|i| i.pointer.hover_pos());
-    let painter = ui.painter().clone();
-    let mut tooltip: Option<String> = None;
-
-    let mut last_label_x: f32 = f32::NEG_INFINITY;
-    let mut last_month: Option<usize> = None;
-    for col in 0..n_cols {
-        let day_days = (start_sunday + col * 7).max(first_day);
-        let iso = days_to_iso(day_days);
-        let month: usize = iso.get(5..7).and_then(|m| m.parse().ok()).unwrap_or(1);
-        if last_month == Some(month) {
-            continue;
-        }
-        last_month = Some(month);
-        let x = rect.min.x + col as f32 * step;
-        if x - last_label_x < 34.0 && last_label_x.is_finite() {
-            continue;
-        }
-        last_label_x = x;
-        let name = month_labels
-            .get(month.saturating_sub(1))
-            .copied()
-            .unwrap_or("");
-        if !name.is_empty() {
-            painter.text(
-                egui::pos2(x, rect.min.y - 5.0),
-                egui::Align2::LEFT_BOTTOM,
-                name,
-                egui::FontId::proportional(11.0),
-                ui.visuals().weak_text_color(),
-            );
-        }
+    let max_count = reviews
+        .iter()
+        .filter(|(iso, _)| iso_to_days(iso).is_some_and(|d| d >= first_day && d <= today_days))
+        .map(|(_, c)| *c)
+        .max()
+        .unwrap_or(0);
+    let scroll_id = ui.scope_id().with(("heatmap-scroll", days));
+    let mut scroll = egui::ScrollArea::horizontal()
+        .id_salt(scroll_id)
+        .auto_shrink([false, true]);
+    if ui.ctx().data(|d| d.get_temp::<i64>(scroll_id)) != Some(days) {
+        let initial_offset = (size.x - ui.available_width()).max(0.0);
+        scroll = scroll.horizontal_scroll_offset(initial_offset);
+        ui.ctx().data_mut(|d| d.insert_temp(scroll_id, days));
     }
+    scroll.show(ui, |ui| {
+        let (_, outer) = ui.allocate_space(size);
+        let rect = egui::Rect::from_min_max(outer.min + egui::vec2(0.0, labels_h), outer.max);
+        let empty = ui.visuals().faint_bg_color;
+        let hover = ui.ctx().input(|i| i.pointer.hover_pos());
+        let painter = ui.painter().clone();
+        let mut tooltip: Option<String> = None;
 
-    for slot in 0..total_slots {
-        let day_days = start_sunday + slot;
-        if day_days < first_day || day_days > today_days {
-            continue;
-        }
-        let iso = days_to_iso(day_days);
-        let count = reviews.get(&iso).copied().unwrap_or(0);
-        let col = (slot / 7) as f32;
-        let row = weekday_sun0(day_days) as f32;
-        let cell_rect = egui::Rect::from_min_max(
-            rect.min + egui::vec2(col * step, row * step),
-            rect.min + egui::vec2(col * step + cell, row * step + cell),
-        );
-        painter.rect_filled(cell_rect, 2.0, heat_color(count, empty, accent));
-        if let Some(pos) = hover {
-            if cell_rect.contains(pos) {
-                tooltip = Some(format!("{iso}: {count}"));
+        let mut last_label_x: f32 = f32::NEG_INFINITY;
+        let mut last_month: Option<(usize, &str)> = None;
+        for col in 0..n_cols {
+            let day_days = (start_sunday + col * 7).max(first_day);
+            let iso = days_to_iso(day_days);
+            let month: usize = iso.get(5..7).and_then(|m| m.parse().ok()).unwrap_or(1);
+            let year_short = iso.get(2..4).unwrap_or("");
+            if last_month.is_some_and(|(m, _)| m == month) {
+                continue;
+            }
+            let x = rect.min.x + col as f32 * step;
+            let min_spacing = if show_year { 48.0 } else { 34.0 };
+            if x - last_label_x < min_spacing && last_label_x.is_finite() {
+                continue;
+            }
+            last_month = Some((month, if year_short.is_empty() { "" } else { "y" }));
+            last_label_x = x;
+            let base = month_labels
+                .get(month.saturating_sub(1))
+                .copied()
+                .unwrap_or("");
+            if !base.is_empty() {
+                let label = if show_year && !year_short.is_empty() {
+                    format!("{base} '{year_short}")
+                } else {
+                    base.to_string()
+                };
+                painter.text(
+                    egui::pos2(x, rect.min.y - 5.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    label,
+                    egui::FontId::proportional(11.0),
+                    ui.visuals().weak_text_color(),
+                );
             }
         }
-    }
 
-    if let (Some(pos), Some(text)) = (hover, tooltip) {
-        let text_w = 12.0 + text.chars().count() as f32 * 6.4;
-        let mut bg =
-            egui::Rect::from_min_size(pos + egui::vec2(10.0, 10.0), egui::vec2(text_w, 20.0));
-        if bg.max.x > rect.max.x {
-            bg = bg.translate(egui::vec2(-(bg.max.x - rect.max.x), 0.0));
+        for slot in 0..total_slots {
+            let day_days = start_sunday + slot;
+            if day_days < first_day || day_days > today_days {
+                continue;
+            }
+            let iso = days_to_iso(day_days);
+            let count = reviews.get(&iso).copied().unwrap_or(0);
+            let col = (slot / 7) as f32;
+            let row = weekday_sun0(day_days) as f32;
+            let cell_rect = egui::Rect::from_min_max(
+                rect.min + egui::vec2(col * step, row * step),
+                rect.min + egui::vec2(col * step + cell, row * step + cell),
+            );
+            painter.rect_filled(cell_rect, 2.0, heat_color(count, max_count, empty, accent));
+            if let Some(pos) = hover {
+                if cell_rect.contains(pos) {
+                    tooltip = Some(format!("{iso}: {count}"));
+                }
+            }
         }
-        if bg.max.y > rect.max.y {
-            bg = bg.translate(egui::vec2(0.0, -(bg.max.y - rect.max.y)));
+
+        if let (Some(pos), Some(text)) = (hover, tooltip) {
+            let text_w = 12.0 + text.chars().count() as f32 * 6.4;
+            let mut bg =
+                egui::Rect::from_min_size(pos + egui::vec2(10.0, 10.0), egui::vec2(text_w, 20.0));
+            if bg.max.x > rect.max.x {
+                bg = bg.translate(egui::vec2(-(bg.max.x - rect.max.x), 0.0));
+            }
+            if bg.max.y > rect.max.y {
+                bg = bg.translate(egui::vec2(0.0, -(bg.max.y - rect.max.y)));
+            }
+            painter.rect_filled(
+                bg,
+                4.0,
+                egui::Color32::from_rgba_unmultiplied(24, 24, 28, 235),
+            );
+            painter.text(
+                bg.left_center() + egui::vec2(6.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                text,
+                egui::FontId::proportional(12.0),
+                egui::Color32::WHITE,
+            );
         }
-        painter.rect_filled(
-            bg,
-            4.0,
-            egui::Color32::from_rgba_unmultiplied(24, 24, 28, 235),
-        );
-        painter.text(
-            bg.left_center() + egui::vec2(6.0, 0.0),
-            egui::Align2::LEFT_CENTER,
-            text,
-            egui::FontId::proportional(12.0),
-            egui::Color32::WHITE,
-        );
-    }
+    });
 }

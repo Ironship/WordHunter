@@ -206,6 +206,138 @@ fn spawn_writer_thread() -> mpsc::Sender<WriterMsg> {
     tx
 }
 
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static BIN_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let seq = BIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("write {}: {e}", tmp_path.display()));
+    }
+    if std::fs::rename(&tmp_path, path).is_ok() {
+        return Ok(());
+    }
+    let mut rescue_os = path.as_os_str().to_os_string();
+    rescue_os.push(format!(".{}.{seq}.rescue", std::process::id()));
+    let rescue_path = PathBuf::from(rescue_os);
+    let backed_up = path.exists() && std::fs::rename(path, &rescue_path).is_ok();
+    match std::fs::rename(&tmp_path, path) {
+        Ok(()) => {
+            if backed_up {
+                let _ = std::fs::remove_file(&rescue_path);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if backed_up {
+                let _ = std::fs::rename(&rescue_path, path);
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StoreDiagnostics {
+    pub last_load_ok: bool,
+    pub skipped_records: usize,
+    pub sync_conflicts: usize,
+    pub last_error: Option<String>,
+}
+
+static DIAGNOSTICS: OnceLock<Mutex<StoreDiagnostics>> = OnceLock::new();
+
+fn diagnostics_lock() -> std::sync::MutexGuard<'static, StoreDiagnostics> {
+    DIAGNOSTICS
+        .get_or_init(|| Mutex::new(StoreDiagnostics { last_load_ok: true, ..Default::default() }))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn store_diagnostics() -> StoreDiagnostics {
+    diagnostics_lock().clone()
+}
+
+pub fn record_sync_conflict() {
+    diagnostics_lock().sync_conflicts += 1;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CausalOrder {
+    IncomingDescends,
+    CurrentDescends,
+    Concurrent,
+    Equal,
+}
+
+fn causal_get(map: &Mapping, dev: &str) -> u64 {
+    map.iter()
+        .find(|(k, _)| matches!(k, Value::String(s) if s == dev))
+        .and_then(|(_, v)| yi64(v).map(|n| n.max(0) as u64))
+        .unwrap_or(0)
+}
+
+fn merge_causal_maps(target: &mut Mapping, source: &Mapping) {
+    for (k, v) in source {
+        if let (Some(dev), Some(cnt)) = (k.as_str(), yi64(v).map(|n| n.max(0) as u64)) {
+            let cur = causal_get(target, dev);
+            if cnt > cur {
+                target.insert(Value::String(dev.to_string()), Value::Number(cnt.into()));
+            }
+        }
+    }
+}
+
+fn compare_causal_maps(incoming: &Mapping, current: &Mapping) -> CausalOrder {
+    let mut devs = BTreeSet::new();
+    for (k, _) in incoming.iter().chain(current.iter()) {
+        if let Some(s) = k.as_str() {
+            devs.insert(s);
+        }
+    }
+    let mut inc_gt = false;
+    let mut cur_gt = false;
+    for d in devs {
+        let iv = causal_get(incoming, d);
+        let cv = causal_get(current, d);
+        if iv > cv {
+            inc_gt = true;
+        } else if cv > iv {
+            cur_gt = true;
+        }
+    }
+    match (inc_gt, cur_gt) {
+        (true, false) => CausalOrder::IncomingDescends,
+        (false, true) => CausalOrder::CurrentDescends,
+        (true, true) => CausalOrder::Concurrent,
+        (false, false) => CausalOrder::Equal,
+    }
+}
+
 fn apply_live_ops(root: &Path, ops: Vec<DirtyOp>) -> Result<(), String> {
     if ops.is_empty() {
         return Ok(());
@@ -216,7 +348,7 @@ fn apply_live_ops(root: &Path, ops: Vec<DirtyOp>) -> Result<(), String> {
             DirtyOp::Upsert {
                 key,
                 kind,
-                payload,
+                mut payload,
                 mut causal,
                 millis,
                 device_id,
@@ -224,9 +356,43 @@ fn apply_live_ops(root: &Path, ops: Vec<DirtyOp>) -> Result<(), String> {
                 let path = canonical_record_path(root, &kind, &key);
                 if reject_future_record(&path).is_err() {
                     eprintln!("skipping newer unsupported record {key} at {}", path.display());
+                    diagnostics_lock().skipped_records += 1;
                     continue;
                 }
-                bump_causal(&mut causal, &device_id, millis);
+                // Check for concurrent external edit (Syncthing / Dropbox / Tauri) and merge clocks/fields.
+                if let Ok(raw) = std::fs::read(&path) {
+                    if let Ok(disk_val) = serde_yaml_ng::from_slice::<Value>(&raw) {
+                        if let Some(Value::Mapping(disk_causal)) = yget(&disk_val, "causal") {
+                            let order = compare_causal_maps(&causal, disk_causal);
+                            if matches!(order, CausalOrder::Concurrent | CausalOrder::CurrentDescends) {
+                                merge_causal_maps(&mut causal, disk_causal);
+                                bump_causal(&mut causal, &device_id, millis);
+                                if kind == "vocab" {
+                                    if let (Some(Value::Mapping(disk_data)), Value::Mapping(local_data)) =
+                                        (yget(&disk_val, "data"), &mut payload)
+                                    {
+                                        // Preserve non-empty translation/note/example/imageUrl if local left them blank.
+                                        for f in ["translation", "note", "article", "imageUrl"] {
+                                            let local_empty = local_data
+                                                .get(Value::String(f.to_string()))
+                                                .and_then(Value::as_str)
+                                                .is_none_or(|s| s.trim().is_empty());
+                                            if local_empty {
+                                                if let Some(dv) = disk_data.get(Value::String(f.to_string())) {
+                                                    if !dv.as_str().is_none_or(|s| s.trim().is_empty()) {
+                                                        local_data.insert(Value::String(f.to_string()), dv.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                record_sync_conflict();
+                            }
+                        }
+                    }
+                }
+                // Causal clock was already bumped once inside `collect_live_dirty_ops`.
                 let envelope = export_envelope_with_causal(&key, &kind, payload, millis, &device_id, causal);
                 let text = serde_yaml_ng::to_string(&envelope)
                     .map_err(|e| format!("could not serialize record {key}: {e}"))?;
@@ -245,7 +411,15 @@ fn apply_live_ops(root: &Path, ops: Vec<DirtyOp>) -> Result<(), String> {
                 let path = canonical_record_path(root, &kind, &key);
                 if reject_future_record(&path).is_err() {
                     eprintln!("skipping newer unsupported tombstone {key} at {}", path.display());
+                    diagnostics_lock().skipped_records += 1;
                     continue;
+                }
+                if let Ok(raw) = std::fs::read(&path) {
+                    if let Ok(disk_val) = serde_yaml_ng::from_slice::<Value>(&raw) {
+                        if let Some(Value::Mapping(disk_causal)) = yget(&disk_val, "causal") {
+                            merge_causal_maps(&mut causal, disk_causal);
+                        }
+                    }
                 }
                 bump_causal(&mut causal, &device_id, millis);
                 let text = serde_yaml_ng::to_string(&tombstone_envelope_with_causal(
@@ -293,14 +467,31 @@ pub struct Store {
     local_meta: Mutex<LocalMeta>,
 }
 
+static GLOBAL_WRITER: OnceLock<Mutex<Option<mpsc::Sender<WriterMsg>>>> = OnceLock::new();
+
+pub fn flush_global_writer() {
+    if let Some(cell) = GLOBAL_WRITER.get() {
+        let tx_opt = cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(tx) = tx_opt {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            if tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(10));
+            }
+        }
+    }
+}
+
 impl Store {
     pub fn new() -> Self {
         let local_meta = load_local_meta();
+        let writer = spawn_writer_thread();
+        let slot = GLOBAL_WRITER.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer.clone());
         Store {
             path: data_file_path(),
             records_dir: records_dir_from_env(),
             live_cache: Mutex::new(None),
-            writer: spawn_writer_thread(),
+            writer,
             local_meta: Mutex::new(local_meta),
         }
     }
@@ -352,7 +543,20 @@ impl Store {
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
                     let (mut loaded, _report, mut baseline) =
-                        parse_records_dir_full(records_dir, false, &meta_snapshot.device_id)?;
+                        match parse_records_dir_full(records_dir, false, &meta_snapshot.device_id) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let mut d = diagnostics_lock();
+                                d.last_load_ok = false;
+                                d.last_error = Some(e.clone());
+                                return Err(e);
+                            }
+                        };
+                    {
+                        let mut d = diagnostics_lock();
+                        d.last_load_ok = true;
+                        d.last_error = None;
+                    }
                     // Overlay native-local fields not stored in Tauri's records/v1.
                     if !meta_snapshot.builtin_positions.is_empty() {
                         loaded.prefs.builtin_positions = meta_snapshot.builtin_positions.clone();
@@ -379,11 +583,35 @@ impl Store {
         if !self.path.exists() {
             let data = seed_data();
             let _ = self.save_sync(&data);
+            let mut d = diagnostics_lock();
+            d.last_load_ok = true;
+            d.last_error = None;
             return Ok(data);
         }
-        let text = read_yaml_bounded(&self.path)?;
-        let mut data: AppData = serde_yaml_ng::from_str(&text)
-            .map_err(|e| format!("parse {}: {e}", self.path.display()))?;
+        let text = match read_yaml_bounded(&self.path) {
+            Ok(t) => t,
+            Err(e) => {
+                let mut d = diagnostics_lock();
+                d.last_load_ok = false;
+                d.last_error = Some(e.clone());
+                return Err(e);
+            }
+        };
+        let mut data: AppData = match serde_yaml_ng::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("parse {}: {e}", self.path.display());
+                let mut d = diagnostics_lock();
+                d.last_load_ok = false;
+                d.last_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+        {
+            let mut d = diagnostics_lock();
+            d.last_load_ok = true;
+            d.last_error = None;
+        }
         if !data.prefs.ai_explanations_enabled_migrated {
             data.prefs.ai_explanations_enabled = !data.prefs.ai_endpoint.trim().is_empty();
             data.prefs.ai_explanations_enabled_migrated = true;
@@ -717,20 +945,296 @@ impl Store {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+        write_bytes_atomic(&dest, bytes)?;
+        let hash_hex = stable_hash_bytes_hex(bytes);
+        let device_id = self
+            .local_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .device_id
+            .clone();
         if let Some(records_dir) = &self.records_dir {
             let live_data_dir = live_data_dir_from_records_dir(records_dir);
             if live_data_dir != native_data_dir {
                 if let Some(mirror_dest) = book_image_path(&live_data_dir, book_id, img_name) {
-                    if let Some(parent) = mirror_dest.parent() {
-                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                    }
-                    std::fs::write(&mirror_dest, bytes).map_err(|e| e.to_string())?;
+                    write_bytes_atomic(&mirror_dest, bytes)?;
                 }
             }
+            let _ = update_media_manifest(
+                &live_records_root(records_dir),
+                book_id,
+                img_name,
+                Some((&hash_hex, bytes.len() as u64)),
+                &device_id,
+            );
         }
         Ok(dest)
     }
+
+    /// Delete stored media images for `book_id` and record tombstones in `media-manifest.yaml`.
+    pub fn remove_book_images(&self, book_id: &str) {
+        if sanitize_book_asset_id(book_id).is_none() {
+            return;
+        }
+        let device_id = self
+            .local_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .device_id
+            .clone();
+        let mut removed_names: Vec<String> = Vec::new();
+        let collect_and_remove = |data_dir: &Path, out: &mut Vec<String>| {
+            let dir = data_dir.join("books").join(book_id).join("images");
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    if let Some(n) = e.file_name().to_str() {
+                        if !out.iter().any(|x| x == n) {
+                            out.push(n.to_string());
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+        if let Some(native_data_dir) = self.path.parent() {
+            collect_and_remove(native_data_dir, &mut removed_names);
+        }
+        if let Some(records_dir) = &self.records_dir {
+            let live_dir = live_data_dir_from_records_dir(records_dir);
+            collect_and_remove(&live_dir, &mut removed_names);
+            let root = live_records_root(records_dir);
+            for img_name in &removed_names {
+                let _ = update_media_manifest(&root, book_id, img_name, None, &device_id);
+            }
+        }
+    }
+
+    /// Flush writes, copy/merge data into `target_dir`, update the OS relocation
+    /// pointer (`WordHunter-data-dir.txt`), and re-target this `Store` live in place.
+    #[cfg(not(target_os = "android"))]
+    pub fn relocate(&mut self, target_dir: &Path, merge_existing: bool) -> Result<(), String> {
+        if !target_dir.is_absolute() {
+            return Err("Target data folder must be an absolute path.".to_string());
+        }
+        self.flush();
+        let src_dir = self
+            .records_dir
+            .as_deref()
+            .map(live_data_dir_from_records_dir)
+            .or_else(|| self.path.parent().map(Path::to_path_buf))
+            .unwrap_or_else(default_production_dir);
+        if src_dir == target_dir {
+            return Ok(());
+        }
+        std::fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
+        // Verify target is writable.
+        let probe = target_dir.join(format!(".wh-relocate-probe-{}", std::process::id()));
+        write_file_atomic(&probe, "ok")?;
+        let _ = std::fs::remove_file(&probe);
+
+        if merge_existing {
+            for sub in ["records", "books", "argos-packages"] {
+                let from = src_dir.join(sub);
+                if from.is_dir() {
+                    copy_dir_recursive_safe(&from, &target_dir.join(sub))?;
+                }
+            }
+            for fname in ["state.yaml", "ui-state.json", "native-local.yaml"] {
+                let from = src_dir.join(fname);
+                if from.is_file() {
+                    let to = target_dir.join(fname);
+                    if !to.exists() {
+                        let _ = std::fs::copy(&from, &to);
+                    }
+                }
+            }
+        }
+        write_custom_data_dir_override(target_dir)?;
+        let new_records = target_dir.join("records").join("v1");
+        self.records_dir = Some(new_records);
+        self.path = target_dir.join("state.yaml");
+        *self.live_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(())
+    }
+
+    /// Clear all local records, books, and cached baseline (`Wipe all data`).
+    pub fn wipe_all_local_data(&mut self) -> Result<(), String> {
+        self.flush();
+        if let Some(records_dir) = &self.records_dir {
+            let root = live_records_root(records_dir);
+            let live_dir = live_data_dir_from_records_dir(records_dir);
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(live_dir.join("books"));
+        }
+        if let Some(native_dir) = self.path.parent() {
+            let _ = std::fs::remove_dir_all(native_dir.join("books"));
+            let _ = std::fs::remove_file(native_dir.join("ui-state.json"));
+        }
+        let _ = std::fs::remove_file(&self.path);
+        *self.live_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(())
+    }
+}
+
+fn stable_hash_bytes_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    digest.iter().fold(String::with_capacity(64), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
+}
+
+fn copy_dir_recursive_safe(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    let entries = std::fs::read_dir(src).map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_recursive_safe(&path, &target)?;
+        } else if meta.is_file() {
+            std::fs::copy(&path, &target).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn update_media_manifest(
+    records_root: &Path,
+    book_id: &str,
+    img_name: &str,
+    present: Option<(&str, u64)>,
+    device_id: &str,
+) -> Result<(), String> {
+    let manifest_path = records_root.join("assets").join("media-manifest.yaml");
+    let mut root_map: Mapping = std::fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| serde_yaml_ng::from_str::<Value>(&s).ok())
+        .and_then(|v| match v {
+            Value::Mapping(m) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_default();
+    root_map.insert("schemaVersion".into(), 1i64.into());
+    let assets_key = Value::String("assets".to_string());
+    let mut assets_map = match root_map.remove(&assets_key) {
+        Some(Value::Mapping(m)) => m,
+        _ => Mapping::new(),
+    };
+    let rel = format!("books/{book_id}/images/{img_name}");
+    let millis = now_millis().to_string();
+    let mut entry = Mapping::new();
+    entry.insert("path".into(), rel.clone().into());
+    entry.insert("updatedAt".into(), millis.clone().into());
+    entry.insert("deviceId".into(), device_id.into());
+    match present {
+        Some((sha256, size)) => {
+            entry.insert("sha256".into(), sha256.into());
+            entry.insert("size".into(), (size as i64).into());
+            entry.insert("deletedAt".into(), Value::Null);
+        }
+        None => {
+            entry.insert("deletedAt".into(), millis.into());
+        }
+    }
+    assets_map.insert(Value::String(rel), Value::Mapping(entry));
+    root_map.insert(assets_key, Value::Mapping(assets_map));
+    let text = serde_yaml_ng::to_string(&Value::Mapping(root_map)).map_err(|e| e.to_string())?;
+    write_file_atomic(&manifest_path, &text)
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ReaderScrollAnchor {
+    #[serde(default)]
+    pub char_offset: usize,
+    #[serde(default)]
+    pub word_ordinal: Option<usize>,
+    #[serde(default)]
+    pub para_idx: usize,
+    #[serde(default)]
+    pub sub_para_fraction: f32,
+    #[serde(default)]
+    pub page: usize,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct PersistedUiState {
+    #[serde(default)]
+    pub active_view: String,
+    #[serde(default)]
+    pub current_text_id: Option<String>,
+    #[serde(default)]
+    pub reader_scrolls: BTreeMap<String, ReaderScrollAnchor>,
+    #[serde(default)]
+    pub reader_scrolls_per_page: BTreeMap<String, f32>,
+    #[serde(default)]
+    pub pdf_zoom: f64,
+    #[serde(default)]
+    pub pdf_view_mode: String,
+    #[serde(default)]
+    pub library_search: String,
+    #[serde(default)]
+    pub library_level: String,
+    #[serde(default)]
+    pub library_archive: String,
+    #[serde(default)]
+    pub library_sort: String,
+    #[serde(default)]
+    pub library_sort_reverse: bool,
+    #[serde(default)]
+    pub vocab_query: String,
+    #[serde(default)]
+    pub vocab_source: String,
+    #[serde(default)]
+    pub vocab_statuses: Vec<String>,
+    #[serde(default)]
+    pub discover_query: String,
+    #[serde(default)]
+    pub discover_source: String,
+    #[serde(default)]
+    pub discover_sort: String,
+    #[serde(default)]
+    pub discover_level: String,
+    #[serde(default)]
+    pub ai_explained_words: Vec<String>,
+    #[serde(default)]
+    pub ai_explanation_cache: BTreeMap<String, String>,
+}
+
+fn ui_state_path(store_path: &Path, records_dir: Option<&Path>) -> PathBuf {
+    let base = records_dir
+        .map(live_data_dir_from_records_dir)
+        .or_else(|| store_path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(default_production_dir);
+    base.join("ui-state.json")
+}
+
+impl Store {
+    pub fn load_ui_state(&self) -> PersistedUiState {
+        let path = ui_state_path(&self.path, self.records_dir.as_deref());
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<PersistedUiState>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_ui_state(&self, state: &PersistedUiState) {
+        let path = ui_state_path(&self.path, self.records_dir.as_deref());
+        if let Ok(text) = serde_json::to_string(state) {
+            let _ = write_file_atomic(&path, &text);
+        }
+    }
+}
+
+trait StoreExtPlaceholder {}
+#[allow(dead_code)]
+fn _unused_store_placeholder() {
+    let _ = std::marker::PhantomData::<()>;
 }
 
 impl Default for Store {
@@ -789,10 +1293,11 @@ fn read_tauri_relocated_data_dir() -> Option<PathBuf> {
         }
         #[cfg(target_os = "macos")]
         {
+            // Match src-tauri/src/paths.rs:72-84 (~/.config/WordHunter-data-dir.txt).
             std::env::var("HOME")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
-                .map(|h| PathBuf::from(h).join("Library/Application Support"))
+                .map(|h| PathBuf::from(h).join(".config"))
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
@@ -815,7 +1320,7 @@ fn read_tauri_relocated_data_dir() -> Option<PathBuf> {
         return None;
     }
     let candidate = PathBuf::from(trimmed);
-    candidate.is_absolute().then_some(candidate)
+    (candidate.is_absolute() && candidate.exists()).then_some(candidate)
 }
 
 /// Live production records root.
@@ -2433,8 +2938,90 @@ pub fn merge_production_data(dest: &mut AppData, incoming: AppData) -> MergeSumm
                     summary.words_added += 1;
                 }
                 Some(existing) => {
-                    if !inc_word.updated_at.is_empty() && inc_word.updated_at > existing.updated_at {
-                        *existing = inc_word;
+                    // Field-level merge: preserve richer local/incoming fields and take
+                    // newer timestamp for status/SRS scheduling (avoids clobbering concurrent edits).
+                    let inc_newer =
+                        !inc_word.updated_at.is_empty() && inc_word.updated_at > existing.updated_at;
+                    let inc_has_more_srs = inc_word.repetition > existing.repetition
+                        || (inc_word.repetition == existing.repetition
+                            && inc_word.last_reviewed_at > existing.last_reviewed_at);
+                    let mut changed = false;
+                    if existing.translation.trim().is_empty() && !inc_word.translation.trim().is_empty()
+                    {
+                        existing.translation = inc_word.translation.clone();
+                        existing.translation_source = inc_word.translation_source.clone();
+                        existing.translation_language = inc_word.translation_language.clone();
+                        changed = true;
+                    } else if inc_newer
+                        && !inc_word.translation.trim().is_empty()
+                        && inc_word.translation != existing.translation
+                    {
+                        existing.translation = inc_word.translation.clone();
+                        existing.translation_source = inc_word.translation_source.clone();
+                        existing.translation_language = inc_word.translation_language.clone();
+                        changed = true;
+                    }
+                    if existing.note.trim().is_empty() && !inc_word.note.trim().is_empty() {
+                        existing.note = inc_word.note.clone();
+                        changed = true;
+                    } else if inc_newer && !inc_word.note.trim().is_empty() && inc_word.note != existing.note {
+                        existing.note = inc_word.note.clone();
+                        changed = true;
+                    }
+                    if existing.article.trim().is_empty() && !inc_word.article.trim().is_empty() {
+                        existing.article = inc_word.article.clone();
+                        changed = true;
+                    } else if inc_newer
+                        && !inc_word.article.trim().is_empty()
+                        && inc_word.article != existing.article
+                    {
+                        existing.article = inc_word.article.clone();
+                        changed = true;
+                    }
+                    if existing.image_url.trim().is_empty() && !inc_word.image_url.trim().is_empty() {
+                        existing.image_url = inc_word.image_url.clone();
+                        changed = true;
+                    }
+                    if existing.primary_context().is_empty() && !inc_word.primary_context().is_empty() {
+                        existing.set_primary_example(inc_word.primary_context().to_string());
+                        changed = true;
+                    }
+                    if inc_word.encounter_count > existing.encounter_count {
+                        existing.encounter_count = inc_word.encounter_count;
+                        changed = true;
+                    }
+                    if inc_word.last_seen_at > existing.last_seen_at {
+                        existing.last_seen_at = inc_word.last_seen_at.clone();
+                        changed = true;
+                    }
+                    if inc_newer || inc_has_more_srs {
+                        if inc_newer && inc_word.status != existing.status {
+                            existing.status = inc_word.status;
+                            existing.status_updated_at = inc_word.status_updated_at.clone();
+                            if !inc_word.known_at.is_empty() {
+                                existing.known_at = inc_word.known_at.clone();
+                            }
+                            if !inc_word.learning_started_at.is_empty() {
+                                existing.learning_started_at = inc_word.learning_started_at.clone();
+                            }
+                            changed = true;
+                        }
+                        if inc_has_more_srs {
+                            existing.repetition = inc_word.repetition;
+                            existing.interval = inc_word.interval;
+                            existing.efactor = inc_word.efactor;
+                            existing.next_date = inc_word.next_date.clone();
+                            existing.stability = inc_word.stability;
+                            existing.difficulty = inc_word.difficulty;
+                            existing.srs_algorithm = inc_word.srs_algorithm.clone();
+                            existing.last_reviewed_at = inc_word.last_reviewed_at.clone();
+                            changed = true;
+                        }
+                        if inc_word.updated_at > existing.updated_at {
+                            existing.updated_at = inc_word.updated_at.clone();
+                        }
+                    }
+                    if changed {
                         summary.words_updated += 1;
                     }
                 }
@@ -2568,10 +3155,11 @@ pub fn write_custom_data_dir_override(dir: &Path) -> Result<(), String> {
         }
         #[cfg(target_os = "macos")]
         {
+            // Match src-tauri/src/paths.rs:72-84 (~/.config/WordHunter-data-dir.txt).
             std::env::var("HOME")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
-                .map(|h| PathBuf::from(h).join("Library/Application Support"))
+                .map(|h| PathBuf::from(h).join(".config"))
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
@@ -2597,10 +3185,28 @@ pub fn write_custom_data_dir_override(dir: &Path) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+pub fn export_production_zip_with_clear_backup(
+    zip_path: &Path,
+    data: &AppData,
+    data_dir: Option<&Path>,
+    clear_kind: Option<(&str, Option<&str>)>,
+) -> Result<usize, String> {
+    export_production_zip_inner(zip_path, data, data_dir, clear_kind)
+}
+
 pub fn export_production_zip(
     zip_path: &Path,
     data: &AppData,
     data_dir: Option<&Path>,
+) -> Result<usize, String> {
+    export_production_zip_inner(zip_path, data, data_dir, None)
+}
+
+fn export_production_zip_inner(
+    zip_path: &Path,
+    data: &AppData,
+    data_dir: Option<&Path>,
+    clear_kind: Option<(&str, Option<&str>)>,
 ) -> Result<usize, String> {
     // Validate book ids up front (production `sanitize_id` rules) so an
     // invalid text id fails before a partial package is written.
@@ -2626,6 +3232,15 @@ pub fn export_production_zip(
     manifest.insert("appVersion".into(), env!("CARGO_PKG_VERSION").into());
     manifest.insert("exportedAt".into(), now_millis().to_string().into());
     manifest.insert("scope".into(), "all".into());
+    if let Some((clear, clear_lang)) = clear_kind {
+        let mut cb = Mapping::new();
+        cb.insert("purpose".into(), "backup-before-clear".into());
+        cb.insert("clear".into(), clear.into());
+        if let Some(lang) = clear_lang {
+            cb.insert("clearLanguage".into(), lang.into());
+        }
+        manifest.insert("clearBackup".into(), Value::Mapping(cb));
+    }
     write_export_zip_yaml(&mut zip, "manifest.yaml", &Value::Mapping(manifest))?;
     entries += 1;
 

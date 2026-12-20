@@ -164,6 +164,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         );
                     }
 
+                    #[cfg(not(target_os = "android"))]
                     section(ui, app, &tokens, "help.eyebrow", "help.heading", |ui| {
                         para(ui, &tokens, app, "help.shortcutScope");
                         subheading(ui, &tokens, app, "help.navTitle");
@@ -399,9 +400,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 &[
                                     "help.contactAuthor",
                                     "help.whatsNew",
-                                    "help.version",
                                 ],
                             );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new("•").color(tokens.muted));
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Word Hunter Native v{}",
+                                        env!("CARGO_PKG_VERSION")
+                                    ))
+                                    .color(tokens.ink),
+                                );
+                            });
                         },
                     );
                 });
