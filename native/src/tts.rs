@@ -1295,8 +1295,8 @@ mod audio_worker {
             }
             #[cfg(target_os = "macos")]
             {
-                let factor = if rate_percent.starts_with('-') { 0.78 } else if rate_percent.starts_with("+2") || rate_percent.starts_with("+3") { 1.25 } else { 1.0 };
-                let wpm = ((180.0 * factor).round() as i32).clamp(90, 360).to_string();
+                let factor: f32 = if rate_percent.starts_with('-') { 0.78 } else if rate_percent.starts_with("+2") || rate_percent.starts_with("+3") { 1.25 } else { 1.0 };
+                let wpm = ((180.0_f32 * factor).round() as i32).clamp(90, 360).to_string();
                 let _ = prefix;
                 std::process::Command::new("say")
                     .args(["-r", &wpm, "--", text])
@@ -1308,8 +1308,8 @@ mod audio_worker {
             }
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
             {
-                let factor = if rate_percent.starts_with('-') { 0.78 } else if rate_percent.starts_with("+2") || rate_percent.starts_with("+3") { 1.25 } else { 1.0 };
-                let wpm = ((165.0 * factor).round() as i32).clamp(80, 360).to_string();
+                let factor: f32 = if rate_percent.starts_with('-') { 0.78 } else if rate_percent.starts_with("+2") || rate_percent.starts_with("+3") { 1.25 } else { 1.0 };
+                let wpm = ((165.0_f32 * factor).round() as i32).clamp(80, 360).to_string();
                 ["espeak-ng", "espeak"]
                     .iter()
                     .find_map(|bin| {
