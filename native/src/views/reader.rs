@@ -188,6 +188,8 @@ pub struct ReaderState {
     pending_scroll_offset: Option<f32>,
     /// Pending relative scroll delta (PageUp/PageDown in continuous mode).
     pending_scroll_delta: f32,
+    /// One-shot scroll offset delta compensating for measured paragraph heights above the viewport.
+    scroll_compensation_dy: f32,
     /// Last viewport height observed in the reader scroll area.
     last_viewport_height: f32,
     /// Whether the desktop right-column keyboard shortcuts card is expanded.
@@ -274,6 +276,7 @@ impl ReaderState {
         self.last_word_panel_key = None;
         self.pending_scroll_offset = None;
         self.pending_scroll_delta = 0.0;
+        self.scroll_compensation_dy = 0.0;
         self.page_text_id = None;
         self.pdf_page_override = None;
         self.ai_text = None;
@@ -430,6 +433,7 @@ impl Default for ReaderState {
             last_word_panel_key: None,
             pending_scroll_offset: None,
             pending_scroll_delta: 0.0,
+            scroll_compensation_dy: 0.0,
             last_viewport_height: 500.0,
             shortcuts_expanded: false,
             auto_selected_initial: false,
@@ -538,10 +542,9 @@ const PARA_LRU_CAPACITY: usize = 160;
 const PARA_OVERSCAN_PX: f32 = 450.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ParaStyleKey {
+struct ParaLayoutKey {
     text_id: String,
     doc_rev: u64,
-    vocab_rev: u64,
     continuous_mode: bool,
     page: usize,
     words_per_page: i64,
@@ -550,6 +553,13 @@ struct ParaStyleKey {
     font_family_id: u8,
     line_height_bits: u32,
     justify: bool,
+    pdf_segment_range: Option<(usize, usize)>,
+    ppp_bits: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParaPaintKey {
+    vocab_rev: u64,
     theme: String,
     hide_known_ignored: bool,
     highlight_new: bool,
@@ -558,8 +568,6 @@ struct ParaStyleKey {
     token_colors_sig: u64,
     tts_word_highlight: bool,
     find_sig: u64,
-    pdf_segment_range: Option<(usize, usize)>,
-    ppp_bits: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -581,6 +589,7 @@ enum CachedParaSegment {
         galley: Arc<egui::Galley>,
         size: egui::Vec2,
         decorations: Vec<TokenDecor>,
+        selected_rects: Vec<(egui::Rect, egui::Color32)>,
     },
     Image {
         token_idx: usize,
@@ -594,7 +603,8 @@ struct CachedParaEntry {
 }
 
 struct ParagraphLayoutCache {
-    style_key: ParaStyleKey,
+    layout_key: ParaLayoutKey,
+    paint_key: ParaPaintKey,
     /// `(p_idx, lo, hi)` for every visible paragraph in reading order.
     slots: Vec<(usize, usize, usize)>,
     para_to_slot: std::collections::HashMap<usize, usize>,
@@ -7389,10 +7399,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         &app.data.prefs.reader_underline_style,
                                     )
                                     .to_string();
-                                let style_key = ParaStyleKey {
+                                let layout_key = ParaLayoutKey {
                                     text_id: text_id.clone(),
                                     doc_rev: doc_arc.doc_rev,
-                                    vocab_rev: doc_arc.vocab_rev,
                                     continuous_mode,
                                     page: current_page,
                                     words_per_page,
@@ -7401,6 +7410,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     font_family_id: reader_font_family_id,
                                     line_height_bits: line_height_factor.to_bits(),
                                     justify: justify_text,
+                                    pdf_segment_range,
+                                    ppp_bits: ui.ctx().pixels_per_point().to_bits(),
+                                };
+                                let paint_key = ParaPaintKey {
+                                    vocab_rev: doc_arc.vocab_rev,
                                     theme: app.data.prefs.theme.clone(),
                                     hide_known_ignored,
                                     highlight_new,
@@ -7409,17 +7423,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     token_colors_sig,
                                     tts_word_highlight: app.data.prefs.tts_word_highlight,
                                     find_sig,
-                                    pdf_segment_range,
-                                    ppp_bits: ui.ctx().pixels_per_point().to_bits(),
                                 };
-                                let para_gap = font_size * 0.35;
+                                let para_gap = font_size * 0.35 + 8.0;
                                 let mut style_reset_anchor: Option<(usize, f32)> = None;
-                                let need_style_reset = app
+                                let need_layout_reset = app
                                     .reader
                                     .para_layout_cache
                                     .as_ref()
-                                    .is_none_or(|c| c.style_key != style_key);
-                                if need_style_reset {
+                                    .is_none_or(|c| c.layout_key != layout_key);
+                                if need_layout_reset {
                                     if app.reader.scroll_restored_for.as_deref()
                                         == Some(text_id.as_str())
                                     {
@@ -7436,7 +7448,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     let mut para_to_slot: std::collections::HashMap<usize, usize> =
                                         std::collections::HashMap::new();
                                     let mut heights: Vec<f32> = Vec::new();
-                                    let approx_cpl = (content_col_w / (font_size * 0.56).max(4.0))
+                                    let approx_cpl = (content_col_w / (font_size * 0.49).max(4.0))
                                         .max(12.0);
                                     for (p_idx, paragraph) in paragraphs.iter().enumerate() {
                                         let tokens = &tokenized[p_idx];
@@ -7486,7 +7498,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     }
                                     let n = slots.len();
                                     let mut cache = ParagraphLayoutCache {
-                                        style_key,
+                                        layout_key,
+                                        paint_key,
                                         slots,
                                         para_to_slot,
                                         heights,
@@ -7511,6 +7524,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         app.reader.visual_text_id = Some(text_id.clone());
                                     }
                                 } else if let Some(cache) = app.reader.para_layout_cache.as_mut() {
+                                    // Paint-only changes (vocab_rev, underline style, colors, find):
+                                    // refresh cached galleys without resetting heights/offsets or scrolling!
+                                    if cache.paint_key != paint_key {
+                                        cache.lru.clear();
+                                        cache.paint_key = paint_key;
+                                        cache.last_selected_key = selected_key.clone();
+                                        cache.last_nav_ordinal = app.reader.nav_ordinal;
+                                        cache.last_phrase_range = phrase_range;
+                                        cache.last_playback_ordinal = app.reader.playback_ordinal;
+                                    } else {
                                     // Surgical invalidation: evict ONLY cached paragraphs touching
                                     // old/new selected word, focused ordinal, phrase range, or playback token.
                                     let sel_changed = cache.last_selected_key != selected_key;
@@ -7586,6 +7609,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         cache.last_phrase_range = new_phr;
                                         cache.last_playback_ordinal = new_pb;
                                     }
+                                    }
                                 }
 
                                 let reserve_footer_h = if total_pages > 1 || continuous_mode {
@@ -7646,9 +7670,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             if let Some(&slot) = cache.para_to_slot.get(&target_p) {
                                                 let vp_h =
                                                     app.reader.last_viewport_height.max(200.0);
-                                                jump_scroll_y = Some(
-                                                    (cache.y_offsets[slot] - vp_h * 0.35).max(0.0),
-                                                );
+                                                let cur_y = ui.ctx().data(|d| {
+                                                    d.get_temp::<f32>(egui::Id::unique(
+                                                        "reader-scroll-y",
+                                                    ))
+                                                    .unwrap_or(0.0)
+                                                });
+                                                let slot_top = cache.y_offsets[slot];
+                                                let slot_bot = slot_top + cache.heights[slot];
+                                                if slot_top < cur_y + 36.0
+                                                    || slot_bot > cur_y + vp_h - 48.0
+                                                {
+                                                    jump_scroll_y =
+                                                        Some((slot_top - vp_h * 0.35).max(0.0));
+                                                }
                                                 nav_scroll_para = None;
                                             }
                                         }
@@ -7656,6 +7691,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 }
                                 let pending_delta = app.reader.pending_scroll_delta;
                                 app.reader.pending_scroll_delta = 0.0;
+                                let comp_dy = std::mem::take(&mut app.reader.scroll_compensation_dy);
 
                                 let body_horiz_swiping = app
                                     .reader
@@ -7671,7 +7707,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 let mut scroll_area = egui::ScrollArea::vertical()
                                     .id_salt("reader-text-scroll")
                                     .auto_shrink([false, false])
-                                    .max_height(max_scroll_h);
+                                    .max_height(max_scroll_h)
+                                    .animated(app.ui_state.animations_enabled());
                                 if body_horiz_swiping {
                                     scroll_area = scroll_area.scroll_source(
                                         egui::scroll_area::ScrollSource {
@@ -7680,13 +7717,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         },
                                     );
                                 }
+                                let total_delta = pending_delta + comp_dy;
                                 if let Some(bench_off) =
                                     crate::profiler::next_bench_scroll_offset(ui.ctx())
                                 {
                                     scroll_area = scroll_area.vertical_scroll_offset(bench_off);
                                 } else if let Some(target_y) = jump_scroll_y {
                                     scroll_area = scroll_area.vertical_scroll_offset(target_y);
-                                } else if pending_delta.abs() > 0.5 {
+                                } else if total_delta.abs() > 0.1 {
                                     let prev_y = ui.ctx().data(|d| {
                                         d.get_temp::<f32>(egui::Id::unique("reader-scroll-y"))
                                             .unwrap_or(0.0)
@@ -7700,9 +7738,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 .max(0.0)
                                         })
                                         .unwrap_or(0.0);
-                                    scroll_area = scroll_area.vertical_scroll_offset(
-                                        (prev_y + pending_delta).clamp(0.0, max_y),
-                                    );
+                                    let next_y = (prev_y + total_delta).clamp(0.0, max_y);
+                                    scroll_area = scroll_area.vertical_scroll_offset(next_y);
                                 }
 
                                 let sel_bg = ui.visuals().selection.bg_fill;
@@ -7717,12 +7754,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
                                 let text_scroll_out = scroll_area.show_viewport(ui, |ui, viewport| {
                                     app.reader.last_viewport_height = viewport.height();
-                                    ui.ctx().data_mut(|d| {
-                                        d.insert_temp(
-                                            egui::Id::unique("reader-scroll-y"),
-                                            viewport.min.y,
-                                        );
-                                    });
                                     let cache = app.reader.para_layout_cache.as_mut().unwrap();
                                     let n_slots = cache.slots.len();
                                     if n_slots == 0 {
@@ -7748,6 +7779,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     };
 
                                     // Lay out ONLY missing paragraphs in [first_vis..=last_vis].
+                                    let anchor_slot = top_vis_slot;
+                                    let old_anchor_y = cache.y_offsets[anchor_slot];
                                     let mut first_changed_slot: Option<usize> = None;
                                     let mut layout_t0: Option<Instant> = None;
                                     for slot in first_vis..=last_vis {
@@ -7782,6 +7815,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             };
                                             job.wrap.max_width = content_col_w;
                                             let mut decor_spans: Vec<(usize, usize, egui::Color32)> =
+                                                Vec::new();
+                                            let mut sel_spans: Vec<(usize, usize, egui::Color32)> =
                                                 Vec::new();
                                             if seg_tokens.is_empty() {
                                                 job.append(
@@ -7839,7 +7874,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         });
                                                     let playback_hl = is_playback_token
                                                         && app.data.prefs.tts_word_highlight;
-                                                    if !is_selected && !is_focused && !playback_hl {
+                                                    if !playback_hl {
                                                         if let Some(dc) = token_status_decor_color(
                                                             token,
                                                             hide_known_ignored,
@@ -7853,6 +7888,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                 dc,
                                                             ));
                                                         }
+                                                    }
+                                                    if (is_selected || is_focused)
+                                                        && !playback_hl
+                                                        && token.kind == TokenKind::Word
+                                                    {
+                                                        let sc = token_highlight_accent(
+                                                            token,
+                                                            hide_known_ignored,
+                                                            highlight_new,
+                                                            highlight_tokens,
+                                                            &token_colors,
+                                                            &theme_tokens,
+                                                        );
+                                                        sel_spans.push((
+                                                            token.plain_char_start,
+                                                            token.plain_char_end,
+                                                            sc,
+                                                        ));
                                                     }
                                                     let format = token_format(
                                                         token,
@@ -7879,9 +7932,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             }
                                             let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
                                             let mut decorations: Vec<TokenDecor> = Vec::new();
-                                            if !decor_spans.is_empty() {
+                                            let mut selected_rects: Vec<(egui::Rect, egui::Color32)> =
+                                                Vec::new();
+                                            if !decor_spans.is_empty() || !sel_spans.is_empty() {
                                                 let mut ci = seg_start_char;
                                                 let mut di = 0usize;
+                                                let mut si = 0usize;
                                                 for placed in &galley.rows {
                                                     let row_top = placed.pos.y;
                                                     let row_bottom = placed.pos.y + placed.size.y;
@@ -7893,7 +7949,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         f32,
                                                         egui::Color32,
                                                     )> = None;
+                                                    let mut cur_sel: Option<(
+                                                        usize,
+                                                        f32,
+                                                        f32,
+                                                        egui::Color32,
+                                                    )> = None;
                                                     for glyph in &placed.row.glyphs {
+                                                        let gx0 = placed.pos.x + glyph.pos.x;
+                                                        let gx1 = gx0 + glyph.advance_width;
+                                                        let baseline_y =
+                                                            placed.pos.y + glyph.pos.y;
+                                                        let ascent = glyph.font_ascent;
                                                         while di < decor_spans.len()
                                                             && decor_spans[di].1 <= ci
                                                         {
@@ -7903,11 +7970,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                             && ci >= decor_spans[di].0
                                                             && ci < decor_spans[di].1
                                                         {
-                                                            let gx0 = placed.pos.x + glyph.pos.x;
-                                                            let gx1 = gx0 + glyph.advance_width;
-                                                            let baseline_y =
-                                                                placed.pos.y + glyph.pos.y;
-                                                            let ascent = glyph.font_ascent;
                                                             match &mut cur {
                                                                 Some((
                                                                     idx,
@@ -7977,6 +8039,61 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                 });
                                                             }
                                                         }
+                                                        while si < sel_spans.len()
+                                                            && sel_spans[si].1 <= ci
+                                                        {
+                                                            si += 1;
+                                                        }
+                                                        if si < sel_spans.len()
+                                                            && ci >= sel_spans[si].0
+                                                            && ci < sel_spans[si].1
+                                                        {
+                                                            match &mut cur_sel {
+                                                                Some((idx, min_x, max_x, _))
+                                                                    if *idx == si =>
+                                                                {
+                                                                    *min_x = min_x.min(gx0);
+                                                                    *max_x = max_x.max(gx1);
+                                                                }
+                                                                _ => {
+                                                                    if let Some((
+                                                                        _,
+                                                                        min_x,
+                                                                        max_x,
+                                                                        col,
+                                                                    )) = cur_sel.take()
+                                                                    {
+                                                                        if max_x > min_x + 0.5 {
+                                                                            selected_rects.push((
+                                                                                egui::Rect::from_min_max(
+                                                                                    egui::pos2(min_x, row_top),
+                                                                                    egui::pos2(max_x, row_bottom),
+                                                                                ),
+                                                                                col,
+                                                                            ));
+                                                                        }
+                                                                    }
+                                                                    cur_sel = Some((
+                                                                        si,
+                                                                        gx0,
+                                                                        gx1,
+                                                                        sel_spans[si].2,
+                                                                    ));
+                                                                }
+                                                            }
+                                                        } else if let Some((_, min_x, max_x, col)) =
+                                                            cur_sel.take()
+                                                        {
+                                                            if max_x > min_x + 0.5 {
+                                                                selected_rects.push((
+                                                                    egui::Rect::from_min_max(
+                                                                        egui::pos2(min_x, row_top),
+                                                                        egui::pos2(max_x, row_bottom),
+                                                                    ),
+                                                                    col,
+                                                                ));
+                                                            }
+                                                        }
                                                         ci += 1;
                                                     }
                                                     if let Some((_, min_x, max_x, bl, asc, col)) =
@@ -7992,6 +8109,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                 row_bottom,
                                                                 color: col,
                                                             });
+                                                        }
+                                                    }
+                                                    if let Some((_, min_x, max_x, col)) =
+                                                        cur_sel.take()
+                                                    {
+                                                        if max_x > min_x + 0.5 {
+                                                            selected_rects.push((
+                                                                egui::Rect::from_min_max(
+                                                                    egui::pos2(min_x, row_top),
+                                                                    egui::pos2(max_x, row_bottom),
+                                                                ),
+                                                                col,
+                                                            ));
                                                         }
                                                     }
                                                     if placed.ends_with_newline {
@@ -8015,6 +8145,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     galley,
                                                     size,
                                                     decorations,
+                                                    selected_rects,
                                                 },
                                                 size.y,
                                             )
@@ -8069,7 +8200,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         cache.rebuild_offsets_from(start);
                                     }
 
-                                    let top_spacer = cache.y_offsets[first_vis];
+                                    let anchor_dy = cache.y_offsets[anchor_slot] - old_anchor_y;
+                                    let visual_top_spacer = if anchor_dy.abs() > 0.25
+                                        && jump_scroll_y.is_none()
+                                        && !crate::profiler::bench_scroll_active()
+                                    {
+                                        app.reader.scroll_compensation_dy += anchor_dy;
+                                        ui.ctx().request_repaint();
+                                        (cache.y_offsets[first_vis] - anchor_dy).max(0.0)
+                                    } else {
+                                        cache.y_offsets[first_vis]
+                                    };
                                     let last_bottom =
                                         cache.y_offsets[last_vis] + cache.heights[last_vis] + cache.para_gap;
                                     let bottom_spacer = (cache.total_height - last_bottom).max(0.0);
@@ -8082,8 +8223,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         }
                                         ui.vertical(|ui| {
                                             ui.set_width(content_col_w);
-                                            if top_spacer > 0.0 {
-                                                ui.add_space(top_spacer);
+                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                            if visual_top_spacer > 0.0 {
+                                                ui.add_space(visual_top_spacer);
                                             }
                                             for slot in first_vis..=last_vis {
                                                 let (p_idx, _, _) = cache.slots[slot];
@@ -8211,6 +8353,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                             galley,
                                                             size,
                                                             decorations,
+                                                            selected_rects,
                                                         } => {
                                                             let _prof_paint_t0 =
                                                                 if crate::profiler::enabled() {
@@ -8266,6 +8409,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                             }
                                                             if ui.is_rect_visible(rect) {
                                                                 let mut hover_rects: Vec<egui::Rect> = Vec::new();
+                                                                let mut hover_color = theme_tokens.accent;
                                                                 if response.hovered() {
                                                                     if let Some(hpos) = response.hover_pos() {
                                                                         let hcursor = galley.cursor_from_pos(hpos - galley_pos);
@@ -8318,6 +8462,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                             if hits.iter().any(|r| r.expand2(egui::vec2(3.0, 2.0)).contains(hpos)) {
                                                                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                                                                 hover_rects = hits;
+                                                                                hover_color = token_highlight_accent(
+                                                                                    tok,
+                                                                                    hide_known_ignored,
+                                                                                    highlight_new,
+                                                                                    highlight_tokens,
+                                                                                    &token_colors,
+                                                                                    &theme_tokens,
+                                                                                );
                                                                                 if let Some(ord) = tok.ordinal {
                                                                                     if let Some((_, tip)) = bookmark_ordinals.get(&ord) {
                                                                                         egui::Tooltip::always_open(
@@ -8359,11 +8511,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                         );
                                                                     }
                                                                 }
+                                                                for (sr, col) in selected_rects {
+                                                                    let r = sr.translate(galley_pos.to_vec2());
+                                                                    ui.painter().rect_filled(
+                                                                        r.expand2(egui::vec2(2.0, 1.0)),
+                                                                        egui::CornerRadius::same(4),
+                                                                        col.gamma_multiply(0.18),
+                                                                    );
+                                                                }
                                                                 for hr in &hover_rects {
                                                                     ui.painter().rect_filled(
                                                                         hr.expand2(egui::vec2(2.0, 1.0)),
                                                                         egui::CornerRadius::same(4),
-                                                                        theme_tokens.accent.gamma_multiply(0.16),
+                                                                        hover_color.gamma_multiply(0.14),
                                                                     );
                                                                 }
                                                                 ui.painter().add(
@@ -8397,11 +8557,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                         );
                                                                     }
                                                                 }
+                                                                for (sr, col) in selected_rects {
+                                                                    let r = sr.translate(galley_pos.to_vec2());
+                                                                    ui.painter().rect_stroke(
+                                                                        r.expand2(egui::vec2(2.0, 1.0)),
+                                                                        egui::CornerRadius::same(4),
+                                                                        egui::Stroke::new(2.0, *col),
+                                                                        egui::StrokeKind::Outside,
+                                                                    );
+                                                                }
                                                                 for hr in &hover_rects {
                                                                     ui.painter().rect_stroke(
                                                                         hr.expand2(egui::vec2(2.0, 1.0)),
                                                                         egui::CornerRadius::same(4),
-                                                                        egui::Stroke::new(2.0, theme_tokens.accent),
+                                                                        egui::Stroke::new(1.5, hover_color.gamma_multiply(0.85)),
                                                                         egui::StrokeKind::Outside,
                                                                     );
                                                                 }
@@ -8698,12 +8867,23 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 .last_scrolled_para
                                                 .as_ref()
                                                 != Some(&(text_id.clone(), p_idx));
-                                            let sub_changed = (top_vis_sub_frac
+                                            let sub_changed_mem = (top_vis_sub_frac
                                                 - app.reader.last_scrolled_sub_frac)
                                                 .abs()
-                                                >= 0.05;
-                                            if para_changed || sub_changed {
-                                                if prev_same_text {
+                                                >= 0.005;
+                                            let saved_frac = app
+                                                .ui_state
+                                                .reader_scrolls
+                                                .get(&text_id)
+                                                .filter(|a| a.para_idx == p_idx)
+                                                .map(|a| a.sub_para_fraction)
+                                                .unwrap_or(-1.0);
+                                            let sub_changed_save =
+                                                (top_vis_sub_frac - saved_frac).abs() >= 0.05;
+                                            if para_changed || sub_changed_mem {
+                                                if prev_same_text
+                                                    && (para_changed || sub_changed_save)
+                                                {
                                                     let pos = paragraph_char_offsets[p_idx];
                                                     app.reader.position_chars = pos;
                                                     app.data.update_text_position(&text_id, pos);
@@ -8731,6 +8911,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             }
                                         }
                                     }
+                                });
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(
+                                        egui::Id::unique("reader-scroll-y"),
+                                        text_scroll_out.state.clamped_offset().y,
+                                    );
                                 });
                                 if let Some((_pulse_off, started)) = app.reader.arrival_pulse {
                                     if started.elapsed().as_secs_f32() < 1.4 {
@@ -9575,6 +9761,24 @@ fn token_status_decor_color(
     }
 }
 
+fn token_highlight_accent(
+    token: &TokenInfo,
+    hide_known_ignored: bool,
+    highlight_new: bool,
+    highlight_tokens: bool,
+    colors: &TokenColors,
+    tokens: &crate::app::ThemeTokens,
+) -> egui::Color32 {
+    token_status_decor_color(
+        token,
+        hide_known_ignored,
+        highlight_new,
+        highlight_tokens,
+        colors,
+    )
+    .unwrap_or(tokens.accent)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_underline_decoration(
     painter: &egui::Painter,
@@ -9705,14 +9909,14 @@ fn token_format(
     hide_known_ignored: bool,
     _highlight_new: bool,
     highlight_tokens: bool,
-    selected_key: Option<&str>,
+    _selected_key: Option<&str>,
     selection_bg: egui::Color32,
     // True when this token is inside the phrase selection.
     highlighted: bool,
     // True when this token is the active TTS read-along word (distinct amber highlight).
     is_playback: bool,
     // True when this token is the keyboard-focused ordinal (even if untracked in vocab).
-    is_focused: bool,
+    _is_focused: bool,
     find_state: FindState,
     tokens: &crate::app::ThemeTokens,
     colors: &TokenColors,
@@ -9755,18 +9959,9 @@ fn token_format(
         if highlighted {
             background = selection_bg;
         }
-        if let Some(selected) = selected_key {
-            let matches_word = token.key.as_deref() == Some(selected);
-            let matches_phrase = token.phrase_key.as_deref() == Some(selected);
-            if matches_word || matches_phrase {
-                background = selection_bg;
-                underline = egui::Stroke::new(2.5, tokens.accent);
-            }
-        }
-        if is_focused && background != selection_bg {
-            background = tokens.accent.gamma_multiply(0.20);
-            underline = egui::Stroke::new(2.0, tokens.accent);
-        }
+        // Single-word selection and keyboard focus are painted via cached
+        // `selected_rects` using each word's real status color (green Known,
+        // orange/SRS Learning, red New) so they never turn blue or lose their underline.
         if is_playback {
             background = tokens.amber.gamma_multiply(0.42);
             underline = egui::Stroke::new(2.5, tokens.amber);
