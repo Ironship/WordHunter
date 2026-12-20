@@ -1883,6 +1883,7 @@ impl WordHunterApp {
         self.reader.clear_selection_and_caches();
         self.flashcards = FlashcardState::default();
         self.topbar_counts_cache = None;
+        self.initial_vocab_keys = snapshot_vocab_keys(&self.data);
         let lang = self.current_lang();
         self.selected_text_id = resolve_selected_text_for_lang(&self.data, &lang);
     }

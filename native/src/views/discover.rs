@@ -315,7 +315,7 @@ struct DiscoverState {
     bulk_failed_pending: bool,
     last_lang: String,
     error_message: String,
-    retry_done: bool,
+    last_failed_append: bool,
     retry_requested: bool,
     confirm_remove_id: Option<String>,
 }
@@ -1355,6 +1355,7 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
             }
             Ok(Err(e)) => {
                 let mut st = state_lock();
+                st.last_failed_append = st.pending_append;
                 if st.pending_append {
                     // A failed "Load more" keeps the shown results.
                     st.pending_append = false;
@@ -1438,6 +1439,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         if st.last_lang != language {
             st.last_lang = language.clone();
             st.selected.clear();
+            st.results.clear();
+            st.mw_results.clear();
+            st.searched = false;
+            st.mw_searched = false;
+            st.status.clear();
+            st.error_message.clear();
+            st.pending_search = None;
+            st.last_failed_append = false;
+            reset_paging(&mut st);
         }
     }
 
@@ -1487,12 +1497,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let page_url = format!("https://www.gutenberg.org/ebooks/{}", book.id);
                     let blurb = book_blurb(&book);
                     let now = now_iso();
-                    app.data.ensure_profile(&lang, &lang);
+                    let profile_key = app.current_lang();
+                    app.data.ensure_profile(&profile_key, &profile_key);
                     app.data.texts.push(TextDoc {
                         id: book_id,
                         title: title.clone(),
                         author: author_names(&book),
-                        language: lang,
+                        language: profile_key,
                         level: "custom".to_string(),
                         tags: Vec::new(),
                         cover_url,
@@ -1554,18 +1565,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         clean_catalog_title(&book.title)
                     };
                     let now = now_iso();
-                    app.data
-                        .ensure_profile(&learning_language, &learning_language);
+                    let profile_key = app.current_lang();
+                    let canonical_kind = match book.source {
+                        MediaWikiSource::Wikipedia => "wikipedia".to_string(),
+                        MediaWikiSource::Wikinews => "wikinews".to_string(),
+                    };
+                    app.data.ensure_profile(&profile_key, &profile_key);
                     app.data.texts.push(TextDoc {
                         id: book_id,
                         title: title.clone(),
-                        author: source_name.clone(),
-                        language: learning_language,
+                        author: source_name,
+                        language: profile_key,
                         level: "custom".to_string(),
                         tags: Vec::new(),
                         cover_url: book.cover_url.clone(),
                         content,
-                        kind: source_name,
+                        kind: canonical_kind,
                         created_at: now.clone(),
                         updated_at: now,
                         position_chars: 0,
@@ -2124,15 +2139,52 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 });
             }
         });
-    if {
+    let retry_append = {
         let mut st = state_lock();
-        let req = st.retry_requested;
-        st.retry_requested = false;
-        req
-    } {
-        search_clicked = true;
-    }
-    if search_clicked {
+        if st.retry_requested {
+            st.retry_requested = false;
+            Some(st.last_failed_append)
+        } else {
+            None
+        }
+    };
+    if let Some(append) = retry_append {
+        let (query, source, sort, gut_page, mw_page, mw_token, level) = {
+            let st = state_lock();
+            (
+                st.query.clone(),
+                st.source,
+                st.sort,
+                if append { st.gut_page } else { 1 },
+                if append { st.mw_page } else { 1 },
+                if append { st.mw_continue_token.clone() } else { None },
+                st.level.clone(),
+            )
+        };
+        match source {
+            DiscoverSource::Gutenberg => {
+                start_search(query, language.clone(), sort, level, gut_page, append)
+            }
+            DiscoverSource::Wikipedia => start_mediawiki_search(
+                query,
+                wiki_api_lang.clone(),
+                MediaWikiSource::Wikipedia,
+                DiscoverSort::Popular,
+                mw_page,
+                mw_token,
+                append,
+            ),
+            DiscoverSource::Wikinews => start_mediawiki_search(
+                query,
+                wiki_api_lang.clone(),
+                MediaWikiSource::Wikinews,
+                sort,
+                mw_page,
+                mw_token,
+                append,
+            ),
+        }
+    } else if search_clicked {
         let (query, source, sort, level) = {
             let st = state_lock();
             (st.query.clone(), st.source, st.sort, st.level.clone())
@@ -2145,7 +2197,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 query,
                 wiki_api_lang.clone(),
                 MediaWikiSource::Wikipedia,
-                sort,
+                DiscoverSort::Popular,
                 1,
                 None,
                 false,
@@ -2205,6 +2257,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.button(tr(app, "discover.retry", "Retry")).clicked() {
                                     state_lock().retry_requested = true;
+                                    ui.ctx().request_repaint();
                                 }
                             });
                         });
@@ -2602,6 +2655,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
             }
+            if !show_added_sidebar {
+                ui.add_space(12.0);
+                show_added_books_sidebar(
+                    app,
+                    ui,
+                    &tokens,
+                    &learning_language_now,
+                    &mut open_added_id,
+                    &mut remove_added_id,
+                );
+            }
         });
         });
         if show_added_sidebar {
@@ -2619,17 +2683,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             });
         }
     });
-    if !show_added_sidebar {
-        ui.add_space(12.0);
-        show_added_books_sidebar(
-            app,
-            ui,
-            &tokens,
-            &learning_language_now,
-            &mut open_added_id,
-            &mut remove_added_id,
-        );
-    }
     if let Some(id) = open_added_id {
         app.selected_text_id = Some(id);
         app.goto(View::Reader);
@@ -2637,6 +2690,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
     if let Some(id) = remove_added_id {
         app.data.prefs.last_read_text_ids.retain(|_, v| v != &id);
+        app.store.remove_book_images(&id);
+        crate::views::reader::invalidate_book_images(&id);
         app.data.remove_text(&id);
         if app.selected_text_id.as_deref() == Some(id.as_str()) {
             app.selected_text_id = None;

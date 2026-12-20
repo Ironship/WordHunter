@@ -19,6 +19,9 @@ struct TranslatorState {
     output: String,
     from_lang: Option<String>,
     to_lang: Option<String>,
+    from_draft: String,
+    to_draft: String,
+    drafts_initialized: bool,
     last_profile_lang: String,
     last_reset_epoch: u64,
     receiver: Option<mpsc::Receiver<(u64, Result<String, String>)>>,
@@ -185,7 +188,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         if reply_gen == st.generation {
                             st.loading = false;
                             st.receiver = None;
-                            if !st.retry_done {
+                            let provider_l = app.data.prefs.translation_provider.trim().to_ascii_lowercase();
+                            let deterministic = matches!(provider_l.as_str(), "offline" | "argos" | "lmstudio" | "lm_studio" | "lm-studio")
+                                || (provider_l == "deepl" && app.data.prefs.deepl_api_key.trim().is_empty())
+                                || e.to_ascii_lowercase().contains("api key")
+                                || e.to_ascii_lowercase().contains("no offline");
+                            if !st.retry_done && !deterministic {
                                 st.retry_done = true;
                                 st.retry_at = Some(
                                     std::time::Instant::now()
@@ -317,8 +325,10 @@ fn show_panels_inner(
                     let is_other_profile = app.data.prefs.learning_language == "other";
                     let effective_src = crate::model::effective_learning_language(&app.data.prefs);
                     let auto_allowed = app.data.prefs.online_auto_allowed()
-                        || app.data.prefs.translation_provider == "lmstudio";
-                    let (mut from_lang, mut to_lang, loading) = {
+                        || app.data.prefs.translation_provider == "lmstudio"
+                        || app.data.prefs.translation_provider == "offline"
+                        || app.data.prefs.translation_provider == "argos";
+                    let (mut from_lang, mut to_lang, mut from_draft, mut to_draft, loading) = {
                         let mut st = state_lock();
                         if st.last_profile_lang != current_lang
                             || st.last_reset_epoch != app.reset_epoch
@@ -327,6 +337,7 @@ fn show_panels_inner(
                             st.last_reset_epoch = app.reset_epoch;
                             st.from_lang = None;
                             st.to_lang = None;
+                            st.drafts_initialized = false;
                         }
                         if st.from_lang.is_none() {
                             let src = if app.data.prefs.translation_source_language.is_empty()
@@ -348,9 +359,16 @@ fn show_panels_inner(
                             };
                             st.to_lang = Some(tgt);
                         }
+                        if !st.drafts_initialized {
+                            st.from_draft = st.from_lang.clone().unwrap_or_default();
+                            st.to_draft = st.to_lang.clone().unwrap_or_default();
+                            st.drafts_initialized = true;
+                        }
                         (
                             st.from_lang.clone().unwrap(),
                             st.to_lang.clone().unwrap(),
+                            st.from_draft.clone(),
+                            st.to_draft.clone(),
                             st.loading,
                         )
                     };
@@ -400,88 +418,127 @@ fn show_panels_inner(
                             trigger_immediate = true;
                         }
                         if is_other_profile {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut from_lang)
+                            let from_r = ui.add(
+                                egui::TextEdit::singleline(&mut from_draft)
                                     .hint_text("src")
-                                    .desired_width(42.0),
+                                    .desired_width(48.0),
                             );
-                            if from_lang != app.data.prefs.translation_source_language {
-                                let clean = from_lang.trim().to_ascii_lowercase();
+                            let from_commit = from_r.lost_focus()
+                                && (from_draft.trim() != from_lang
+                                    || ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                            if from_r.changed() {
+                                state_lock().from_draft = from_draft.clone();
+                            }
+                            if from_commit {
+                                let clean = from_draft.trim().to_ascii_lowercase();
                                 if !clean.is_empty() && clean.len() <= 8 {
-                                    state_lock().from_lang = Some(clean.clone());
+                                    from_lang = clean.clone();
+                                    let mut st = state_lock();
+                                    st.from_lang = Some(clean.clone());
+                                    st.from_draft = clean.clone();
+                                    drop(st);
                                     app.data.prefs.translation_source_language = clean;
                                     app.save();
+                                    trigger_immediate = true;
+                                } else {
+                                    state_lock().from_draft = from_lang.clone();
                                 }
                             }
                             ui.label("→");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut to_lang)
+                            let to_r = ui.add(
+                                egui::TextEdit::singleline(&mut to_draft)
                                     .hint_text("dst")
-                                    .desired_width(42.0),
+                                    .desired_width(48.0),
                             );
-                            if to_lang != app.data.prefs.translation_target_language {
-                                let clean = to_lang.trim().to_ascii_lowercase();
+                            let to_commit = to_r.lost_focus()
+                                && (to_draft.trim() != to_lang
+                                    || ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                            if to_r.changed() {
+                                state_lock().to_draft = to_draft.clone();
+                            }
+                            if to_commit {
+                                let clean = to_draft.trim().to_ascii_lowercase();
                                 if !clean.is_empty() && clean.len() <= 8 {
-                                    state_lock().to_lang = Some(clean.clone());
+                                    to_lang = clean.clone();
+                                    let mut st = state_lock();
+                                    st.to_lang = Some(clean.clone());
+                                    st.to_draft = clean.clone();
+                                    drop(st);
                                     app.data.prefs.translation_target_language = clean;
                                     app.save();
+                                    trigger_immediate = true;
+                                } else {
+                                    state_lock().to_draft = to_lang.clone();
                                 }
                             }
                         }
                     });
                     #[cfg(not(target_os = "android"))]
-                    if app.data.prefs.translation_provider == "offline"
-                        && !crate::offline_translator::has_pack_or_pivot(&from_lang, &to_lang)
                     {
-                        static TX_PACK_DL: OnceLock<Mutex<Option<std::sync::mpsc::Receiver<Result<bool, String>>>>> =
-                            OnceLock::new();
+                        static TX_PACK_DL: OnceLock<
+                            Mutex<Option<(String, String, std::sync::mpsc::Receiver<Result<bool, String>>)>>,
+                        > = OnceLock::new();
                         let dl_slot = TX_PACK_DL.get_or_init(|| Mutex::new(None));
-                        let mut done_msg: Option<String> = None;
+                        let mut done_msg: Option<(bool, String)> = None;
                         let mut busy = false;
                         {
                             let mut g = dl_slot.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(rx) = g.as_ref() {
+                            if let Some((dl_f, dl_t, rx)) = g.as_ref() {
                                 match rx.try_recv() {
                                     Ok(Ok(_)) => {
+                                        let msg = format!("Offline pack {dl_f}→{dl_t} installed.");
                                         *g = None;
-                                        done_msg = Some(format!("Offline pack {from_lang}→{to_lang} installed."));
+                                        done_msg = Some((true, msg));
                                     }
                                     Ok(Err(e)) => {
+                                        let msg = format!("Pack download failed: {e}");
                                         *g = None;
-                                        done_msg = Some(format!("Pack download failed: {e}"));
+                                        done_msg = Some((false, msg));
                                     }
                                     Err(std::sync::mpsc::TryRecvError::Disconnected) => *g = None,
                                     Err(std::sync::mpsc::TryRecvError::Empty) => busy = true,
                                 }
                             }
                         }
-                        if let Some(msg) = done_msg {
+                        if let Some((installed, msg)) = done_msg {
+                            if installed {
+                                app.data.prefs.offline_translator = true;
+                                app.save();
+                            }
                             app.set_status(msg);
                         }
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("No offline pack for {from_lang}→{to_lang}."))
-                                    .small()
-                                    .color(tokens.amber),
-                            );
-                            if busy {
-                                ui.spinner();
-                                ui.label("Downloading…");
-                                ui.ctx().request_repaint_after_secs(0.2);
-                            } else if ui
-                                .small_button(format!("Download {from_lang}→{to_lang} pack"))
-                                .clicked()
-                            {
-                                let f = from_lang.clone();
-                                let t = to_lang.clone();
-                                let (tx, rx) = std::sync::mpsc::channel();
-                                *dl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
-                                std::thread::spawn(move || {
-                                    let _ = tx.send(crate::offline_translator::install_pair(&f, &t));
-                                });
-                            }
-                        });
+                        if app.data.prefs.translation_provider == "offline"
+                            && !crate::offline_translator::has_pack_or_pivot(&from_lang, &to_lang)
+                        {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("No offline pack for {from_lang}→{to_lang}."))
+                                        .small()
+                                        .color(tokens.amber),
+                                );
+                                if busy {
+                                    ui.spinner();
+                                    ui.label("Downloading…");
+                                    ui.ctx().request_repaint_after_secs(0.2);
+                                } else if ui
+                                    .small_button(format!("Download {from_lang}→{to_lang} pack"))
+                                    .clicked()
+                                {
+                                    let f = from_lang.clone();
+                                    let t = to_lang.clone();
+                                    let f2 = f.clone();
+                                    let t2 = t.clone();
+                                    let (tx, rx) = std::sync::mpsc::channel();
+                                    *dl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((f2, t2, rx));
+                                    std::thread::spawn(move || {
+                                        let _ = tx.send(crate::offline_translator::install_pair(&f, &t));
+                                    });
+                                }
+                            });
+                        } else if busy {
+                            ui.ctx().request_repaint_after_secs(0.2);
+                        }
                     }
                     ui.add_space(10.0);
 
@@ -496,18 +553,40 @@ fn show_panels_inner(
                         input_text = st.input.clone();
                         output_text = st.output.clone();
                     }
+                    let mut speak_src_req = false;
+                    let mut speak_dst_req = false;
                     let field = |ui: &mut egui::Ui,
                                  label: &str,
                                  value: &mut String,
                                  hint: String,
-                                 interactive: bool| {
+                                 interactive: bool,
+                                 speak_flag: &mut bool| {
                         ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new(label)
-                                    .small()
-                                    .strong()
-                                    .color(tokens.muted),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(label)
+                                        .small()
+                                        .strong()
+                                        .color(tokens.muted),
+                                );
+                                if !value.trim().is_empty() {
+                                    let (srect, sresp) = ui.allocate_exact_size(
+                                        egui::vec2(18.0, 18.0),
+                                        egui::Sense::click(),
+                                    );
+                                    crate::svg_assets::paint_icon_at(
+                                        ui.ctx(),
+                                        ui.painter(),
+                                        srect.center(),
+                                        14.0,
+                                        crate::svg_assets::UiIcon::Speaker,
+                                        if sresp.hovered() { tokens.ink } else { tokens.muted },
+                                    );
+                                    if sresp.on_hover_text("Speak").clicked() {
+                                        *speak_flag = true;
+                                    }
+                                }
+                            });
                             let edit = egui::TextEdit::multiline(value)
                                 .desired_width(if stacked {
                                     ui.available_width()
@@ -527,14 +606,33 @@ fn show_panels_inner(
                     let source_heading = tr(app, "translator.sourceLabel", "Source Text").to_uppercase();
                     let target_heading = tr(app, "translator.targetLabel", "Translation").to_uppercase();
                     let target_hint = tr(app, "translator.targetPlaceholder", "Translation will appear here...");
-                    let output_ro = |ui: &mut egui::Ui, value: &str| {
+                    let output_ro = |ui: &mut egui::Ui, value: &str, speak_flag: &mut bool| {
                         ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new(target_heading.clone())
-                                    .small()
-                                    .strong()
-                                    .color(tokens.muted),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(target_heading.clone())
+                                        .small()
+                                        .strong()
+                                        .color(tokens.muted),
+                                );
+                                if !value.trim().is_empty() {
+                                    let (srect, sresp) = ui.allocate_exact_size(
+                                        egui::vec2(18.0, 18.0),
+                                        egui::Sense::click(),
+                                    );
+                                    crate::svg_assets::paint_icon_at(
+                                        ui.ctx(),
+                                        ui.painter(),
+                                        srect.center(),
+                                        14.0,
+                                        crate::svg_assets::UiIcon::Speaker,
+                                        if sresp.hovered() { tokens.ink } else { tokens.muted },
+                                    );
+                                    if sresp.on_hover_text("Speak").clicked() {
+                                        *speak_flag = true;
+                                    }
+                                }
+                            });
                             let mut read_only = value;
                             ui.add(
                                 egui::TextEdit::multiline(&mut read_only)
@@ -555,9 +653,10 @@ fn show_panels_inner(
                             &mut input_text,
                             app.t("translator.sourcePlaceholder"),
                             true,
+                            &mut speak_src_req,
                         );
                         ui.add_space(10.0);
-                        output_ro(ui, &output_text);
+                        output_ro(ui, &output_text, &mut speak_dst_req);
                     } else {
                         // Single 16px horizontal gap (no double item_spacing + add_space overflow).
                         let field_h = (rows as f32 * 22.0 + 44.0).max(220.0);
@@ -573,6 +672,7 @@ fn show_panels_inner(
                                         &mut input_text,
                                         app.t("translator.sourcePlaceholder"),
                                         true,
+                                        &mut speak_src_req,
                                     );
                                 },
                             );
@@ -580,10 +680,28 @@ fn show_panels_inner(
                                 egui::vec2(cell_w, field_h),
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
-                                    output_ro(ui, &output_text);
+                                    output_ro(ui, &output_text, &mut speak_dst_req);
                                 },
                             );
                         });
+                    }
+                    if speak_src_req || speak_dst_req {
+                        let (txt, sp_lang) = if speak_src_req {
+                            (input_text.trim().to_string(), from_lang.clone())
+                        } else {
+                            (output_text.trim().to_string(), to_lang.clone())
+                        };
+                        if !txt.is_empty() {
+                            #[cfg(not(target_os = "android"))]
+                            {
+                                let cfg = crate::tts::TtsConfig::from_prefs(&app.data.prefs);
+                                crate::tts::speak_word_with_config(txt, sp_lang, cfg);
+                            }
+                            #[cfg(target_os = "android")]
+                            if let Err(e) = crate::tts::speak_android(&txt, &sp_lang, &app.data.prefs.tts_rate) {
+                                app.set_status(format!("Text-to-speech failed: {e}"));
+                            }
+                        }
                     }
                     let mut fire_debounced = false;
                     {

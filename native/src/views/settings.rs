@@ -353,8 +353,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             ("appearance", "Appearance"),
             ("reader", "Reader"),
             ("learning", "Learning"),
-            ("translator", "Translator"),
             ("ai", "AI"),
+            ("translator", "Translator"),
             ("data", "Local data"),
         ] {
             if ui
@@ -443,8 +443,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             {
                                 app.data.prefs.ui_scale = scale;
                                 app.save();
-                            } else if response.changed() {
-                                app.data.prefs.ui_scale = scale;
+                            } else if response.dragged() {
+                                // Keep slider responsive without changing ctx zoom mid-drag.
+                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("settings-ui-scale-draft"), scale));
                             }
                         },
                     );
@@ -1461,111 +1462,125 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .to_ascii_lowercase();
                             let default_voice = crate::tts::voice_for(&prefix);
                             label_row(ui, tokens, &format!("Edge voice ({prefix})"), |ui| {
-                                let mut draft = app
-                                    .data
-                                    .prefs
-                                    .tts_voice_overrides
-                                    .get(&prefix)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut draft)
-                                        .hint_text(default_voice)
-                                        .desired_width(240.0),
-                                );
-                                if r.changed() {
-                                    if draft.trim().is_empty() {
-                                        app.data.prefs.tts_voice_overrides.remove(&prefix);
-                                    } else {
+                                static EDGE_VOICE_DRAFT: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+                                let slot = EDGE_VOICE_DRAFT.get_or_init(|| Mutex::new(None));
+                                let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.as_ref().is_none_or(|(p, _)| p != &prefix) {
+                                    *g = Some((
+                                        prefix.clone(),
                                         app.data
                                             .prefs
                                             .tts_voice_overrides
-                                            .insert(prefix.clone(), draft.trim().to_string());
+                                            .get(&prefix)
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                    ));
+                                }
+                                let buf = &mut g.as_mut().unwrap().1;
+                                let w = ui.available_width().min(240.0).max(120.0);
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(buf)
+                                        .hint_text(default_voice)
+                                        .desired_width(w),
+                                );
+                                let commit = r.lost_focus();
+                                let val = buf.trim().to_string();
+                                drop(g);
+                                if commit {
+                                    let prev = app
+                                        .data
+                                        .prefs
+                                        .tts_voice_overrides
+                                        .get(&prefix)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    if val != prev {
+                                        if val.is_empty() {
+                                            app.data.prefs.tts_voice_overrides.remove(&prefix);
+                                        } else {
+                                            app.data
+                                                .prefs
+                                                .tts_voice_overrides
+                                                .insert(prefix.clone(), val);
+                                        }
+                                        app.save();
                                     }
-                                    app.save();
                                 }
                             });
                         } else if active_eng == "piper" {
                             label_row(ui, tokens, "Piper binary", |ui| {
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut app.data.prefs.tts_piper_path)
-                                            .hint_text("piper.exe")
-                                            .desired_width(240.0),
-                                    )
-                                    .changed()
-                                {
+                                let w = ui.available_width().min(240.0).max(120.0);
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut app.data.prefs.tts_piper_path)
+                                        .hint_text("piper.exe")
+                                        .desired_width(w),
+                                );
+                                if r.lost_focus() {
                                     app.save();
                                 }
                             });
                             label_row(ui, tokens, "Piper .onnx model", |ui| {
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(
-                                            &mut app.data.prefs.tts_piper_model_path,
-                                        )
-                                        .hint_text("en_US-lessac-medium.onnx")
-                                        .desired_width(240.0),
+                                let w = ui.available_width().min(240.0).max(120.0);
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut app.data.prefs.tts_piper_model_path,
                                     )
-                                    .changed()
-                                {
+                                    .hint_text("en_US-lessac-medium.onnx")
+                                    .desired_width(w),
+                                );
+                                if r.lost_focus() {
                                     app.save();
                                 }
                             });
                         } else if active_eng == "openai_compat" {
                             label_row(ui, tokens, "TTS endpoint", |ui| {
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(
-                                            &mut app.data.prefs.tts_custom_endpoint,
-                                        )
-                                        .hint_text("http://127.0.0.1:8880")
-                                        .desired_width(240.0),
+                                let w = ui.available_width().min(240.0).max(120.0);
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut app.data.prefs.tts_custom_endpoint,
                                     )
-                                    .changed()
-                                {
+                                    .hint_text("http://127.0.0.1:8880")
+                                    .desired_width(w),
+                                );
+                                if r.lost_focus() {
                                     app.save();
                                 }
                             });
                             label_row(ui, tokens, "Model / Voice", |ui| {
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(
-                                                &mut app.data.prefs.tts_custom_model,
-                                            )
-                                            .hint_text("kokoro")
-                                            .desired_width(110.0),
+                                ui.horizontal_wrapped(|ui| {
+                                    let avail = ui.available_width();
+                                    let rm = ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut app.data.prefs.tts_custom_model,
                                         )
-                                        .changed()
-                                    {
+                                        .hint_text("kokoro")
+                                        .desired_width(avail.min(110.0).max(80.0)),
+                                    );
+                                    if rm.lost_focus() {
                                         app.save();
                                     }
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(
-                                                &mut app.data.prefs.tts_custom_voice,
-                                            )
-                                            .hint_text("af_heart")
-                                            .desired_width(120.0),
+                                    let rv = ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut app.data.prefs.tts_custom_voice,
                                         )
-                                        .changed()
-                                    {
+                                        .hint_text("af_heart")
+                                        .desired_width(avail.min(120.0).max(80.0)),
+                                    );
+                                    if rv.lost_focus() {
                                         app.save();
                                     }
                                 });
                             });
                             label_row(ui, tokens, "API key (optional)", |ui| {
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(
-                                            &mut app.data.prefs.tts_custom_api_key,
-                                        )
-                                        .password(true)
-                                        .desired_width(240.0),
+                                let w = ui.available_width().min(240.0).max(120.0);
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut app.data.prefs.tts_custom_api_key,
                                     )
-                                    .changed()
-                                {
+                                    .password(true)
+                                    .desired_width(w),
+                                );
+                                if r.lost_focus() {
                                     app.save();
                                 }
                             });
@@ -1753,7 +1768,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 muted_note(
                     ui,
                     tokens,
-                    "Note: Native egui opens external dictionary/YouGlish links in your OS browser (use M for the built-in quick translator popup).".to_string(),
+                    "Note: Native egui opens external dictionary/YouGlish links in your OS browser (press Ctrl+Shift+M anywhere or M with Offline/Argos enabled for the built-in Quick Translator popup).".to_string(),
                 );
                 // YouGlish open mode (production `youglishMode`).
                 label_row(ui, tokens, &tr(app, "settings.youglishMode", "YouGlish mode"), |ui| {
@@ -1915,7 +1930,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         let buf = draft.get_or_insert_with(|| app.data.prefs.ai_model.clone());
                         ui.add(
                             egui::TextEdit::singleline(buf)
-                                .desired_width(220.0)
+                                .desired_width(ui.available_width().min(220.0).max(120.0))
                                 .hint_text("gpt-4o-mini"),
                         );
                         model_typed = buf.clone();
@@ -2098,23 +2113,29 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let selected_label = match current.as_str() {
                         "deepl" => "DeepL".to_string(),
                         "lmstudio" => "LM Studio".to_string(),
-                        "offline" => "Offline (Argos)".to_string(),
+                        "offline" => "Offline (Argos / CTranslate2)".to_string(),
                         "google" => "Google".to_string(),
-                        // Production's "offline" (and any unknown value)
-                        // round-trips verbatim; show it instead of
-                        // falsely claiming Google.
                         other => other.to_string(),
                     };
                     let mut chosen: Option<String> = None;
                     egui::ComboBox::from_id_salt("settings-translation-provider")
                         .selected_text(selected_label)
                         .show_ui(ui, |ui| {
-                            for (code, label) in [
-                                ("google", "Google"),
-                                ("deepl", "DeepL"),
-                                ("lmstudio", "LM Studio"),
-                                ("offline", "Offline (Argos — unavailable in native)"),
-                            ] {
+                            let providers: &[(&str, &str)] = if cfg!(target_os = "android") {
+                                &[
+                                    ("google", "Google"),
+                                    ("deepl", "DeepL"),
+                                    ("lmstudio", "LM Studio"),
+                                ]
+                            } else {
+                                &[
+                                    ("google", "Google"),
+                                    ("deepl", "DeepL"),
+                                    ("lmstudio", "LM Studio"),
+                                    ("offline", "Offline (Argos / CTranslate2)"),
+                                ]
+                            };
+                            for &(code, label) in providers {
                                 if ui.selectable_label(current == code, label).clicked() {
                                     chosen = Some(code.to_string());
                                 }
@@ -2174,22 +2195,30 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let dl_slot = PACK_DL_RX.get_or_init(|| Mutex::new(None));
                     let from_slot = PACK_FROM.get_or_init(|| Mutex::new("en".to_string()));
                     let to_slot = PACK_TO.get_or_init(|| Mutex::new("de".to_string()));
-                    let mut dl_done: Option<String> = None;
+                    let mut dl_done: Option<(bool, String)> = None;
                     let mut dl_busy = false;
                     {
                         let mut g = dl_slot.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(rx) = g.as_ref() {
                             match rx.try_recv() {
-                                Ok(Ok(msg)) | Ok(Err(msg)) => {
+                                Ok(Ok(msg)) => {
                                     *g = None;
-                                    dl_done = Some(msg);
+                                    dl_done = Some((true, msg));
+                                }
+                                Ok(Err(msg)) => {
+                                    *g = None;
+                                    dl_done = Some((false, msg));
                                 }
                                 Err(std::sync::mpsc::TryRecvError::Disconnected) => *g = None,
                                 Err(std::sync::mpsc::TryRecvError::Empty) => dl_busy = true,
                             }
                         }
                     }
-                    if let Some(msg) = dl_done {
+                    if let Some((ok, msg)) = dl_done {
+                        if ok {
+                            app.data.prefs.offline_translator = true;
+                            app.save();
+                        }
                         app.set_status(msg);
                     }
                     ui.add_space(6.0);
@@ -2251,12 +2280,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             let fc = from_code.clone();
                             let tc = to_code.clone();
                             std::thread::spawn(move || {
-                                let msg = match crate::offline_translator::install_pair(&fc, &tc) {
-                                    Ok(true) => format!("Installed offline pack {fc}→{tc}."),
-                                    Ok(false) => format!("Offline pack {fc}→{tc} already installed."),
-                                    Err(e) => format!("Offline pack install failed: {e}"),
+                                let res = match crate::offline_translator::install_pair(&fc, &tc) {
+                                    Ok(true) => Ok(format!("Installed offline pack {fc}→{tc}.")),
+                                    Ok(false) => Ok(format!("Offline pack {fc}→{tc} already installed.")),
+                                    Err(e) => Err(format!("Offline pack install failed: {e}")),
                                 };
-                                let _ = tx.send(Ok(msg));
+                                let _ = tx.send(res);
                             });
                         }
                     });
@@ -2275,7 +2304,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         let buf = draft.get_or_insert_with(|| app.data.prefs.deepl_api_key.clone());
                         ui.add(
                             egui::TextEdit::singleline(buf)
-                                .desired_width(320.0)
+                                .desired_width(ui.available_width().min(320.0).max(120.0))
                                 .password(true)
                                 .hint_text("DeepL-Auth-Key …"),
                         );
@@ -2292,7 +2321,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             draft.get_or_insert_with(|| app.data.prefs.lmstudio_endpoint.clone());
                         ui.add(
                             egui::TextEdit::singleline(buf)
-                                .desired_width(320.0)
+                                .desired_width(ui.available_width().min(320.0).max(120.0))
                                 .hint_text("http://127.0.0.1:1234/v1/chat/completions"),
                         );
                         lm_endpoint_typed = buf.clone();
@@ -2310,7 +2339,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .get_or_insert_with(|| app.data.prefs.lmstudio_model.clone());
                             ui.add(
                                 egui::TextEdit::singleline(buf)
-                                    .desired_width(260.0)
+                                    .desired_width(ui.available_width().min(260.0).max(120.0))
                                     .hint_text(tr(
                                         app,
                                         "settings.lmStudioModelPlaceholder",
@@ -2410,9 +2439,60 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 {
                     ui.add_space(6.0);
                     static RELOCATE_PENDING: OnceLock<Mutex<Option<std::path::PathBuf>>> = OnceLock::new();
+                    static RELOCATE_RX: OnceLock<
+                        Mutex<Option<(std::path::PathBuf, bool, std::sync::mpsc::Receiver<Result<crate::store::Store, String>>)>>,
+                    > = OnceLock::new();
                     let pending_slot = RELOCATE_PENDING.get_or_init(|| Mutex::new(None));
+                    let rx_slot = RELOCATE_RX.get_or_init(|| Mutex::new(None));
+                    let mut relocate_done: Option<(bool, std::path::PathBuf, Result<crate::store::Store, String>)> = None;
+                    let mut relocate_busy = false;
+                    {
+                        let mut g = rx_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((target, copy_flag, rx)) = g.as_ref() {
+                            match rx.try_recv() {
+                                Ok(res) => {
+                                    relocate_done = Some((*copy_flag, target.clone(), res));
+                                    *g = None;
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    *g = None;
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                    relocate_busy = true;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((copy_flag, target_dir, res)) = relocate_done {
+                        match res {
+                            Ok(new_store) => {
+                                app.store = new_store;
+                                clear_all_drafts();
+                                app.reload_from_disk();
+                                app.set_status(if copy_flag {
+                                    format!("Data relocated to {}.", target_dir.display())
+                                } else {
+                                    format!("Switched data folder to {}.", target_dir.display())
+                                });
+                            }
+                            Err(e) => app.set_status(format!(
+                                "{} {e}",
+                                tr(
+                                    app,
+                                    "settings.dataFolderChangeFailed",
+                                    "Could not change data folder."
+                                )
+                            )),
+                        }
+                    }
                     let pending_dir = pending_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if let Some(target_dir) = pending_dir {
+                    if relocate_busy {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Relocating local data…");
+                        });
+                        ui.ctx().request_repaint_after_secs(0.15);
+                    } else if let Some(target_dir) = pending_dir {
                         egui::Frame::new()
                             .fill(tokens.panel_strong)
                             .stroke(egui::Stroke::new(1.0, tokens.accent))
@@ -2426,35 +2506,31 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 ui.horizontal_wrapped(|ui| {
                                     if ui.button("Copy & switch now").clicked() {
                                         *pending_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                                        match app.store.relocate(&target_dir, true) {
-                                            Ok(()) => {
-                                                app.reload_from_disk();
-                                                app.set_status(format!(
-                                                    "Data relocated to {}.",
-                                                    target_dir.display()
-                                                ));
-                                            }
-                                            Err(e) => app.set_status(format!(
-                                                "{} {e}",
-                                                tr(app, "settings.dataFolderChangeFailed", "Could not change data folder.")
-                                            )),
-                                        }
+                                        let mut worker_store = app.store.clone_for_relocate();
+                                        let target_bg = target_dir.clone();
+                                        let (tx, rx) = std::sync::mpsc::channel();
+                                        *rx_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some((target_dir.clone(), true, rx));
+                                        std::thread::spawn(move || {
+                                            let res = worker_store
+                                                .relocate(&target_bg, true)
+                                                .map(|()| worker_store);
+                                            let _ = tx.send(res);
+                                        });
                                     }
                                     if ui.button("Switch without copying").clicked() {
                                         *pending_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                                        match app.store.relocate(&target_dir, false) {
-                                            Ok(()) => {
-                                                app.reload_from_disk();
-                                                app.set_status(format!(
-                                                    "Switched data folder to {}.",
-                                                    target_dir.display()
-                                                ));
-                                            }
-                                            Err(e) => app.set_status(format!(
-                                                "{} {e}",
-                                                tr(app, "settings.dataFolderChangeFailed", "Could not change data folder.")
-                                            )),
-                                        }
+                                        let mut worker_store = app.store.clone_for_relocate();
+                                        let target_bg = target_dir.clone();
+                                        let (tx, rx) = std::sync::mpsc::channel();
+                                        *rx_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some((target_dir.clone(), false, rx));
+                                        std::thread::spawn(move || {
+                                            let res = worker_store
+                                                .relocate(&target_bg, false)
+                                                .map(|()| worker_store);
+                                            let _ = tx.send(res);
+                                        });
                                     }
                                     if ui.button("Cancel").clicked() {
                                         *pending_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;

@@ -189,6 +189,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 "help.navKeys.escape",
                             ],
                         );
+                        ui.label(
+                            egui::RichText::new("•  Ctrl+Shift+M — Open Quick Translator popup anywhere · F5 — Reload from disk")
+                                .size(13.5)
+                                .color(tokens.ink),
+                        );
+                        ui.add_space(4.0);
                         subheading(ui, &tokens, app, "help.readerTitle");
                         bullets(
                             ui,
@@ -206,6 +212,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 "help.readerKeys.bookmark",
                             ],
                         );
+                        ui.label(
+                            egui::RichText::new("•  Ctrl+F / F3 / Shift+F3 — Find in text · R — Toggle in-text review · Ctrl+E — AI explanation · Continuous Scroll with clickable bookmark ticks")
+                                .size(13.5)
+                                .color(tokens.ink),
+                        );
+                        ui.add_space(4.0);
                         subheading(ui, &tokens, app, "help.focusTitle");
                         bullets(
                             ui,
@@ -254,6 +266,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 "help.flashcardsKeys.searchImage",
                             ],
                         );
+                        ui.label(
+                            egui::RichText::new("•  Swipe left/right on flashcards (Grade when revealed or Navigate only — configurable in Settings)")
+                                .size(13.5)
+                                .color(tokens.ink),
+                        );
+                        ui.add_space(4.0);
                         subheading(ui, &tokens, app, "help.editorTitle");
                         bullets(
                             ui,
@@ -278,10 +296,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 &[
                                     "help.supportWindows",
                                     "help.supportMac",
-                                    "help.supportLinux",
                                     "help.supportAndroid",
                                     "help.supportExternal",
                                 ],
+                            );
+                            ui.label(
+                                egui::RichText::new("•  Linux (native): runs natively with OpenGL/Vulkan via eframe/egui (no WebKitGTK 4.1 needed). Local data is stored in YAML records (native-state.yaml + records/v1) and native-ui-state.json.")
+                                    .size(13.5)
+                                    .color(tokens.ink),
+                            );
+                            ui.label(
+                                egui::RichText::new("•  TTS engines: 4-tier speech support — Edge Neural (online), Piper neural (.onnx offline), OpenAI-compatible endpoint (e.g. Kokoro), and OS native speech (WinRT / Android / say / espeak-ng).")
+                                    .size(13.5)
+                                    .color(tokens.ink),
                             );
                         },
                     );

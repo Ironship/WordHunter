@@ -67,6 +67,9 @@ fn ai_summary_state() -> &'static Mutex<AiSummaryState> {
 pub(crate) fn merged_activity_by_day(profile: &crate::model::Profile) -> BTreeMap<String, i64> {
     let mut merged = profile.reviews_by_day.clone();
     for w in profile.vocab.values() {
+        if w.status == VocabStatus::Ignored {
+            continue;
+        }
         let rev_day = w.last_reviewed_at.get(..10).filter(|d| iso_to_days(d).is_some());
         if let Some(d) = rev_day {
             if !profile.reviews_by_day.contains_key(d) {
@@ -139,7 +142,7 @@ fn cefr_level(count: i64, thresholds: &[i64; 6]) -> &'static str {
 }
 
 fn lang_prefix(app: &WordHunterApp) -> String {
-    app.current_lang()
+    crate::model::effective_learning_language(&app.data.prefs)
         .split(['-', '_'])
         .next()
         .unwrap_or("")
@@ -321,8 +324,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             } else if w.status == VocabStatus::Learning {
                 learning_count += 1;
             }
-            if srs::is_in_review_queue(w, auto_add_learning_only) && !w.next_date.is_empty() {
-                if let Some(next_days) = iso_to_days(&w.next_date) {
+            if srs::is_in_review_queue(w, auto_add_learning_only) {
+                let next_days = if w.next_date.is_empty() {
+                    Some(today_days)
+                } else {
+                    iso_to_days(&w.next_date)
+                };
+                if let Some(next_days) = next_days {
                     let diff = next_days - today_days;
                     if diff < 0 {
                         overdue += 1;
@@ -599,7 +607,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 painter.rect_filled(
                                     swatch,
                                     3.0,
-                                    heat_color(count, 4, tokens.panel_strong, tokens.accent),
+                                    heat_color(count, (1, 2, 3), tokens.panel_strong, tokens.accent),
                                 );
                             }
                             ui.label(
@@ -1005,7 +1013,7 @@ fn build_cumulative_series(
             .min(today_days);
         return vec![(start, total), (today_days, total)];
     }
-    let mut sorted = dated;
+    let mut sorted: Vec<i64> = dated.into_iter().map(|d| d.min(today_days)).collect();
     sorted.sort_unstable();
     let mut series: Vec<(i64, i64)> = Vec::new();
     let mut count = undated;
@@ -1019,7 +1027,7 @@ fn build_cumulative_series(
         }
         series.push((day, count));
     }
-    if series.last().map(|(d, _)| *d) != Some(today_days) {
+    if series.last().is_some_and(|(d, _)| *d < today_days) {
         series.push((today_days, total));
     }
     series
@@ -1153,11 +1161,19 @@ fn cefr_chart(
         .collect();
     for w in points.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let seg = egui::Rect::from_min_max(
-            egui::pos2(a.x.min(b.x), a.y.min(b.y)),
-            egui::pos2(a.x.max(b.x), plot.max.y),
-        );
-        painter.rect_filled(seg, egui::CornerRadius::ZERO, fill_color);
+        if (b.x - a.x).abs() > 0.1 {
+            let poly = vec![
+                egui::pos2(a.x, plot.max.y),
+                a,
+                b,
+                egui::pos2(b.x, plot.max.y),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                poly,
+                fill_color,
+                egui::Stroke::NONE,
+            ));
+        }
     }
 
     // Known+learning potential line (blue, translucent) behind the known line.
@@ -1182,6 +1198,7 @@ fn cefr_chart(
 
     // End labels (production: known count + CEFR estimate, and the
     // known+learning potential in blue above its end point).
+    let mut known_label_y: Option<f32> = None;
     if let Some(&last) = points.last() {
         let known_text = format!(
             "{} {}",
@@ -1195,6 +1212,7 @@ fn cefr_chart(
             (egui::Align2::LEFT_CENTER, last.x + 10.0)
         };
         let label_y = (last.y - 8.0).clamp(plot.min.y + 12.0, plot.max.y - 16.0);
+        known_label_y = Some(label_y);
         painter.text(
             egui::pos2(lx, label_y),
             anchor,
@@ -1229,7 +1247,12 @@ fn cefr_chart(
             } else {
                 (egui::Align2::LEFT_CENTER, last_pos.x + 10.0)
             };
-            let label_y = (last_pos.y - 8.0).clamp(plot.min.y + 8.0, plot.max.y - 24.0);
+            let mut label_y = (last_pos.y - 8.0).clamp(plot.min.y + 8.0, plot.max.y - 24.0);
+            if let Some(ky) = known_label_y {
+                if (label_y - ky).abs() < 26.0 {
+                    label_y = (ky - 20.0).max(plot.min.y + 8.0);
+                }
+            }
             painter.text(
                 egui::pos2(lx, label_y),
                 anchor,
@@ -1485,8 +1508,12 @@ pub(crate) fn paint_bar_chart(
                 tokens.muted,
             );
         }
+        let slot_rect = egui::Rect::from_min_max(
+            egui::pos2(plot.min.x + i as f32 * slot, plot.min.y),
+            egui::pos2(plot.min.x + (i + 1) as f32 * slot, plot.max.y),
+        );
         if let Some(pos) = response.hover_pos() {
-            if bar_rect.contains(pos) {
+            if slot_rect.contains(pos) {
                 hovered = Some(i);
             }
         }
@@ -1698,11 +1725,15 @@ pub(crate) fn due_forecast_bins(
         let mut total = 0i64;
         let mut latest = today_days;
         for e in entries {
-            if !srs::is_in_review_queue(e, auto_add_learning_only) || e.next_date.is_empty() {
+            if !srs::is_in_review_queue(e, auto_add_learning_only) {
                 continue;
             }
             total += 1;
-            let Some(nd) = iso_to_days(&e.next_date) else {
+            let nd = if e.next_date.is_empty() {
+                today_days
+            } else if let Some(d) = iso_to_days(&e.next_date) {
+                d
+            } else {
                 continue;
             };
             let delta = nd - today_days;
@@ -1714,7 +1745,8 @@ pub(crate) fn due_forecast_bins(
             *counts.entry(days_to_iso(nd)[..7].to_string()).or_insert(0) += 1;
         }
         let (ty, tm) = iso_year_month(today_days);
-        let (ly, lm) = iso_year_month(latest);
+        let (raw_ly, lm) = iso_year_month(latest);
+        let ly = raw_ly.min(ty + 50);
         let month_span = (ly - ty) * 12 + (lm - tm);
         let mut bins: Vec<ChartBin> = Vec::new();
         if month_span > 24 {
@@ -2079,7 +2111,7 @@ fn paint_scatter(
     height: f32,
 ) {
     let width = ui.available_width().max(160.0);
-    let (rect, _response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let painter = ui.painter().clone();
     let pad_left = 52.0;
     let pad_right = 20.0;
@@ -2126,6 +2158,8 @@ fn paint_scatter(
         egui::Stroke::new(1.0, tokens.line),
         egui::StrokeKind::Inside,
     );
+    let hover_pos = response.hover_pos();
+    let mut nearest: Option<(f32, egui::Pos2, f64, f64)> = None;
     for &(s, d) in points {
         let x = plot.min.x + (d / 10.0) as f32 * plot.width();
         let y = plot.max.y - (s / axis_max) as f32 * plot.height();
@@ -2135,6 +2169,34 @@ fn paint_scatter(
         );
         painter.circle_filled(pos, 4.0, tokens.blue);
         painter.circle_filled(pos, 2.5, tokens.panel_strong);
+        if let Some(hp) = hover_pos {
+            let dist = hp.distance(pos);
+            if dist <= 12.0 && nearest.is_none_or(|(best, _, _, _)| dist < best) {
+                nearest = Some((dist, pos, s, d));
+            }
+        }
+    }
+    if let Some((_, pos, s, d)) = nearest {
+        let text = format!("S: {s:.1}d · D: {d:.1}");
+        let galley = painter.layout_no_wrap(text, egui::FontId::proportional(11.0), tokens.ink);
+        let mut tip = egui::Rect::from_min_size(
+            pos + egui::vec2(10.0, -24.0),
+            galley.size() + egui::vec2(12.0, 8.0),
+        );
+        if tip.max.x > rect.max.x {
+            tip = tip.translate(egui::vec2(rect.max.x - tip.max.x, 0.0));
+        }
+        if tip.min.y < rect.min.y {
+            tip = tip.translate(egui::vec2(0.0, rect.min.y - tip.min.y));
+        }
+        painter.rect_filled(tip, 4.0, tokens.panel_strong);
+        painter.rect_stroke(
+            tip,
+            4.0,
+            egui::Stroke::new(1.0, tokens.line),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(tip.min + egui::vec2(6.0, 4.0), galley, tokens.ink);
     }
 }
 
@@ -2247,7 +2309,7 @@ fn charts_grid(
     let reviews_by_day = app
         .data
         .profile()
-        .map(|p| p.reviews_by_day.clone())
+        .map(merged_activity_by_day)
         .unwrap_or_default();
     let weekday = weekday_counts(entries, &reviews_by_day);
     let (young, mature) = mature_young_counts(entries);
@@ -2461,23 +2523,23 @@ fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 + (b as f32 - a as f32) * t).round() as u8
 }
 
-/// Heat color for a day: empty = faint panel color, otherwise 4 quartile
-/// buckets relative to `max_count` blending toward the active theme `accent`.
+/// Heat color for a day: empty = faint panel color, otherwise 4 real quartile
+/// buckets `(p25, p50, p75)` across non-zero days blending toward `accent`.
 fn heat_color(
     count: i64,
-    max_count: i64,
+    quartiles: (i64, i64, i64),
     empty: egui::Color32,
     accent: egui::Color32,
 ) -> egui::Color32 {
-    if count <= 0 || max_count <= 0 {
+    if count <= 0 {
         return empty;
     }
-    let ratio = count as f32 / max_count as f32;
-    let t = if ratio <= 0.25 {
+    let (p25, p50, p75) = quartiles;
+    let t = if count <= p25 {
         0.30
-    } else if ratio <= 0.50 {
+    } else if count <= p50 {
         0.52
-    } else if ratio <= 0.75 {
+    } else if count <= p75 {
         0.74
     } else {
         1.0
@@ -2512,12 +2574,20 @@ pub(crate) fn heatmap(
     let labels_h: f32 = 16.0;
     let show_year = total_slots > 420;
     let size = egui::vec2(cols * step - gap, labels_h + 7.0 * step - gap);
-    let max_count = reviews
+    let mut nonzero: Vec<i64> = reviews
         .iter()
-        .filter(|(iso, _)| iso_to_days(iso).is_some_and(|d| d >= first_day && d <= today_days))
+        .filter(|(iso, c)| {
+            **c > 0 && iso_to_days(iso).is_some_and(|d| d >= first_day && d <= today_days)
+        })
         .map(|(_, c)| *c)
-        .max()
-        .unwrap_or(0);
+        .collect();
+    nonzero.sort_unstable();
+    let quartiles = if nonzero.is_empty() {
+        (1, 2, 3)
+    } else {
+        let q = |num: usize| nonzero[(nonzero.len().saturating_sub(1) * num) / 4];
+        (q(1), q(2), q(3))
+    };
     let scroll_id = ui.scope_id().with(("heatmap-scroll", days));
     let mut scroll = egui::ScrollArea::horizontal()
         .id_salt(scroll_id)
@@ -2530,8 +2600,12 @@ pub(crate) fn heatmap(
     scroll.show(ui, |ui| {
         let (_, outer) = ui.allocate_space(size);
         let rect = egui::Rect::from_min_max(outer.min + egui::vec2(0.0, labels_h), outer.max);
+        let clip = ui.clip_rect();
         let empty = ui.visuals().faint_bg_color;
-        let hover = ui.ctx().input(|i| i.pointer.hover_pos());
+        let hover = ui
+            .ctx()
+            .input(|i| i.pointer.hover_pos())
+            .filter(|pos| clip.contains(*pos));
         let painter = ui.painter().clone();
         let mut tooltip: Option<String> = None;
 
@@ -2585,7 +2659,7 @@ pub(crate) fn heatmap(
                 rect.min + egui::vec2(col * step, row * step),
                 rect.min + egui::vec2(col * step + cell, row * step + cell),
             );
-            painter.rect_filled(cell_rect, 2.0, heat_color(count, max_count, empty, accent));
+            painter.rect_filled(cell_rect, 2.0, heat_color(count, quartiles, empty, accent));
             if let Some(pos) = hover {
                 if cell_rect.contains(pos) {
                     tooltip = Some(format!("{iso}: {count}"));
@@ -2597,11 +2671,19 @@ pub(crate) fn heatmap(
             let text_w = 12.0 + text.chars().count() as f32 * 6.4;
             let mut bg =
                 egui::Rect::from_min_size(pos + egui::vec2(10.0, 10.0), egui::vec2(text_w, 20.0));
-            if bg.max.x > rect.max.x {
-                bg = bg.translate(egui::vec2(-(bg.max.x - rect.max.x), 0.0));
+            let max_x = clip.max.x.min(rect.max.x);
+            let max_y = clip.max.y.min(rect.max.y);
+            if bg.max.x > max_x {
+                bg = bg.translate(egui::vec2(-(bg.max.x - max_x), 0.0));
             }
-            if bg.max.y > rect.max.y {
-                bg = bg.translate(egui::vec2(0.0, -(bg.max.y - rect.max.y)));
+            if bg.max.y > max_y {
+                bg = bg.translate(egui::vec2(0.0, -(bg.max.y - max_y)));
+            }
+            if bg.min.x < clip.min.x {
+                bg = bg.translate(egui::vec2(clip.min.x - bg.min.x, 0.0));
+            }
+            if bg.min.y < clip.min.y {
+                bg = bg.translate(egui::vec2(0.0, clip.min.y - bg.min.y));
             }
             painter.rect_filled(
                 bg,

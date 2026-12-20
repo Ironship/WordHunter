@@ -55,6 +55,13 @@ struct VocabUiState {
     inline_tx_drafts: std::collections::HashMap<String, String>,
     /// Debounced inline translation save queue: `(key, value, deadline)`.
     inline_tx_debounce: Option<(String, String, std::time::Instant)>,
+    /// Key whose inline edit was persisted via `save_without_vocab_rev()` while focused
+    /// (triggers `app.save()` / re-sort once blurred).
+    inline_tx_dirty_blur: Option<String>,
+    /// Measured mobile stacked-card heights keyed by vocab key for stable scroll culling.
+    mobile_card_heights: std::collections::HashMap<String, f32>,
+    mobile_card_width_bucket: i32,
+    mobile_card_rev: u64,
     /// Pending background auto-translation worker triggered by quick status click.
     auto_tx_rx: Option<std::sync::mpsc::Receiver<(String, String, String, Result<String, String>)>>,
     /// Wikipedia image picker state inside the Vocab edit/add modal.
@@ -100,6 +107,10 @@ impl Default for VocabUiState {
             editor_confirm_delete: false,
             inline_tx_drafts: std::collections::HashMap::new(),
             inline_tx_debounce: None,
+            inline_tx_dirty_blur: None,
+            mobile_card_heights: std::collections::HashMap::new(),
+            mobile_card_width_bucket: 0,
+            mobile_card_rev: 0,
             auto_tx_rx: None,
             img_picker_open: false,
             img_picker_loading: false,
@@ -530,6 +541,7 @@ fn vocab_columns(avail: f32) -> VocabCols {
 }
 
 /// Close any open Vocabulary modal on Android Back / desktop Escape.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn try_close_modal_on_back() -> bool {
     let mut state = lock_state();
     if state.img_picker_open {
@@ -570,6 +582,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 entry.translation_source = "auto".to_string();
                                 entry.translation_language = target_code;
                                 entry.updated_at = now_iso();
+                                state.inline_tx_drafts.remove(&tx_key);
                                 app.save();
                             }
                         }
@@ -606,29 +619,39 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
 
     // Page title/eyebrow come from the app shell header.
 
-    let lang = crate::model::effective_learning_language(&app.data.prefs);
-    let base_lang = lang
+    let profile_key = app.current_lang();
+    let iso_lang = crate::model::effective_learning_language(&app.data.prefs);
+    let base_lang = iso_lang
         .split(['-', '_'])
         .next()
-        .unwrap_or(lang.as_str())
+        .unwrap_or(iso_lang.as_str())
         .to_ascii_lowercase();
-    if state.last_lang != lang || state.last_reset_epoch != app.reset_epoch {
-        state.last_lang = lang.clone();
+    let offline_tx_dict = app.data.prefs.offline_translator
+        && app.data.prefs.argos_as_dict
+        && matches!(
+            app.data.prefs.translation_provider.as_str(),
+            "offline" | "argos"
+        );
+    let mut quick_translate_word: Option<String> = None;
+    if state.last_lang != profile_key || state.last_reset_epoch != app.reset_epoch {
+        state.last_lang = profile_key.clone();
         state.last_reset_epoch = app.reset_epoch;
         state.source_filter = None;
         state.source_token_cache = None;
         state.inline_tx_drafts.clear();
+        state.inline_tx_dirty_blur = None;
+        state.mobile_card_heights.clear();
         state.cached_sig = None;
     }
     let cache_sig = (
-        lang.clone(),
+        profile_key.clone(),
         app.data_rev,
         state.search.clone(),
         state.source_filter.clone(),
         state.status_filter.clone(),
     );
     if state.cached_sig.as_ref() != Some(&cache_sig) {
-        let profile = app.data.profiles.get(&lang);
+        let profile = app.data.profiles.get(&profile_key);
         let (counts, total) = match profile {
             Some(profile) => {
                 let mut counts = [0usize; 4];
@@ -648,13 +671,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let hidden_builtins: std::collections::HashSet<&str> = profile
             .map(|p| p.hidden_built_in_books.iter().map(|s| s.as_str()).collect())
             .unwrap_or_default();
-        let mut source_books: Vec<(String, String)> = crate::starter_books::for_lang(&lang)
+        let mut source_books: Vec<(String, String)> = crate::starter_books::for_lang(&profile_key)
             .into_iter()
             .filter(|b| !hidden_builtins.contains(b.id.as_str()))
             .map(|b| (b.id.clone(), b.title.clone()))
             .collect();
         for t in &app.data.texts {
-            if t.language.trim().is_empty() || t.language.eq_ignore_ascii_case(&lang) {
+            if t.language.trim().is_empty() || t.language.eq_ignore_ascii_case(&profile_key) {
                 source_books.push((t.id.clone(), t.title.clone()));
             }
         }
@@ -680,9 +703,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .is_some_and(|(id, len, a, _, _)| id == wanted_id && *len == clen && a == algo);
                 if !hit {
                     let mut set = std::collections::HashSet::new();
-                    tokenizer::for_each_token(&content, &lang, Some(algo.as_str()), |kind, tok| {
+                    tokenizer::for_each_token(&content, &iso_lang, Some(algo.as_str()), |kind, tok| {
                         if kind == tokenizer::TokenKind::Word {
-                            set.insert(tokenizer::vocabulary_word_key(tok, &lang));
+                            set.insert(tokenizer::vocabulary_word_key(tok, &iso_lang));
                         }
                     });
                     let folded = fold_search_text(&content);
@@ -797,6 +820,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut dictionary_url_to_open: Option<String> = None;
     let mut quick_status_request: Option<(String, VocabStatus)> = None;
     let mut inline_tx_commit: Option<(String, String)> = None;
+    let mut inline_tx_blur_commit = false;
+    let mut inline_tx_focused_key: Option<String> = None;
     let mut confirmed_delete_key: Option<String> = None;
 
     // Poll Android SAF export outcomes if any were launched from the header icons.
@@ -1182,6 +1207,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut next_armed_delete = state.armed_delete_key.clone();
     let mut inline_tx_drafts_local = state.inline_tx_drafts.clone();
     let mut next_tx_debounce = state.inline_tx_debounce.clone();
+    let mut mobile_card_heights_local = std::mem::take(&mut state.mobile_card_heights);
+    let mut next_mobile_bucket = state.mobile_card_width_bucket;
+    let mut next_mobile_rev = state.mobile_card_rev;
     let mut row_action_note: Option<String> = None;
     let _ = &mut row_action_note;
     let rows_slice: &[VocabRow] = &state.cached_rows;
@@ -1201,13 +1229,30 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let total_row_w = ui.available_width();
+                    let w_bucket = (total_row_w / 16.0).round() as i32;
+                    if w_bucket != next_mobile_bucket || app.data_rev != next_mobile_rev {
+                        mobile_card_heights_local.clear();
+                        next_mobile_bucket = w_bucket;
+                        next_mobile_rev = app.data_rev;
+                    }
+                    let inner_card_w = (total_row_w - 22.0).max(200.0);
                     let min_row_h = 72.0;
                     let mut cursor_y = 0.0_f32;
                     for (row_idx, row) in rows_slice.iter().enumerate() {
                         if mobile_cards {
-                            let est_h = if row.example.is_empty() { 154.0 } else { 184.0 };
-                            let visible = cursor_y + est_h >= viewport.top() - 160.0
-                                && cursor_y <= viewport.bottom() + 160.0;
+                            let btn_rows_extra = if inner_card_w < 368.0 { 46.0 } else { 0.0 };
+                            let ex_extra = if row.example.is_empty() {
+                                0.0
+                            } else {
+                                (estimated_lines(&row.example, inner_card_w, 6.2) as f32 * 16.0) + 6.0
+                            };
+                            let fallback_h = 192.0 + btn_rows_extra + ex_extra;
+                            let est_h = mobile_card_heights_local
+                                .get(&row.key)
+                                .copied()
+                                .unwrap_or(fallback_h);
+                            let visible = cursor_y + est_h >= viewport.top() - 180.0
+                                && cursor_y <= viewport.bottom() + 180.0;
                             cursor_y += est_h + 8.0;
                             if !visible {
                                 ui.add_space(est_h + 8.0);
@@ -1215,6 +1260,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             }
                             let is_selected =
                                 app.selected_word_key.as_deref() == Some(row.key.as_str());
+                            let is_session = app.is_session_added(&profile_key, &row.key);
                             let armed = next_armed_delete.as_deref() == Some(row.key.as_str());
                             let status_color = match row.status {
                                 VocabStatus::New => tokens.red,
@@ -1222,9 +1268,26 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 VocabStatus::Known => tokens.green,
                                 VocabStatus::Ignored => tokens.muted,
                             };
-                            egui::Frame::new()
+                            let today_days =
+                                crate::model::iso_to_days(&crate::model::today_iso()).unwrap_or(0);
+                            let start_iso = if !row.learning_started_at.is_empty() {
+                                &row.learning_started_at
+                            } else {
+                                &row.added_at
+                            };
+                            let elapsed_days = start_iso
+                                .get(..10)
+                                .and_then(crate::model::iso_to_days)
+                                .map(|d| today_days - d)
+                                .unwrap_or(0);
+                            let ready_for_known = row.encounter_count >= 5
+                                && elapsed_days >= 14
+                                && row.status == VocabStatus::Learning;
+                            let card_frame = egui::Frame::new()
                                 .fill(if is_selected {
                                     tokens.accent.gamma_multiply(0.10)
+                                } else if is_session {
+                                    tokens.accent.gamma_multiply(0.06)
                                 } else {
                                     tokens.panel_strong
                                 })
@@ -1232,20 +1295,33 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .corner_radius(egui::CornerRadius::same(8))
                                 .inner_margin(egui::Margin::same(10))
                                 .show(ui, |ui| {
-                                    ui.set_width((total_row_w - 22.0).max(200.0));
+                                    ui.set_width(inner_card_w);
                                     ui.horizontal(|ui| {
-                                        let word_resp = ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(truncate(&row.headword, 28))
-                                                    .size(16.0)
-                                                    .strong()
-                                                    .color(tokens.ink),
-                                            )
-                                            .sense(egui::Sense::click()),
-                                        );
-                                        if word_resp.clicked() {
-                                            clicked_key = Some(row.key.clone());
-                                        }
+                                        ui.vertical(|ui| {
+                                            let word_resp = ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(truncate(&row.headword, 28))
+                                                        .size(16.0)
+                                                        .strong()
+                                                        .color(tokens.ink),
+                                                )
+                                                .sense(egui::Sense::click()),
+                                            );
+                                            if ready_for_known {
+                                                ui.label(
+                                                    egui::RichText::new(tr_fallback(
+                                                        app,
+                                                        "vocab.readyForKnown",
+                                                        "Ready for Known",
+                                                    ))
+                                                    .size(10.0)
+                                                    .color(tokens.green),
+                                                );
+                                            }
+                                            if word_resp.clicked() {
+                                                clicked_key = Some(row.key.clone());
+                                            }
+                                        });
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -1282,10 +1358,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             .corner_radius(egui::CornerRadius::same(6))
                                             .inner_margin(egui::Margin::symmetric(6, 4))
                                     };
+                                    let tx_id = ui.make_persistent_id(("vocab-inline-tx", &row.key));
                                     let tx_resp = tx_frame
                                         .show(ui, |ui| {
                                             ui.add(
                                                 egui::TextEdit::multiline(draft)
+                                                    .id(tx_id)
                                                     .desired_rows(2)
                                                     .frame(egui::Frame::NONE)
                                                     .hint_text(tr_fallback(
@@ -1297,6 +1375,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             )
                                         })
                                         .inner;
+                                    if tx_resp.has_focus() {
+                                        inline_tx_focused_key = Some(row.key.clone());
+                                    }
                                     if tx_resp.changed() && draft.trim() != row.translation.trim() {
                                         next_tx_debounce = Some((
                                             row.key.clone(),
@@ -1305,10 +1386,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 + std::time::Duration::from_millis(350),
                                         ));
                                     }
-                                    if tx_resp.lost_focus() && draft.trim() != row.translation.trim() {
-                                        next_tx_debounce = None;
-                                        inline_tx_commit =
-                                            Some((row.key.clone(), draft.trim().to_string()));
+                                    if tx_resp.lost_focus() {
+                                        if draft.trim() != row.translation.trim() {
+                                            next_tx_debounce = None;
+                                            inline_tx_commit =
+                                                Some((row.key.clone(), draft.trim().to_string()));
+                                            inline_tx_blur_commit = true;
+                                        } else if state.inline_tx_dirty_blur.as_deref() == Some(row.key.as_str()) {
+                                            inline_tx_blur_commit = true;
+                                        }
                                     }
                                     if !row.example.is_empty() {
                                         ui.add_space(4.0);
@@ -1327,7 +1413,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             clicked_key = Some(row.key.clone());
                                         }
                                         if icon_button(ui, tokens.panel, tokens.line, calm_fg, crate::svg_assets::UiIcon::Speaker, btn_sz).on_hover_text("Speak").clicked() {
-                                            speak_request = Some((row.headword.clone(), base_lang.clone()));
+                                            speak_request = Some((row.headword.clone(), iso_lang.clone()));
                                         }
                                         if icon_button(ui, tokens.panel, tokens.line, calm_fg, crate::svg_assets::UiIcon::Video, btn_sz).on_hover_text("YouGlish").clicked() {
                                             dictionary_url_to_open = Some(format!(
@@ -1335,6 +1421,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 percent_encode(&row.word),
                                                 youglish_lang_name(&base_lang)
                                             ));
+                                        }
+                                        if icon_button(ui, tokens.panel, tokens.line, calm_fg, crate::svg_assets::UiIcon::Book, btn_sz).on_hover_text("Dictionary").clicked() {
+                                            if offline_tx_dict {
+                                                quick_translate_word = Some(row.word.clone());
+                                            } else {
+                                                let url = if dictionary_template.trim().is_empty() {
+                                                    crate::model::default_dictionary_url(&iso_lang)
+                                                        .replace("{{word}}", &percent_encode(&row.word))
+                                                } else {
+                                                    dictionary_template.replace(
+                                                        "{{word}}",
+                                                        &percent_encode(&row.word),
+                                                    )
+                                                };
+                                                dictionary_url_to_open = Some(url);
+                                            }
                                         }
                                         if icon_button(
                                             ui,
@@ -1375,6 +1477,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         }
                                     });
                                 });
+                            mobile_card_heights_local
+                                .insert(row.key.clone(), card_frame.response.rect.height());
                             ui.add_space(8.0);
                             continue;
                         }
@@ -1409,7 +1513,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         ui.add_space(6.0);
                         let is_selected =
                             app.selected_word_key.as_deref() == Some(row.key.as_str());
-                        let is_session = app.is_session_added(&lang, &row.key);
+                        let is_session = app.is_session_added(&profile_key, &row.key);
                         let armed = next_armed_delete.as_deref() == Some(row.key.as_str());
                         let status_color = match row.status {
                             VocabStatus::New => tokens.red,
@@ -1545,10 +1649,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     } else {
                                         egui::Frame::NONE
                                     };
+                                    let tx_id = ui.make_persistent_id(("vocab-inline-tx", &row.key));
                                     let tx_resp = frame
                                         .show(ui, |ui| {
                                             ui.add(
                                                 egui::TextEdit::singleline(draft)
+                                                    .id(tx_id)
                                                     .frame(egui::Frame::NONE)
                                                     .hint_text(tr_fallback(
                                                         app,
@@ -1559,7 +1665,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             )
                                         })
                                         .inner;
-                                    let enter = tx_resp.has_focus()
+                                    if tx_resp.has_focus() {
+                                        inline_tx_focused_key = Some(row.key.clone());
+                                    }
+                                    let enter = tx_resp.lost_focus()
                                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                     if tx_resp.changed() && draft.trim() != row.translation.trim() {
                                         next_tx_debounce = Some((
@@ -1569,12 +1678,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 + std::time::Duration::from_millis(350),
                                         ));
                                     }
-                                    if (tx_resp.lost_focus() || enter)
-                                        && draft.trim() != row.translation.trim()
-                                    {
-                                        next_tx_debounce = None;
-                                        inline_tx_commit =
-                                            Some((row.key.clone(), draft.trim().to_string()));
+                                    if tx_resp.lost_focus() || enter {
+                                        if draft.trim() != row.translation.trim() {
+                                            next_tx_debounce = None;
+                                            inline_tx_commit =
+                                                Some((row.key.clone(), draft.trim().to_string()));
+                                            inline_tx_blur_commit = true;
+                                        } else if state.inline_tx_dirty_blur.as_deref() == Some(row.key.as_str()) {
+                                            inline_tx_blur_commit = true;
+                                        }
                                     }
                                     ui.add_space(
                                         (cols.translation - tx_resp.rect.width()).max(0.0),
@@ -1644,7 +1756,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             .clicked()
                                             {
                                                 speak_request =
-                                                    Some((row.headword.clone(), base_lang.clone()));
+                                                    Some((row.headword.clone(), iso_lang.clone()));
                                             }
                                             if icon_button(
                                                 ui,
@@ -1761,19 +1873,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             .on_hover_text("Dictionary")
                                             .clicked()
                                             {
-                                                let url = if dictionary_template.trim().is_empty() {
-                                                    format!(
-                                                        "https://{}.wiktionary.org/wiki/{}",
-                                                        percent_encode(&base_lang),
-                                                        percent_encode(&row.word)
-                                                    )
+                                                if offline_tx_dict {
+                                                    quick_translate_word = Some(row.word.clone());
                                                 } else {
-                                                    dictionary_template.replace(
-                                                        "{{word}}",
-                                                        &percent_encode(&row.word),
-                                                    )
-                                                };
-                                                dictionary_url_to_open = Some(url);
+                                                    let url = if dictionary_template.trim().is_empty() {
+                                                        crate::model::default_dictionary_url(&iso_lang)
+                                                            .replace("{{word}}", &percent_encode(&row.word))
+                                                    } else {
+                                                        dictionary_template.replace(
+                                                            "{{word}}",
+                                                            &percent_encode(&row.word),
+                                                        )
+                                                    };
+                                                    dictionary_url_to_open = Some(url);
+                                                }
                                             }
                                             if armed {
                                                 if ui
@@ -1809,9 +1922,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             state.inline_tx_drafts = inline_tx_drafts_local;
             state.inline_tx_debounce = next_tx_debounce;
             state.armed_delete_key = next_armed_delete;
+            state.mobile_card_heights = mobile_card_heights_local;
+            state.mobile_card_width_bucket = next_mobile_bucket;
+            state.mobile_card_rev = next_mobile_rev;
             let _ = total_filtered;
         });
 
+    if let Some(word) = quick_translate_word {
+        app.open_quick_translator(Some(word));
+    }
     if let Some(key) = clicked_key {
         state.armed_delete_key = None;
         state.adding = false;
@@ -1836,7 +1955,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     }
     if let Some((tx_key, tx_val)) = inline_tx_commit {
-        if let Some(target) = app.data.profiles.get_mut(&lang).and_then(|p| p.vocab.get_mut(&tx_key)) {
+        let keep_sort_stable = !inline_tx_blur_commit
+            && inline_tx_focused_key.as_deref() == Some(tx_key.as_str());
+        if let Some(target) = app
+            .data
+            .profiles
+            .get_mut(&profile_key)
+            .and_then(|p| p.vocab.get_mut(&tx_key))
+        {
             let cleared_auto = tx_val.is_empty() && !target.translation.trim().is_empty();
             target.translation = tx_val;
             target.translation_source.clear();
@@ -1844,8 +1970,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             target.translation_auto_rejected = cleared_auto;
             target.updated_at = now_iso();
         }
-        app.save();
+        if keep_sort_stable {
+            state.inline_tx_dirty_blur = Some(tx_key);
+            app.save_without_vocab_rev();
+        } else {
+            state.inline_tx_dirty_blur = None;
+            app.save();
+        }
         app.set_status("Translation saved.");
+    } else if inline_tx_blur_commit && state.inline_tx_dirty_blur.take().is_some() {
+        app.save();
     }
     if export_txt_clicked {
         if state.cached_rows.is_empty() {
@@ -1921,12 +2055,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let mut changed = false;
         let mut auto_tx_word: Option<String> = None;
         let target_lang = crate::views::reader::effective_translation_target(&app.data.prefs);
+        let provider_lower = app.data.prefs.translation_provider.trim().to_ascii_lowercase();
+        let can_auto_tx = match provider_lower.as_str() {
+            "offline" | "argos" => crate::offline_translator::has_pack_or_pivot(&iso_lang, &target_lang),
+            "lmstudio" | "lm_studio" | "lm-studio" => !app.data.prefs.lmstudio_model.trim().is_empty(),
+            "deepl" => app.data.prefs.online_auto_allowed() && !app.data.prefs.deepl_api_key.trim().is_empty(),
+            _ => app.data.prefs.online_auto_allowed(),
+        };
         {
             let profile = app
                 .data
                 .profiles
-                .entry(lang.clone())
-                .or_insert_with(|| crate::model::Profile::new(&lang, &lang));
+                .entry(profile_key.clone())
+                .or_insert_with(|| crate::model::Profile::new(&profile_key, &profile_key));
             if let Some(target) = profile.vocab.get_mut(&q_key) {
                 changed = crate::srs::set_entry_status(target, q_status) != q_status;
                 let stale = !target.translation_source.is_empty()
@@ -1934,10 +2075,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     && !target
                         .translation_language
                         .eq_ignore_ascii_case(&target_lang);
-                if (target.translation.trim().is_empty() || stale)
+                if q_status != VocabStatus::Ignored
+                    && (target.translation.trim().is_empty() || stale)
                     && !target.translation_auto_rejected
                     && app.data.prefs.auto_translate_words
-                    && app.data.prefs.online_auto_allowed()
+                    && can_auto_tx
                     && !target_lang.is_empty()
                 {
                     auto_tx_word = Some(if target.word.is_empty() {
@@ -1958,8 +2100,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 let deepl_key = app.data.prefs.deepl_api_key.clone();
                 let lm_endpoint = app.data.prefs.lmstudio_endpoint.clone();
                 let lm_model = app.data.prefs.lmstudio_model.clone();
-                let src_lang = lang.clone();
-                let tx_lang = lang.clone();
+                let src_lang = iso_lang.clone();
+                let tx_lang = profile_key.clone();
                 let tx_key = q_key.clone();
                 let to_lang = target_lang.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -2010,6 +2152,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             })
             .unwrap_or_else(|| key.clone());
         app.data.profile_mut().vocab.remove(&key);
+        state.inline_tx_drafts.remove(&key);
         if app.selected_word_key.as_deref() == Some(key.as_str()) {
             app.selected_word_key = None;
         }
@@ -2026,11 +2169,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let sync_id = app
         .selected_word_key
         .as_ref()
-        .map(|key| format!("{lang}:{key}"));
+        .map(|key| format!("{profile_key}:{key}"));
     if !state.adding && state.last_synced_key != sync_id {
         state.last_synced_key = sync_id.clone();
         state.clear_editor();
-        if let (Some(key), Some(profile)) = (&app.selected_word_key, app.data.profiles.get(&lang)) {
+        if let (Some(key), Some(profile)) =
+            (&app.selected_word_key, app.data.profiles.get(&profile_key))
+        {
             if let Some(entry) = profile.vocab.get(key) {
                 state.editor_word = if entry.word.is_empty() {
                     key.clone()
@@ -2291,24 +2436,26 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             }
                         });
                     }
-                    if state.editor_confirm_close {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Discard unsaved changes?")
-                                    .small()
-                                    .color(tokens.amber),
-                            );
-                            if ui.small_button("Discard").clicked() {
-                                state.editor_open = false;
-                                state.adding = false;
-                                state.editor_confirm_close = false;
-                            }
-                            if ui.small_button("Keep").clicked() {
-                                state.editor_confirm_close = false;
-                            }
-                        });
-                    }
+                }
+                if state.editor_confirm_close {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Discard unsaved changes?")
+                                .small()
+                                .color(tokens.amber),
+                        );
+                        if ui.small_button("Discard").clicked() {
+                            state.editor_open = false;
+                            state.adding = false;
+                            state.editor_confirm_close = false;
+                            state.last_synced_key = None;
+                            state.clear_editor();
+                        }
+                        if ui.small_button("Keep").clicked() {
+                            state.editor_confirm_close = false;
+                        }
+                    });
                 }
                     });
             });
@@ -2319,7 +2466,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         state.img_picker_error = false;
         state.img_picker_candidates.clear();
         let query = state.editor_word.trim().to_string();
-        let q_lang = lang.clone();
+        let q_lang = iso_lang.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         state.img_picker_rx = Some(rx);
         std::thread::spawn(move || {
@@ -2399,7 +2546,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         });
     }
-    if !modal_open {
+    if state.editor_open && !modal_open {
         let dirty = state.editor_snapshot() != state.editor_original;
         if dirty && !state.editor_confirm_close {
             state.editor_confirm_close = true;
@@ -2407,6 +2554,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             state.editor_open = false;
             state.adding = false;
             state.editor_confirm_close = false;
+            state.last_synced_key = None;
+            state.clear_editor();
         }
     }
 
@@ -2419,7 +2568,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
     if add_save_clicked {
         let word = state.editor_word.trim().to_string();
-        let key = tokenizer::vocabulary_word_key(&word, &lang);
+        let key = tokenizer::vocabulary_word_key(&word, &iso_lang);
         if word.is_empty() || key.is_empty() {
             app.set_status("Enter a word to add");
             return;
@@ -2451,8 +2600,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         entry.updated_at = now;
         app.data
             .profiles
-            .entry(lang.clone())
-            .or_insert_with(|| crate::model::Profile::new(&lang, &lang))
+            .entry(profile_key.clone())
+            .or_insert_with(|| crate::model::Profile::new(&profile_key, &profile_key))
             .vocab
             .insert(key.clone(), entry);
         app.save();
@@ -2480,6 +2629,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     // --- Apply actions (widgets are done; mutate via profile_mut) ----------
     if delete_clicked {
         app.data.profile_mut().vocab.remove(&key);
+        state.inline_tx_drafts.remove(&key);
         app.selected_word_key = None;
         state.last_synced_key = None;
         state.editor_open = false;
@@ -2494,7 +2644,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let new_key = if new_word.is_empty() {
             key.clone()
         } else {
-            tokenizer::vocabulary_word_key(&new_word, &lang)
+            tokenizer::vocabulary_word_key(&new_word, &iso_lang)
         };
         let article = state.editor_article.trim().to_string();
         let translation = state.editor_translation.clone();
@@ -2508,8 +2658,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             let profile = app
                 .data
                 .profiles
-                .entry(lang.clone())
-                .or_insert_with(|| crate::model::Profile::new(&lang, &lang));
+                .entry(profile_key.clone())
+                .or_insert_with(|| crate::model::Profile::new(&profile_key, &profile_key));
             if new_key != key && profile.vocab.contains_key(&new_key) {
                 rename_conflict = true;
             } else if let Some(mut target) = profile.vocab.remove(&key) {
@@ -2531,6 +2681,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 target.image_url = image_url;
                 target.updated_at = now_iso();
                 profile.vocab.insert(new_key.clone(), target);
+                state.inline_tx_drafts.remove(&key);
+                state.inline_tx_drafts.remove(&new_key);
                 app.selected_word_key = Some(new_key);
             }
         }
@@ -2555,13 +2707,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             let profile = app
                 .data
                 .profiles
-                .entry(lang.clone())
-                .or_insert_with(|| crate::model::Profile::new(&lang, &lang));
+                .entry(profile_key.clone())
+                .or_insert_with(|| crate::model::Profile::new(&profile_key, &profile_key));
             if let Some(target) = profile.vocab.get_mut(&key) {
                 changed =
                     crate::srs::set_entry_status(target, VocabStatus::Ignored) != VocabStatus::Ignored;
             }
         }
+        state.editor_status = VocabStatus::Ignored;
+        state.editor_original = state.editor_snapshot();
         app.save();
         if changed && app.data.prefs.status_sounds_enabled {
             crate::tts::play_status_sound(VocabStatus::Ignored);

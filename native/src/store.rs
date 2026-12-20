@@ -1114,6 +1114,21 @@ impl Store {
             .clone()
     }
 
+    pub fn clone_for_relocate(&self) -> Self {
+        let meta = self
+            .local_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Self {
+            path: self.path.clone(),
+            records_dir: self.records_dir.clone(),
+            live_cache: Arc::clone(&self.live_cache),
+            writer: self.writer.clone(),
+            local_meta: Mutex::new(meta),
+        }
+    }
+
     /// Persist one book inline image (`[IMG:<img_name>]`) under the native
     /// data dir and, when the live production-records mirror is enabled,
     /// mirror it to `<live_data_dir>/books/<id>/images/<img_name>`.
