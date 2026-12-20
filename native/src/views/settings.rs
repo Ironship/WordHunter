@@ -1175,6 +1175,154 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     });
                     muted_note(ui, tokens, app.t("settings.highlightHint"));
+                    label_row(ui, tokens, &app.t("settings.underlineStyle"), |ui| {
+                        let current = crate::model::normalize_reader_underline_style(
+                            &app.data.prefs.reader_underline_style,
+                        );
+                        let opts = [
+                            ("pill", app.t("settings.underlineStylePill")),
+                            ("thin", app.t("settings.underlineStyleThin")),
+                            ("thick", app.t("settings.underlineStyleThick")),
+                            ("dashed", app.t("settings.underlineStyleDashed")),
+                            ("wavy", app.t("settings.underlineStyleWavy")),
+                            ("highlight", app.t("settings.underlineStyleHighlight")),
+                        ];
+                        let selected_lbl = opts
+                            .iter()
+                            .find(|(code, _)| *code == current)
+                            .map(|(_, lbl)| lbl.as_str())
+                            .unwrap_or(opts[0].1.as_str());
+                        let mut next: Option<&'static str> = None;
+                        egui::ComboBox::from_id_salt("settings-underline-style")
+                            .selected_text(selected_lbl)
+                            .width(220.0)
+                            .show_ui(ui, |ui| {
+                                for (val, label) in &opts {
+                                    if ui.selectable_label(current == *val, label).clicked() {
+                                        next = Some(*val);
+                                    }
+                                }
+                            });
+                        if let Some(val) = next {
+                            if val != app.data.prefs.reader_underline_style {
+                                app.data.prefs.reader_underline_style = val.to_string();
+                                app.save();
+                            }
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.underlineStyleHint"));
+                    // Live visual preview of the selected underline style with current status colors.
+                    {
+                        let style = crate::model::normalize_reader_underline_style(
+                            &app.data.prefs.reader_underline_style,
+                        );
+                        let preview_size = 16.0_f32;
+                        let preview_family = match app.data.prefs.reader_font_family.as_str() {
+                            "dyslexia" => egui::FontFamily::Name("reader-dyslexia".into()),
+                            "sans" => egui::FontFamily::Proportional,
+                            "mono" => egui::FontFamily::Monospace,
+                            "atkinson" => egui::FontFamily::Name("reader-atkinson".into()),
+                            _ => egui::FontFamily::Name("reader-serif".into()),
+                        };
+                        let c_new = crate::app::parse_hex_color(
+                            &app.data.prefs.color_new,
+                            egui::Color32::from_rgb(0xff, 0x6b, 0x6b),
+                        );
+                        let c_learning_default = crate::app::parse_hex_color(
+                            &app.data.prefs.color_learning,
+                            egui::Color32::from_rgb(0xff, 0xb8, 0x4d),
+                        );
+                        let c_learning = if app.data.prefs.dynamic_learning_colors {
+                            let palette = crate::model::normalize_learning_colors(
+                                &app.data.prefs.learning_colors,
+                            );
+                            palette
+                                .first()
+                                .map(|hex| crate::app::parse_hex_color(hex, c_learning_default))
+                                .unwrap_or(c_learning_default)
+                        } else {
+                            c_learning_default
+                        };
+                        let c_known = crate::app::parse_hex_color(
+                            &app.data.prefs.color_known,
+                            egui::Color32::from_rgb(0x8c, 0xe9, 0x9a),
+                        );
+                        let samples = [
+                            (app.t("vocab.statusNew"), c_new),
+                            (app.t("vocab.statusLearning"), c_learning),
+                            (app.t("vocab.statusKnown"), c_known),
+                        ];
+                        egui::Frame::new()
+                            .fill(tokens.bg)
+                            .stroke(egui::Stroke::new(1.0, tokens.line))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 18.0;
+                                    for (word, col) in samples {
+                                        let font_id =
+                                            egui::FontId::new(preview_size, preview_family.clone());
+                                        let galley = ui.fonts_mut(|f| {
+                                            f.layout_no_wrap(word, font_id, tokens.ink)
+                                        });
+                                        let gsize = galley.size();
+                                        let alloc_h = gsize.y.max(preview_size * 1.45);
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(gsize.x + 6.0, alloc_h),
+                                            egui::Sense::hover(),
+                                        );
+                                        let galley_pos = egui::pos2(rect.min.x + 3.0, rect.min.y + 1.0);
+                                        let (bl_rel, ascent) = galley
+                                            .rows
+                                            .first()
+                                            .and_then(|r| {
+                                                r.row.glyphs.first().map(|g| {
+                                                    (r.pos.y + g.pos.y, g.font_ascent)
+                                                })
+                                            })
+                                            .unwrap_or((preview_size * 0.95, preview_size * 0.8));
+                                        let x0 = galley_pos.x;
+                                        let x1 = galley_pos.x + gsize.x;
+                                        let baseline_y = galley_pos.y + bl_rel;
+                                        let row_top = rect.min.y;
+                                        let row_bottom = rect.max.y;
+                                        let painter = ui.painter();
+                                        crate::views::reader::paint_underline_decoration(
+                                            painter,
+                                            style,
+                                            x0,
+                                            x1,
+                                            baseline_y,
+                                            ascent,
+                                            row_top,
+                                            row_bottom,
+                                            preview_size,
+                                            col,
+                                            true,
+                                        );
+                                        painter.add(egui::epaint::TextShape::new(
+                                            galley_pos,
+                                            galley,
+                                            tokens.ink,
+                                        ));
+                                        crate::views::reader::paint_underline_decoration(
+                                            painter,
+                                            style,
+                                            x0,
+                                            x1,
+                                            baseline_y,
+                                            ascent,
+                                            row_top,
+                                            row_bottom,
+                                            preview_size,
+                                            col,
+                                            false,
+                                        );
+                                    }
+                                });
+                            });
+                    }
                     // PDF OCR word box outline thickness (discussion #59 pt 1).
                     label_row(ui, tokens, &app.t("settings.pdfWordOutline"), |ui| {
                         let current = app.data.prefs.pdf_highlight_thickness.as_str();

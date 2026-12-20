@@ -1019,12 +1019,17 @@ pub struct Prefs {
     pub auto_add_learning_only: bool,
     #[serde(default = "default_true")]
     pub hide_known_ignored: bool,
-    #[serde(default)]
+    #[serde(default = "default_highlight_new")]
     pub highlight_new: bool,
     /// Color/underline word tokens by status in the reader
     /// (production `highlightTokens`, default on).
     #[serde(default = "default_true")]
     pub highlight_tokens: bool,
+    /// Word status underline style in the reader:
+    /// `"pill"` (default, Tauri-style thick rounded bottom bar), `"thin"`, `"thick"`,
+    /// `"dashed"`, `"wavy"`, or `"highlight"` (soft word background pill).
+    #[serde(default = "default_reader_underline_style")]
+    pub reader_underline_style: String,
     /// Outline thickness for OCR word boxes on PDF pages (`"thin"` / `"medium"` / `"thick"`,
     /// discussion #59 pt 1).
     #[serde(default = "default_pdf_highlight_thickness")]
@@ -1416,6 +1421,22 @@ fn default_anki_statuses() -> Vec<String> {
 fn default_pdf_highlight_thickness() -> String {
     "medium".to_string()
 }
+fn default_highlight_new() -> bool {
+    cfg!(target_os = "android")
+}
+fn default_reader_underline_style() -> String {
+    "pill".to_string()
+}
+pub fn normalize_reader_underline_style(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "thin" => "thin",
+        "thick" => "thick",
+        "dashed" => "dashed",
+        "wavy" => "wavy",
+        "highlight" => "highlight",
+        _ => "pill",
+    }
+}
 fn default_reader_font() -> String {
     "serif".to_string()
 }
@@ -1605,8 +1626,9 @@ impl Default for Prefs {
             srs_algorithm: default_pref_algorithm(),
             auto_add_learning_only: true,
             hide_known_ignored: true,
-            highlight_new: false,
+            highlight_new: default_highlight_new(),
             highlight_tokens: true,
+            reader_underline_style: default_reader_underline_style(),
             pdf_highlight_thickness: default_pdf_highlight_thickness(),
             auto_learn_on_click: false,
             tts_word_highlight: true,

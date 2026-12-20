@@ -1829,6 +1829,7 @@ fn hash_prefs(prefs: &crate::model::Prefs) -> u64 {
     prefs.hide_known_ignored.hash(&mut h);
     prefs.highlight_new.hash(&mut h);
     prefs.highlight_tokens.hash(&mut h);
+    prefs.reader_underline_style.hash(&mut h);
     prefs.pdf_highlight_thickness.hash(&mut h);
     prefs.auto_learn_on_click.hash(&mut h);
     prefs.tts_word_highlight.hash(&mut h);
@@ -2467,6 +2468,14 @@ fn parse_records_dir_full(
             "highlightTokens" => match ybool(value) {
                 Some(b) => {
                     data.prefs.highlight_tokens = b;
+                    true
+                }
+                None => false,
+            },
+            "readerUnderlineStyle" => match nonempty_str(value) {
+                Some(s) => {
+                    data.prefs.reader_underline_style =
+                        crate::model::normalize_reader_underline_style(&s).to_string();
                     true
                 }
                 None => false,
@@ -4382,6 +4391,11 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
         ("hideKnownIgnored", prefs.hide_known_ignored.into()),
         ("highlightNewTokens", prefs.highlight_new.into()),
         ("highlightTokens", prefs.highlight_tokens.into()),
+        (
+            "readerUnderlineStyle",
+            crate::model::normalize_reader_underline_style(&prefs.reader_underline_style)
+                .into(),
+        ),
         (
             "pdfHighlightThickness",
             prefs.pdf_highlight_thickness.clone().into(),

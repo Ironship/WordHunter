@@ -554,11 +554,23 @@ struct ParaStyleKey {
     hide_known_ignored: bool,
     highlight_new: bool,
     highlight_tokens: bool,
+    underline_style: String,
     token_colors_sig: u64,
     tts_word_highlight: bool,
     find_sig: u64,
     pdf_segment_range: Option<(usize, usize)>,
     ppp_bits: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TokenDecor {
+    x0: f32,
+    x1: f32,
+    baseline_y: f32,
+    ascent: f32,
+    row_top: f32,
+    row_bottom: f32,
+    color: egui::Color32,
 }
 
 enum CachedParaSegment {
@@ -568,6 +580,7 @@ enum CachedParaSegment {
         seg_start_char: usize,
         galley: Arc<egui::Galley>,
         size: egui::Vec2,
+        decorations: Vec<TokenDecor>,
     },
     Image {
         token_idx: usize,
@@ -6763,20 +6776,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             false,
                                         );
                                         egui::Popup::menu(&opt_btn).show(|ui| {
-                                            ui.set_min_width(210.0);
+                                            ui.set_min_width(230.0);
+                                            let hl_new_lbl = app.t("settings.highlightNewTokens");
                                             if ui
                                                 .checkbox(
                                                     &mut app.data.prefs.highlight_new,
-                                                    "Highlight new words",
+                                                    hl_new_lbl,
                                                 )
                                                 .changed()
                                             {
                                                 app.save_without_vocab_rev();
                                             }
+                                            let hide_ki_lbl = app.t("settings.hideKnownIgnored");
                                             if ui
                                                 .checkbox(
                                                     &mut app.data.prefs.hide_known_ignored,
-                                                    "Hide known/ignored underlines",
+                                                    hide_ki_lbl,
                                                 )
                                                 .changed()
                                             {
@@ -6785,8 +6800,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             if !is_pdf_source {
                                                 let mut cont = app.data.prefs.reader_continuous_scroll
                                                     || app.data.prefs.words_per_page >= 999_999;
+                                                let cont_lbl = app.t("settings.continuousScroll");
                                                 if ui
-                                                    .checkbox(&mut cont, "Continuous scroll")
+                                                    .checkbox(&mut cont, cont_lbl)
                                                     .changed()
                                                 {
                                                     app.data.prefs.reader_continuous_scroll = cont;
@@ -6799,15 +6815,49 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     app.save_without_vocab_rev();
                                                 }
                                             }
+                                            let itr_lbl = format!("{} (r)", app.t("settings.inTextReview"));
                                             if ui
                                                 .checkbox(
                                                     &mut app.data.prefs.in_text_review,
-                                                    "In-text review (r)",
+                                                    itr_lbl,
                                                 )
                                                 .changed()
                                             {
                                                 app.save_without_vocab_rev();
                                             }
+                                            ui.separator();
+                                            let ul_menu_lbl = app.t("settings.underlineStyle");
+                                            let cur_ul = crate::model::normalize_reader_underline_style(
+                                                &app.data.prefs.reader_underline_style,
+                                            );
+                                            let ul_opts = [
+                                                ("pill", app.t("settings.underlineStylePill")),
+                                                ("thin", app.t("settings.underlineStyleThin")),
+                                                ("thick", app.t("settings.underlineStyleThick")),
+                                                ("dashed", app.t("settings.underlineStyleDashed")),
+                                                ("wavy", app.t("settings.underlineStyleWavy")),
+                                                ("highlight", app.t("settings.underlineStyleHighlight")),
+                                            ];
+                                            let mut chosen_ul: Option<&'static str> = None;
+                                            ui.menu_button(ul_menu_lbl, |ui| {
+                                                for (val, label) in &ul_opts {
+                                                    if ui
+                                                        .selectable_label(cur_ul == *val, label)
+                                                        .clicked()
+                                                    {
+                                                        chosen_ul = Some(*val);
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                            if let Some(val) = chosen_ul {
+                                                if val != app.data.prefs.reader_underline_style {
+                                                    app.data.prefs.reader_underline_style =
+                                                        val.to_string();
+                                                    app.save_without_vocab_rev();
+                                                }
+                                            }
+                                            ui.separator();
                                             let focus_label = app.t("reader.focusModeEsc");
                                             if ui
                                                 .checkbox(
@@ -7253,6 +7303,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 } else {
                                     0
                                 };
+                                let underline_style =
+                                    crate::model::normalize_reader_underline_style(
+                                        &app.data.prefs.reader_underline_style,
+                                    )
+                                    .to_string();
                                 let style_key = ParaStyleKey {
                                     text_id: text_id.clone(),
                                     doc_rev: doc_arc.doc_rev,
@@ -7269,6 +7324,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     hide_known_ignored,
                                     highlight_new,
                                     highlight_tokens,
+                                    underline_style: underline_style.clone(),
                                     token_colors_sig,
                                     tts_word_highlight: app.data.prefs.tts_word_highlight,
                                     find_sig,
@@ -7644,6 +7700,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 ..Default::default()
                                             };
                                             job.wrap.max_width = content_col_w;
+                                            let mut decor_spans: Vec<(usize, usize, egui::Color32)> =
+                                                Vec::new();
                                             if seg_tokens.is_empty() {
                                                 job.append(
                                                     " ",
@@ -7691,6 +7749,30 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     };
                                                     let is_focused = token.ordinal.is_some()
                                                         && app.reader.nav_ordinal == token.ordinal;
+                                                    let is_selected = selected_key
+                                                        .as_deref()
+                                                        .is_some_and(|sel| {
+                                                            token.key.as_deref() == Some(sel)
+                                                                || token.phrase_key.as_deref()
+                                                                    == Some(sel)
+                                                        });
+                                                    let playback_hl = is_playback_token
+                                                        && app.data.prefs.tts_word_highlight;
+                                                    if !is_selected && !is_focused && !playback_hl {
+                                                        if let Some(dc) = token_status_decor_color(
+                                                            token,
+                                                            hide_known_ignored,
+                                                            highlight_new,
+                                                            highlight_tokens,
+                                                            &token_colors,
+                                                        ) {
+                                                            decor_spans.push((
+                                                                token.plain_char_start,
+                                                                token.plain_char_end,
+                                                                dc,
+                                                            ));
+                                                        }
+                                                    }
                                                     let format = token_format(
                                                         token,
                                                         font_size,
@@ -7704,8 +7786,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         selected_key.as_deref(),
                                                         sel_bg,
                                                         in_phrase,
-                                                        is_playback_token
-                                                            && app.data.prefs.tts_word_highlight,
+                                                        playback_hl,
                                                         is_focused,
                                                         find_state,
                                                         &theme_tokens,
@@ -7716,6 +7797,127 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 }
                                             }
                                             let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+                                            let mut decorations: Vec<TokenDecor> = Vec::new();
+                                            if !decor_spans.is_empty() {
+                                                let mut ci = seg_start_char;
+                                                let mut di = 0usize;
+                                                for placed in &galley.rows {
+                                                    let row_top = placed.pos.y;
+                                                    let row_bottom = placed.pos.y + placed.size.y;
+                                                    let mut cur: Option<(
+                                                        usize,
+                                                        f32,
+                                                        f32,
+                                                        f32,
+                                                        f32,
+                                                        egui::Color32,
+                                                    )> = None;
+                                                    for glyph in &placed.row.glyphs {
+                                                        while di < decor_spans.len()
+                                                            && decor_spans[di].1 <= ci
+                                                        {
+                                                            di += 1;
+                                                        }
+                                                        if di < decor_spans.len()
+                                                            && ci >= decor_spans[di].0
+                                                            && ci < decor_spans[di].1
+                                                        {
+                                                            let gx0 = placed.pos.x + glyph.pos.x;
+                                                            let gx1 = gx0 + glyph.advance_width;
+                                                            let baseline_y =
+                                                                placed.pos.y + glyph.pos.y;
+                                                            let ascent = glyph.font_ascent;
+                                                            match &mut cur {
+                                                                Some((
+                                                                    idx,
+                                                                    min_x,
+                                                                    max_x,
+                                                                    bl,
+                                                                    asc,
+                                                                    _,
+                                                                )) if *idx == di => {
+                                                                    *min_x = min_x.min(gx0);
+                                                                    *max_x = max_x.max(gx1);
+                                                                    *bl = bl.max(baseline_y);
+                                                                    *asc = asc.max(ascent);
+                                                                }
+                                                                _ => {
+                                                                    if let Some((
+                                                                        _,
+                                                                        min_x,
+                                                                        max_x,
+                                                                        bl,
+                                                                        asc,
+                                                                        col,
+                                                                    )) = cur.take()
+                                                                    {
+                                                                        if max_x > min_x + 0.5 {
+                                                                            decorations.push(
+                                                                                TokenDecor {
+                                                                                    x0: min_x,
+                                                                                    x1: max_x,
+                                                                                    baseline_y: bl,
+                                                                                    ascent: asc,
+                                                                                    row_top,
+                                                                                    row_bottom,
+                                                                                    color: col,
+                                                                                },
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                    cur = Some((
+                                                                        di,
+                                                                        gx0,
+                                                                        gx1,
+                                                                        baseline_y,
+                                                                        ascent,
+                                                                        decor_spans[di].2,
+                                                                    ));
+                                                                }
+                                                            }
+                                                        } else if let Some((
+                                                            _,
+                                                            min_x,
+                                                            max_x,
+                                                            bl,
+                                                            asc,
+                                                            col,
+                                                        )) = cur.take()
+                                                        {
+                                                            if max_x > min_x + 0.5 {
+                                                                decorations.push(TokenDecor {
+                                                                    x0: min_x,
+                                                                    x1: max_x,
+                                                                    baseline_y: bl,
+                                                                    ascent: asc,
+                                                                    row_top,
+                                                                    row_bottom,
+                                                                    color: col,
+                                                                });
+                                                            }
+                                                        }
+                                                        ci += 1;
+                                                    }
+                                                    if let Some((_, min_x, max_x, bl, asc, col)) =
+                                                        cur.take()
+                                                    {
+                                                        if max_x > min_x + 0.5 {
+                                                            decorations.push(TokenDecor {
+                                                                x0: min_x,
+                                                                x1: max_x,
+                                                                baseline_y: bl,
+                                                                ascent: asc,
+                                                                row_top,
+                                                                row_bottom,
+                                                                color: col,
+                                                            });
+                                                        }
+                                                    }
+                                                    if placed.ends_with_newline {
+                                                        ci += 1;
+                                                    }
+                                                }
+                                            }
                                             record_visual_positions(
                                                 &galley,
                                                 seg_tokens,
@@ -7731,6 +7933,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     seg_start_char,
                                                     galley,
                                                     size,
+                                                    decorations,
                                                 },
                                                 size.y,
                                             )
@@ -7926,6 +8129,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                             seg_start_char,
                                                             galley,
                                                             size,
+                                                            decorations,
                                                         } => {
                                                             let _prof_paint_t0 =
                                                                 if crate::profiler::enabled() {
@@ -8050,6 +8254,30 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                         }
                                                                     }
                                                                 }
+                                                                if matches!(
+                                                                    underline_style.as_str(),
+                                                                    "pill" | "highlight"
+                                                                ) {
+                                                                    let painter = ui.painter();
+                                                                    for d in decorations {
+                                                                        paint_underline_decoration(
+                                                                            painter,
+                                                                            &underline_style,
+                                                                            galley_pos.x + d.x0,
+                                                                            galley_pos.x + d.x1,
+                                                                            galley_pos.y
+                                                                                + d.baseline_y,
+                                                                            d.ascent,
+                                                                            galley_pos.y
+                                                                                + d.row_top,
+                                                                            galley_pos.y
+                                                                                + d.row_bottom,
+                                                                            font_size,
+                                                                            d.color,
+                                                                            true,
+                                                                        );
+                                                                    }
+                                                                }
                                                                 for hr in &hover_rects {
                                                                     ui.painter().rect_filled(
                                                                         hr.expand2(egui::vec2(2.0, 1.0)),
@@ -8064,6 +8292,30 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                         fallback_color,
                                                                     ),
                                                                 );
+                                                                if !matches!(
+                                                                    underline_style.as_str(),
+                                                                    "pill" | "highlight"
+                                                                ) {
+                                                                    let painter = ui.painter();
+                                                                    for d in decorations {
+                                                                        paint_underline_decoration(
+                                                                            painter,
+                                                                            &underline_style,
+                                                                            galley_pos.x + d.x0,
+                                                                            galley_pos.x + d.x1,
+                                                                            galley_pos.y
+                                                                                + d.baseline_y,
+                                                                            d.ascent,
+                                                                            galley_pos.y
+                                                                                + d.row_top,
+                                                                            galley_pos.y
+                                                                                + d.row_bottom,
+                                                                            font_size,
+                                                                            d.color,
+                                                                            false,
+                                                                        );
+                                                                    }
+                                                                }
                                                                 for hr in &hover_rects {
                                                                     ui.painter().rect_stroke(
                                                                         hr.expand2(egui::vec2(2.0, 1.0)),
@@ -9199,6 +9451,151 @@ fn show_no_text_hint(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     });
 }
 
+fn token_status_decor_color(
+    token: &TokenInfo,
+    hide_known_ignored: bool,
+    highlight_new: bool,
+    highlight_tokens: bool,
+    colors: &TokenColors,
+) -> Option<egui::Color32> {
+    if token.kind != TokenKind::Word || !highlight_tokens {
+        return None;
+    }
+    match token.status {
+        Some(VocabStatus::Learning) => {
+            let c = if colors.dynamic {
+                colors.learning_levels[crate::model::get_srs_level(token.repetition) - 1]
+            } else {
+                colors.learning
+            };
+            Some(c)
+        }
+        Some(VocabStatus::Known) if !hide_known_ignored => Some(colors.known),
+        Some(VocabStatus::New) | None if highlight_new => Some(colors.new),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_underline_decoration(
+    painter: &egui::Painter,
+    style: &str,
+    x0: f32,
+    x1: f32,
+    baseline_y: f32,
+    ascent: f32,
+    row_top: f32,
+    row_bottom: f32,
+    font_size: f32,
+    color: egui::Color32,
+    before_text: bool,
+) {
+    if x1 <= x0 + 0.5 {
+        return;
+    }
+    match style {
+        "highlight" => {
+            if !before_text {
+                return;
+            }
+            let top = (baseline_y - ascent - 1.5).max(row_top + 0.5);
+            let bot = (baseline_y + font_size * 0.25).min(row_bottom - 0.5);
+            if bot <= top + 1.0 {
+                return;
+            }
+            let rect =
+                egui::Rect::from_min_max(egui::pos2(x0 - 2.0, top), egui::pos2(x1 + 2.0, bot));
+            painter.rect_filled(rect, egui::CornerRadius::same(4), color.gamma_multiply(0.22));
+            let accent_rect = egui::Rect::from_min_max(
+                egui::pos2(x0, (bot - 1.5).max(top)),
+                egui::pos2(x1, bot),
+            );
+            painter.rect_filled(
+                accent_rect,
+                egui::CornerRadius::same(1),
+                color.gamma_multiply(0.75),
+            );
+        }
+        "thin" => {
+            if before_text {
+                return;
+            }
+            let y = (baseline_y + font_size * 0.17).min(row_bottom - 1.0);
+            painter.line_segment(
+                [egui::pos2(x0, y), egui::pos2(x1, y)],
+                egui::Stroke::new(1.6, color),
+            );
+        }
+        "thick" => {
+            if before_text {
+                return;
+            }
+            let h = (font_size * 0.17).clamp(2.8, 4.2);
+            let y_bot = (baseline_y + font_size * 0.24).min(row_bottom - 0.5);
+            let rect =
+                egui::Rect::from_min_max(egui::pos2(x0, y_bot - h), egui::pos2(x1, y_bot));
+            painter.rect_filled(rect, egui::CornerRadius::ZERO, color);
+        }
+        "dashed" => {
+            if before_text {
+                return;
+            }
+            let y = (baseline_y + font_size * 0.17).min(row_bottom - 1.0);
+            let dash = (font_size * 0.28).clamp(4.0, 7.0);
+            let gap = (font_size * 0.17).clamp(2.5, 4.5);
+            let mut x = x0;
+            while x < x1 {
+                let nx = (x + dash).min(x1);
+                painter.line_segment(
+                    [egui::pos2(x, y), egui::pos2(nx, y)],
+                    egui::Stroke::new(2.0, color),
+                );
+                x += dash + gap;
+            }
+        }
+        "wavy" => {
+            if before_text {
+                return;
+            }
+            let y_mid = (baseline_y + font_size * 0.18).min(row_bottom - 2.0);
+            let amp = (font_size * 0.08).clamp(1.2, 2.2);
+            let wl = (font_size * 0.42).clamp(6.0, 10.0);
+            let mut pts = Vec::new();
+            let mut x = x0;
+            while x < x1 {
+                let y = y_mid + (((x - x0) / wl) * std::f32::consts::TAU).sin() * amp;
+                pts.push(egui::pos2(x, y));
+                x += 2.0;
+            }
+            let y_end = y_mid + (((x1 - x0) / wl) * std::f32::consts::TAU).sin() * amp;
+            pts.push(egui::pos2(x1, y_end));
+            if pts.len() >= 2 {
+                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.8, color)));
+            }
+        }
+        _ => {
+            // "pill" (default): Tauri-style thick rounded bottom bar, painted before text so descenders stay crisp.
+            if !before_text {
+                return;
+            }
+            let h = (font_size * 0.21).clamp(3.0, 5.5);
+            let y_bot = (baseline_y + font_size * 0.26).min(row_bottom - 0.5);
+            let y_top = (y_bot - h).max(baseline_y - 0.5);
+            let pad_x = 1.0_f32;
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(x0 - pad_x, y_top),
+                egui::pos2(x1 + pad_x, y_bot),
+            );
+            let r = ((y_bot - y_top) * 0.5).round().clamp(2.0, 4.0) as u8;
+            painter.rect_filled(
+                rect,
+                egui::CornerRadius::same(r),
+                color.gamma_multiply(0.92),
+            );
+        }
+    }
+}
+
 fn token_format(
     token: &TokenInfo,
     font_size: f32,
@@ -9207,7 +9604,7 @@ fn token_format(
     italic: bool,
     default_color: egui::Color32,
     hide_known_ignored: bool,
-    highlight_new: bool,
+    _highlight_new: bool,
     highlight_tokens: bool,
     selected_key: Option<&str>,
     selection_bg: egui::Color32,
@@ -9222,9 +9619,10 @@ fn token_format(
     colors: &TokenColors,
     line_height_factor: f32,
 ) -> TextFormat {
-    // Production styling: learning words carry a thick amber underline in
-    // the ink color (not colored text); the selected word gets a filled
-    // background plus a blue underline. Body font is the serif family.
+    // Status underlines for Learning/Known/New/unseen are rendered via cached
+    // TokenDecor geometry (`paint_underline_decoration`) according to
+    // `prefs.reader_underline_style`. Ignored dimming/strikethrough and
+    // selection/focus/playback/find highlights remain here.
     let mut color = default_color;
     let mut background = egui::Color32::TRANSPARENT;
     let mut underline = egui::Stroke::NONE;
@@ -9232,45 +9630,12 @@ fn token_format(
     if token.kind == TokenKind::Word {
         // highlightTokens off (production CSS class): no status
         // color/underline/dimming; selection & find styling below stay.
-        if highlight_tokens {
-            match token.status {
-                Some(VocabStatus::Learning) => {
-                    let learning_color = if colors.dynamic {
-                        colors.learning_levels[crate::model::get_srs_level(token.repetition) - 1]
-                    } else {
-                        colors.learning
-                    };
-                    underline = egui::Stroke::new(2.0, learning_color);
-                }
-                // Production known tokens carry a soft underline
-                // (suppressed entirely when hideKnownIgnored is on;
-                // the dimming below covers that case).
-                Some(VocabStatus::Known) if !hide_known_ignored => {
-                    underline = egui::Stroke::new(2.0, colors.known);
-                }
-                Some(VocabStatus::Known) => {}
-                Some(VocabStatus::Ignored) => {
-                    color = colors.ignored;
-                    strikethrough = egui::Stroke::new(1.0, colors.ignored);
-                }
-                Some(VocabStatus::New) if highlight_new => {
-                    underline = egui::Stroke::new(2.0, colors.new);
-                }
-                Some(VocabStatus::New) => {}
-                None => {}
-            }
-            // When hiding known/ignored, show them as clean unmarked text
-            // (matching classic `no-highlight-known-ignored` CSS).
-            if hide_known_ignored
-                && matches!(
-                    token.status,
-                    Some(VocabStatus::Known | VocabStatus::Ignored)
-                )
-            {
-                color = default_color;
-                underline = egui::Stroke::NONE;
-                strikethrough = egui::Stroke::NONE;
-            }
+        if highlight_tokens
+            && !hide_known_ignored
+            && matches!(token.status, Some(VocabStatus::Ignored))
+        {
+            color = colors.ignored;
+            strikethrough = egui::Stroke::new(1.0, colors.ignored);
         }
         // Find wash first (amber at 40% alpha — egui 0.38.1 has no
         // Color32::gamma; from_rgba_unmultiplied is the alpha blend the
