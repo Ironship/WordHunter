@@ -2867,6 +2867,14 @@ fn focus_ordinal(
     app.reader.page = ordinal / wpp + 1;
     app.reader.page_text_id = Some(text_id.to_string());
     app.reader.page_wpp = wpp as i64;
+    if app
+        .reader
+        .pdf_page_override
+        .as_ref()
+        .is_some_and(|(id, _)| id == text_id)
+    {
+        app.reader.pdf_page_override = None;
+    }
     let (p_idx, t_idx) = word_positions[ordinal];
     let token = &tokenized[p_idx][t_idx];
     let prev_key = app.selected_word_key.clone();
@@ -3365,36 +3373,174 @@ fn pdf_page_char_range(content: &str, page: u32) -> (usize, usize) {
     (start, content.chars().count())
 }
 
-/// Page-image header (PDF-sourced texts only): centered current
-/// page image with ‹/› override buttons and a small "Page N" caption.
-/// Renders nothing when `source_path` is empty or the file is gone.
-fn show_pdf_page_header(
+/// Compact dark translucent icon control matching Tauri `.pdf-ocr-toolbar`.
+fn paint_pdf_icon_btn(
+    ui: &mut egui::Ui,
+    icon: crate::svg_assets::UiIcon,
+    hover: &str,
+    enabled: bool,
+    tokens: &crate::app::ThemeTokens,
+) -> egui::Response {
+    let [fr, fg, fb, _] = tokens.panel_strong.to_srgba_unmultiplied();
+    let base_fill = egui::Color32::from_rgba_unmultiplied(fr, fg, fb, 240);
+    let hover_fill = crate::app::blend_color(base_fill, tokens.accent, 0.22);
+    let size = egui::vec2(34.0, 34.0);
+    let (rect, resp) = ui.allocate_exact_size(
+        size,
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let hovered = enabled && resp.hovered();
+    let fill = if !enabled {
+        base_fill.gamma_multiply(0.55)
+    } else if hovered {
+        hover_fill
+    } else {
+        base_fill
+    };
+    let stroke_c = if hovered {
+        tokens.accent
+    } else {
+        tokens.line.gamma_multiply(if enabled { 1.0 } else { 0.55 })
+    };
+    let icon_c = if enabled {
+        tokens.ink
+    } else {
+        tokens.muted.gamma_multiply(0.55)
+    };
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(7), fill);
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same(7),
+        egui::Stroke::new(1.0, stroke_c),
+        egui::StrokeKind::Inside,
+    );
+    crate::svg_assets::paint_icon_at(
+        ui.ctx(),
+        ui.painter(),
+        rect.center(),
+        15.5,
+        icon,
+        icon_c,
+    );
+    let resp = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    resp.on_hover_text(hover)
+}
+
+/// Shared centered PDF page pagination footer (`‹ [1] / 260 ›`) used by both
+/// PDF OCR overlay mode and PDF text-only mode.
+fn show_pdf_pagination_footer(
+    ui: &mut egui::Ui,
+    current_page: u32,
+    total_pages: u32,
+    tokens: &crate::app::ThemeTokens,
+    prev_tip: &str,
+    next_tip: &str,
+) -> Option<u32> {
+    if total_pages <= 1 {
+        return None;
+    }
+    let mut goto_page: Option<u32> = None;
+    let mut page_num = current_page as i64;
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let ctrl_w = 158.0_f32;
+        let pad = ((ui.available_width() - ctrl_w) * 0.5).max(0.0);
+        if pad > 0.0 {
+            ui.add_space(pad);
+        }
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let prev_btn = ui
+            .add_enabled(
+                current_page > 1,
+                egui::Button::new(egui::RichText::new("‹").size(15.0).color(tokens.ink))
+                    .min_size(egui::vec2(32.0, 28.0))
+                    .corner_radius(egui::CornerRadius::same(7))
+                    .fill(tokens.panel_strong)
+                    .stroke(egui::Stroke::new(1.0, tokens.line)),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(prev_tip);
+        if prev_btn.clicked() {
+            goto_page = Some(current_page.saturating_sub(1).max(1));
+        }
+        let drag_resp = ui.add_sized(
+            egui::vec2(46.0, 28.0),
+            egui::DragValue::new(&mut page_num)
+                .range(1..=total_pages as i64)
+                .speed(0.0),
+        );
+        if drag_resp.changed() {
+            goto_page = Some((page_num.clamp(1, total_pages as i64)) as u32);
+        }
+        ui.label(
+            egui::RichText::new(format!("/ {total_pages}"))
+                .small()
+                .color(tokens.muted),
+        );
+        let next_btn = ui
+            .add_enabled(
+                current_page < total_pages,
+                egui::Button::new(egui::RichText::new("›").size(15.0).color(tokens.ink))
+                    .min_size(egui::vec2(32.0, 28.0))
+                    .corner_radius(egui::CornerRadius::same(7))
+                    .fill(tokens.panel_strong)
+                    .stroke(egui::Stroke::new(1.0, tokens.line)),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(next_tip);
+        if next_btn.clicked() {
+            goto_page = Some((current_page + 1).min(total_pages));
+        }
+    });
+    goto_page
+}
+
+enum PdfToolbarAction {
+    CorrectPage,
+    CorrectSentence,
+    SwitchToText,
+    ZoomOut,
+    ZoomReset,
+    ZoomIn,
+}
+
+/// Full-height scrollable PDF OCR page viewer matching Tauri:
+/// crisp width-scaled white page card, subtle rounded bottom underlines directly
+/// under each word (no boxes obscuring text/images), and a sticky floating
+/// top-right 6-icon PDF toolbar.
+#[allow(clippy::too_many_arguments)]
+fn show_pdf_ocr_viewer(
     ui: &mut egui::Ui,
     text_id: &str,
     source_path: &str,
     stored_image_name: Option<&str>,
     data_dir: &std::path::Path,
     records_dir: Option<&std::path::Path>,
-    content: &str,
-    position_chars: usize,
-    pdf_page_override: &mut Option<(String, u32)>,
-    ocr_open: &mut bool,
-    ocr_text_id: &mut Option<String>,
-    ocr_page: &mut u32,
-    ocr_draft: &mut String,
-    ocr_original: &mut String,
-    ocr_focus_pending: &mut bool,
-    ocr_sentence: &mut Option<(usize, usize)>,
-    ocr_segment: &mut String,
+    current: u32,
+    scroll_max_h: f32,
+    animations_enabled: bool,
+    reader_modal_open: bool,
+    pending_scroll_offset: &mut Option<f32>,
+    sentence_enabled: bool,
     correct_label: &str,
-    muted: egui::Color32,
+    sentence_label: &str,
     overlay: Option<&OcrOverlayPage>,
     overlay_clicked: &mut Option<usize>,
     overlay_dblclicked: &mut Option<usize>,
     tokens: &crate::app::ThemeTokens,
     colors: &TokenColors,
     pdf_zoom: &mut f64,
-    pdf_view_mode: &mut String,
     pdf_highlight_thickness: &str,
     highlight_tokens: bool,
     hide_known_ignored: bool,
@@ -3403,18 +3549,18 @@ fn show_pdf_page_header(
     zoom_in_label: &str,
     zoom_reset_label: &str,
     show_text_label: &str,
-    show_background_label: &str,
-    view_mode_label: &str,
-) -> (u32, Option<egui::Rect>) {
-    let total = pdf_total_pages(content);
-    let current = match pdf_page_override {
-        Some((id, page)) if id == text_id => (*page).clamp(1, total),
-        _ => page_of_position(content, position_chars).clamp(1, total),
-    };
+) -> (Option<egui::Rect>, Option<PdfToolbarAction>) {
+    let stage_w = (ui.available_width() - 24.0).max(240.0);
+    let zoom = (*pdf_zoom as f32).clamp(0.75, 3.0);
+    let ppp = ui.ctx().pixels_per_point();
     let stored_tex = stored_image_name
         .filter(|s| !s.trim().is_empty())
         .and_then(|name| book_image_texture(ui, data_dir, records_dir, text_id, name));
-    let prefer_crisp_pdf = *pdf_zoom > 1.05
+    let stored_too_small = stored_tex.as_ref().is_some_and(|t| {
+        let tw = t.resolution_vec2().x;
+        tw > 0.0 && tw < stage_w * zoom * ppp * 0.85
+    });
+    let prefer_crisp_pdf = (stored_tex.is_none() || *pdf_zoom > 1.05 || stored_too_small)
         && !source_path.trim().is_empty()
         && std::path::Path::new(source_path).is_file();
     let pdf_tex_fn = || {
@@ -3427,8 +3573,7 @@ fn show_pdf_page_header(
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_nanos())
                         .unwrap_or(0);
-                    // Render DPI follows the zoom so >100% stays crisp (150 at 100%).
-                    let dpi = ((150.0 * *pdf_zoom).round() as u32).clamp(50, 600);
+                    let dpi = ((165.0 * *pdf_zoom).round() as u32).clamp(110, 450);
                     let key: PdfPageKey = (
                         source_path.to_string(),
                         current,
@@ -3452,284 +3597,336 @@ fn show_pdf_page_header(
     } else {
         stored_tex.or_else(pdf_tex_fn)
     };
-    if texture.is_none() && stored_image_name.is_none() && source_path.trim().is_empty() {
-        return (current, None);
+    let mut scroll_area = egui::ScrollArea::both()
+        .id_salt("pdf-ocr-page-scroll")
+        .auto_shrink([false, false])
+        .max_height(scroll_max_h)
+        .animated(animations_enabled);
+    if let Some(off) = pending_scroll_offset.take() {
+        scroll_area = scroll_area.vertical_scroll_offset(off.max(0.0));
     }
-    let mut pdf_image_rect: Option<egui::Rect> = None;
-    ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+    let out = scroll_area.show(ui, |ui| {
+        ui.add_space(10.0);
         if let Some(texture) = &texture {
             let size = texture.resolution_vec2();
             if size.x > 0.0 && size.y > 0.0 {
-                let avail_w = ui.available_width();
-                let avail_h = ui.available_height();
-                // NOTE: no available-height clamp — in the Pocket reader the
-                // remaining viewport height is tiny and would crush the page
-                // image to a postage stamp; the body scrolls instead.
-                let _ = avail_h;
-                let base_scale = (380.0 / size.y).min(if avail_w > 0.0 {
-                    avail_w / size.x
-                } else {
-                    f32::INFINITY
-                });
-                let scale = base_scale * (*pdf_zoom as f32);
-                let zoomed = *pdf_zoom > 1.01;
+                let page_w = (stage_w * zoom).max(240.0);
+                let page_h = page_w * (size.y / size.x);
+                let left_pad = ((stage_w - page_w) * 0.5).max(0.0);
                 let sized = egui::load::SizedTexture::new(texture.id(), size);
-                let mut render_page_img = |ui: &mut egui::Ui| {
-                    let image_response = ui.add(
-                        egui::Image::new(sized)
-                            .fit_to_exact_size(egui::vec2(size.x * scale, size.y * scale))
-                            .sense(egui::Sense::click()),
-                    );
-                    pdf_image_rect = Some(image_response.rect);
-                    // Ctrl+wheel zoom over the page image (production
-                    // views/reader.ts wheel handler, step ±0.15).
-                    if image_response.hovered() {
-                        let wheel = ui.ctx().input(|i| {
-                            if i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.mac_cmd {
-                                i.smooth_scroll_delta.y
-                            } else {
-                                0.0
-                            }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(4.0 + left_pad);
+                    let page_frame = egui::Frame::new()
+                        .fill(egui::Color32::WHITE)
+                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .shadow(egui::Shadow {
+                            offset: [0, 3],
+                            blur: 14,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(64),
                         });
-                        if wheel > 0.0 {
-                            *pdf_zoom = adjust_pdf_zoom(*pdf_zoom, 0.15);
-                        } else if wheel < 0.0 {
-                            *pdf_zoom = adjust_pdf_zoom(*pdf_zoom, -0.15);
-                        }
-                    }
-                    // Two-finger pinch-to-zoom over the PDF page image (Android / touch).
-                    if let Some(mt) = ui.ctx().input(|i| i.multi_touch()) {
-                        if image_response.rect.expand(48.0).contains(mt.center_pos)
-                            && (mt.zoom_delta - 1.0).abs() > 0.002
-                        {
-                            *pdf_zoom = (*pdf_zoom * f64::from(mt.zoom_delta)).clamp(0.75, 3.0);
-                        }
-                    }
-                    if let Some(overlay) = overlay {
-                        // OCR word overlay (production `.pdf-ocr-word`
-                        // buttons positioned by page-relative rects):
-                        // status-colored outlines, accent fill for the
-                        // selected word, click selects the word.
-                        let rect = image_response.rect;
-                        let page_w = if overlay.page_width > 0.0 {
-                            overlay.page_width
-                        } else {
-                            f64::from(size.x)
-                        };
-                        let page_h = if overlay.page_height > 0.0 {
-                            overlay.page_height
-                        } else {
-                            f64::from(size.y)
-                        };
-                        let mut scaled: Vec<egui::Rect> = Vec::with_capacity(overlay.words.len());
-                        for word in &overlay.words {
-                            let (mut x, mut y, mut w, mut h) =
-                                (word.x, word.y, word.width, word.height);
-                            if overlay.legacy_bounds {
-                                let font_height = (h / 1.24).max(1.0);
-                                y -= font_height * 0.82;
-                                h = font_height * 1.04;
+                    page_frame.show(ui, |ui| {
+                        let image_response = ui.add(
+                            egui::Image::new(sized)
+                                .fit_to_exact_size(egui::vec2(page_w, page_h))
+                                .corner_radius(egui::CornerRadius::same(5))
+                                .sense(egui::Sense::click()),
+                        );
+                        if image_response.hovered() {
+                            let wheel = ui.ctx().input(|i| {
+                                if i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.mac_cmd {
+                                    i.smooth_scroll_delta.y
+                                } else {
+                                    0.0
+                                }
+                            });
+                            if wheel > 0.0 {
+                                *pdf_zoom = adjust_pdf_zoom(*pdf_zoom, 0.15);
+                            } else if wheel < 0.0 {
+                                *pdf_zoom = adjust_pdf_zoom(*pdf_zoom, -0.15);
                             }
-                            x = x.clamp(0.0, page_w);
-                            y = y.clamp(0.0, page_h);
-                            w = w.clamp(1.0, (page_w - x).max(1.0));
-                            h = h.clamp(1.0, (page_h - y).max(1.0));
-                            let word_rect = egui::Rect::from_min_max(
-                                rect.min
-                                    + egui::vec2(
-                                        (x / page_w) as f32 * rect.width(),
-                                        (y / page_h) as f32 * rect.height(),
-                                    ),
-                                rect.min
-                                    + egui::vec2(
-                                        ((x + w) / page_w) as f32 * rect.width(),
-                                        ((y + h) / page_h) as f32 * rect.height(),
-                                    ),
-                            );
-                            scaled.push(word_rect);
-                            let color = match word.status {
-                                Some(VocabStatus::Learning) => {
-                                    if colors.dynamic {
-                                        colors.learning_levels
-                                            [crate::model::get_srs_level(word.repetition) - 1]
-                                    } else {
-                                        colors.learning
+                        }
+                        if let Some(mt) = ui.ctx().input(|i| i.multi_touch()) {
+                            if image_response.rect.expand(48.0).contains(mt.center_pos)
+                                && (mt.zoom_delta - 1.0).abs() > 0.002
+                            {
+                                *pdf_zoom = (*pdf_zoom * f64::from(mt.zoom_delta)).clamp(0.75, 3.0);
+                            }
+                        }
+                        if let Some(overlay) = overlay {
+                            let rect = image_response.rect;
+                            let page_w_src = if overlay.page_width > 0.0 {
+                                overlay.page_width
+                            } else {
+                                f64::from(size.x)
+                            };
+                            let page_h_src = if overlay.page_height > 0.0 {
+                                overlay.page_height
+                            } else {
+                                f64::from(size.y)
+                            };
+                            let mut scaled: Vec<egui::Rect> =
+                                Vec::with_capacity(overlay.words.len());
+                            for word in &overlay.words {
+                                let (mut x, mut y, mut w, mut h) =
+                                    (word.x, word.y, word.width, word.height);
+                                if overlay.legacy_bounds {
+                                    let font_height = (h / 1.24).max(1.0);
+                                    y -= font_height * 0.82;
+                                    h = font_height * 1.04;
+                                }
+                                x = x.clamp(0.0, page_w_src);
+                                y = y.clamp(0.0, page_h_src);
+                                w = w.clamp(1.0, (page_w_src - x).max(1.0));
+                                h = h.clamp(1.0, (page_h_src - y).max(1.0));
+                                let word_rect = egui::Rect::from_min_max(
+                                    rect.min
+                                        + egui::vec2(
+                                            (x / page_w_src) as f32 * rect.width(),
+                                            (y / page_h_src) as f32 * rect.height(),
+                                        ),
+                                    rect.min
+                                        + egui::vec2(
+                                            ((x + w) / page_w_src) as f32 * rect.width(),
+                                            ((y + h) / page_h_src) as f32 * rect.height(),
+                                        ),
+                                );
+                                scaled.push(word_rect);
+                                let color = match word.status {
+                                    Some(VocabStatus::Learning) => {
+                                        if colors.dynamic {
+                                            colors.learning_levels
+                                                [crate::model::get_srs_level(word.repetition) - 1]
+                                        } else {
+                                            colors.learning
+                                        }
+                                    }
+                                    Some(VocabStatus::Known) => colors.known,
+                                    Some(VocabStatus::Ignored) => colors.ignored,
+                                    _ => colors.new,
+                                };
+                                let is_hovered = image_response.hovered()
+                                    && ui
+                                        .input(|i| i.pointer.hover_pos())
+                                        .is_some_and(|p| word_rect.contains(p));
+                                if is_hovered {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let suppress_status = !highlight_tokens
+                                    || (hide_known_ignored
+                                        && matches!(
+                                            word.status,
+                                            Some(VocabStatus::Known | VocabStatus::Ignored)
+                                        ))
+                                    || (!highlight_new
+                                        && matches!(word.status, None | Some(VocabStatus::New)));
+                                if !suppress_status {
+                                    let thickness_mul = match pdf_highlight_thickness {
+                                        "thin" => 0.72_f32,
+                                        "thick" => 1.45_f32,
+                                        _ => 1.0_f32,
+                                    };
+                                    let mark_h =
+                                        (word_rect.height() * 0.095 * thickness_mul).clamp(1.5, 4.0);
+                                    let mark_bottom =
+                                        word_rect.bottom() - (word_rect.height() * 0.03).min(1.5);
+                                    let ul_rect = egui::Rect::from_min_max(
+                                        egui::pos2(word_rect.left(), mark_bottom - mark_h),
+                                        egui::pos2(word_rect.right(), mark_bottom),
+                                    );
+                                    let ul_alpha =
+                                        if matches!(word.status, Some(VocabStatus::Ignored)) {
+                                            0.40
+                                        } else {
+                                            0.95
+                                        };
+                                    ui.painter().rect_filled(
+                                        ul_rect,
+                                        egui::CornerRadius::same((mark_h * 0.5).ceil() as u8),
+                                        color.gamma_multiply(ul_alpha),
+                                    );
+                                }
+                                let outline_color = if suppress_status {
+                                    tokens.accent
+                                } else {
+                                    color
+                                };
+                                if word.selected {
+                                    ui.painter().rect_filled(
+                                        word_rect.expand2(egui::vec2(1.5, 1.0)),
+                                        egui::CornerRadius::same(3),
+                                        outline_color.gamma_multiply(0.10),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        word_rect.expand2(egui::vec2(1.5, 1.0)),
+                                        egui::CornerRadius::same(3),
+                                        egui::Stroke::new(2.0, outline_color),
+                                        egui::StrokeKind::Outside,
+                                    );
+                                } else if is_hovered {
+                                    ui.painter().rect_filled(
+                                        word_rect.expand2(egui::vec2(1.5, 1.0)),
+                                        egui::CornerRadius::same(3),
+                                        outline_color.gamma_multiply(0.08),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        word_rect.expand2(egui::vec2(1.5, 1.0)),
+                                        egui::CornerRadius::same(3),
+                                        egui::Stroke::new(1.8, outline_color),
+                                        egui::StrokeKind::Outside,
+                                    );
+                                }
+                                if let Some(bm_color) = word.bookmark_color {
+                                    paint_bookmark_ribbon(
+                                        ui.painter(),
+                                        word_rect.right(),
+                                        word_rect.top(),
+                                        word_rect.height().clamp(10.0, 22.0),
+                                        bm_color,
+                                    );
+                                }
+                            }
+                            if image_response.double_clicked() {
+                                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                                    if let Some(index) =
+                                        scaled.iter().rposition(|r| r.contains(pos))
+                                    {
+                                        *overlay_dblclicked = Some(index);
                                     }
                                 }
-                                Some(VocabStatus::Known) => colors.known,
-                                Some(VocabStatus::Ignored) => colors.ignored,
-                                _ => colors.new,
-                            };
-                            let is_hovered = image_response.hovered()
-                                && ui
-                                    .input(|i| i.pointer.hover_pos())
-                                    .is_some_and(|p| word_rect.contains(p));
-                            if is_hovered {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            let suppress_status = !highlight_tokens
-                                || (hide_known_ignored
-                                    && matches!(
-                                        word.status,
-                                        Some(VocabStatus::Known | VocabStatus::Ignored)
-                                    ))
-                                || (!highlight_new
-                                    && matches!(word.status, None | Some(VocabStatus::New)));
-                            if word.selected {
-                                ui.painter().rect_filled(
-                                    word_rect,
-                                    egui::CornerRadius::same(2),
-                                    tokens.accent.gamma_multiply(0.35),
-                                );
-                                ui.painter().rect_stroke(
-                                    word_rect,
-                                    egui::CornerRadius::same(2),
-                                    egui::Stroke::new(2.0, tokens.accent),
-                                    egui::StrokeKind::Inside,
-                                );
-                            } else if is_hovered {
-                                ui.painter().rect_filled(
-                                    word_rect,
-                                    egui::CornerRadius::same(3),
-                                    tokens.accent.gamma_multiply(0.16),
-                                );
-                                ui.painter().rect_stroke(
-                                    word_rect,
-                                    egui::CornerRadius::same(3),
-                                    egui::Stroke::new(2.0, tokens.accent),
-                                    egui::StrokeKind::Outside,
-                                );
-                            } else if !suppress_status {
-                                let (stroke_w, alpha) = match pdf_highlight_thickness {
-                                    "thin" => (1.0, 0.75),
-                                    "thick" => (2.8, 0.95),
-                                    _ => (1.8, 0.85),
-                                };
-                                ui.painter().rect_stroke(
-                                    word_rect,
-                                    egui::CornerRadius::same(2),
-                                    egui::Stroke::new(stroke_w, color.gamma_multiply(alpha)),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            if let Some(bm_color) = word.bookmark_color {
-                                paint_bookmark_ribbon(
-                                    ui.painter(),
-                                    word_rect.right(),
-                                    word_rect.top(),
-                                    word_rect.height().clamp(10.0, 22.0),
-                                    bm_color,
-                                );
-                            }
-                        }
-                        if image_response.double_clicked() {
-                            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                                if let Some(index) = scaled.iter().rposition(|r| r.contains(pos)) {
-                                    *overlay_dblclicked = Some(index);
-                                }
-                            }
-                        } else if image_response.clicked() {
-                            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                                // The last box painted wins, like DOM order.
-                                if let Some(index) = scaled.iter().rposition(|r| r.contains(pos)) {
-                                    *overlay_clicked = Some(index);
+                            } else if image_response.clicked() {
+                                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                                    if let Some(index) =
+                                        scaled.iter().rposition(|r| r.contains(pos))
+                                    {
+                                        *overlay_clicked = Some(index);
+                                    }
                                 }
                             }
                         }
-                    }
-                };
-                if zoomed {
-                    let out = egui::ScrollArea::horizontal()
-                        .id_salt("pdf-page-hscroll")
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            render_page_img(ui);
-                        });
-                    pdf_image_rect = Some(out.inner_rect);
-                } else {
-                    render_page_img(ui);
-                }
-                ui.add_space(6.0);
+                    });
+                    ui.add_space(4.0 + left_pad);
+                });
             }
+        } else {
+            ui.centered_and_justified(|ui| {
+                ui.spinner();
+            });
         }
-        ui.horizontal(|ui| {
-            if ui.button("‹").on_hover_text("Previous page").clicked() {
-                *pdf_page_override = Some((text_id.to_string(), current.saturating_sub(1).max(1)));
-            }
-            let caption = if total > 1 {
-                format!("Page {current} / {total}")
-            } else {
-                format!("Page {current}")
-            };
-            ui.label(egui::RichText::new(caption).small().color(muted));
-            if ui.button("›").on_hover_text("Next page").clicked() {
-                *pdf_page_override = Some((text_id.to_string(), (current + 1).min(total)));
-            }
-            // Zoom controls (production pdf-ocr-renderer toolbar):
-            // − / percent (reset) / + with 0.15 steps in 0.75..=3.
-            if ui
-                .add_enabled(*pdf_zoom > 0.75, egui::Button::new("−"))
-                .on_hover_text(zoom_out_label)
-                .clicked()
-            {
-                *pdf_zoom = adjust_pdf_zoom(*pdf_zoom, -0.15);
-            }
-            if ui
-                .button(format!("{:.0}%", *pdf_zoom * 100.0))
-                .on_hover_text(zoom_reset_label)
-                .clicked()
-            {
-                *pdf_zoom = 1.0;
-            }
-            if ui
-                .add_enabled(*pdf_zoom < 3.0, egui::Button::new("+"))
-                .on_hover_text(zoom_in_label)
-                .clicked()
-            {
-                *pdf_zoom = adjust_pdf_zoom(*pdf_zoom, 0.15);
-            }
-            // View-mode toggle: overlay (page image + segment) vs
-            // clean text (no image, full continuous body).
-            let mode_label = if pdf_view_mode == "overlay" {
-                show_text_label
-            } else {
-                show_background_label
-            };
-            if ui
-                .button(mode_label)
-                .on_hover_text(view_mode_label)
-                .clicked()
-            {
-                *pdf_view_mode = if pdf_view_mode == "overlay" {
-                    "text".to_string()
-                } else {
-                    "overlay".to_string()
-                };
-            }
-            // Correct this page's OCR text (production
-            // `pdf-ocr-correct` button): opens the correction dialog
-            // seeded with the current page segment (pages are joined
-            // with `"\n\u{C}\n"`; split on the form feed itself).
-            if ui.button(correct_label).clicked() {
-                if ocr_text_id.as_deref() != Some(text_id) || *ocr_page != current {
-                    let segments: Vec<&str> = content.split('\u{C}').collect();
-                    let index =
-                        (current.saturating_sub(1) as usize).min(segments.len().saturating_sub(1));
-                    let segment = segments.get(index).copied().unwrap_or("");
-                    *ocr_draft = segment.to_string();
-                    *ocr_original = segment.to_string();
-                    *ocr_sentence = None;
-                    *ocr_segment = segment.to_string();
-                    *ocr_text_id = Some(text_id.to_string());
-                    *ocr_page = current;
-                    *ocr_focus_pending = true;
-                }
-                *ocr_open = true;
-            }
-        });
+        ui.add_space(16.0);
     });
-    ui.add_space(10.0);
-    (current, pdf_image_rect)
+    let viewport_rect = out.inner_rect;
+    let toolbar_w = 5.0 * 34.0 + 54.0 + 5.0 * 5.0 + 6.0;
+    let mut action: Option<PdfToolbarAction> = None;
+    let tb_order = if reader_modal_open {
+        egui::Order::Middle
+    } else {
+        egui::Order::Foreground
+    };
+    egui::Area::new(egui::Id::unique("pdf-ocr-floating-toolbar"))
+        .order(tb_order)
+        .interactable(!reader_modal_open)
+        .fixed_pos(egui::pos2(
+            (viewport_rect.right() - toolbar_w - 14.0).max(viewport_rect.left() + 6.0),
+            viewport_rect.top() + 10.0,
+        ))
+        .movable(false)
+        .constrain(false)
+        .show(ui.ctx(), |ui| {
+            let [br, bg, bb, _] = tokens.bg.to_srgba_unmultiplied();
+            egui::Frame::new()
+                .fill(egui::Color32::from_rgba_unmultiplied(br, bg, bb, 150))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(3))
+                .shadow(egui::Shadow {
+                    offset: [0, 3],
+                    blur: 10,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(70),
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if paint_pdf_icon_btn(
+                            ui,
+                            crate::svg_assets::UiIcon::Edit,
+                            correct_label,
+                            true,
+                            tokens,
+                        )
+                        .clicked()
+                        {
+                            action = Some(PdfToolbarAction::CorrectPage);
+                        }
+                        if paint_pdf_icon_btn(
+                            ui,
+                            crate::svg_assets::UiIcon::SentenceEdit,
+                            sentence_label,
+                            sentence_enabled,
+                            tokens,
+                        )
+                        .clicked()
+                        {
+                            action = Some(PdfToolbarAction::CorrectSentence);
+                        }
+                        if paint_pdf_icon_btn(
+                            ui,
+                            crate::svg_assets::UiIcon::FileText,
+                            show_text_label,
+                            true,
+                            tokens,
+                        )
+                        .clicked()
+                        {
+                            action = Some(PdfToolbarAction::SwitchToText);
+                        }
+                        if paint_pdf_icon_btn(
+                            ui,
+                            crate::svg_assets::UiIcon::Minus,
+                            zoom_out_label,
+                            *pdf_zoom > 0.751,
+                            tokens,
+                        )
+                        .clicked()
+                        {
+                            action = Some(PdfToolbarAction::ZoomOut);
+                        }
+                        let [fr, fg, fb, _] = tokens.panel_strong.to_srgba_unmultiplied();
+                        let pct_btn = ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!("{:.0}%", *pdf_zoom * 100.0))
+                                        .font(egui::FontId::proportional(12.0))
+                                        .strong()
+                                        .color(tokens.ink),
+                                )
+                                .min_size(egui::vec2(54.0, 34.0))
+                                .corner_radius(egui::CornerRadius::same(7))
+                                .fill(egui::Color32::from_rgba_unmultiplied(fr, fg, fb, 240))
+                                .stroke(egui::Stroke::new(1.0, tokens.line)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(zoom_reset_label);
+                        if pct_btn.clicked() {
+                            action = Some(PdfToolbarAction::ZoomReset);
+                        }
+                        if paint_pdf_icon_btn(
+                            ui,
+                            crate::svg_assets::UiIcon::Plus,
+                            zoom_in_label,
+                            *pdf_zoom < 2.999,
+                            tokens,
+                        )
+                        .clicked()
+                        {
+                            action = Some(PdfToolbarAction::ZoomIn);
+                        }
+                    });
+                });
+        });
+    (Some(viewport_rect), action)
 }
 
 /// Reset the OCR correction dialog state (save / cancel / window ×);
@@ -6653,12 +6850,36 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 let mut pdf_segment_range: Option<
                                     (usize, usize),
                                 > = None;
-                                // Desktop compact 1-row toolbar + Find bar + 2-line .reader-meta
+                                // Desktop grouped 1-row toolbar + Find bar + 2-line .reader-meta
                                 if !compact_reader {
+                                    let text_label = {
+                                        let s = app.t("reader.textLabel");
+                                        if s == "reader.textLabel" {
+                                            "Text".to_string()
+                                        } else {
+                                            s
+                                        }
+                                    };
+                                    let prev_word_tip = {
+                                        let s = app.t("reader.previousWord");
+                                        if s == "reader.previousWord" {
+                                            "Previous word (←)".to_string()
+                                        } else {
+                                            format!("{s} (←)")
+                                        }
+                                    };
+                                    let next_word_tip = {
+                                        let s = app.t("reader.nextWord");
+                                        if s == "reader.nextWord" {
+                                            "Next word (→)".to_string()
+                                        } else {
+                                            format!("{s} (→)")
+                                        }
+                                    };
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.spacing_mut().item_spacing.x = 6.0;
                                         ui.label(
-                                            egui::RichText::new("Text")
+                                            egui::RichText::new(text_label)
                                                 .small()
                                                 .color(theme_tokens.muted),
                                         );
@@ -6666,20 +6887,45 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             paint_keycap(ui, &theme_tokens, "Ctrl+B");
                                         }
                                     });
-                                    ui.add_space(2.0);
+                                    ui.add_space(3.0);
+                                    let pdf_overlay_ui =
+                                        is_pdf_source && app.reader.pdf_view_mode != "text";
+                                    let show_font_controls = !pdf_overlay_ui;
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 3.0;
-                                        // Right-hand fixed controls budget (with 3px gaps):
-                                        // < > A- slider A+ TTS Eye BM Find Options ≈ 358px
-                                        let fixed_w = 358.0_f32;
-                                        let combo_w = (ui.available_width() - fixed_w).clamp(110.0, 420.0);
-                                        let combo_focus_pending = app.reader.book_selector_focus_pending;
+                                        ui.set_height(34.0);
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        let avail_w = ui.available_width();
+                                        let show_font_slider =
+                                            show_font_controls && avail_w >= 690.0;
+                                        let nav_w = 68.0_f32;
+                                        let div_w = 13.0_f32;
+                                        let font_w = if show_font_slider {
+                                            142.0 + div_w
+                                        } else if show_font_controls {
+                                            86.0 + div_w
+                                        } else {
+                                            0.0
+                                        };
+                                        let actions_w = 5.0 * 32.0
+                                            + 4.0 * 6.0
+                                            + if focus_mode { 92.0 } else { 0.0 };
+                                        let fixed_w =
+                                            10.0 + nav_w + div_w + font_w + actions_w + 8.0;
+                                        let combo_w = (avail_w - fixed_w).clamp(130.0, 460.0);
+                                        let combo_focus_pending =
+                                            app.reader.book_selector_focus_pending;
                                         app.reader.book_selector_focus_pending = false;
-                                        ui.allocate_ui(egui::vec2(combo_w, 30.0), |ui| {
-                                            ui.set_max_width(combo_w);
-                                            let cb = egui::ComboBox::from_id_salt("reader-text-select")
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(combo_w, 32.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_max_width(combo_w);
+                                                let cb = egui::ComboBox::from_id_salt(
+                                                    "reader-text-select",
+                                                )
                                                 .selected_text(current_title.clone())
                                                 .width(combo_w)
+                                                .height(260.0)
                                                 .wrap_mode(egui::TextWrapMode::Truncate)
                                                 .show_ui(ui, |ui| {
                                                     for (option_id, option_title) in &text_options {
@@ -6691,15 +6937,23 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                             .clicked()
                                                             && option_id != &text_id
                                                         {
-                                                            text_switch_to.set(Some(option_id.clone()));
+                                                            text_switch_to
+                                                                .set(Some(option_id.clone()));
                                                         }
                                                     }
                                                 });
-                                            if combo_focus_pending {
-                                                cb.response.request_focus();
-                                            }
-                                        });
-                                        let tb_icon_btn = |ui: &mut egui::Ui, icon: crate::svg_assets::UiIcon, hover: &str, active: bool, danger: bool| -> egui::Response {
+                                                if combo_focus_pending {
+                                                    cb.response.request_focus();
+                                                }
+                                            },
+                                        );
+                                        ui.add_space(10.0);
+                                        let tb_icon_btn = |ui: &mut egui::Ui,
+                                                           icon: crate::svg_assets::UiIcon,
+                                                           hover: &str,
+                                                           active: bool,
+                                                           danger: bool|
+                                         -> egui::Response {
                                             let fill = if danger {
                                                 theme_tokens.red.gamma_multiply(0.22)
                                             } else if active {
@@ -6724,93 +6978,164 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             let resp = ui
                                                 .add(
                                                     egui::Button::new("")
-                                                        .corner_radius(egui::CornerRadius::same(13))
-                                                        .min_size(egui::vec2(26.0, 26.0))
+                                                        .corner_radius(egui::CornerRadius::same(16))
+                                                        .min_size(egui::vec2(32.0, 32.0))
                                                         .fill(fill)
                                                         .stroke(egui::Stroke::new(1.0, stroke)),
                                                 )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                 .on_hover_text(hover);
                                             crate::svg_assets::paint_icon_at(
                                                 ui.ctx(),
                                                 ui.painter(),
                                                 resp.rect.center(),
-                                                13.5,
+                                                15.0,
                                                 icon,
                                                 fg,
                                             );
                                             resp
                                         };
-                                        if tb_icon_btn(ui, crate::svg_assets::UiIcon::ChevronLeft, "Previous word (←)", false, false).clicked() {
+                                        let tb_divider = |ui: &mut egui::Ui| {
+                                            let (r, _) = ui.allocate_exact_size(
+                                                egui::vec2(13.0, 32.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().vline(
+                                                r.center().x,
+                                                (r.center().y - 9.0)..=(r.center().y + 9.0),
+                                                egui::Stroke::new(
+                                                    1.0,
+                                                    theme_tokens.line.gamma_multiply(0.75),
+                                                ),
+                                            );
+                                        };
+                                        // Group 1 — Word Navigation
+                                        if tb_icon_btn(
+                                            ui,
+                                            crate::svg_assets::UiIcon::ChevronLeft,
+                                            &prev_word_tip,
+                                            false,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
                                             nav_step_action.set(Some(-1));
                                         }
-                                        if tb_icon_btn(ui, crate::svg_assets::UiIcon::ChevronRight, "Next word (→)", false, false).clicked() {
+                                        ui.add_space(4.0);
+                                        if tb_icon_btn(
+                                            ui,
+                                            crate::svg_assets::UiIcon::ChevronRight,
+                                            &next_word_tip,
+                                            false,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
                                             nav_step_action.set(Some(1));
                                         }
-                                        if ui
-                                            .add(
-                                                egui::Button::new(egui::RichText::new("A-").small().color(theme_tokens.ink))
-                                                    .min_size(egui::vec2(24.0, 26.0))
-                                                    .fill(theme_tokens.panel_strong)
-                                                    .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
-                                            )
-                                            .on_hover_text("Decrease font size (Ctrl+-)")
-                                            .clicked()
-                                        {
-                                            app.data.prefs.reader_font_size =
-                                                (app.data.prefs.reader_font_size - 1.0).clamp(14.0, 28.0);
-                                            app.save_without_vocab_rev();
-                                        }
-                                        let mut font_changed = false;
-                                        egui::Frame::new()
-                                            .fill(theme_tokens.panel_strong)
-                                            .stroke(egui::Stroke::new(1.0, theme_tokens.line))
-                                            .corner_radius(egui::CornerRadius::same(6))
-                                            .inner_margin(egui::Margin::symmetric(4, 0))
-                                            .show(ui, |ui| {
-                                                ui.set_height(26.0);
-                                                ui.horizontal_centered(|ui| {
-                                                    ui.spacing_mut().slider_width = 48.0;
-                                                    ui.visuals_mut().widgets.inactive.bg_fill = theme_tokens.line;
-                                                    ui.visuals_mut().widgets.hovered.bg_fill = theme_tokens.line;
-                                                    if ui
-                                                        .add(
-                                                            egui::Slider::new(
-                                                                &mut app.data.prefs.reader_font_size,
-                                                                14.0..=28.0,
+                                        tb_divider(ui);
+                                        // Group 2 — Unified Font Size Pill (hidden in PDF OCR overlay mode)
+                                        if show_font_controls {
+                                            let mut font_changed = false;
+                                            egui::Frame::new()
+                                                .fill(theme_tokens.panel_strong)
+                                                .stroke(egui::Stroke::new(1.0, theme_tokens.line))
+                                                .corner_radius(egui::CornerRadius::same(16))
+                                                .inner_margin(egui::Margin::symmetric(6, 0))
+                                                .show(ui, |ui| {
+                                                    ui.set_height(32.0);
+                                                    ui.horizontal_centered(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        let down_resp = ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    egui::RichText::new("A-")
+                                                                        .size(11.5)
+                                                                        .strong()
+                                                                        .color(theme_tokens.ink),
+                                                                )
+                                                                .frame(false)
+                                                                .min_size(egui::vec2(24.0, 24.0)),
                                                             )
-                                                            .show_value(false),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        font_changed = true;
-                                                    }
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "{:.0}px",
-                                                            app.data.prefs.reader_font_size
-                                                        ))
-                                                        .size(11.0)
-                                                        .color(theme_tokens.ink),
-                                                    );
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            )
+                                                            .on_hover_text(
+                                                                "Decrease font size (Ctrl+-)",
+                                                            );
+                                                        if down_resp.clicked() {
+                                                            app.data.prefs.reader_font_size =
+                                                                (app.data.prefs.reader_font_size
+                                                                    - 1.0)
+                                                                    .clamp(14.0, 28.0);
+                                                            font_changed = true;
+                                                        }
+                                                        if show_font_slider {
+                                                            ui.spacing_mut().slider_width = 48.0;
+                                                            ui.visuals_mut()
+                                                                .widgets
+                                                                .inactive
+                                                                .bg_fill = theme_tokens.line;
+                                                            ui.visuals_mut()
+                                                                .widgets
+                                                                .hovered
+                                                                .bg_fill = theme_tokens.line;
+                                                            if ui
+                                                                .add(
+                                                                    egui::Slider::new(
+                                                                        &mut app
+                                                                            .data
+                                                                            .prefs
+                                                                            .reader_font_size,
+                                                                        14.0..=28.0,
+                                                                    )
+                                                                    .show_value(false),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                font_changed = true;
+                                                            }
+                                                        }
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{:.0}px",
+                                                                app.data.prefs.reader_font_size
+                                                            ))
+                                                            .size(11.5)
+                                                            .color(theme_tokens.muted),
+                                                        );
+                                                        let up_resp = ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    egui::RichText::new("A+")
+                                                                        .size(11.5)
+                                                                        .strong()
+                                                                        .color(theme_tokens.ink),
+                                                                )
+                                                                .frame(false)
+                                                                .min_size(egui::vec2(24.0, 24.0)),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            )
+                                                            .on_hover_text(
+                                                                "Increase font size (Ctrl++)",
+                                                            );
+                                                        if up_resp.clicked() {
+                                                            app.data.prefs.reader_font_size =
+                                                                (app.data.prefs.reader_font_size
+                                                                    + 1.0)
+                                                                    .clamp(14.0, 28.0);
+                                                            font_changed = true;
+                                                        }
+                                                    });
                                                 });
-                                            });
-                                        if font_changed {
-                                            app.save_without_vocab_rev();
+                                            if font_changed {
+                                                app.save_without_vocab_rev();
+                                            }
+                                            tb_divider(ui);
                                         }
-                                        if ui
-                                            .add(
-                                                egui::Button::new(egui::RichText::new("A+").small().color(theme_tokens.ink))
-                                                    .min_size(egui::vec2(24.0, 26.0))
-                                                    .fill(theme_tokens.panel_strong)
-                                                    .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
-                                            )
-                                            .on_hover_text("Increase font size (Ctrl++)")
-                                            .clicked()
-                                        {
-                                            app.data.prefs.reader_font_size =
-                                                (app.data.prefs.reader_font_size + 1.0).clamp(14.0, 28.0);
-                                            app.save_without_vocab_rev();
-                                        }
+                                        // Group 3 — Reading & View Actions (6px spacing)
                                         let is_speaking = tts_busy(app);
                                         if tb_icon_btn(
                                             ui,
@@ -6831,7 +7156,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         {
                                             toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
                                         }
-                                        // Eye toggles word highlighting (highlight_tokens), matching classic.
+                                        ui.add_space(6.0);
                                         let hl_off = !app.data.prefs.highlight_tokens;
                                         if tb_icon_btn(
                                             ui,
@@ -6854,6 +7179,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 !app.data.prefs.highlight_tokens;
                                             app.save_without_vocab_rev();
                                         }
+                                        ui.add_space(6.0);
                                         let bm_btn = tb_icon_btn(
                                             ui,
                                             crate::svg_assets::UiIcon::Bookmark,
@@ -6878,6 +7204,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         if bm_btn.clicked() {
                                             open_bookmarks_requested.set(true);
                                         }
+                                        ui.add_space(6.0);
                                         if tb_icon_btn(
                                             ui,
                                             crate::svg_assets::UiIcon::Search,
@@ -6893,6 +7220,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             }
                                         }
                                         if !compact_reader && focus_mode {
+                                            ui.add_space(6.0);
                                             let exit_label = {
                                                 let s = app.t("reader.exitFocus");
                                                 if s == "reader.exitFocus" {
@@ -6909,9 +7237,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                             .strong()
                                                             .color(theme_tokens.accent_ink),
                                                     )
-                                                    .corner_radius(egui::CornerRadius::same(13))
+                                                    .corner_radius(egui::CornerRadius::same(16))
                                                     .fill(theme_tokens.accent)
-                                                    .min_size(egui::vec2(0.0, 26.0)),
+                                                    .min_size(egui::vec2(0.0, 32.0)),
                                                 )
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                 .on_hover_text(app.t("reader.exitFocusTooltip"));
@@ -6924,6 +7252,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 app.set_status(msg);
                                             }
                                         }
+                                        ui.add_space(6.0);
                                         let opt_btn = tb_icon_btn(
                                             ui,
                                             crate::svg_assets::UiIcon::MoreHorizontal,
@@ -7273,13 +7602,71 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 let mut nav_scroll_para =
                                     std::mem::take(&mut app.reader.nav_scroll_para);
                                 let mut pdf_image_rect: Option<egui::Rect> = None;
-                                // PDF page image above the text body (PDF imports only;
-                                // Android renders via the PdfRenderer JNI bridge).
-                                {
+                                let mut text_scroll_inner_rect: Option<egui::Rect> = None;
+                                let pdf_page_total = pdf_total_pages(&content);
+                                let current_pdf_page = match &app.reader.pdf_page_override {
+                                    Some((id, p)) if id == &text_id => {
+                                        (*p).clamp(1, pdf_page_total)
+                                    }
+                                    _ => page_of_position(&content, app.reader.position_chars)
+                                        .clamp(1, pdf_page_total),
+                                };
+                                header_page = current_pdf_page;
+                                let pdf_has_image_source = stored_pdf_image_name.is_some()
+                                    || (!source_path.trim().is_empty()
+                                        && std::path::Path::new(&source_path).is_file());
+                                let pdf_overlay_renders_body = is_pdf_source
+                                    && app.reader.pdf_view_mode != "text"
+                                    && pdf_has_image_source;
+                                let pdf_prev_tip = app.t("reader.prevPageTitle");
+                                let pdf_next_tip = app.t("reader.nextPageTitle");
+                                let open_ocr_page_dialog = |app: &mut WordHunterApp, page: u32| {
+                                    if app.reader.ocr_correction_text_id.as_deref()
+                                        != Some(text_id.as_str())
+                                        || app.reader.ocr_correction_page != page
+                                    {
+                                        let segments: Vec<&str> = content.split('\u{C}').collect();
+                                        let idx = (page.saturating_sub(1) as usize)
+                                            .min(segments.len().saturating_sub(1));
+                                        let seg = segments.get(idx).copied().unwrap_or("");
+                                        app.reader.ocr_correction_draft = seg.to_string();
+                                        app.reader.ocr_correction_original = seg.to_string();
+                                        app.reader.ocr_correction_sentence = None;
+                                        app.reader.ocr_correction_segment = seg.to_string();
+                                        app.reader.ocr_correction_text_id = Some(text_id.clone());
+                                        app.reader.ocr_correction_page = page;
+                                        app.reader.ocr_correction_focus_pending = true;
+                                    }
+                                    app.reader.ocr_correction_open = true;
+                                };
+                                let switch_pdf_page = |app: &mut WordHunterApp, target: u32| {
+                                    let target = target.clamp(1, pdf_page_total);
+                                    let (seg_start, _) = pdf_page_char_range(&content, target);
+                                    app.reader.pdf_page_override = Some((text_id.clone(), target));
+                                    app.reader.position_chars = seg_start;
+                                    app.data.update_text_position(&text_id, seg_start);
+                                    app.selected_word_key = None;
+                                    app.reader.nav_ordinal = None;
+                                    app.reader.phrase_anchor = None;
+                                    app.reader.transient_range = None;
+                                    app.reader.pending_scroll_offset = Some(0.0);
+                                    app.reader.scroll_save_due = Some(
+                                        Instant::now() + std::time::Duration::from_millis(600),
+                                    );
+                                };
+                                if is_pdf_source {
                                     let correct_label = {
                                         let label = app.t("reader.pdfCorrectText");
                                         if label == "reader.pdfCorrectText" {
                                             "Correct page text".to_string()
+                                        } else {
+                                            label
+                                        }
+                                    };
+                                    let sentence_label = {
+                                        let label = app.t("reader.pdfCorrectSentence");
+                                        if label == "reader.pdfCorrectSentence" {
+                                            "Correct sentence".to_string()
                                         } else {
                                             label
                                         }
@@ -7289,35 +7676,51 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     let zoom_reset_label = app.t("reader.pdfZoomReset");
                                     let show_text_label = app.t("reader.pdfShowText");
                                     let show_background_label = app.t("reader.pdfShowBackground");
-                                    let view_mode_label = app.t("reader.pdfViewModeLabel");
-                                    if app.reader.pdf_view_mode != "text" {
-                                        let (hp, img_rect) = show_pdf_page_header(
+                                    let pdf_sentence_seed = app.reader.nav_ordinal.and_then(|ordinal| {
+                                        let (p_idx, t_idx) = *word_positions.get(ordinal)?;
+                                        let token = tokenized.get(p_idx)?.get(t_idx)?;
+                                        let global_char = paragraph_char_offsets
+                                            .get(p_idx)
+                                            .copied()
+                                            .unwrap_or(0)
+                                            + token.char_start;
+                                        let global_byte = content
+                                            .char_indices()
+                                            .nth(global_char)
+                                            .map(|(i, _)| i)
+                                            .unwrap_or(content.len());
+                                        pdf_sentence_seed(
+                                            &content,
+                                            global_byte,
+                                            &lang,
+                                            &app.data.prefs.word_detection_algorithm,
+                                        )
+                                    });
+                                    if pdf_overlay_renders_body {
+                                        let pdf_footer_h = if pdf_page_total > 1 { 42.0 } else { 0.0 };
+                                        let pdf_scroll_h =
+                                            (ui.available_height() - pdf_footer_h).max(160.0);
+                                        let (img_rect, tb_action) = show_pdf_ocr_viewer(
                                             ui,
                                             &text_id,
                                             &source_path,
                                             stored_pdf_image_name.as_deref(),
                                             &data_dir,
                                             app.store.records_dir(),
-                                            &content,
-                                            app.reader.position_chars,
-                                            &mut app.reader.pdf_page_override,
-                                            &mut app.reader.ocr_correction_open,
-                                            &mut app.reader.ocr_correction_text_id,
-                                            &mut app.reader.ocr_correction_page,
-                                            &mut app.reader.ocr_correction_draft,
-                                            &mut app.reader.ocr_correction_original,
-                                            &mut app.reader.ocr_correction_focus_pending,
-                                            &mut app.reader.ocr_correction_sentence,
-                                            &mut app.reader.ocr_correction_segment,
+                                            current_pdf_page,
+                                            pdf_scroll_h,
+                                            app.ui_state.animations_enabled(),
+                                            reader_modal_open,
+                                            &mut app.reader.pending_scroll_offset,
+                                            pdf_sentence_seed.is_some(),
                                             &correct_label,
-                                            theme_tokens.muted,
+                                            &sentence_label,
                                             ocr_overlay_data.as_ref(),
                                             &mut overlay_word_click,
                                             &mut overlay_word_dblclick,
                                             &theme_tokens,
                                             &token_colors,
                                             &mut app.reader.pdf_zoom,
-                                            &mut app.reader.pdf_view_mode,
                                             &app.data.prefs.pdf_highlight_thickness,
                                             highlight_tokens,
                                             hide_known_ignored,
@@ -7326,112 +7729,102 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             &zoom_in_label,
                                             &zoom_reset_label,
                                             &show_text_label,
-                                            &show_background_label,
-                                            &view_mode_label,
                                         );
-                                        header_page = hp;
                                         pdf_image_rect = img_rect;
-                                    } else if is_pdf_source {
-                                        let cur_p = match &app.reader.pdf_page_override {
-                                            Some((id, p)) if id == &text_id => {
-                                                (*p).clamp(1, pdf_total_pages(&content))
+                                        match tb_action {
+                                            Some(PdfToolbarAction::CorrectPage) => {
+                                                open_ocr_page_dialog(app, current_pdf_page);
                                             }
-                                            _ => page_of_position(&content, app.reader.position_chars)
-                                                .clamp(1, pdf_total_pages(&content)),
-                                        };
+                                            Some(PdfToolbarAction::CorrectSentence) => {
+                                                if let Some((page, segment, range)) =
+                                                    pdf_sentence_seed
+                                                {
+                                                    let sentence_text =
+                                                        segment[range.0..range.1].to_string();
+                                                    app.reader.ocr_correction_text_id =
+                                                        Some(text_id.clone());
+                                                    app.reader.ocr_correction_page = page;
+                                                    app.reader.ocr_correction_segment = segment;
+                                                    app.reader.ocr_correction_sentence =
+                                                        Some(range);
+                                                    app.reader.ocr_correction_draft =
+                                                        sentence_text.clone();
+                                                    app.reader.ocr_correction_original =
+                                                        sentence_text;
+                                                    app.reader.ocr_correction_focus_pending = true;
+                                                    app.reader.ocr_correction_open = true;
+                                                }
+                                            }
+                                            Some(PdfToolbarAction::SwitchToText) => {
+                                                app.reader.pdf_view_mode = "text".to_string();
+                                                app.reader.pending_scroll_offset = Some(0.0);
+                                            }
+                                            Some(PdfToolbarAction::ZoomOut) => {
+                                                app.reader.pdf_zoom =
+                                                    adjust_pdf_zoom(app.reader.pdf_zoom, -0.15);
+                                            }
+                                            Some(PdfToolbarAction::ZoomReset) => {
+                                                app.reader.pdf_zoom = 1.0;
+                                            }
+                                            Some(PdfToolbarAction::ZoomIn) => {
+                                                app.reader.pdf_zoom =
+                                                    adjust_pdf_zoom(app.reader.pdf_zoom, 0.15);
+                                            }
+                                            None => {}
+                                        }
+                                        if let Some(target) = show_pdf_pagination_footer(
+                                            ui,
+                                            current_pdf_page,
+                                            pdf_page_total,
+                                            &theme_tokens,
+                                            &pdf_prev_tip,
+                                            &pdf_next_tip,
+                                        ) {
+                                            switch_pdf_page(app, target);
+                                        }
+                                    } else if app.reader.pdf_view_mode == "text" {
+                                        pdf_segment_range =
+                                            Some(pdf_page_char_range(&content, current_pdf_page));
                                         ui.horizontal(|ui| {
-                                            if ui
-                                                .button(&show_background_label)
-                                                .on_hover_text(&view_mode_label)
-                                                .clicked()
-                                            {
-                                                app.reader.pdf_view_mode = "overlay".to_string();
-                                            }
-                                            if ui.button(&correct_label).clicked() {
-                                                let segments: Vec<&str> =
-                                                    content.split('\u{C}').collect();
-                                                let idx = (cur_p.saturating_sub(1) as usize)
-                                                    .min(segments.len().saturating_sub(1));
-                                                let seg = segments.get(idx).copied().unwrap_or("");
-                                                app.reader.ocr_correction_draft = seg.to_string();
-                                                app.reader.ocr_correction_original = seg.to_string();
-                                                app.reader.ocr_correction_sentence = None;
-                                                app.reader.ocr_correction_segment = seg.to_string();
-                                                app.reader.ocr_correction_text_id =
-                                                    Some(text_id.clone());
-                                                app.reader.ocr_correction_page = cur_p;
-                                                app.reader.ocr_correction_focus_pending = true;
-                                                app.reader.ocr_correction_open = true;
-                                            }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                                    if paint_pdf_icon_btn(
+                                                        ui,
+                                                        crate::svg_assets::UiIcon::FileImage,
+                                                        &show_background_label,
+                                                        true,
+                                                        &theme_tokens,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        app.reader.pdf_view_mode =
+                                                            "overlay".to_string();
+                                                        app.reader.pending_scroll_offset =
+                                                            Some(0.0);
+                                                    }
+                                                    if paint_pdf_icon_btn(
+                                                        ui,
+                                                        crate::svg_assets::UiIcon::Edit,
+                                                        &correct_label,
+                                                        true,
+                                                        &theme_tokens,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        open_ocr_page_dialog(
+                                                            app,
+                                                            current_pdf_page,
+                                                        );
+                                                    }
+                                                },
+                                            );
                                         });
                                         ui.add_space(6.0);
                                     }
-                                    // Overlay mode restricts the body
-                                    // to the current PDF page segment
-                                    // (production overlay renderer).
-                                    if app.reader.pdf_view_mode == "overlay" {
-                                        pdf_segment_range =
-                                            Some(pdf_page_char_range(&content, header_page));
-                                    }
-                                    // Sentence correction (production
-                                    // `data-pdf-correct-sentence`, enabled with an OCR word
-                                    // selected): opens the dialog seeded with the selected
-                                    // word's sentence on its PDF page.
-                                    if source_path.to_lowercase().ends_with(".pdf") {
-                                        let sentence_seed =
-                                            app.reader.nav_ordinal.and_then(|ordinal| {
-                                                let (p_idx, t_idx) =
-                                                    *word_positions.get(ordinal)?;
-                                                let token = tokenized.get(p_idx)?.get(t_idx)?;
-                                                let global_char = paragraph_char_offsets
-                                                    .get(p_idx)
-                                                    .copied()
-                                                    .unwrap_or(0)
-                                                    + token.char_start;
-                                                let global_byte = content
-                                                    .char_indices()
-                                                    .nth(global_char)
-                                                    .map(|(i, _)| i)
-                                                    .unwrap_or(content.len());
-                                                pdf_sentence_seed(
-                                                    &content,
-                                                    global_byte,
-                                                    &lang,
-                                                    &app.data.prefs.word_detection_algorithm,
-                                                )
-                                            });
-                                        let sentence_label = {
-                                            let label = app.t("reader.pdfCorrectSentence");
-                                            if label == "reader.pdfCorrectSentence" {
-                                                "Correct sentence".to_string()
-                                            } else {
-                                                label
-                                            }
-                                        };
-                                        if ui
-                                            .add_enabled(
-                                                sentence_seed.is_some(),
-                                                egui::Button::new(sentence_label),
-                                            )
-                                            .clicked()
-                                        {
-                                            if let Some((page, segment, range)) = sentence_seed {
-                                                let sentence_text =
-                                                    segment[range.0..range.1].to_string();
-                                                app.reader.ocr_correction_text_id =
-                                                    Some(text_id.clone());
-                                                app.reader.ocr_correction_page = page;
-                                                app.reader.ocr_correction_segment = segment;
-                                                app.reader.ocr_correction_sentence = Some(range);
-                                                app.reader.ocr_correction_draft =
-                                                    sentence_text.clone();
-                                                app.reader.ocr_correction_original = sentence_text;
-                                                app.reader.ocr_correction_focus_pending = true;
-                                                app.reader.ocr_correction_open = true;
-                                            }
-                                        }
-                                    }
                                 }
+                                if !pdf_overlay_renders_body {
                                 let inner_avail = (ui.available_width() - 14.0).max(200.0);
                                 let content_col_w = reader_max_width
                                     .map_or(inner_avail, |max_px| inner_avail.min(max_px));
@@ -7677,7 +8070,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     }
                                 }
 
-                                let reserve_footer_h = if total_pages > 1 || continuous_mode {
+                                let reserve_footer_h = if total_pages > 1
+                                    || continuous_mode
+                                    || (is_pdf_source && pdf_page_total > 1)
+                                {
                                     44.0
                                 } else {
                                     0.0
@@ -8983,6 +9379,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         text_scroll_out.state.clamped_offset().y,
                                     );
                                 });
+                                text_scroll_inner_rect = Some(text_scroll_out.inner_rect);
                                 if let Some((_pulse_off, started)) = app.reader.arrival_pulse {
                                     if started.elapsed().as_secs_f32() < 1.4 {
                                         ui.ctx().request_repaint();
@@ -8990,17 +9387,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         app.reader.arrival_pulse = None;
                                     }
                                 }
-                                if let Some(due) = app.reader.scroll_save_due {
-                                    let now = Instant::now();
-                                    if now >= due {
-                                        app.reader.scroll_save_due = None;
-                                        app.save_without_vocab_rev();
-                                        let _ = app.store.save_ui_state(&app.ui_state);
-                                    } else {
-                                        ui.ctx().request_repaint_after(due.saturating_duration_since(now));
+                                if is_pdf_source && pdf_page_total > 1 {
+                                    if let Some(target) = show_pdf_pagination_footer(
+                                        ui,
+                                        current_pdf_page,
+                                        pdf_page_total,
+                                        &theme_tokens,
+                                        &pdf_prev_tip,
+                                        &pdf_next_tip,
+                                    ) {
+                                        switch_pdf_page(app, target);
                                     }
-                                }
-                                if continuous_mode {
+                                } else if continuous_mode {
                                     ui.add_space(4.0);
                                     ui.separator();
                                     ui.add_space(2.0);
@@ -9122,15 +9520,28 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         );
                                     }
                                 }
+                                }
+                                if let Some(due) = app.reader.scroll_save_due {
+                                    let now = Instant::now();
+                                    if now >= due {
+                                        app.reader.scroll_save_due = None;
+                                        app.save_without_vocab_rev();
+                                        let _ = app.store.save_ui_state(&app.ui_state);
+                                    } else {
+                                        ui.ctx().request_repaint_after(due.saturating_duration_since(now));
+                                    }
+                                }
                                 // Only an unconsumed local target wins;
                                 // a pagination change may have set a
                                 // fresh one on app.reader above.
                                 if nav_scroll_para.is_some() {
                                     app.reader.nav_scroll_para = nav_scroll_para;
                                 }
-                                let body_rect = match pdf_image_rect {
-                                    Some(img_rect) => text_scroll_out.inner_rect.union(img_rect),
-                                    None => text_scroll_out.inner_rect,
+                                let body_rect = match (text_scroll_inner_rect, pdf_image_rect) {
+                                    (Some(tr), Some(ir)) => tr.union(ir),
+                                    (Some(tr), None) => tr,
+                                    (None, Some(ir)) => ir,
+                                    (None, None) => ui.max_rect(),
                                 };
                                 app.reader.reader_body_rect = Some(body_rect);
                                 if !reader_modal_open && !ui.ctx().egui_wants_keyboard_input() {
