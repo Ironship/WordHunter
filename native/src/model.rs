@@ -312,6 +312,13 @@ pub struct TextDoc {
     /// `pdfOcrEngine`), e.g. "paddleocr" / "tesseract".
     #[serde(default)]
     pub pdf_ocr_engine: String,
+    /// Optional Classic Tauri metadata preserved across live-sync round-trips.
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub text_url: String,
+    #[serde(default)]
+    pub experimental: bool,
 }
 
 /// One OCR word (or line) box in page-image pixels (production
@@ -726,6 +733,10 @@ pub struct Profile {
     pub dictionary_mode: String,
     #[serde(default)]
     pub translation_source_language: String,
+    #[serde(default)]
+    pub translation_target_language: String,
+    #[serde(default)]
+    pub youglish_mode: String,
 }
 
 impl Profile {
@@ -740,6 +751,8 @@ impl Profile {
             dictionary_url: String::new(),
             dictionary_mode: String::new(),
             translation_source_language: String::new(),
+            translation_target_language: String::new(),
+            youglish_mode: String::new(),
         }
     }
 }
@@ -1293,6 +1306,9 @@ pub struct Prefs {
     pub tts_custom_model: String,
     #[serde(default)]
     pub tts_custom_voice: String,
+    /// Explicit offline-only consent flag (true when user chose "Stay offline").
+    #[serde(default)]
+    pub offline_only: bool,
 }
 
 /// One row of the selected-word panel customization (production
@@ -1668,6 +1684,7 @@ impl Default for Prefs {
             tts_custom_api_key: String::new(),
             tts_custom_model: String::new(),
             tts_custom_voice: String::new(),
+            offline_only: false,
         }
     }
 }
@@ -1793,6 +1810,7 @@ impl Prefs {
         next.builtin_positions = std::mem::take(&mut self.builtin_positions);
         next.language_onboarding_done = self.language_onboarding_done;
         next.privacy_choice_made = self.privacy_choice_made;
+        next.offline_only = self.offline_only;
         *self = next;
     }
 
@@ -1806,9 +1824,9 @@ impl Prefs {
         self.ai_explanations_enabled && !self.ai_endpoint.trim().is_empty()
     }
 
-    /// True once the user has responded to the first-run privacy banner.
+    /// True once the user has allowed online features (not in offline-only mode).
     pub fn online_auto_allowed(&self) -> bool {
-        self.privacy_choice_made
+        self.privacy_choice_made && !self.offline_only
     }
 }
 

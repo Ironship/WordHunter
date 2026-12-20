@@ -257,6 +257,9 @@ fn add_text(
         position_chars: 0,
         pdf_ocr_pages: ocr_pages,
         pdf_ocr_engine: pdf_ocr_engine.to_string(),
+        source: String::new(),
+        text_url: String::new(),
+        experimental: false,
     });
     app.selected_text_id = Some(id);
     app.save();

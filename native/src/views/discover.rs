@@ -1508,6 +1508,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         gutenberg_id: Some(gid_u64),
                         pdf_ocr_pages: Vec::new(),
                         pdf_ocr_engine: String::new(),
+                        source: "gutenberg".to_string(),
+                        text_url: String::new(),
+                        experimental: false,
                     });
                     bulk_inserted = true;
                     app.save();
@@ -1573,6 +1576,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         gutenberg_id: None,
                         pdf_ocr_pages: Vec::new(),
                         pdf_ocr_engine: String::new(),
+                        source: book.source.as_str().to_string(),
+                        text_url: String::new(),
+                        experimental: false,
                     });
                     bulk_inserted = true;
                     app.save();

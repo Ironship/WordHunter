@@ -504,6 +504,7 @@ pub struct QuickTranslatorState {
     pub to_lang: String,
     pub rx: Option<Receiver<Result<String, String>>>,
     pub focus_input: bool,
+    pub gen: u64,
 }
 
 /// Interface locales shipped by production (order from
@@ -1399,8 +1400,16 @@ impl WordHunterApp {
     /// Note the comparison is against this native crate's version
     /// (`CARGO_PKG_VERSION`), which may lag production releases.
     pub fn open_quick_translator(&mut self, prefill: Option<String>) {
-        let from_lang = self.current_lang();
+        let from_lang = crate::model::effective_learning_language(&self.data.prefs);
         let to_lang = crate::views::reader::effective_translation_target(&self.data.prefs);
+        let lang_changed = self.quick_translator.from_lang != from_lang
+            || self.quick_translator.to_lang != to_lang;
+        if lang_changed {
+            self.quick_translator.output.clear();
+            self.quick_translator.rx = None;
+            self.quick_translator.busy = false;
+            self.quick_translator.gen = self.quick_translator.gen.wrapping_add(1);
+        }
         self.quick_translator.open = true;
         self.quick_translator.from_lang = from_lang;
         self.quick_translator.to_lang = to_lang;
@@ -1416,7 +1425,17 @@ impl WordHunterApp {
         }
     }
 
+    fn close_quick_translator(&mut self) {
+        self.quick_translator.open = false;
+        self.quick_translator.busy = false;
+        self.quick_translator.rx = None;
+        self.quick_translator.gen = self.quick_translator.gen.wrapping_add(1);
+    }
+
     fn trigger_quick_translate(&mut self) {
+        if self.quick_translator.busy {
+            return;
+        }
         let text = self.quick_translator.input.trim().to_string();
         if text.is_empty() {
             return;
@@ -1428,6 +1447,7 @@ impl WordHunterApp {
         let src = self.quick_translator.from_lang.clone();
         let dst = self.quick_translator.to_lang.clone();
         let (tx, rx) = std::sync::mpsc::channel();
+        self.quick_translator.gen = self.quick_translator.gen.wrapping_add(1);
         self.quick_translator.busy = true;
         self.quick_translator.error = None;
         self.quick_translator.rx = Some(rx);
@@ -1473,6 +1493,7 @@ impl WordHunterApp {
         let mut open = self.quick_translator.open;
         let mut do_translate = false;
         let mut do_copy = false;
+        let mut close_clicked = false;
         let from_badge = self.quick_translator.from_lang.to_ascii_uppercase();
         let to_badge = self.quick_translator.to_lang.to_ascii_uppercase();
         let max_w = (ctx.content_rect().width() - 32.0).clamp(260.0, 440.0);
@@ -1482,8 +1503,9 @@ impl WordHunterApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .fixed_size(egui::vec2(max_w, 0.0))
+            .fixed_size(egui::vec2(max_w, 220.0))
             .show(ctx, |ui| {
+                ui.set_width((max_w - 20.0).max(220.0));
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(format!("{from_badge} → {to_badge}"))
@@ -1509,7 +1531,10 @@ impl WordHunterApp {
                     resp.request_focus();
                     self.quick_translator.focus_input = false;
                 }
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if resp.lost_focus()
+                    && !self.quick_translator.busy
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                {
                     do_translate = true;
                 }
                 ui.add_space(8.0);
@@ -1524,7 +1549,7 @@ impl WordHunterApp {
                         do_copy = true;
                     }
                     if ui.button("Close").clicked() {
-                        self.quick_translator.open = false;
+                        close_clicked = true;
                     }
                 });
                 if let Some(err) = &self.quick_translator.error {
@@ -1540,18 +1565,18 @@ impl WordHunterApp {
                         .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            let mut text = self.quick_translator.output.clone();
+                            let mut ro = self.quick_translator.output.as_str();
                             ui.add(
-                                egui::TextEdit::multiline(&mut text)
+                                egui::TextEdit::multiline(&mut ro)
                                     .desired_rows(3)
-                                    .desired_width(f32::INFINITY)
-                                    .interactive(true),
+                                    .desired_width(f32::INFINITY),
                             );
                         });
                 }
             });
-        if !open {
-            self.quick_translator.open = false;
+        if !open || close_clicked {
+            self.close_quick_translator();
+            return;
         }
         if do_translate {
             self.trigger_quick_translate();
@@ -1727,13 +1752,10 @@ impl WordHunterApp {
             self.reload_locale();
             let code = self.onboarding_lang_draft.trim().to_lowercase();
             if !code.is_empty() {
-                self.data.ensure_profile(&code, locale_display_name(&code));
-                self.data.prefs.learning_language = code.clone();
-                self.selected_text_id = resolve_selected_text_for_lang(&self.data, &code);
+                self.switch_learning_language(&code);
             }
             self.data.prefs.language_onboarding_done = true;
             self.show_onboarding = false;
-            self.notify_data_replaced();
             self.save();
         }
     }
@@ -1772,6 +1794,8 @@ impl WordHunterApp {
         }
         let cur_url = self.data.prefs.dictionary_url.clone();
         let cur_mode = self.data.prefs.dictionary_mode.clone();
+        let cur_target = self.data.prefs.translation_target_language.clone();
+        let cur_yg = self.data.prefs.youglish_mode.clone();
         if let Some(prev) = self.data.profiles.get_mut(&prev_lang) {
             if !cur_url.trim().is_empty() {
                 prev.dictionary_url = cur_url;
@@ -1779,15 +1803,28 @@ impl WordHunterApp {
             if !cur_mode.trim().is_empty() {
                 prev.dictionary_mode = cur_mode;
             }
+            if !cur_target.trim().is_empty() {
+                prev.translation_target_language = cur_target;
+            }
+            if !cur_yg.trim().is_empty() {
+                prev.youglish_mode = cur_yg;
+            }
         }
         self.data
             .ensure_profile(next_lang, locale_display_name(next_lang));
         self.data.prefs.learning_language = next_lang.to_string();
-        let (next_url, next_mode) = self
+        let (next_url, next_mode, next_target, next_yg) = self
             .data
             .profiles
             .get(next_lang)
-            .map(|p| (p.dictionary_url.clone(), p.dictionary_mode.clone()))
+            .map(|p| {
+                (
+                    p.dictionary_url.clone(),
+                    p.dictionary_mode.clone(),
+                    p.translation_target_language.clone(),
+                    p.youglish_mode.clone(),
+                )
+            })
             .unwrap_or_default();
         self.data.prefs.dictionary_url = if next_url.trim().is_empty() {
             crate::model::default_dictionary_url(next_lang).to_string()
@@ -1796,6 +1833,12 @@ impl WordHunterApp {
         };
         if !next_mode.trim().is_empty() {
             self.data.prefs.dictionary_mode = next_mode;
+        }
+        if !next_target.trim().is_empty() {
+            self.data.prefs.translation_target_language = next_target;
+        }
+        if !next_yg.trim().is_empty() {
+            self.data.prefs.youglish_mode = next_yg;
         }
         self.notify_data_replaced();
         self.save();
@@ -1814,6 +1857,8 @@ impl WordHunterApp {
         match self.store.load() {
             Ok(data) => {
                 self.data = data;
+                self.ui_state = self.store.load_ui_state();
+                crate::views::settings::clear_all_drafts();
                 self.load_error = None;
                 self.reload_locale();
                 self.initial_vocab_keys = snapshot_vocab_keys(&self.data);
@@ -1892,14 +1937,43 @@ impl WordHunterApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        // Universal Ctrl+E (AI explain), Ctrl+Shift+M (Quick Translator), and F5 (reload).
-        let (ai_explain_key, quick_tx_key, esc_key, reload_key, cycle_theme_key, scale_delta) = ctx.input(|i| {
+        // Universal Ctrl+E (AI explain), Ctrl+Shift+M (Quick Translator), and Ctrl+Shift+T (theme).
+        let (ai_explain_key, quick_tx_key, esc_key, cycle_theme_key) = ctx.input(|i| {
             let cmd = i.modifiers.ctrl || i.modifiers.mac_cmd || i.modifiers.command;
             let ai = cmd && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::E);
             let qtx = cmd && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::M);
             let esc = i.key_pressed(egui::Key::Escape);
-            let f5 = !cmd && !i.modifiers.alt && i.key_pressed(egui::Key::F5);
             let theme_k = cmd && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::T);
+            (ai, qtx, esc, theme_k)
+        });
+        if quick_tx_key {
+            if self.quick_translator.open {
+                self.close_quick_translator();
+            } else {
+                self.open_quick_translator(None);
+            }
+            return;
+        }
+        if esc_key && self.quick_translator.open {
+            self.close_quick_translator();
+            return;
+        }
+        if ai_explain_key {
+            self.global_ai_explain_requested = true;
+            return;
+        }
+        if cycle_theme_key {
+            self.cycle_theme();
+            return;
+        }
+        // Ignore AltGr (Ctrl+Alt on European keyboards, e.g. Polish `ś` = AltGr+S,
+        // German `}` = AltGr+0) and avoid stealing keys while typing in text inputs.
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let (reload_key, scale_delta) = ctx.input(|i| {
+            let cmd = i.modifiers.ctrl || i.modifiers.mac_cmd || i.modifiers.command;
+            let f5 = !cmd && !i.modifiers.alt && i.key_pressed(egui::Key::F5);
             let scale = if cmd && i.modifiers.alt && !i.modifiers.shift {
                 if i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus) {
                     Some(5.0_f64)
@@ -1913,30 +1987,10 @@ impl WordHunterApp {
             } else {
                 None
             };
-            (ai, qtx, esc, f5, theme_k, scale)
+            (f5, scale)
         });
-        if quick_tx_key {
-            if self.quick_translator.open {
-                self.quick_translator.open = false;
-            } else {
-                self.open_quick_translator(None);
-            }
-            return;
-        }
-        if esc_key && self.quick_translator.open {
-            self.quick_translator.open = false;
-            return;
-        }
-        if ai_explain_key {
-            self.global_ai_explain_requested = true;
-            return;
-        }
         if reload_key {
             self.reload_from_disk();
-            return;
-        }
-        if cycle_theme_key {
-            self.cycle_theme();
             return;
         }
         if let Some(delta) = scale_delta {
@@ -1950,11 +2004,6 @@ impl WordHunterApp {
                 self.save_without_vocab_rev();
                 self.set_status(format!("UI scale: {:.0}%", next));
             }
-            return;
-        }
-        // Ignore AltGr (Ctrl+Alt on European keyboards, e.g. Polish `ś` = AltGr+S)
-        // and avoid stealing keys while typing in text inputs.
-        if ctx.egui_wants_keyboard_input() {
             return;
         }
         let (target_view, help_pressed) = ctx.input(|i| {
@@ -2200,9 +2249,7 @@ impl WordHunterApp {
                         self.selected_text_id = resolve_selected_text_for_lang(&self.data, &lang);
                     }
                     self.view = view;
-                    if compact {
-                        self.sidebar_open = false;
-                    }
+                    self.sidebar_open = false;
                 }
                 ui.add_space(5.0);
             }
@@ -2248,6 +2295,9 @@ pub(crate) fn paint_flag(painter: &egui::Painter, rect: egui::Rect, code: &str) 
 
 impl eframe::App for WordHunterApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.reader.scroll_save_due.take().is_some() {
+            self.save_without_vocab_rev();
+        }
         self.ui_state.active_view = self.view.as_str().to_string();
         self.ui_state.current_text_id = self.selected_text_id.clone();
         self.ui_state.pdf_zoom = self.reader.pdf_zoom;
@@ -2259,6 +2309,8 @@ impl eframe::App for WordHunterApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         crate::profiler::begin_frame();
         let ctx = ui.ctx().clone();
+        #[cfg(target_os = "android")]
+        crate::android_jni::register_repaint_ctx(ctx.clone());
         let os_dark = ctx
             .system_theme()
             .map(|t| t == egui::Theme::Dark)
@@ -2312,27 +2364,46 @@ impl eframe::App for WordHunterApp {
                 px[3] as f32 / ppp,
                 px[4] as f32 / ppp,
             );
+            self.ui_state.active_view = self.view.as_str().to_string();
+            self.ui_state.current_text_id = self.selected_text_id.clone();
+            self.ui_state.pdf_zoom = self.reader.pdf_zoom;
+            self.ui_state.pdf_view_mode = self.reader.pdf_view_mode.clone();
+            crate::android_jni::update_pause_ui_snapshot(&self.store, &self.ui_state);
             if crate::android_jni::consume_pause_flush() {
-                self.ui_state.active_view = self.view.as_str().to_string();
-                self.ui_state.current_text_id = self.selected_text_id.clone();
-                let _ = self.store.save_ui_state(&self.ui_state);
+                self.store.save_ui_state(&self.ui_state);
                 crate::store::flush_global_writer();
             }
             if crate::android_jni::consume_back_requested() {
                 if self.sidebar_open {
                     self.sidebar_open = false;
                 } else if self.quick_translator.open {
-                    self.quick_translator.open = false;
+                    self.close_quick_translator();
+                } else if self.update_available.is_some() {
+                    self.update_available = None;
+                } else if self.view == View::Vocabulary && crate::views::vocab::try_close_modal_on_back() {
+                } else if self.flashcards.image_picker_open {
+                    self.flashcards.image_picker_open = false;
+                } else if self.flashcards.ai_note_choice.is_some() {
+                    self.flashcards.ai_note_choice = None;
                 } else if self.reader.bookmarks_modal_open {
                     self.reader.bookmarks_modal_open = false;
+                } else if self.reader.ocr_correction_open {
+                    self.reader.ocr_correction_open = false;
+                } else if self.reader.image_picker_open {
+                    self.reader.image_picker_open = false;
+                } else if self.reader.ai_note_choice.is_some() {
+                    self.reader.ai_note_choice = None;
                 } else if self.reader.edit_modal_open {
                     self.reader.edit_modal_open = false;
                 } else if self.reader.delete_confirm_open {
                     self.reader.delete_confirm_open = false;
                 } else if self.reader.find_open {
                     self.reader.find_open = false;
-                } else if self.view == View::Reader && self.selected_word_key.is_some() {
+                } else if self.view == View::Reader
+                    && (self.selected_word_key.is_some() || self.reader.transient_range.is_some())
+                {
                     self.selected_word_key = None;
+                    self.reader.transient_range = None;
                 } else if self.view != View::Library {
                     self.view = View::Library;
                 } else {
@@ -2374,6 +2445,7 @@ impl eframe::App for WordHunterApp {
                 .live_horizontal_drag(screen, 1.1)
                 .map(|dx| dx.clamp(-264.0, 0.0))
                 .unwrap_or(0.0);
+            let (safe_top_d, safe_bot_d, safe_left_d, _, _) = self.safe_insets;
             let drawer = egui::Area::new(egui::Id::unique("pocket-drawer"))
                 .fixed_pos(egui::pos2(screen.min.x + drag_dx, screen.min.y))
                 .order(egui::Order::Foreground)
@@ -2382,14 +2454,20 @@ impl eframe::App for WordHunterApp {
                 .show(&ctx, |ui| {
                     egui::Frame::new()
                         .fill(tokens.sidebar_bg)
-                        .inner_margin(egui::Margin::same(12))
+                        .inner_margin(egui::Margin {
+                            left: (12.0 + safe_left_d).round().clamp(0.0, 127.0) as i8,
+                            right: 12,
+                            top: (12.0 + safe_top_d).round().clamp(0.0, 127.0) as i8,
+                            bottom: (12.0 + safe_bot_d).round().clamp(0.0, 127.0) as i8,
+                        })
                         .show(ui, |ui| {
                             ui.set_width(264.0);
-                            // Full-height drawer (minus frame margins) on any
-                            // screen height; also drives the theme-button
-                            // pinning via ui.available_height() below.
-                            ui.set_height((screen.height() - 24.0).max(0.0));
-                            self.sidebar_content(ui, &tokens, compact)
+                            ui.set_height(
+                                (screen.height() - 24.0 - safe_top_d - safe_bot_d).max(0.0),
+                            );
+                            egui::ScrollArea::vertical()
+                                .id_salt("pocket-drawer-scroll")
+                                .show(ui, |ui| self.sidebar_content(ui, &tokens, compact));
                         })
                 });
             // Swipe left closes the open Pocket drawer (matches classic Android).
@@ -2425,6 +2503,13 @@ impl eframe::App for WordHunterApp {
         // ---- Main column: page header + active view ----
         let (safe_top, safe_bot, safe_left, safe_right, ime_bot) = self.safe_insets;
         let base_pad = if compact && focus_reader { 6.0 } else { 18.0 };
+        // Reserve full Android soft-keyboard height without egui::Margin's i8 (127pt) cap!
+        if ime_bot > 0.0 {
+            egui::Panel::bottom("ime-spacer")
+                .exact_size(ime_bot)
+                .frame(egui::Frame::NONE)
+                .show(ui, |_| {});
+        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -2434,7 +2519,7 @@ impl eframe::App for WordHunterApp {
                         right: (base_pad + safe_right).round().clamp(0.0, 127.0) as i8,
                         top: (base_pad + safe_top).round().clamp(0.0, 127.0) as i8,
                         bottom: (if compact && focus_reader { 0.0 } else { base_pad }
-                            + safe_bot.max(ime_bot))
+                            + if ime_bot > 0.0 { 0.0 } else { safe_bot })
                         .round()
                         .clamp(0.0, 127.0) as i8,
                     }),
@@ -2852,7 +2937,9 @@ impl eframe::App for WordHunterApp {
                     match action {
                         Some(1) => {
                             self.data.prefs.auto_translate_words = false;
+                            self.data.prefs.offline_only = true;
                             self.data.prefs.use_edge_tts = false;
+                            self.data.prefs.tts_engine = "system".to_string();
                             self.data.prefs.auto_tts_on_word_focus = false;
                             self.data.prefs.auto_tts_on_flashcard_open = false;
                             self.data.prefs.ai_explanation_auto_trigger = false;
@@ -2863,6 +2950,7 @@ impl eframe::App for WordHunterApp {
                             self.set_status(msg);
                         }
                         Some(2) => {
+                            self.data.prefs.offline_only = false;
                             self.data.prefs.privacy_choice_made = true;
                             self.save();
                             let msg = self.t("toast.privacyOnlineConfirmed");
@@ -2877,6 +2965,9 @@ impl eframe::App for WordHunterApp {
                     }
                 }
 
+                crate::views::flashcards::set_allow_online_images(
+                    self.data.prefs.online_auto_allowed(),
+                );
                 match self.view {
                     View::Library => crate::views::library::show(self, ui),
                     View::Reader => crate::views::reader::show(self, ui),

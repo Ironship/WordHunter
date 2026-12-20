@@ -6,9 +6,9 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Color;
-import android.graphics.Insets;
 import android.graphics.pdf.PdfRenderer;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
@@ -19,17 +19,15 @@ import android.os.ParcelFileDescriptor;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.util.Log;
-import android.view.DisplayCutout;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
-import android.window.OnBackInvokedCallback;
-import android.window.OnBackInvokedDispatcher;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * WordHunter entry activity (declared in [package.metadata.android] of
@@ -48,13 +46,19 @@ public class MainActivity extends NativeActivity {
     private static final int TTS_NOTIFICATION_ID = 0x5748;
     private static final String ACTION_STOP_TTS = "stop_tts";
 
+    private static native void nativeFlushOnPause();
+    private static native void nativeRequestRepaint();
+
+    private static final int REQ_POST_NOTIFICATIONS = 0xAC73;
+    private volatile boolean notifPermissionAsked = false;
+
     private final Object ttsLock = new Object();
     private TextToSpeech tts;
     private volatile boolean ttsReady = false;
     private volatile boolean ttsSpeaking = false;
     private volatile String activeUtteranceId = null;
-    private volatile int ttsRangeStart = -1;
-    private volatile int ttsRangeEnd = -1;
+    // Packed atomically as ((long) start << 32) | (end & 0xffffffffL) to prevent torn reads.
+    private volatile long ttsRangePacked = -1L;
     private volatile boolean ttsStopNotificationRequested = false;
 
     private volatile int insetTop = 0;
@@ -68,11 +72,99 @@ public class MainActivity extends NativeActivity {
     private Object backCallback = null;
 
     private final ExecutorService chimeExecutor = Executors.newSingleThreadExecutor();
+    private final AtomicInteger chimeGen = new AtomicInteger(0);
 
     private final Object pdfLock = new Object();
     private String cachedPdfPath = null;
+    private long cachedPdfMod = 0L;
+    private long cachedPdfLen = 0L;
     private ParcelFileDescriptor cachedPdfFd = null;
     private PdfRenderer cachedPdfRenderer = null;
+
+    private static long packRange(int start, int end) {
+        return (((long) start) << 32) | (end & 0xffffffffL);
+    }
+
+    // Isolated API-level helper classes so ART on API 24-32 never soft-fails verification.
+    private static final class Api26 {
+        static Notification.Builder createChannelAndBuilder(MainActivity a, String id) {
+            NotificationManager nm = (NotificationManager) a.getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) {
+                NotificationChannel ch = new NotificationChannel(id, "Read aloud", NotificationManager.IMPORTANCE_LOW);
+                ch.setSound(null, null);
+                ch.enableVibration(false);
+                nm.createNotificationChannel(ch);
+            }
+            return new Notification.Builder(a, id);
+        }
+    }
+
+    private static final class Api28 {
+        static void applyCutout(WindowInsets insets, int[] out) {
+            android.view.DisplayCutout dc = insets.getDisplayCutout();
+            if (dc != null) {
+                out[0] = Math.max(out[0], dc.getSafeInsetTop());
+                out[1] = Math.max(out[1], dc.getSafeInsetBottom());
+                out[2] = Math.max(out[2], dc.getSafeInsetLeft());
+                out[3] = Math.max(out[3], dc.getSafeInsetRight());
+            }
+        }
+    }
+
+    private static final class Api30 {
+        static void applyInsets(WindowInsets insets, int[] out) {
+            android.graphics.Insets sys = insets.getInsets(
+                WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+            );
+            android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
+            out[0] = Math.max(0, sys.top);
+            out[1] = Math.max(0, sys.bottom);
+            out[2] = Math.max(0, sys.left);
+            out[3] = Math.max(0, sys.right);
+            out[4] = Math.max(0, ime.bottom);
+        }
+    }
+
+    private static final class Api33 {
+        static Object registerBack(final MainActivity a) {
+            android.window.OnBackInvokedCallback cb = new android.window.OnBackInvokedCallback() {
+                @Override
+                public void onBackInvoked() {
+                    a.backRequested = true;
+                    try { nativeRequestRepaint(); } catch (UnsatisfiedLinkError ignored) {}
+                }
+            };
+            a.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                cb
+            );
+            return cb;
+        }
+
+        static void unregisterBack(MainActivity a, Object cb) {
+            a.getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
+                (android.window.OnBackInvokedCallback) cb
+            );
+        }
+
+        static boolean ensureNotifPermission(MainActivity a) {
+            if (a.checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED) {
+                return true;
+            }
+            if (!a.notifPermissionAsked) {
+                a.notifPermissionAsked = true;
+                a.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            a.requestPermissions(new String[] { "android.permission.POST_NOTIFICATIONS" }, REQ_POST_NOTIFICATIONS);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            }
+            return false;
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -94,16 +186,14 @@ public class MainActivity extends NativeActivity {
                     public void onStart(String utteranceId) {
                         if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
                             ttsSpeaking = true;
-                            ttsRangeStart = -1;
-                            ttsRangeEnd = -1;
+                            ttsRangePacked = -1L;
                         }
                     }
 
                     @Override
                     public void onRangeStart(String utteranceId, int start, int end, int frame) {
                         if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
-                            ttsRangeStart = start;
-                            ttsRangeEnd = end;
+                            ttsRangePacked = packRange(start, end);
                         }
                     }
 
@@ -111,8 +201,7 @@ public class MainActivity extends NativeActivity {
                     public void onDone(String utteranceId) {
                         if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
                             ttsSpeaking = false;
-                            ttsRangeStart = -1;
-                            ttsRangeEnd = -1;
+                            ttsRangePacked = -1L;
                         }
                     }
 
@@ -121,8 +210,7 @@ public class MainActivity extends NativeActivity {
                     public void onError(String utteranceId) {
                         if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
                             ttsSpeaking = false;
-                            ttsRangeStart = -1;
-                            ttsRangeEnd = -1;
+                            ttsRangePacked = -1L;
                         }
                     }
 
@@ -130,8 +218,7 @@ public class MainActivity extends NativeActivity {
                     public void onError(String utteranceId, int errorCode) {
                         if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
                             ttsSpeaking = false;
-                            ttsRangeStart = -1;
-                            ttsRangeEnd = -1;
+                            ttsRangePacked = -1L;
                         }
                     }
 
@@ -139,8 +226,7 @@ public class MainActivity extends NativeActivity {
                     public void onStop(String utteranceId, boolean interrupted) {
                         if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
                             ttsSpeaking = false;
-                            ttsRangeStart = -1;
-                            ttsRangeEnd = -1;
+                            ttsRangePacked = -1L;
                         }
                     }
                 });
@@ -153,7 +239,7 @@ public class MainActivity extends NativeActivity {
 
     private void installWindowInsetsListener() {
         try {
-            View decor = getWindow().getDecorView();
+            final View decor = getWindow().getDecorView();
             decor.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
                 @Override
                 public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
@@ -161,61 +247,64 @@ public class MainActivity extends NativeActivity {
                     return v.onApplyWindowInsets(insets);
                 }
             });
-            decor.requestApplyInsets();
+            decor.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        updateInsets(decor.getRootWindowInsets());
+                        decor.requestApplyInsets();
+                    } catch (Throwable ignored) {}
+                }
+            });
         } catch (Throwable t) {
             Log.w("WHJNI", "WindowInsets listener failed", t);
         }
     }
 
+    @Override
+    public void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        try {
+            View decor = getWindow().getDecorView();
+            updateInsets(decor.getRootWindowInsets());
+            decor.requestApplyInsets();
+        } catch (Throwable ignored) {}
+    }
+
     @SuppressWarnings("deprecation")
     private void updateInsets(WindowInsets insets) {
         if (insets == null) return;
+        int[] out = new int[5];
         if (Build.VERSION.SDK_INT >= 30) {
-            Insets sys = insets.getInsets(
-                WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
-            );
-            Insets ime = insets.getInsets(WindowInsets.Type.ime());
-            insetTop = Math.max(0, sys.top);
-            insetBottom = Math.max(0, sys.bottom);
-            insetLeft = Math.max(0, sys.left);
-            insetRight = Math.max(0, sys.right);
-            insetImeBottom = Math.max(0, ime.bottom);
+            Api30.applyInsets(insets, out);
         } else {
-            int t = Math.max(0, insets.getSystemWindowInsetTop());
+            out[0] = Math.max(0, insets.getSystemWindowInsetTop());
             int b = Math.max(0, insets.getSystemWindowInsetBottom());
-            int l = Math.max(0, insets.getSystemWindowInsetLeft());
-            int r = Math.max(0, insets.getSystemWindowInsetRight());
+            out[2] = Math.max(0, insets.getSystemWindowInsetLeft());
+            out[3] = Math.max(0, insets.getSystemWindowInsetRight());
             if (Build.VERSION.SDK_INT >= 28) {
-                DisplayCutout dc = insets.getDisplayCutout();
-                if (dc != null) {
-                    t = Math.max(t, dc.getSafeInsetTop());
-                    b = Math.max(b, dc.getSafeInsetBottom());
-                    l = Math.max(l, dc.getSafeInsetLeft());
-                    r = Math.max(r, dc.getSafeInsetRight());
-                }
+                int[] cut = new int[] { out[0], b, out[2], out[3] };
+                Api28.applyCutout(insets, cut);
+                out[0] = cut[0];
+                b = cut[1];
+                out[2] = cut[2];
+                out[3] = cut[3];
             }
-            insetTop = t;
-            insetBottom = Math.min(b, 200);
-            insetLeft = l;
-            insetRight = r;
-            insetImeBottom = b > 200 ? b : 0;
+            int imeThreshold = Math.max(120, (int) (120f * getResources().getDisplayMetrics().density));
+            out[1] = Math.min(b, imeThreshold);
+            out[4] = b > imeThreshold ? b : 0;
         }
+        insetTop = out[0];
+        insetBottom = out[1];
+        insetLeft = out[2];
+        insetRight = out[3];
+        insetImeBottom = out[4];
     }
 
     private void installBackCallback() {
         if (Build.VERSION.SDK_INT >= 33) {
             try {
-                OnBackInvokedCallback cb = new OnBackInvokedCallback() {
-                    @Override
-                    public void onBackInvoked() {
-                        backRequested = true;
-                    }
-                };
-                backCallback = cb;
-                getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-                    cb
-                );
+                backCallback = Api33.registerBack(this);
             } catch (Throwable t) {
                 Log.w("WHJNI", "OnBackInvokedCallback registration failed", t);
             }
@@ -226,12 +315,28 @@ public class MainActivity extends NativeActivity {
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
         backRequested = true;
+        try { nativeRequestRepaint(); } catch (UnsatisfiedLinkError ignored) {}
     }
 
     @Override
     protected void onPause() {
         pauseFlushPending = true;
+        try { nativeFlushOnPause(); } catch (UnsatisfiedLinkError ignored) {}
         super.onPause();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            closeCachedPdf();
+        }
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        closeCachedPdf();
     }
 
     @Override
@@ -249,6 +354,7 @@ public class MainActivity extends NativeActivity {
             dismissTtsNotification();
             ttsStopNotificationRequested = true;
             intent.removeExtra("wh_action");
+            try { nativeRequestRepaint(); } catch (UnsatisfiedLinkError ignored) {}
         }
     }
 
@@ -256,9 +362,7 @@ public class MainActivity extends NativeActivity {
     protected void onDestroy() {
         if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
             try {
-                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
-                    (OnBackInvokedCallback) backCallback
-                );
+                Api33.unregisterBack(this, backCallback);
             } catch (Throwable ignored) {}
             backCallback = null;
         }
@@ -278,8 +382,7 @@ public class MainActivity extends NativeActivity {
             activeUtteranceId = null;
             ttsReady = false;
             ttsSpeaking = false;
-            ttsRangeStart = -1;
-            ttsRangeEnd = -1;
+            ttsRangePacked = -1L;
         }
         super.onDestroy();
     }
@@ -322,7 +425,11 @@ public class MainActivity extends NativeActivity {
     }
 
     public int[] getTtsRange() {
-        return new int[] { ttsRangeStart, ttsRangeEnd };
+        long p = ttsRangePacked;
+        if (p == -1L) return new int[] { -1, -1 };
+        int start = (int) (p >>> 32);
+        int end = (int) (p & 0xffffffffL);
+        return new int[] { start, end };
     }
 
     public boolean consumeTtsStopRequested() {
@@ -351,18 +458,14 @@ public class MainActivity extends NativeActivity {
     @SuppressWarnings("deprecation")
     public void showTtsNotification(String title) {
         try {
+            if (Build.VERSION.SDK_INT >= 33 && !Api33.ensureNotifPermission(this)) {
+                return;
+            }
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
             if (nm == null) return;
-            if (Build.VERSION.SDK_INT >= 26) {
-                NotificationChannel ch = new NotificationChannel(
-                    TTS_CHANNEL_ID,
-                    "Read aloud",
-                    NotificationManager.IMPORTANCE_LOW
-                );
-                ch.setSound(null, null);
-                ch.enableVibration(false);
-                nm.createNotificationChannel(ch);
-            }
+            Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                ? Api26.createChannelAndBuilder(this, TTS_CHANNEL_ID)
+                : new Notification.Builder(this);
             Intent openIntent = new Intent(this, MainActivity.class);
             openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             int flags = PendingIntent.FLAG_UPDATE_CURRENT;
@@ -376,9 +479,6 @@ public class MainActivity extends NativeActivity {
             stopIntent.putExtra("wh_action", ACTION_STOP_TTS);
             PendingIntent stopPi = PendingIntent.getActivity(this, 2, stopIntent, flags);
 
-            Notification.Builder b = Build.VERSION.SDK_INT >= 26
-                ? new Notification.Builder(this, TTS_CHANNEL_ID)
-                : new Notification.Builder(this);
             String label = (title == null || title.trim().isEmpty()) ? "Word Hunter" : title.trim();
             b.setContentTitle(label)
                 .setContentText("Reading aloud")
@@ -401,13 +501,16 @@ public class MainActivity extends NativeActivity {
         } catch (Throwable ignored) {}
     }
 
-    public void playToneMotif(final float[] freqsHz, final int[] durationsMs) {
-        if (freqsHz == null || durationsMs == null || freqsHz.length == 0) return;
+    public void playToneMotif(final float[] freqsHz, final int[] durationsMs, final float volume) {
+        if (freqsHz == null || durationsMs == null || freqsHz.length == 0 || volume <= 0.001f) return;
+        final float clampedVol = Math.max(0f, Math.min(1f, volume));
         final int n = Math.min(freqsHz.length, durationsMs.length);
+        final int myGen = chimeGen.incrementAndGet();
         try {
             chimeExecutor.execute(new Runnable() {
                 @Override
                 public void run() {
+                    if (myGen != chimeGen.get()) return;
                     final int sampleRate = 44100;
                     int totalSamples = 0;
                     for (int i = 0; i < n; i++) {
@@ -415,8 +518,12 @@ public class MainActivity extends NativeActivity {
                         totalSamples += (sampleRate * d) / 1000;
                     }
                     if (totalSamples <= 0) return;
-                    short[] pcm = new short[totalSamples];
+                    int minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                    int allocBytes = Math.max(totalSamples * 2, Math.max(0, minBuf));
+                    int allocSamples = (allocBytes + 1) / 2;
+                    short[] pcm = new short[allocSamples];
                     int offset = 0;
+                    double gain = 0.30 * clampedVol;
                     for (int i = 0; i < n; i++) {
                         float freq = freqsHz[i];
                         int d = Math.max(10, Math.min(400, durationsMs[i]));
@@ -427,7 +534,7 @@ public class MainActivity extends NativeActivity {
                             if (fade > 0 && s < fade) env = (double) s / fade;
                             else if (fade > 0 && s >= count - fade) env = (double) (count - s) / fade;
                             double val = (freq > 1.0f)
-                                ? Math.sin(2.0 * Math.PI * freq * s / sampleRate) * 0.18 * env
+                                ? Math.sin(2.0 * Math.PI * freq * s / sampleRate) * gain * env
                                 : 0.0;
                             pcm[offset] = (short) (val * 32767.0);
                         }
@@ -443,27 +550,31 @@ public class MainActivity extends NativeActivity {
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                             .build();
-                        int bytes = pcm.length * 2;
                         track = new AudioTrack(
                             attrs,
                             fmt,
-                            Math.max(bytes, AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)),
+                            allocSamples * 2,
                             AudioTrack.MODE_STATIC,
                             android.media.AudioManager.AUDIO_SESSION_ID_GENERATE
                         );
+                        if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                            return;
+                        }
                         track.write(pcm, 0, pcm.length);
+                        if (myGen != chimeGen.get()) return;
                         track.play();
-                        Thread.sleep((long) ((pcm.length * 1000.0) / sampleRate) + 40L);
+                        long waitMs = (long) ((totalSamples * 1000.0) / sampleRate) + 40L;
+                        long elapsed = 0L;
+                        while (elapsed < waitMs && myGen == chimeGen.get()) {
+                            Thread.sleep(Math.min(20L, waitMs - elapsed));
+                            elapsed += 20L;
+                        }
                     } catch (Throwable t) {
                         Log.w("WHJNI", "playToneMotif failed", t);
                     } finally {
                         if (track != null) {
-                            try {
-                                track.stop();
-                            } catch (Throwable ignored) {}
-                            try {
-                                track.release();
-                            } catch (Throwable ignored) {}
+                            try { track.stop(); } catch (Throwable ignored) {}
+                            try { track.release(); } catch (Throwable ignored) {}
                         }
                     }
                 }
@@ -492,14 +603,25 @@ public class MainActivity extends NativeActivity {
             PdfRenderer.Page page = null;
             Bitmap bitmap = null;
             try {
-                if (cachedPdfRenderer == null || !path.equals(cachedPdfPath)) {
+                File pdfFile = new File(path);
+                long mod = pdfFile.lastModified();
+                long len = pdfFile.length();
+                if (cachedPdfRenderer == null || !path.equals(cachedPdfPath) || mod != cachedPdfMod || len != cachedPdfLen) {
                     closeCachedPdf();
                     ParcelFileDescriptor fd = ParcelFileDescriptor.open(
-                        new File(path),
+                        pdfFile,
                         ParcelFileDescriptor.MODE_READ_ONLY
                     );
-                    PdfRenderer renderer = new PdfRenderer(fd);
+                    PdfRenderer renderer;
+                    try {
+                        renderer = new PdfRenderer(fd);
+                    } catch (Throwable openErr) {
+                        try { fd.close(); } catch (Throwable ignored) {}
+                        throw openErr;
+                    }
                     cachedPdfPath = path;
+                    cachedPdfMod = mod;
+                    cachedPdfLen = len;
                     cachedPdfFd = fd;
                     cachedPdfRenderer = renderer;
                 }
@@ -583,8 +705,7 @@ public class MainActivity extends NativeActivity {
             String utteranceId = "wh-" + System.nanoTime();
             activeUtteranceId = utteranceId;
             ttsSpeaking = true;
-            ttsRangeStart = -1;
-            ttsRangeEnd = -1;
+            ttsRangePacked = -1L;
             int rc = engine.speak(
                 text,
                 TextToSpeech.QUEUE_FLUSH,
@@ -606,8 +727,7 @@ public class MainActivity extends NativeActivity {
         synchronized (ttsLock) {
             activeUtteranceId = null;
             ttsSpeaking = false;
-            ttsRangeStart = -1;
-            ttsRangeEnd = -1;
+            ttsRangePacked = -1L;
             TextToSpeech engine = tts;
             if (engine != null) {
                 engine.stop();

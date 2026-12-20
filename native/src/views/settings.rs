@@ -249,7 +249,7 @@ fn default_production_dir() -> std::path::PathBuf {
     crate::store::default_production_dir()
 }
 
-fn clear_all_drafts() {
+pub(crate) fn clear_all_drafts() {
     *learning_lang_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
     *dictionary_url_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
     *ai_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -723,12 +723,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     "Profile code must be 1–16 chars: lowercase letters, digits, '_' or '-'.",
                                 );
                             } else {
-                                app.data.ensure_profile(&code, &code);
-                                app.data.prefs.learning_language = code.clone();
-                                app.notify_data_replaced();
+                                app.switch_learning_language(&code);
                                 clear_all_drafts();
-                                app.save();
-                                app.set_status(format!("Learning language: {code}"));
                             }
                         }
                     });
@@ -2362,7 +2358,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .clicked()
                     {
                         app.data.prefs.auto_translate_words = false;
+                        app.data.prefs.offline_only = true;
                         app.data.prefs.use_edge_tts = false;
+                        app.data.prefs.tts_engine = "system".to_string();
                         app.data.prefs.auto_tts_on_word_focus = false;
                         app.data.prefs.auto_tts_on_flashcard_open = false;
                         app.data.prefs.ai_explanation_auto_trigger = false;

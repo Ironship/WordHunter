@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 const MAX_YAML_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -130,6 +130,7 @@ enum WriterMsg {
         root: PathBuf,
         ops: Vec<DirtyOp>,
         local_meta: Option<LocalMeta>,
+        cache: Arc<Mutex<Option<LiveMirrorCache>>>,
     },
     SingleFile {
         path: PathBuf,
@@ -149,8 +150,9 @@ fn spawn_writer_thread() -> mpsc::Sender<WriterMsg> {
                         root,
                         ops,
                         local_meta,
+                        cache,
                     } => {
-                        if let Err(e) = apply_live_ops(&root, ops) {
+                        if let Err(e) = apply_live_ops(&root, ops, Some(&cache)) {
                             eprintln!("background live save failed: {e}");
                         }
                         if let Some(meta) = local_meta {
@@ -181,16 +183,24 @@ fn spawn_writer_thread() -> mpsc::Sender<WriterMsg> {
                             }
                         }
                         for other in deferred_ops {
-                            if let WriterMsg::LiveOps {
-                                root,
-                                ops,
-                                local_meta,
-                            } = other
-                            {
-                                let _ = apply_live_ops(&root, ops);
-                                if let Some(m) = local_meta {
-                                    let _ = save_local_meta(&m);
+                            match other {
+                                WriterMsg::LiveOps {
+                                    root,
+                                    ops,
+                                    local_meta,
+                                    cache,
+                                } => {
+                                    let _ = apply_live_ops(&root, ops, Some(&cache));
+                                    if let Some(m) = local_meta {
+                                        let _ = save_local_meta(&m);
+                                    }
                                 }
+                                WriterMsg::SingleFile { path: dp, data: dd } => {
+                                    if let Ok(text) = serde_yaml_ng::to_string(&*dd) {
+                                        let _ = write_file_atomic(&dp, &text);
+                                    }
+                                }
+                                WriterMsg::Flush(ack) => deferred_flushes.push(ack),
                             }
                         }
                         for ack in deferred_flushes {
@@ -367,11 +377,16 @@ fn compare_causal_maps(incoming: &Mapping, current: &Mapping) -> CausalOrder {
     }
 }
 
-fn apply_live_ops(root: &Path, ops: Vec<DirtyOp>) -> Result<(), String> {
+fn apply_live_ops(
+    root: &Path,
+    ops: Vec<DirtyOp>,
+    cache_slot: Option<&Arc<Mutex<Option<LiveMirrorCache>>>>,
+) -> Result<(), String> {
     if ops.is_empty() {
         return Ok(());
     }
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let mut merged_causals: Vec<(String, Mapping)> = Vec::new();
     for op in ops {
         match op {
             DirtyOp::Upsert {
@@ -389,6 +404,7 @@ fn apply_live_ops(root: &Path, ops: Vec<DirtyOp>) -> Result<(), String> {
                     continue;
                 }
                 // Check for concurrent external edit (Syncthing / Dropbox / Tauri) and merge clocks/fields.
+                let mut merged_disk = false;
                 if let Ok(raw) = std::fs::read(&path) {
                     if let Ok(disk_val) = serde_yaml_ng::from_slice::<Value>(&raw) {
                         if let Some(Value::Mapping(disk_causal)) = yget(&disk_val, "causal") {
@@ -396,11 +412,11 @@ fn apply_live_ops(root: &Path, ops: Vec<DirtyOp>) -> Result<(), String> {
                             if matches!(order, CausalOrder::Concurrent | CausalOrder::CurrentDescends) {
                                 merge_causal_maps(&mut causal, disk_causal);
                                 bump_causal(&mut causal, &device_id, millis);
+                                merged_disk = true;
                                 if kind == "vocab" {
                                     if let (Some(Value::Mapping(disk_data)), Value::Mapping(local_data)) =
                                         (yget(&disk_val, "data"), &mut payload)
                                     {
-                                        // Preserve non-empty translation/note/example/imageUrl if local left them blank.
                                         for f in ["translation", "note", "article", "imageUrl"] {
                                             let local_empty = local_data
                                                 .get(Value::String(f.to_string()))
@@ -414,12 +430,69 @@ fn apply_live_ops(root: &Path, ops: Vec<DirtyOp>) -> Result<(), String> {
                                                 }
                                             }
                                         }
+                                        let ex_key = Value::String("examples".to_string());
+                                        let mut merged_examples: Vec<String> = Vec::new();
+                                        for src in [local_data.get(&ex_key), disk_data.get(&ex_key)] {
+                                            if let Some(Value::Sequence(items)) = src {
+                                                for item in items {
+                                                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                                        if !merged_examples.iter().any(|x| x == s) {
+                                                            merged_examples.push(s.to_string());
+                                                        }
+                                                    }
+                                                    if merged_examples.len() >= 3 {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if !merged_examples.is_empty() {
+                                            local_data.insert(
+                                                ex_key,
+                                                Value::Sequence(merged_examples.into_iter().map(Value::String).collect()),
+                                            );
+                                        }
+                                        let l_status_ts = local_data
+                                            .get(Value::String("statusUpdatedAt".to_string()))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        let d_status_ts = disk_data
+                                            .get(Value::String("statusUpdatedAt".to_string()))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        if !d_status_ts.is_empty() && d_status_ts > l_status_ts {
+                                            for sf in ["status", "statusUpdatedAt", "knownAt", "learningStartedAt"] {
+                                                let sk = Value::String(sf.to_string());
+                                                if let Some(dv) = disk_data.get(&sk) {
+                                                    local_data.insert(sk, dv.clone());
+                                                }
+                                            }
+                                        }
+                                        let l_rev_ts = local_data
+                                            .get(Value::String("lastReviewedAt".to_string()))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        let d_rev_ts = disk_data
+                                            .get(Value::String("lastReviewedAt".to_string()))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        if !d_rev_ts.is_empty() && d_rev_ts > l_rev_ts {
+                                            for rf in ["repetition", "interval", "efactor", "nextDate", "stability", "difficulty", "srsAlgorithm", "lastReviewedAt"] {
+                                                let rk = Value::String(rf.to_string());
+                                                if let Some(dv) = disk_data.get(&rk) {
+                                                    local_data.insert(rk, dv.clone());
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 record_sync_conflict();
                             }
                         }
                     }
+                }
+                if merged_disk {
+                    merged_causals.push((key.clone(), causal.clone()));
                 }
                 // Causal clock was already bumped once inside `collect_live_dirty_ops`.
                 let envelope = export_envelope_with_causal(&key, &kind, payload, millis, &device_id, causal);
@@ -462,6 +535,18 @@ fn apply_live_ops(root: &Path, ops: Vec<DirtyOp>) -> Result<(), String> {
             }
         }
     }
+    if let (Some(slot), false) = (cache_slot, merged_causals.is_empty()) {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = guard.as_mut() {
+            for (k, c) in merged_causals {
+                if let Some(entry) = cache.entries.get_mut(&k) {
+                    entry.causal = c;
+                } else if let Some(entry) = cache.entries.values_mut().find(|e| e.on_disk_key.as_deref() == Some(k.as_str())) {
+                    entry.causal = c;
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -489,7 +574,7 @@ pub struct Store {
     /// Opt-in / desktop-default live production records root (`records/v1`).
     records_dir: Option<PathBuf>,
     /// In-memory structural fingerprint baseline for zero-YAML-rescan incremental saves.
-    live_cache: Mutex<Option<LiveMirrorCache>>,
+    live_cache: Arc<Mutex<Option<LiveMirrorCache>>>,
     /// Dedicated background writer thread so UI clicks never stall on disk I/O.
     writer: mpsc::Sender<WriterMsg>,
     /// Cached device ID & renderer setting from `native-local.yaml`.
@@ -519,7 +604,7 @@ impl Store {
         Store {
             path: data_file_path(),
             records_dir: records_dir_from_env(),
-            live_cache: Mutex::new(None),
+            live_cache: Arc::new(Mutex::new(None)),
             writer,
             local_meta: Mutex::new(local_meta),
         }
@@ -660,6 +745,7 @@ impl Store {
                     root,
                     ops,
                     local_meta: local_meta_update,
+                    cache: Arc::clone(&self.live_cache),
                 });
             }
             return Ok(());
@@ -676,7 +762,7 @@ impl Store {
         if let Some(records_dir) = &self.records_dir {
             let root = live_records_root(records_dir);
             let (ops, local_meta_update) = self.collect_live_dirty_ops(&root, data);
-            apply_live_ops(&root, ops)?;
+            apply_live_ops(&root, ops, Some(&self.live_cache))?;
             if let Some(meta) = local_meta_update {
                 save_local_meta(&meta)?;
             }
@@ -800,6 +886,50 @@ impl Store {
                     },
                 );
             }
+            for book_id in &profile.hidden_built_in_books {
+                let hkey = format!("hidden:{book_id}");
+                seen_keys.insert(hkey.clone());
+                let hfp = {
+                    let mut hh = std::collections::hash_map::DefaultHasher::new();
+                    book_id.hash(&mut hh);
+                    lang.hash(&mut hh);
+                    hh.finish()
+                };
+                if !cache
+                    .entries
+                    .get(&hkey)
+                    .is_some_and(|b| b.kind == "hidden" && b.fingerprint == hfp)
+                {
+                    let mut causal = cache
+                        .entries
+                        .get(&hkey)
+                        .map(|b| b.causal.clone())
+                        .unwrap_or_default();
+                    bump_causal(&mut causal, &device_id, millis);
+                    let mut payload = Mapping::new();
+                    payload.insert("id".into(), book_id.clone().into());
+                    payload.insert("lang".into(), lang.clone().into());
+                    payload.insert("hidden".into(), true.into());
+                    ops.push(DirtyOp::Upsert {
+                        key: hkey.clone(),
+                        kind: "hidden".to_string(),
+                        payload: Value::Mapping(payload),
+                        causal: causal.clone(),
+                        millis,
+                        device_id: device_id.clone(),
+                    });
+                    cache.entries.insert(
+                        hkey,
+                        BaselineRecord {
+                            kind: "hidden".to_string(),
+                            fingerprint: hfp,
+                            causal,
+                            raw_text: None,
+                            on_disk_key: None,
+                        },
+                    );
+                }
+            }
         }
 
         // Texts and books — hashed purely from struct fields (zero YAML serialization when unchanged!).
@@ -913,8 +1043,8 @@ impl Store {
             }
         }
 
-        // Tombstone deleted deletable records (never touch pref/hidden/__bundle__).
-        let deletable_kinds = ["profile", "vocab", "text", "book"];
+        // Tombstone deleted deletable records (never touch pref/__bundle__).
+        let deletable_kinds = ["profile", "vocab", "text", "book", "hidden"];
         let removed_keys: Vec<String> = cache
             .entries
             .iter()
@@ -995,7 +1125,7 @@ impl Store {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         write_bytes_atomic(&dest, bytes)?;
-        let hash_hex = stable_hash_bytes_hex(bytes);
+        let hash_hex = fnv1a_64_hex(bytes);
         let device_id = self
             .local_meta
             .lock()
@@ -1076,6 +1206,15 @@ impl Store {
             return Ok(());
         }
         std::fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
+        // Reject self-nested target inside src (or vice versa) to prevent infinite copy recursion.
+        if let (Ok(src_c), Ok(dst_c)) = (std::fs::canonicalize(&src_dir), std::fs::canonicalize(target_dir)) {
+            if dst_c == src_c {
+                return Ok(());
+            }
+            if dst_c.starts_with(&src_c) || src_c.starts_with(&dst_c) {
+                return Err("Target folder cannot be nested inside the current data folder (or vice versa).".to_string());
+            }
+        }
         // Verify target is writable.
         let probe = target_dir.join(format!(".wh-relocate-probe-{}", std::process::id()));
         write_file_atomic(&probe, "ok")?;
@@ -1088,7 +1227,7 @@ impl Store {
                     copy_dir_recursive_safe(&from, &target_dir.join(sub))?;
                 }
             }
-            for fname in ["state.yaml", "ui-state.json", "native-local.yaml"] {
+            for fname in ["native-state.yaml", "native-ui-state.json", "ui-state.json", "native-local.yaml"] {
                 let from = src_dir.join(fname);
                 if from.is_file() {
                     let to = target_dir.join(fname);
@@ -1099,9 +1238,10 @@ impl Store {
             }
         }
         write_custom_data_dir_override(target_dir)?;
+        crate::offline_translator::invalidate_packs_cache();
         let new_records = target_dir.join("records").join("v1");
         self.records_dir = Some(new_records);
-        self.path = target_dir.join("state.yaml");
+        self.path = target_dir.join("native-state.yaml");
         *self.live_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(())
     }
@@ -1109,6 +1249,8 @@ impl Store {
     /// Clear all local records, books, and cached baseline (`Wipe all data`).
     pub fn wipe_all_local_data(&mut self) -> Result<(), String> {
         self.flush();
+        let ui_path = ui_state_path(&self.path, self.records_dir.as_deref());
+        let _ = std::fs::remove_file(&ui_path);
         if let Some(records_dir) = &self.records_dir {
             let root = live_records_root(records_dir);
             let live_dir = live_data_dir_from_records_dir(records_dir);
@@ -1117,21 +1259,28 @@ impl Store {
         }
         if let Some(native_dir) = self.path.parent() {
             let _ = std::fs::remove_dir_all(native_dir.join("books"));
-            let _ = std::fs::remove_file(native_dir.join("ui-state.json"));
+            let _ = std::fs::remove_dir_all(native_dir.join("imports"));
+            let _ = std::fs::remove_file(native_dir.join("native-ui-state.json"));
         }
         let _ = std::fs::remove_file(&self.path);
+        {
+            let mut meta = self.local_meta.lock().unwrap_or_else(|e| e.into_inner());
+            meta.builtin_positions.clear();
+            meta.text_source_paths.clear();
+            let _ = save_local_meta(&meta);
+        }
         *self.live_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(())
     }
 }
 
-fn stable_hash_bytes_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let digest = Sha256::digest(bytes);
-    digest.iter().fold(String::with_capacity(64), |mut out, b| {
-        let _ = write!(out, "{b:02x}");
-        out
-    })
+fn fnv1a_64_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 fn copy_dir_recursive_safe(src: &Path, dst: &Path) -> Result<(), String> {
@@ -1147,6 +1296,16 @@ fn copy_dir_recursive_safe(src: &Path, dst: &Path) -> Result<(), String> {
         if meta.is_dir() {
             copy_dir_recursive_safe(&path, &target)?;
         } else if meta.is_file() {
+            // Do not clobber a newer existing file (e.g. Syncthing/Dropbox remote).
+            if let (Ok(src_m), Ok(dst_m)) = (std::fs::metadata(&path), std::fs::metadata(&target)) {
+                if let (Ok(sm), Ok(dm)) = (src_m.modified(), dst_m.modified()) {
+                    if dm >= sm {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
             std::fs::copy(&path, &target).map_err(|e| e.to_string())?;
         }
     }
@@ -1177,17 +1336,34 @@ fn update_media_manifest(
     };
     let rel = format!("books/{book_id}/images/{img_name}");
     let millis = now_millis().to_string();
+    let prev_entry = assets_map
+        .get(Value::String(rel.clone()))
+        .and_then(Value::as_mapping)
+        .cloned();
+    // Exact Classic Tauri schema: { hash (FNV-1a 64-bit 16-hex), size, updatedAt, deletedAt, deviceId }.
     let mut entry = Mapping::new();
-    entry.insert("path".into(), rel.clone().into());
     entry.insert("updatedAt".into(), millis.clone().into());
     entry.insert("deviceId".into(), device_id.into());
     match present {
-        Some((sha256, size)) => {
-            entry.insert("sha256".into(), sha256.into());
+        Some((fnv_hash, size)) => {
+            entry.insert("hash".into(), fnv_hash.into());
             entry.insert("size".into(), (size as i64).into());
             entry.insert("deletedAt".into(), Value::Null);
         }
         None => {
+            let prev_hash = prev_entry
+                .as_ref()
+                .and_then(|m| m.get(Value::String("hash".to_string())))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let prev_size = prev_entry
+                .as_ref()
+                .and_then(|m| m.get(Value::String("size".to_string())))
+                .and_then(yi64)
+                .unwrap_or(0);
+            entry.insert("hash".into(), prev_hash.into());
+            entry.insert("size".into(), prev_size.into());
             entry.insert("deletedAt".into(), millis.into());
         }
     }
@@ -1268,10 +1444,20 @@ fn ui_state_path(store_path: &Path, records_dir: Option<&Path>) -> PathBuf {
         .map(live_data_dir_from_records_dir)
         .or_else(|| store_path.parent().map(Path::to_path_buf))
         .unwrap_or_else(default_production_dir);
-    base.join("ui-state.json")
+    base.join("native-ui-state.json")
 }
 
 impl Store {
+    pub fn ui_state_file_path(&self) -> PathBuf {
+        ui_state_path(&self.path, self.records_dir.as_deref())
+    }
+
+    pub fn save_ui_state_to_path(path: &Path, state: &PersistedUiState) {
+        if let Ok(text) = serde_json::to_string(state) {
+            let _ = write_file_atomic(path, &text);
+        }
+    }
+
     pub fn load_ui_state(&self) -> PersistedUiState {
         let path = ui_state_path(&self.path, self.records_dir.as_deref());
         std::fs::read_to_string(&path)
@@ -1282,9 +1468,7 @@ impl Store {
 
     pub fn save_ui_state(&self, state: &PersistedUiState) {
         let path = ui_state_path(&self.path, self.records_dir.as_deref());
-        if let Ok(text) = serde_json::to_string(state) {
-            let _ = write_file_atomic(&path, &text);
-        }
+        Self::save_ui_state_to_path(&path, state);
     }
 }
 
@@ -1547,12 +1731,12 @@ fn hash_word_entry(map_key: &str, entry: &WordEntry) -> u64 {
     h.finish()
 }
 
-fn hash_profile(profile: &Profile, fallback_dict_url: &str, fallback_dict_mode: &str) -> u64 {
+fn hash_profile(profile: &Profile, _fallback_dict_url: &str, fallback_dict_mode: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     profile.name.hash(&mut h);
     profile.code.hash(&mut h);
     let dict_url = if profile.dictionary_url.is_empty() {
-        fallback_dict_url
+        crate::model::default_dictionary_url(&profile.code)
     } else {
         &profile.dictionary_url
     };
@@ -1564,6 +1748,8 @@ fn hash_profile(profile: &Profile, fallback_dict_url: &str, fallback_dict_mode: 
     dict_url.hash(&mut h);
     dict_mode.hash(&mut h);
     profile.translation_source_language.hash(&mut h);
+    profile.translation_target_language.hash(&mut h);
+    profile.youglish_mode.hash(&mut h);
     profile.reviews_by_day.hash(&mut h);
     profile.archived_book_ids.hash(&mut h);
     profile.hidden_built_in_books.hash(&mut h);
@@ -1602,6 +1788,9 @@ fn hash_text_doc(text: &TextDoc) -> u64 {
     text.blurb.hash(&mut h);
     text.gutenberg_id.hash(&mut h);
     text.pdf_ocr_engine.hash(&mut h);
+    text.source.hash(&mut h);
+    text.text_url.hash(&mut h);
+    text.experimental.hash(&mut h);
     text.pdf_ocr_pages.len().hash(&mut h);
     for p in &text.pdf_ocr_pages {
         p.image_name.hash(&mut h);
@@ -1686,6 +1875,20 @@ fn hash_prefs(prefs: &crate::model::Prefs) -> u64 {
     prefs.offline_translator.hash(&mut h);
     prefs.argos_as_dict.hash(&mut h);
     prefs.reader_continuous_scroll.hash(&mut h);
+    prefs.offline_only.hash(&mut h);
+    prefs.youglish_mode.hash(&mut h);
+    prefs.flashcard_swipe_mode.hash(&mut h);
+    prefs.tts_engine.hash(&mut h);
+    prefs.tts_voice_overrides.hash(&mut h);
+    prefs.tts_piper_path.hash(&mut h);
+    prefs.tts_piper_model_path.hash(&mut h);
+    prefs.tts_custom_endpoint.hash(&mut h);
+    prefs.tts_custom_api_key.hash(&mut h);
+    prefs.tts_custom_model.hash(&mut h);
+    prefs.tts_custom_voice.hash(&mut h);
+    if let Some(cache) = &prefs.ai_explanation_models_cache {
+        hash_yaml_value_fast(cache).hash(&mut h);
+    }
     prefs.reader_bookmarks.len().hash(&mut h);
     for (tid, bms) in &prefs.reader_bookmarks {
         tid.hash(&mut h);
@@ -1694,6 +1897,13 @@ fn hash_prefs(prefs: &crate::model::Prefs) -> u64 {
             bm.label.hash(&mut h);
             bm.color.hash(&mut h);
             bm.offset.hash(&mut h);
+            bm.word_index.hash(&mut h);
+            bm.page.hash(&mut h);
+            bm.scroll_top.hash(&mut h);
+            bm.anchor_word.hash(&mut h);
+            bm.anchor_before.hash(&mut h);
+            bm.anchor_after.hash(&mut h);
+            bm.word_algorithm.hash(&mut h);
         }
     }
     for item in &prefs.selected_word_panel_items {
@@ -1882,9 +2092,13 @@ fn parse_records_dir_full(
         }
         if let Some(prefs) = yget(&record.data, "preferences") {
             let tsl = ystr(prefs, "translationSourceLanguage");
+            let ttl = ystr(prefs, "translationTargetLanguage");
+            let ygm = ystr(prefs, "youglishMode");
             let durl = ystr(prefs, "dictionaryUrl");
             let dmode = ystr(prefs, "dictionaryMode");
             profile.translation_source_language = tsl.clone();
+            profile.translation_target_language = ttl;
+            profile.youglish_mode = ygm;
             profile.dictionary_url = durl.clone();
             profile.dictionary_mode = dmode.clone();
             profile_prefs.insert(lang.to_string(), (tsl, durl, dmode));
@@ -2027,30 +2241,42 @@ fn parse_records_dir_full(
     let mut tts_highlight_version: Option<i64> = None;
     let mut dictionary_from_pref = false;
     let mut dictionary_mode_from_pref = false;
+    let mut tts_engine_from_pref = false;
     for record in records.values().filter(|r| r.kind == "hidden") {
         if let Some(rest) = record.key.strip_prefix("hidden:") {
-            if let Some((lang, book_id)) = rest.split_once(':') {
-                if !lang.is_empty() && !book_id.is_empty() {
-                    let profile = data
-                        .profiles
-                        .entry(lang.to_string())
-                        .or_insert_with(|| Profile::new(lang, lang));
-                    if !profile.hidden_built_in_books.iter().any(|x| x == book_id) {
-                        profile.hidden_built_in_books.push(book_id.to_string());
-                    }
-                }
+            let (target_lang, book_id) = if let Some((lang, bid)) = rest.split_once(':') {
+                (lang.to_string(), bid.to_string())
             } else if !rest.is_empty() {
                 // Tauri writes `hidden:<book_id>` without language prefix.
-                let target_lang = crate::starter_books::find(rest)
+                let tl = crate::starter_books::find(rest)
                     .map(|m| m.lang.clone())
                     .unwrap_or_else(|| data.current_lang());
+                (tl, rest.to_string())
+            } else {
+                continue;
+            };
+            if !target_lang.is_empty() && !book_id.is_empty() {
                 let profile = data
                     .profiles
                     .entry(target_lang.clone())
                     .or_insert_with(|| Profile::new(&target_lang, &target_lang));
-                if !profile.hidden_built_in_books.iter().any(|x| x == rest) {
-                    profile.hidden_built_in_books.push(rest.to_string());
+                if !profile.hidden_built_in_books.iter().any(|x| x == &book_id) {
+                    profile.hidden_built_in_books.push(book_id.clone());
                 }
+                let mut hh = std::collections::hash_map::DefaultHasher::new();
+                book_id.hash(&mut hh);
+                target_lang.hash(&mut hh);
+                baseline.entries.insert(
+                    format!("hidden:{book_id}"),
+                    BaselineRecord {
+                        kind: "hidden".to_string(),
+                        fingerprint: hh.finish(),
+                        causal: record.causal.clone(),
+                        raw_text: None,
+                        on_disk_key: (record.key != format!("hidden:{book_id}"))
+                            .then(|| record.key.clone()),
+                    },
+                );
             }
         }
     }
@@ -2670,6 +2896,94 @@ fn parse_records_dir_full(
                 }
                 None => false,
             },
+            "offlineOnly" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.offline_only = b;
+                    true
+                }
+                None => false,
+            },
+            "youglishMode" => match value.as_str() {
+                Some(s) if !s.trim().is_empty() => {
+                    data.prefs.youglish_mode = s.trim().to_string();
+                    true
+                }
+                _ => false,
+            },
+            "flashcardSwipeMode" => match value.as_str() {
+                Some(s) if !s.trim().is_empty() => {
+                    data.prefs.flashcard_swipe_mode = s.trim().to_string();
+                    true
+                }
+                _ => false,
+            },
+            "ttsEngine" => match value.as_str() {
+                Some(s) if !s.trim().is_empty() => {
+                    data.prefs.tts_engine = s.trim().to_ascii_lowercase();
+                    tts_engine_from_pref = true;
+                    true
+                }
+                _ => false,
+            },
+            "ttsVoiceOverrides" => match value {
+                Value::Mapping(m) => {
+                    let mut map = BTreeMap::new();
+                    for (k, v) in m {
+                        if let (Some(ks), Some(vs)) = (k.as_str(), v.as_str()) {
+                            let kt = ks.trim().to_lowercase();
+                            let vt = vs.trim().to_string();
+                            if !kt.is_empty() && !vt.is_empty() {
+                                map.insert(kt, vt);
+                            }
+                        }
+                    }
+                    data.prefs.tts_voice_overrides = map;
+                    true
+                }
+                _ => false,
+            },
+            "ttsPiperPath" => match value.as_str() {
+                Some(s) => {
+                    data.prefs.tts_piper_path = s.to_string();
+                    true
+                }
+                None => false,
+            },
+            "ttsPiperModelPath" => match value.as_str() {
+                Some(s) => {
+                    data.prefs.tts_piper_model_path = s.to_string();
+                    true
+                }
+                None => false,
+            },
+            "ttsCustomEndpoint" => match value.as_str() {
+                Some(s) => {
+                    data.prefs.tts_custom_endpoint = s.to_string();
+                    true
+                }
+                None => false,
+            },
+            "ttsCustomApiKey" => match value.as_str() {
+                Some(s) => {
+                    data.prefs.tts_custom_api_key = s.to_string();
+                    true
+                }
+                None => false,
+            },
+            "ttsCustomModel" => match value.as_str() {
+                Some(s) => {
+                    data.prefs.tts_custom_model = s.to_string();
+                    true
+                }
+                None => false,
+            },
+            "ttsCustomVoice" => match value.as_str() {
+                Some(s) => {
+                    data.prefs.tts_custom_voice = s.to_string();
+                    true
+                }
+                None => false,
+            },
             "readerBookmarks" => match value {
                 Value::Mapping(map) => {
                     // Production shape: textId -> WhReaderBookmark[].
@@ -2743,6 +3057,9 @@ fn parse_records_dir_full(
     }
     // Production ttsWordHighlight migration: the stored boolean only
     // counts when the version marker is 1; otherwise default true.
+    if !tts_engine_from_pref && !data.prefs.use_edge_tts {
+        data.prefs.tts_engine = "system".to_string();
+    }
     if tts_highlight_raw.is_some() || tts_highlight_version.is_some() {
         data.prefs.tts_word_highlight = if tts_highlight_version == Some(1) {
             tts_highlight_raw.unwrap_or(true)
@@ -2898,6 +3215,45 @@ pub fn import_production_zip_staged(
     }
 }
 
+fn finalize_export_zip(tmp_zip_path: &Path, zip_path: &Path) -> Result<(), String> {
+    if std::fs::rename(tmp_zip_path, zip_path).is_ok() {
+        return Ok(());
+    }
+    let mut rescue_os = zip_path.as_os_str().to_os_string();
+    rescue_os.push(format!(".{}.rescue", std::process::id()));
+    let rescue_path = PathBuf::from(rescue_os);
+    let backed_up = zip_path.exists() && std::fs::rename(zip_path, &rescue_path).is_ok();
+    match std::fs::rename(tmp_zip_path, zip_path) {
+        Ok(()) => {
+            if backed_up {
+                let _ = std::fs::remove_file(&rescue_path);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if backed_up {
+                let _ = std::fs::rename(&rescue_path, zip_path);
+            }
+            let _ = std::fs::remove_file(tmp_zip_path);
+            Err(format!("could not finalize export {}: {e}", zip_path.display()))
+        }
+    }
+}
+
+fn export_tmp_zip_path(zip_path: &Path) -> PathBuf {
+    static EXPORT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = EXPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_zip_os = zip_path.as_os_str().to_os_string();
+    tmp_zip_os.push(format!(".{}.{seq}.tmp", std::process::id()));
+    PathBuf::from(tmp_zip_os)
+}
+
+/// Commit staged ZIP book images into the active live data directory and clean up staging.
+pub fn commit_staged_zip_images_to(staged_root: &Path, dest_data_dir: &Path) {
+    copy_imported_book_images(staged_root, dest_data_dir);
+    let _ = std::fs::remove_dir_all(staged_root);
+}
+
 /// Commit staged ZIP book images into the live app data directory and clean up staging.
 pub fn commit_staged_zip_images(staged_root: &Path) {
     if let Some(parent) = data_file_path().parent() {
@@ -3043,6 +3399,23 @@ pub fn merge_production_data(dest: &mut AppData, incoming: AppData) -> MergeSumm
                         existing.set_primary_example(inc_word.primary_context().to_string());
                         changed = true;
                     }
+                    // Union extra_examples (deduplicated, max 2 extras / 3 total).
+                    let prim = existing.primary_context().to_string();
+                    for ex in inc_word
+                        .extra_examples
+                        .iter()
+                        .chain(std::iter::once(&inc_word.example))
+                    {
+                        let t = ex.trim();
+                        if !t.is_empty()
+                            && t != prim
+                            && !existing.extra_examples.iter().any(|x| x.trim() == t)
+                            && existing.extra_examples.len() < 2
+                        {
+                            existing.extra_examples.push(t.to_string());
+                            changed = true;
+                        }
+                    }
                     if inc_word.encounter_count > existing.encounter_count {
                         existing.encounter_count = inc_word.encounter_count;
                         changed = true;
@@ -3086,7 +3459,11 @@ pub fn merge_production_data(dest: &mut AppData, incoming: AppData) -> MergeSumm
         }
     }
     for inc_text in incoming.texts {
-        if let Some(existing) = dest.texts.iter_mut().find(|t| t.id == inc_text.id) {
+        if let Some(existing) = dest.texts.iter_mut().find(|t| {
+            t.id == inc_text.id
+                && t.kind == inc_text.kind
+                && (t.kind != "book" || t.language == inc_text.language)
+        }) {
             if !inc_text.updated_at.is_empty() && inc_text.updated_at > existing.updated_at {
                 let keep_source_path = if inc_text.source_path.is_empty() {
                     existing.source_path.clone()
@@ -3131,9 +3508,16 @@ pub fn export_production_words_zip(zip_path: &Path, data: &AppData) -> Result<us
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
-    let mut tmp_zip_os = zip_path.as_os_str().to_os_string();
-    tmp_zip_os.push(format!(".{}.tmp", std::process::id()));
-    let tmp_zip_path = PathBuf::from(tmp_zip_os);
+    let tmp_zip_path = export_tmp_zip_path(zip_path);
+    struct ExportTmpGuard(PathBuf, bool);
+    impl Drop for ExportTmpGuard {
+        fn drop(&mut self) {
+            if !self.1 {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+    let mut guard = ExportTmpGuard(tmp_zip_path.clone(), false);
     let file = std::fs::File::create(&tmp_zip_path)
         .map_err(|e| format!("could not create export {}: {e}", zip_path.display()))?;
     let mut zip = zip::ZipWriter::new(file);
@@ -3183,17 +3567,10 @@ pub fn export_production_words_zip(zip_path: &Path, data: &AppData) -> Result<us
         }
     }
 
-    zip.finish().map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_zip_path);
-        format!("could not finish export {}: {e}", zip_path.display())
-    })?;
-    if std::fs::rename(&tmp_zip_path, zip_path).is_err() {
-        let _ = std::fs::remove_file(zip_path);
-        std::fs::rename(&tmp_zip_path, zip_path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_zip_path);
-            format!("could not finalize export {}: {e}", zip_path.display())
-        })?;
-    }
+    zip.finish()
+        .map_err(|e| format!("could not finish export {}: {e}", zip_path.display()))?;
+    finalize_export_zip(&tmp_zip_path, zip_path)?;
+    guard.1 = true;
     Ok(entries)
 }
 
@@ -3275,9 +3652,16 @@ fn export_production_zip_inner(
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
-    let mut tmp_zip_os = zip_path.as_os_str().to_os_string();
-    tmp_zip_os.push(format!(".{}.tmp", std::process::id()));
-    let tmp_zip_path = PathBuf::from(tmp_zip_os);
+    let tmp_zip_path = export_tmp_zip_path(zip_path);
+    struct ExportTmpGuard(PathBuf, bool);
+    impl Drop for ExportTmpGuard {
+        fn drop(&mut self) {
+            if !self.1 {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+    let mut guard = ExportTmpGuard(tmp_zip_path.clone(), false);
     let file = std::fs::File::create(&tmp_zip_path)
         .map_err(|e| format!("could not create export {}: {e}", zip_path.display()))?;
     let mut zip = zip::ZipWriter::new(file);
@@ -3441,17 +3825,9 @@ fn export_production_zip_inner(
     }
 
     zip.finish()
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_zip_path);
-            format!("could not finish export {}: {e}", zip_path.display())
-        })?;
-    if std::fs::rename(&tmp_zip_path, zip_path).is_err() {
-        let _ = std::fs::remove_file(zip_path);
-        std::fs::rename(&tmp_zip_path, zip_path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_zip_path);
-            format!("could not finalize export {}: {e}", zip_path.display())
-        })?;
-    }
+        .map_err(|e| format!("could not finish export {}: {e}", zip_path.display()))?;
+    finalize_export_zip(&tmp_zip_path, zip_path)?;
+    guard.1 = true;
     Ok(entries)
 }
 
@@ -3791,14 +4167,14 @@ fn vocab_export_payload(map_key: &str, entry: &WordEntry) -> Value {
 }
 
 /// Inverse of the profile branch of `import_production`.
-fn profile_export_payload(profile: &Profile, dictionary_url: &str, dictionary_mode: &str) -> Value {
+fn profile_export_payload(profile: &Profile, _dictionary_url: &str, dictionary_mode: &str) -> Value {
     let mut payload = Mapping::new();
     if !profile.name.trim().is_empty() {
         payload.insert("name".into(), profile.name.clone().into());
     }
     let mut preferences = Mapping::new();
     let d_url = if profile.dictionary_url.is_empty() {
-        dictionary_url
+        crate::model::default_dictionary_url(&profile.code)
     } else {
         profile.dictionary_url.as_str()
     };
@@ -3813,6 +4189,18 @@ fn profile_export_payload(profile: &Profile, dictionary_url: &str, dictionary_mo
         preferences.insert(
             "translationSourceLanguage".into(),
             profile.translation_source_language.clone().into(),
+        );
+    }
+    if !profile.translation_target_language.is_empty() {
+        preferences.insert(
+            "translationTargetLanguage".into(),
+            profile.translation_target_language.clone().into(),
+        );
+    }
+    if !profile.youglish_mode.is_empty() {
+        preferences.insert(
+            "youglishMode".into(),
+            profile.youglish_mode.clone().into(),
         );
     }
     payload.insert("preferences".into(), Value::Mapping(preferences));
@@ -4069,6 +4457,26 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
         ("readerContinuousScroll", prefs.reader_continuous_scroll.into()),
         ("offlineTranslator", prefs.offline_translator.into()),
         ("argosAsDict", prefs.argos_as_dict.into()),
+        ("offlineOnly", prefs.offline_only.into()),
+        ("youglishMode", prefs.youglish_mode.clone().into()),
+        ("flashcardSwipeMode", prefs.flashcard_swipe_mode.clone().into()),
+        ("ttsEngine", prefs.tts_engine.clone().into()),
+        (
+            "ttsVoiceOverrides",
+            Value::Mapping(
+                prefs
+                    .tts_voice_overrides
+                    .iter()
+                    .map(|(k, v)| (Value::String(k.clone()), Value::String(v.clone())))
+                    .collect(),
+            ),
+        ),
+        ("ttsPiperPath", prefs.tts_piper_path.clone().into()),
+        ("ttsPiperModelPath", prefs.tts_piper_model_path.clone().into()),
+        ("ttsCustomEndpoint", prefs.tts_custom_endpoint.clone().into()),
+        ("ttsCustomApiKey", prefs.tts_custom_api_key.clone().into()),
+        ("ttsCustomModel", prefs.tts_custom_model.clone().into()),
+        ("ttsCustomVoice", prefs.tts_custom_voice.clone().into()),
         ("readerBookmarks", reader_bookmarks),
     ];
     if let Some(cache) = &prefs.ai_explanation_models_cache {
@@ -4178,6 +4586,15 @@ fn text_export_payload_preserving(text: &TextDoc, preserved_raw_text: Option<&st
     }
     if let Some(gid) = text.gutenberg_id {
         payload.insert("gutenbergId".into(), (gid as i64).into());
+    }
+    if !text.source.is_empty() {
+        payload.insert("source".into(), text.source.clone().into());
+    }
+    if !text.text_url.is_empty() {
+        payload.insert("textUrl".into(), text.text_url.clone().into());
+    }
+    if text.experimental {
+        payload.insert("experimental".into(), true.into());
     }
     Value::Mapping(payload)
 }
@@ -5185,6 +5602,9 @@ fn map_text_doc(record: &ParsedRecord) -> Option<TextDoc> {
         position_chars: extract_position_chars(data),
         pdf_ocr_pages,
         pdf_ocr_engine: ystr(data, "pdfOcrEngine"),
+        source: ystr(data, "source"),
+        text_url: first_nonempty(data, &["textUrl", "text_url"]),
+        experimental: yget(data, "experimental").and_then(ybool).unwrap_or(false),
     })
 }
 

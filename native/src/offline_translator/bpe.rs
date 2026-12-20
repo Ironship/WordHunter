@@ -116,8 +116,8 @@ impl BpeTokenizer {
         if let Some(last) = pieces.last_mut() {
             if last == "</w>" {
                 pieces.pop();
-            } else if last.ends_with("</w>") {
-                *last = last.trim_end_matches("</w>").to_string();
+            } else if let Some(stripped) = last.strip_suffix("</w>") {
+                *last = stripped.to_string();
             }
         }
         pieces
@@ -137,13 +137,14 @@ impl BpeTokenizer {
         for (pattern, replacement) in [
             (r"\s+([,.;:!?%\)\]\}])", "$1"),
             (r"([\(\[\{])\s+", "$1"),
-            (r#"\s+(["'])"#, "$1"),
-            (r#"(["'])\s+"#, "$1"),
             (r"\s+", " "),
         ] {
             if let Ok(regex) = Regex::new(pattern) {
                 text = regex.replace_all(&text, replacement).to_string();
             }
+        }
+        if let Ok(qre) = Regex::new(r#""\s+([^"]+?)\s+""#) {
+            text = qre.replace_all(&text, "\"$1\"").to_string();
         }
         text.trim().to_string()
     }

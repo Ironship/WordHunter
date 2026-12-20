@@ -123,5 +123,8 @@ pub fn as_text_doc(id: &str, position_chars: usize) -> Option<TextDoc> {
         position_chars,
         pdf_ocr_pages: Vec::new(),
         pdf_ocr_engine: String::new(),
+        source: String::new(),
+        text_url: String::new(),
+        experimental: false,
     })
 }

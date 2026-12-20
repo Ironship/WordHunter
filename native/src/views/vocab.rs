@@ -529,6 +529,27 @@ fn vocab_columns(avail: f32) -> VocabCols {
     }
 }
 
+/// Close any open Vocabulary modal on Android Back / desktop Escape.
+pub fn try_close_modal_on_back() -> bool {
+    let mut state = lock_state();
+    if state.img_picker_open {
+        state.img_picker_open = false;
+        return true;
+    }
+    if state.editor_confirm_close {
+        state.editor_confirm_close = false;
+        return true;
+    }
+    if state.editor_open {
+        state.editor_open = false;
+        state.adding = false;
+        state.last_synced_key = None;
+        state.clear_editor();
+        return true;
+    }
+    false
+}
+
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut state = lock_state();
     if let Some(rx) = state.auto_tx_rx.as_ref() {

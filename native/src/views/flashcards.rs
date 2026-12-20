@@ -477,7 +477,11 @@ const MAX_FAILED_IMAGE_KEYS: usize = 512;
 static INFLIGHT_IMAGE_FETCHES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static ALLOW_ONLINE_IMAGES: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_allow_online_images(allowed: bool) {
+    ALLOW_ONLINE_IMAGES.store(allowed, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Shared word-image cache, keyed by URL hash: egui textures (ctx-bound) plus
 /// in-flight fetch receivers and failed URL hashes (capped at 512).

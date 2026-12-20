@@ -20,13 +20,16 @@ pub fn translate_pair(text: &str, from: &str, to: &str) -> Result<String, String
     if text.is_empty() {
         return Err("Nothing to translate.".to_string());
     }
-    let from = from.split(['-', '_']).next().unwrap_or(from).trim().to_ascii_lowercase();
-    let to = to.split(['-', '_']).next().unwrap_or(to).trim().to_ascii_lowercase();
+    let from = super::norm_argos_lang(from);
+    let to = super::norm_argos_lang(to);
     if from.is_empty() {
         return Err("Missing source language.".to_string());
     }
     if to.is_empty() {
         return Err("Missing target language.".to_string());
+    }
+    if from == to {
+        return Ok(text.to_string());
     }
     let input = json!({ "text": text, "from": from, "to": to });
     native_ct2_translate_with_pivot(&input)
@@ -66,17 +69,41 @@ fn native_ct2_translate(input: &Value) -> Result<String, String> {
     command.creation_flags(0x0800_0000);
 
     let mut child = command.spawn().map_err(|e| e.to_string())?;
+    // Drain stdout and stderr concurrently BEFORE polling try_wait() to prevent
+    // Windows 4 KiB anonymous pipe deadlocks on longer translations.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf);
+        }
+        buf
+    });
     if let Some(mut stdin) = child.stdin.take() {
         let input_bytes = serde_json::to_vec(input).map_err(|e| e.to_string())?;
         if let Err(write_err) = stdin.write_all(&input_bytes) {
-            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-                let output = child.wait_with_output().map_err(|e| e.to_string())?;
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                if !stderr.is_empty() {
-                    return Err(stderr);
-                }
-                if !status.success() {
-                    return Err(format!("native CTranslate2 exited with {status}"));
+            let status_opt = child.try_wait().ok().flatten();
+            if status_opt.is_none() {
+                let _ = child.kill();
+            }
+            let status = child.wait().ok();
+            let _ = stdout_handle.join();
+            let stderr_bytes = stderr_handle.join().unwrap_or_default();
+            let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+            if !stderr.is_empty() {
+                return Err(stderr);
+            }
+            if let Some(st) = status {
+                if !st.success() {
+                    return Err(format!("native CTranslate2 exited with {st}"));
                 }
             }
             return Err(format!("failed to write CTranslate2 input: {write_err}"));
@@ -96,9 +123,10 @@ fn native_ct2_translate(input: &Value) -> Result<String, String> {
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            let output = child.wait_with_output().map_err(|e| e.to_string())?;
+            let stdout_bytes = stdout_handle.join().unwrap_or_default();
+            let stderr_bytes = stderr_handle.join().unwrap_or_default();
             if status.success() {
-                let value: Value = serde_json::from_slice(&output.stdout)
+                let value: Value = serde_json::from_slice(&stdout_bytes)
                     .map_err(|e| format!("native CTranslate2 returned invalid JSON: {e}"))?;
                 return value
                     .get("translated")
@@ -106,7 +134,7 @@ fn native_ct2_translate(input: &Value) -> Result<String, String> {
                     .map(|v| v.to_string())
                     .ok_or_else(|| "native CTranslate2 returned no translation".to_string());
             }
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
             return Err(if stderr.is_empty() {
                 format!("native CTranslate2 exited with {status}")
             } else {
@@ -116,6 +144,8 @@ fn native_ct2_translate(input: &Value) -> Result<String, String> {
         if start.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
             return Err(CT2_TIMED_OUT.to_string());
         }
         thread::sleep(Duration::from_millis(50));
@@ -168,6 +198,12 @@ fn native_ct2_translate_with_pivot(input: &Value) -> Result<String, String> {
     if from.is_empty() || from == "en" || to == "en" {
         return Err(format!(
             "Offline pack not found for {from}->{to}. Download it in Settings → Translator."
+        ));
+    }
+    // Check both pivot packs exist BEFORE launching expensive step 1 inference.
+    if find_model_dir(&from, "en").is_none() || find_model_dir("en", &to).is_none() {
+        return Err(format!(
+            "Offline pack not found for {from}->{to} (pivot requires {from}->en and en->{to}). Download it in Settings → Translator."
         ));
     }
     let step1 = json!({ "text": text, "from": from, "to": "en" });

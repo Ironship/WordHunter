@@ -8,27 +8,71 @@
 //! elsewhere every entry point gracefully reports unavailable,
 //! matching the old desktop-only stubs.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 static JAVA_VM: OnceLock<usize> = OnceLock::new();
-static ACTIVITY: AtomicUsize = AtomicUsize::new(0);
+static ACTIVITY: std::sync::RwLock<usize> = std::sync::RwLock::new(0);
+static REPAINT_CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
+static PAUSE_UI_SNAPSHOT: OnceLock<std::sync::Mutex<Option<(std::path::PathBuf, crate::store::PersistedUiState)>>> =
+    OnceLock::new();
+
+/// Register the `egui::Context` so Android system Back/Notification callbacks
+/// wake the event loop immediately when the app is idle.
+pub fn register_repaint_ctx(ctx: eframe::egui::Context) {
+    let _ = REPAINT_CTX.set(ctx);
+}
+
+/// Update the latest UI snapshot flushed synchronously inside `MainActivity.onPause()`.
+pub fn update_pause_ui_snapshot(store: &crate::store::Store, state: &crate::store::PersistedUiState) {
+    #[cfg(target_os = "android")]
+    {
+        let slot = PAUSE_UI_SNAPSHOT.get_or_init(|| std::sync::Mutex::new(None));
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((store.ui_state_file_path(), state.clone()));
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (store, state);
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_wordhunter_app_MainActivity_nativeRequestRepaint(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jclass,
+) {
+    if let Some(ctx) = REPAINT_CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_wordhunter_app_MainActivity_nativeFlushOnPause(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jclass,
+) {
+    if let Some(slot) = PAUSE_UI_SNAPSHOT.get() {
+        if let Some((path, state)) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            crate::store::Store::save_ui_state_to_path(&path, &state);
+        }
+    }
+    crate::store::flush_global_writer();
+}
 
 /// Seed the VM pointer and the Activity jobject (called from `android_main`
 /// before the event loop consumes the app).
 pub fn init(vm_ptr: usize, activity_ptr: usize) {
     let _ = JAVA_VM.set(vm_ptr);
-    ACTIVITY.store(activity_ptr, Ordering::Release);
+    *ACTIVITY.write().unwrap_or_else(|e| e.into_inner()) = activity_ptr;
 }
 
 /// Clear the stored Activity pointer when `android_main` exits so background
 /// threads cannot touch a destroyed Activity jobject.
 pub fn shutdown() {
-    ACTIVITY.store(0, Ordering::Release);
+    *ACTIVITY.write().unwrap_or_else(|e| e.into_inner()) = 0;
 }
 
 fn activity_jobject_raw() -> Option<jni::sys::jobject> {
-    let activity = ACTIVITY.load(Ordering::Acquire);
+    let activity = *ACTIVITY.read().unwrap_or_else(|e| e.into_inner());
     if activity == 0 {
         return None;
     }
@@ -80,8 +124,9 @@ where
     // SAFETY: the pointer comes from `AndroidApp::vm_as_ptr` and the
     // VM outlives the process; from_raw only null-checks.
     let vm = unsafe { jni::vm::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
-    vm.attach_current_thread_for_scope(f)
-        .map_err(|e| e.to_string())
+    // Permanently attaches thread via TLS (auto-detaches on exit) instead of
+    // paying AttachCurrentThread/DetachCurrentThread 300-960x/sec.
+    vm.attach_current_thread(f).map_err(|e| e.to_string())
 }
 
 /// True when `url` parses and its scheme is in production's
@@ -889,7 +934,7 @@ pub fn copy_picker_uri_to_file(uri: &str) -> Result<std::path::PathBuf, String> 
                         let n = (read as usize).min(CHUNK);
                         total = total.saturating_add(n as u64);
                         if total > MAX_IMPORT_BYTES {
-                            return Err("Imported file exceeds 128 MiB limit.".into());
+                            return Err("Imported file exceeds 2 GiB limit.".into());
                         }
                         buf.get_region(env, 0, &mut chunk[..n])?;
                         for (dst, src) in bytes[..n].iter_mut().zip(chunk[..n].iter()) {
@@ -940,7 +985,7 @@ pub fn render_pdf_page_png_android(path: &str, page: u32, dpi: u32) -> Result<Ve
         if let Some(activity_raw) = activity_jobject_raw() {
             let activity = unsafe { JObject::from_raw(env, activity_raw) };
             let path_str = env.new_string(path)?;
-            if let Ok(val) = env.call_method(
+            match env.call_method(
                 &activity,
                 jni::jni_str!("renderPdfPageCached"),
                 jni::jni_sig!("(Ljava/lang/String;II)[B"),
@@ -950,20 +995,25 @@ pub fn render_pdf_page_png_android(path: &str, page: u32, dpi: u32) -> Result<Ve
                     JValue::Int(dpi as i32),
                 ],
             ) {
-                if let Ok(obj) = val.l() {
-                    if !obj.is_null() {
-                        // SAFETY: renderPdfPageCached returns byte[].
-                        let bytes: JByteArray = unsafe { JByteArray::from_raw(env, obj.as_raw()) };
-                        let len = bytes.len(env)?;
-                        if len > 0 {
-                            let mut buf = vec![0i8; len as usize];
-                            bytes.get_region(env, 0, &mut buf)?;
-                            return Ok(buf.into_iter().map(|b| b as u8).collect());
+                Ok(val) => {
+                    if let Ok(obj) = val.l() {
+                        if !obj.is_null() {
+                            // SAFETY: renderPdfPageCached returns byte[].
+                            let bytes: JByteArray = unsafe { JByteArray::from_raw(env, obj.as_raw()) };
+                            let len = bytes.len(env)?;
+                            if len > 0 {
+                                let mut buf = vec![0i8; len as usize];
+                                bytes.get_region(env, 0, &mut buf)?;
+                                return Ok(buf.into_iter().map(|b| b as u8).collect());
+                            }
                         }
                     }
+                    // Method exists and returned null (corrupt/out-of-range page): do NOT double-render.
+                    return Err("PDF page could not be rendered.".into());
                 }
-            } else {
-                let _ = env.exception_clear();
+                Err(_) => {
+                    let _ = env.exception_clear();
+                }
             }
         }
 
@@ -1556,10 +1606,10 @@ pub fn consume_tts_stop_requested() -> bool {
     false
 }
 
-pub fn play_tone_motif(tones: &[(f32, u32)]) {
+pub fn play_tone_motif(tones: &[(f32, u32)], volume: f32) {
     #[cfg(target_os = "android")]
     {
-        if tones.is_empty() {
+        if tones.is_empty() || volume <= 0.001 {
             return;
         }
         let _ = with_env(|env| -> Result<(), jni::errors::Error> {
@@ -1576,8 +1626,12 @@ pub fn play_tone_motif(tones: &[(f32, u32)]) {
                 env.call_method(
                     &activity,
                     jni::jni_str!("playToneMotif"),
-                    jni::jni_sig!("([F[I)V"),
-                    &[JValue::Object(&f_arr), JValue::Object(&d_arr)],
+                    jni::jni_sig!("([F[IF)V"),
+                    &[
+                        JValue::Object(&f_arr),
+                        JValue::Object(&d_arr),
+                        JValue::Float(volume.clamp(0.0, 1.0)),
+                    ],
                 )?
                 .v()?;
             }
@@ -1585,5 +1639,5 @@ pub fn play_tone_motif(tones: &[(f32, u32)]) {
         });
     }
     #[cfg(not(target_os = "android"))]
-    let _ = tones;
+    let _ = (tones, volume);
 }

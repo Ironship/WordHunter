@@ -31,9 +31,16 @@ pub struct TtsConfig {
 
 impl TtsConfig {
     pub fn from_prefs(prefs: &Prefs) -> Self {
-        let engine = if !prefs.tts_engine.trim().is_empty() {
-            prefs.tts_engine.trim().to_ascii_lowercase()
-        } else if prefs.use_edge_tts {
+        let raw_engine = prefs.tts_engine.trim().to_ascii_lowercase();
+        let engine = if prefs.offline_only && (raw_engine.is_empty() || raw_engine == "edge") {
+            "system".to_string()
+        } else if !raw_engine.is_empty() {
+            if raw_engine == "edge" && !prefs.use_edge_tts {
+                "system".to_string()
+            } else {
+                raw_engine
+            }
+        } else if prefs.use_edge_tts && !prefs.offline_only {
             "edge".to_string()
         } else {
             "system".to_string()
@@ -252,18 +259,40 @@ pub fn synthesize_with_config(
         "edge" => synthesize_edge(text, lang, rate_pct, &config.edge_voice_for(lang)),
         "piper" => synthesize_piper(text, config),
         "openai_compat" => synthesize_openai_compat(text, config),
-        _ => synthesize_os_native(text, lang, tts_rate_factor(&config.rate_preset)),
+        _ => synthesize_os_native(
+            text,
+            lang,
+            tts_rate_factor(&config.rate_preset),
+            config
+                .voice_overrides
+                .get(&lang.to_lowercase())
+                .or_else(|| {
+                    lang.split(['-', '_'])
+                        .next()
+                        .and_then(|p| config.voice_overrides.get(&p.to_lowercase()))
+                })
+                .map(String::as_str),
+        ),
     };
+    let mut is_fallback = false;
     let (audio, timings) = match res {
         Ok(ok) => ok,
         Err(err) if engine == "edge" => {
-            // Graceful offline/network fallback to local OS speech.
-            synthesize_os_native(text, lang, tts_rate_factor(&config.rate_preset))
-                .map_err(|_| err)?
+            // Graceful offline/network fallback to local OS speech (do NOT cache under edge| key).
+            is_fallback = true;
+            synthesize_os_native(
+                text,
+                lang,
+                tts_rate_factor(&config.rate_preset),
+                config.voice_overrides.get(lang).map(String::as_str),
+            )
+            .map_err(|_| err)?
         }
         Err(err) => return Err(err),
     };
-    lru_cache::put(cache_key, audio.clone(), timings.clone());
+    if !is_fallback {
+        lru_cache::put(cache_key, audio.clone(), timings.clone());
+    }
     Ok((audio, timings))
 }
 
@@ -307,7 +336,7 @@ fn synthesize_full(
         } else {
             1.0
         };
-        return synthesize_os_native(text, lang, factor);
+        return synthesize_os_native(text, lang, factor, None);
     }
     let voice = voice_for(lang).to_string();
     let cache_key = format!("edge|{lang}|{voice}|{rate_percent}|{}", text.trim());
@@ -399,10 +428,19 @@ fn synthesize_os_native(
     text: &str,
     lang: &str,
     rate_factor: f32,
+    voice_override: Option<&str>,
 ) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
     use windows::core::HSTRING;
     use windows::Media::SpeechSynthesis::SpeechSynthesizer;
     use windows::Storage::Streams::DataReader;
+    use windows::Win32::System::Com::CoIncrementMTAUsage;
+
+    static MTA_COOKIE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    MTA_COOKIE.get_or_init(|| {
+        unsafe {
+            let _ = CoIncrementMTAUsage();
+        }
+    });
 
     let synth = SpeechSynthesizer::new().map_err(|e| format!("WinRT TTS init failed: {e}"))?;
     let target_prefix = lang
@@ -410,22 +448,40 @@ fn synthesize_os_native(
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !target_prefix.is_empty() {
+    let override_lc = voice_override.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    if override_lc.is_some() || !target_prefix.is_empty() {
         if let Ok(voices) = SpeechSynthesizer::AllVoices() {
             let count = voices.Size().unwrap_or(0);
+            let mut lang_match = None;
             for i in 0..count {
                 if let Ok(v) = voices.GetAt(i) {
-                    if let Ok(vlang) = v.Language() {
-                        let vl = vlang.to_string_lossy().to_ascii_lowercase();
-                        if vl == lang.to_ascii_lowercase()
-                            || vl.starts_with(&format!("{target_prefix}-"))
-                            || vl == target_prefix
-                        {
+                    if let Some(ref ov) = override_lc {
+                        let dname = v.DisplayName().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                        let vid = v.Id().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                        if dname == *ov || dname.contains(ov) || vid.contains(ov) {
                             let _ = synth.SetVoice(&v);
+                            lang_match = None;
                             break;
                         }
                     }
+                    if lang_match.is_none() && !target_prefix.is_empty() {
+                        if let Ok(vlang) = v.Language() {
+                            let vl = vlang.to_string_lossy().to_ascii_lowercase();
+                            if vl == lang.to_ascii_lowercase()
+                                || vl.starts_with(&format!("{target_prefix}-"))
+                                || vl == target_prefix
+                            {
+                                lang_match = Some(v);
+                                if override_lc.is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+            if let Some(v) = lang_match {
+                let _ = synth.SetVoice(&v);
             }
         }
     }
@@ -434,29 +490,58 @@ fn synthesize_os_native(
     }
     let stream = synth
         .SynthesizeTextToStreamAsync(&HSTRING::from(text))
-        .map_err(|e| format!("WinRT TTS async failed: {e}"))?
+        .map_err(|e| {
+            let _ = synth.Close();
+            format!("WinRT TTS async failed: {e}")
+        })?
         .join()
-        .map_err(|e| format!("WinRT TTS synthesis failed: {e}"))?;
+        .map_err(|e| {
+            let _ = synth.Close();
+            format!("WinRT TTS synthesis failed: {e}")
+        })?;
     let size = stream
         .Size()
         .map_err(|e| format!("WinRT TTS stream size failed: {e}"))? as usize;
     if size == 0 || size > 16 * 1024 * 1024 {
+        let _ = stream.Close();
+        let _ = synth.Close();
         return Err("WinRT TTS returned empty or oversized audio.".to_string());
     }
     let input = stream
         .GetInputStreamAt(0)
-        .map_err(|e| format!("WinRT TTS stream read failed: {e}"))?;
-    let reader = DataReader::CreateDataReader(&input)
-        .map_err(|e| format!("WinRT DataReader failed: {e}"))?;
-    reader
-        .LoadAsync(size as u32)
-        .map_err(|e| format!("WinRT DataReader load failed: {e}"))?
-        .join()
-        .map_err(|e| format!("WinRT DataReader load join failed: {e}"))?;
-    let mut bytes = vec![0u8; size];
-    reader
-        .ReadBytes(&mut bytes)
-        .map_err(|e| format!("WinRT ReadBytes failed: {e}"))?;
+        .map_err(|e| {
+            let _ = stream.Close();
+            let _ = synth.Close();
+            format!("WinRT TTS stream read failed: {e}")
+        })?;
+    let reader = DataReader::CreateDataReader(&input).map_err(|e| {
+        let _ = stream.Close();
+        let _ = synth.Close();
+        format!("WinRT DataReader failed: {e}")
+    })?;
+    let mut bytes = Vec::with_capacity(size);
+    while bytes.len() < size {
+        let remaining = (size - bytes.len()) as u32;
+        let loaded = reader
+            .LoadAsync(remaining)
+            .map_err(|e| format!("WinRT DataReader load failed: {e}"))?
+            .join()
+            .map_err(|e| format!("WinRT DataReader load join failed: {e}"))? as usize;
+        if loaded == 0 {
+            break;
+        }
+        let mut chunk = vec![0u8; loaded];
+        reader
+            .ReadBytes(&mut chunk)
+            .map_err(|e| format!("WinRT ReadBytes failed: {e}"))?;
+        bytes.extend_from_slice(&chunk);
+    }
+    let _ = reader.Close();
+    let _ = stream.Close();
+    let _ = synth.Close();
+    if bytes.is_empty() {
+        return Err("WinRT TTS returned empty audio bytes.".to_string());
+    }
     Ok((bytes, Vec::new()))
 }
 
@@ -465,19 +550,30 @@ fn synthesize_os_native(
     text: &str,
     lang: &str,
     rate_factor: f32,
+    voice_override: Option<&str>,
 ) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
+    struct TmpGuard(std::path::PathBuf);
+    impl Drop for TmpGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = std::env::temp_dir().join(format!("wh-os-tts-{}-{seq}.wav", std::process::id()));
+    let tmp = TmpGuard(std::env::temp_dir().join(format!("wh-os-tts-{}-{seq}.wav", std::process::id())));
     let prefix = lang.split(['-', '_']).next().unwrap_or("en");
     #[cfg(target_os = "macos")]
     {
         let wpm = ((180.0 * rate_factor).round() as i32).clamp(90, 360).to_string();
-        let status = std::process::Command::new("say")
-            .args(["-r", &wpm, "-o", &tmp.to_string_lossy(), "--data-format=LEI16@22050", "--", text])
+        let mut cmd = std::process::Command::new("say");
+        if let Some(ov) = voice_override.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.args(["-v", ov]);
+        }
+        let _ = prefix;
+        let status = cmd
+            .args(["-r", &wpm, "-o", &tmp.0.to_string_lossy(), "--data-format=LEI16@22050", "--", text])
             .status()
             .map_err(|e| format!("say failed: {e}"))?;
-        let _ = prefix;
         if !status.success() {
             return Err("say exited with error".to_string());
         }
@@ -485,12 +581,13 @@ fn synthesize_os_native(
     #[cfg(not(target_os = "macos"))]
     {
         let wpm = ((165.0 * rate_factor).round() as i32).clamp(80, 360).to_string();
+        let voice = voice_override.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(prefix);
         let status = std::process::Command::new("espeak-ng")
-            .args(["-v", prefix, "-s", &wpm, "-w", &tmp.to_string_lossy(), "--", text])
+            .args(["-v", voice, "-s", &wpm, "-w", &tmp.0.to_string_lossy(), "--", text])
             .status()
             .or_else(|_| {
                 std::process::Command::new("espeak")
-                    .args(["-v", prefix, "-s", &wpm, "-w", &tmp.to_string_lossy(), "--", text])
+                    .args(["-v", voice, "-s", &wpm, "-w", &tmp.0.to_string_lossy(), "--", text])
                     .status()
             })
             .map_err(|e| format!("espeak-ng failed: {e}"))?;
@@ -498,54 +595,85 @@ fn synthesize_os_native(
             return Err("espeak exited with error".to_string());
         }
     }
-    let bytes = std::fs::read(&tmp).map_err(|e| e.to_string());
-    let _ = std::fs::remove_file(&tmp);
-    Ok((bytes?, Vec::new()))
+    let bytes = std::fs::read(&tmp.0).map_err(|e| e.to_string())?;
+    Ok((bytes, Vec::new()))
 }
 
 #[cfg(not(target_os = "android"))]
 fn synthesize_piper(text: &str, config: &TtsConfig) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
-    use std::io::Write;
-    let bin = config.piper_path.trim();
-    let model = config.piper_model_path.trim();
-    if bin.is_empty() || model.is_empty() {
-        return Err("Configure Piper binary and .onnx model path in Settings.".to_string());
+    use std::io::{Read, Write};
+    struct TmpGuard(std::path::PathBuf);
+    impl Drop for TmpGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
-    let tmp = std::env::temp_dir().join(format!(
-        "wh-piper-{}.wav",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let bin = if config.piper_path.trim().is_empty() {
+        "piper"
+    } else {
+        config.piper_path.trim()
+    };
+    let model = config.piper_model_path.trim();
+    if model.is_empty() {
+        return Err("Configure Piper .onnx model path in Settings.".to_string());
+    }
+    static PIPER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = PIPER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = TmpGuard(std::env::temp_dir().join(format!("wh-piper-{}-{seq}.wav", std::process::id())));
+    let length_scale = format!("{:.2}", (1.0 / tts_rate_factor(&config.rate_preset)).clamp(0.4, 2.5));
     let mut cmd = std::process::Command::new(bin);
-    cmd.args(["--model", model, "--output_file", &tmp.to_string_lossy()])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
+    cmd.args([
+        "--model",
+        model,
+        "--length_scale",
+        &length_scale,
+        "--output_file",
+        &tmp.0.to_string_lossy(),
+    ])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
         cmd.creation_flags(0x0800_0000);
     }
     let mut child = cmd.spawn().map_err(|e| format!("Piper start failed: {e}"))?;
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut e) = stderr_pipe {
+            let _ = e.read_to_end(&mut buf);
+        }
+        buf
+    });
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(text.as_bytes());
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("Piper failed: {e}"))?;
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&tmp);
+    let start = std::time::Instant::now();
+    let timeout = std::time::Duration::from_secs(45);
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| format!("Piper wait failed: {e}"))? {
+            break st;
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_handle.join();
+            return Err("Piper timed out after 45s.".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
         return Err(format!(
             "Piper exited with {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            status,
+            String::from_utf8_lossy(&stderr_bytes).trim()
         ));
     }
-    let bytes = std::fs::read(&tmp).map_err(|e| e.to_string());
-    let _ = std::fs::remove_file(&tmp);
-    Ok((bytes?, Vec::new()))
+    let bytes = std::fs::read(&tmp.0).map_err(|e| e.to_string())?;
+    Ok((bytes, Vec::new()))
 }
 
 #[cfg(not(target_os = "android"))]
@@ -631,7 +759,7 @@ pub fn synthesize_timed(
 /// this is a stub: `play` errors, `is_playing` is always false.
 #[cfg(not(target_os = "android"))]
 pub struct TtsPlayer {
-    inner: Option<(rodio::OutputStream, rodio::Sink)>,
+    inner: Option<(rodio::OutputStream, rodio::OutputStreamHandle, rodio::Sink)>,
 }
 
 #[cfg(target_os = "android")]
@@ -651,18 +779,16 @@ impl TtsPlayer {
         TtsPlayer { inner: None }
     }
 
-    fn open() -> Option<(rodio::OutputStream, rodio::Sink)> {
+    fn open() -> Option<(rodio::OutputStream, rodio::OutputStreamHandle, rodio::Sink)> {
         let (stream, handle) = rodio::OutputStream::try_default().ok()?;
         let sink = rodio::Sink::try_new(&handle).ok()?;
-        Some((stream, sink))
+        Some((stream, handle, sink))
     }
 
     /// Decode `mp3` and queue it for playback, replacing anything current.
-    /// Reopens the output stream once if the previous device became stale.
-    /// Returns the approximate duration in seconds (used by the reader for
-    /// read-along highlighting): the decoder's reported duration, or an
-    /// estimate from the byte length (Edge TTS streams ~48 kbit/s MP3) when
-    /// the container does not report one.
+    /// Drops the previous `Sink` and opens a fresh one (never calling `stop()`
+    /// followed by `append()` on the same `rodio::Sink`, which deadlocks in
+    /// rodio 0.20 if the OS audio stream disconnected!).
     pub fn play(&mut self, mp3: Vec<u8>) -> Result<f32, String> {
         use rodio::Source;
 
@@ -673,25 +799,38 @@ impl TtsPlayer {
             .total_duration()
             .map(|duration| duration.as_secs_f32())
             .unwrap_or_else(|| (byte_len as f32 / 6000.0).max(0.3));
-        if self.inner.is_none() {
-            self.inner = Self::open();
-        }
-        let Some((_, sink)) = self.inner.as_mut() else {
+        // Drop old sink non-blockingly first, then create a fresh Sink (reopen stream once on error).
+        let fresh = if let Some((stream, handle, old_sink)) = self.inner.take() {
+            drop(old_sink);
+            match rodio::Sink::try_new(&handle) {
+                Ok(new_sink) => Some((stream, handle, new_sink)),
+                Err(_) => {
+                    drop(stream);
+                    Self::open()
+                }
+            }
+        } else {
+            Self::open()
+        };
+        let Some((stream, handle, sink)) = fresh else {
             return Err("No audio output device is available.".to_string());
         };
-        sink.stop();
         sink.append(source);
+        self.inner = Some((stream, handle, sink));
         Ok(duration)
     }
 
     pub fn stop(&mut self) {
-        if let Some((_, sink)) = self.inner.as_mut() {
-            sink.stop();
+        if let Some((stream, handle, old_sink)) = self.inner.take() {
+            drop(old_sink);
+            self.inner = rodio::Sink::try_new(&handle)
+                .ok()
+                .map(|s| (stream, handle, s));
         }
     }
 
     pub fn is_playing(&self) -> bool {
-        self.inner.as_ref().map_or(false, |(_, sink)| !sink.empty())
+        self.inner.as_ref().map_or(false, |(_, _, sink)| !sink.empty())
     }
 }
 
@@ -952,6 +1091,31 @@ mod audio_worker {
         rodio::OutputStream::try_default().ok()
     }
 
+    fn replace_sink(
+        device: &mut Option<(rodio::OutputStream, rodio::OutputStreamHandle)>,
+        slot: &mut Option<rodio::Sink>,
+        source: rodio::Decoder<std::io::Cursor<Vec<u8>>>,
+    ) {
+        // Drop old Sink non-blockingly (rodio 0.20 stop()+append() deadlocks on stale streams).
+        *slot = None;
+        if device.is_none() {
+            *device = open_stream();
+        }
+        let mut created = device
+            .as_ref()
+            .and_then(|(_, handle)| rodio::Sink::try_new(handle).ok());
+        if created.is_none() {
+            *device = open_stream();
+            created = device
+                .as_ref()
+                .and_then(|(_, handle)| rodio::Sink::try_new(handle).ok());
+        }
+        if let Some(s) = created {
+            s.append(source);
+            *slot = Some(s);
+        }
+    }
+
     fn worker_loop(rx: mpsc::Receiver<Msg>) {
         let mut device: Option<(rodio::OutputStream, rodio::OutputStreamHandle)> = None;
         let mut speech_sink: Option<rodio::Sink> = None;
@@ -962,49 +1126,21 @@ mod audio_worker {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Msg::Tones(tones)) => {
                     let wav = super::render_tones_wav(tones);
-                    if device.is_none() {
-                        device = open_stream();
-                    }
-                    if let Some((_, handle)) = device.as_ref() {
-                        if let Ok(source) = rodio::Decoder::new(std::io::Cursor::new(wav)) {
-                            let sink = tone_sink
-                                .take()
-                                .or_else(|| rodio::Sink::try_new(handle).ok());
-                            if let Some(s) = sink {
-                                s.stop();
-                                s.append(source);
-                                tone_sink = Some(s);
-                            } else if let Ok(s) = rodio::Sink::try_new(handle) {
-                                s.append(source);
-                                tone_sink = Some(s);
-                            }
-                        }
+                    if let Ok(source) = rodio::Decoder::new(std::io::Cursor::new(wav)) {
+                        replace_sink(&mut device, &mut tone_sink, source);
                     }
                     last_active = Instant::now();
                 }
                 Ok(Msg::Stop) => {
-                    if let Some(s) = speech_sink.as_ref() {
-                        s.stop();
-                    }
+                    speech_sink = None;
                     last_active = Instant::now();
                 }
                 Ok(Msg::Speech { generation, mp3 }) => {
                     if generation != SPEECH_GEN.load(Ordering::Acquire) {
                         continue;
                     }
-                    if device.is_none() {
-                        device = open_stream();
-                    }
-                    let decoded = rodio::Decoder::new(std::io::Cursor::new(mp3));
-                    if let (Some((_, handle)), Ok(source)) = (device.as_ref(), decoded) {
-                        let sink = speech_sink
-                            .take()
-                            .or_else(|| rodio::Sink::try_new(handle).ok());
-                        if let Some(s) = sink {
-                            s.stop();
-                            s.append(source);
-                            speech_sink = Some(s);
-                        }
+                    if let Ok(source) = rodio::Decoder::new(std::io::Cursor::new(mp3)) {
+                        replace_sink(&mut device, &mut speech_sink, source);
                     }
                     last_active = Instant::now();
                 }
@@ -1030,27 +1166,55 @@ mod audio_worker {
         }
     }
 
+    fn fetch_tx() -> &'static mpsc::Sender<(u64, String, String, super::TtsConfig)> {
+        static FETCH_TX: OnceLock<mpsc::Sender<(u64, String, String, super::TtsConfig)>> =
+            OnceLock::new();
+        FETCH_TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<(u64, String, String, super::TtsConfig)>();
+            let _ = std::thread::Builder::new()
+                .name("wh-tts-fetch".to_string())
+                .spawn(move || {
+                    while let Ok(mut item) = rx.recv() {
+                        // Latest-wins coalescing for rapid word clicks.
+                        while let Ok(newer) = rx.try_recv() {
+                            item = newer;
+                        }
+                        let (generation, text, lang, config) = item;
+                        if generation != SPEECH_GEN.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        match super::synthesize_with_config(&text, &lang, &config) {
+                            Ok((mp3, _)) => {
+                                if generation == SPEECH_GEN.load(Ordering::Acquire) {
+                                    let _ = sender().send(Msg::Speech { generation, mp3 });
+                                }
+                            }
+                            Err(err) => {
+                                let eng = config.effective_engine();
+                                if matches!(eng, "piper" | "openai_compat") {
+                                    eprintln!("TTS ({eng}) failed: {err}");
+                                } else if generation == SPEECH_GEN.load(Ordering::Acquire) {
+                                    speak_system_fallback(
+                                        &text,
+                                        &lang,
+                                        super::tts_rate_percent(&config.rate_preset),
+                                        generation,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+            tx
+        })
+    }
+
     pub fn speak_word_with_config(text: String, lang: String, config: super::TtsConfig) {
         if text.trim().is_empty() {
             return;
         }
         let generation = SPEECH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = std::thread::Builder::new()
-            .name("wh-tts-fetch".to_string())
-            .spawn(move || {
-                if generation != SPEECH_GEN.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Ok((mp3, _)) = super::synthesize_with_config(&text, &lang, &config) {
-                    if generation == SPEECH_GEN.load(Ordering::Acquire) {
-                        let _ = sender().send(Msg::Speech { generation, mp3 });
-                    }
-                    return;
-                }
-                if generation == SPEECH_GEN.load(Ordering::Acquire) {
-                    speak_system_fallback(&text, super::tts_rate_percent(&config.rate_preset), generation);
-                }
-            });
+        let _ = fetch_tx().send((generation, text, lang, config));
     }
 
     pub fn speak_word_async(text: String, lang: String, rate: String, use_edge: bool) {
@@ -1093,10 +1257,11 @@ mod audio_worker {
         }
     }
 
-    fn speak_system_fallback(text: &str, rate_percent: &str, generation: u64) {
+    fn speak_system_fallback(text: &str, lang: &str, rate_percent: &str, generation: u64) {
         if generation != SPEECH_GEN.load(Ordering::Acquire) || text.trim().is_empty() {
             return;
         }
+        let prefix = lang.split(['-', '_']).next().unwrap_or("en");
         let child = {
             #[cfg(windows)]
             {
@@ -1117,9 +1282,10 @@ mod audio_worker {
                         "-WindowStyle",
                         "Hidden",
                         "-Command",
-                        "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = [int]$env:WH_TTS_RATE; $s.Speak($env:WH_TTS_TEXT)",
+                        "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; try { $s.SelectVoiceByHints([System.Globalization.CultureInfo]::GetCultureInfo($env:WH_TTS_LANG)) } catch {}; $s.Rate = [int]$env:WH_TTS_RATE; $s.Speak($env:WH_TTS_TEXT)",
                     ])
                     .env("WH_TTS_TEXT", text)
+                    .env("WH_TTS_LANG", prefix)
                     .env("WH_TTS_RATE", rate)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
@@ -1129,10 +1295,11 @@ mod audio_worker {
             }
             #[cfg(target_os = "macos")]
             {
-                let _ = rate_percent;
+                let factor = if rate_percent.starts_with('-') { 0.78 } else if rate_percent.starts_with("+2") || rate_percent.starts_with("+3") { 1.25 } else { 1.0 };
+                let wpm = ((180.0 * factor).round() as i32).clamp(90, 360).to_string();
+                let _ = prefix;
                 std::process::Command::new("say")
-                    .arg("--")
-                    .arg(text)
+                    .args(["-r", &wpm, "--", text])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -1141,13 +1308,22 @@ mod audio_worker {
             }
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
             {
-                let _ = rate_percent;
-                ["spd-say", "espeak-ng", "espeak"]
+                let factor = if rate_percent.starts_with('-') { 0.78 } else if rate_percent.starts_with("+2") || rate_percent.starts_with("+3") { 1.25 } else { 1.0 };
+                let wpm = ((165.0 * factor).round() as i32).clamp(80, 360).to_string();
+                ["espeak-ng", "espeak"]
                     .iter()
                     .find_map(|bin| {
                         std::process::Command::new(bin)
-                            .arg("--")
-                            .arg(text)
+                            .args(["-v", prefix, "-s", &wpm, "--", text])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn()
+                            .ok()
+                    })
+                    .or_else(|| {
+                        std::process::Command::new("spd-say")
+                            .args(["-l", prefix, "--", text])
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
@@ -1172,6 +1348,25 @@ mod audio_worker {
             }
             *guard = Some(child);
         }
+        // Reap finished child when it exits naturally so Unix never leaks zombies.
+        let _ = std::thread::Builder::new()
+            .name("wh-tts-reap".to_string())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let mut guard = active_proc().lock().unwrap_or_else(|e| e.into_inner());
+                    match guard.as_mut() {
+                        Some(c) => match c.try_wait() {
+                            Ok(Some(_)) | Err(_) => {
+                                *guard = None;
+                                break;
+                            }
+                            Ok(None) => {}
+                        },
+                        None => break,
+                    }
+                }
+            });
     }
 }
 
@@ -1233,11 +1428,15 @@ pub fn play_status_sound(status: VocabStatus) {
 
 #[cfg(target_os = "android")]
 pub fn play_status_sound(status: VocabStatus) {
+    let vol = status_sound_volume();
+    if vol <= 0.001 {
+        return;
+    }
     let tones: Vec<(f32, u32)> = status_tones(status)
         .iter()
         .map(|t| (t.frequency, (t.duration * 1000.0).round() as u32))
         .collect();
-    crate::android_jni::play_tone_motif(&tones);
+    crate::android_jni::play_tone_motif(&tones, vol);
 }
 
 /// Play the single pitch blip for a review grade 1–5 (production
@@ -1253,11 +1452,15 @@ pub fn play_review_grade_sound(quality: i32) {
 
 #[cfg(target_os = "android")]
 pub fn play_review_grade_sound(quality: i32) {
+    let vol = status_sound_volume();
+    if vol <= 0.001 {
+        return;
+    }
     if let Some(specs) = grade_tone(quality) {
         let tones: Vec<(f32, u32)> = specs
             .iter()
             .map(|t| (t.frequency, (t.duration * 1000.0).round() as u32))
             .collect();
-        crate::android_jni::play_tone_motif(&tones);
+        crate::android_jni::play_tone_motif(&tones, vol);
     }
 }

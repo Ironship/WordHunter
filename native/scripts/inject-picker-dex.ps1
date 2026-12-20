@@ -58,6 +58,7 @@ $javac = if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME "bin\javac
 } else {
     (Get-Command javac -ErrorAction Stop).Source
 }
+$aapt = Join-Path $buildTools.FullName "aapt.exe"
 
 $work = Join-Path $nativeDir "target\$profile\picker-dex"
 New-Item -ItemType Directory -Force $work | Out-Null
@@ -66,7 +67,7 @@ Remove-Item -Recurse -Force $classesDir -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $classesDir | Out-Null
 
 $javaSrc = Join-Path $nativeDir "android-picker\src\com\wordhunter\app\MainActivity.java"
-& $javac -cp $androidJar -d $classesDir $javaSrc
+& $javac -source 8 -target 8 -cp $androidJar -d $classesDir $javaSrc
 if ($LASTEXITCODE -ne 0) { throw "javac failed with exit code $LASTEXITCODE" }
 $classFiles = Get-ChildItem $classesDir -Recurse -Filter "*.class" | Select-Object -ExpandProperty FullName
 & $d8 --min-api 24 --lib $androidJar --output $work @classFiles
@@ -74,24 +75,55 @@ if ($LASTEXITCODE -ne 0) { throw "d8 failed with exit code $LASTEXITCODE" }
 $dex = Join-Path $work "classes.dex"
 Write-Host "Built dex: $dex"
 
-# Rewrite the APK without its signature, adding classes.dex at the root.
+# Patch AndroidManifest.xml to enforce android:allowBackup="false" (cargo-apk 0.10 ignores allow_backup).
+$origManifest = Join-Path $nativeDir "target\$profile\apk\AndroidManifest.xml"
+$patchedManifest = Join-Path $work "AndroidManifest.patched.xml"
+$manifestApk = Join-Path $work "manifest-compiled.apk"
+$compiledManifestBin = Join-Path $work "AndroidManifest.bin.xml"
+$useCompiledManifest = ""
+if (Test-Path $origManifest) {
+    $xmlText = Get-Content -Raw -Path $origManifest
+    if ($xmlText -notmatch 'android:allowBackup=') {
+        $xmlText = $xmlText -replace '<application(\s)', '<application android:allowBackup="false"$1'
+    } else {
+        $xmlText = $xmlText -replace 'android:allowBackup="[^"]*"', 'android:allowBackup="false"'
+    }
+    Set-Content -Path $patchedManifest -Value $xmlText -Encoding UTF8
+    $resDir = Join-Path $nativeDir "android-res"
+    & $aapt package -f -F $manifestApk -M $patchedManifest -I $androidJar -S $resDir
+    if ($LASTEXITCODE -ne 0) { throw "aapt manifest compile failed with exit code $LASTEXITCODE" }
+    python -c "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); open(sys.argv[2],'wb').write(z.read('AndroidManifest.xml'))" $manifestApk $compiledManifestBin
+    if ($LASTEXITCODE -ne 0) { throw "extract compiled manifest failed" }
+    $useCompiledManifest = $compiledManifestBin
+    Write-Host "Patched binary AndroidManifest.xml with android:allowBackup=false"
+}
+
+# Rewrite the APK without its signature, adding classes.dex (and patched AndroidManifest.xml).
 $unsigned = Join-Path $work "unsigned.apk"
 $aligned = Join-Path $work "aligned.apk"
 python -c @"
 import sys, zipfile
-src, dex, out = sys.argv[1], sys.argv[2], sys.argv[3]
+src, dex, out, manifest_bin = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 zin = zipfile.ZipFile(src)
 zout = zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED)
 for item in zin.infolist():
     n = item.filename
     if n == 'classes.dex':
         continue
+    if manifest_bin and n == 'AndroidManifest.xml':
+        continue
     if n.startswith('META-INF/') and (n.endswith('.SF') or n.endswith('.RSA') or n.endswith('.DSA') or n.endswith('.EC') or n == 'META-INF/MANIFEST.MF'):
         continue
-    zout.writestr(item, zin.read(n))
-zout.write(dex, 'classes.dex')
+    # Preserve original compress_type (resources.arsc MUST remain ZIP_STORED for Android 11+).
+    info = zipfile.ZipInfo(n, date_time=item.date_time)
+    info.compress_type = item.compress_type
+    info.external_attr = item.external_attr
+    zout.writestr(info, zin.read(n))
+if manifest_bin:
+    zout.write(manifest_bin, 'AndroidManifest.xml', compress_type=zipfile.ZIP_DEFLATED)
+zout.write(dex, 'classes.dex', compress_type=zipfile.ZIP_DEFLATED)
 zout.close(); zin.close()
-"@ $ApkPath $dex $unsigned
+"@ $ApkPath $dex $unsigned $useCompiledManifest
 if ($LASTEXITCODE -ne 0) { throw "APK rewrite failed with exit code $LASTEXITCODE" }
 
 & $zipalign -f -p 4 $unsigned $aligned
@@ -102,15 +134,22 @@ if ($Debug) {
     $alias = "androiddebugkey"
     $pass = "android"
 } else {
-    $ks = Join-Path $env:TEMP "wh-keystore.jks"
+    $ks = if ($env:CARGO_APK_RELEASE_KEYSTORE) { $env:CARGO_APK_RELEASE_KEYSTORE } else { Join-Path $env:TEMP "wh-keystore.jks" }
     # The release keystore's actual alias is "wh" (created by cargo-apk);
     # CARGO_APK_RELEASE_KEYALIAS, when set, wins.
     $alias = if ($env:CARGO_APK_RELEASE_KEYALIAS) { $env:CARGO_APK_RELEASE_KEYALIAS } else { "wh" }
-    $pass = "android"
+    $pass = if ($env:CARGO_APK_RELEASE_KEYSTORE_PASSWORD) { $env:CARGO_APK_RELEASE_KEYSTORE_PASSWORD } else { "android" }
 }
 if (-not (Test-Path $ks)) { throw "Keystore not found at $ks" }
 & $apksigner sign --ks $ks --ks-pass "pass:$pass" --key-pass "pass:$pass" --ks-key-alias $alias --out $ApkPath $aligned
 if ($LASTEXITCODE -ne 0) { throw "apksigner sign failed with exit code $LASTEXITCODE" }
 & $apksigner verify $ApkPath
 if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed with exit code $LASTEXITCODE" }
+if ($useCompiledManifest) {
+    $dump = & $aapt dump xmltree $ApkPath AndroidManifest.xml | Out-String
+    if ($dump -notmatch 'allowBackup\(0x01010280\)=\(type 0x12\)0x0') {
+        throw "Verification failed: android:allowBackup=false missing from signed APK manifest!"
+    }
+    Write-Host "Verified android:allowBackup=false in signed APK manifest."
+}
 Write-Host "Injected picker dex + signed: $ApkPath"
