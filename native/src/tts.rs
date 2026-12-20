@@ -316,17 +316,17 @@ impl Default for TtsPlayer {
 /// One oscillator blip of a feedback tone: frequency, start offset and
 /// duration in seconds, and whether it is a triangle (vs sine) wave.
 /// Mirrors `StatusTone` in production `src/web/js/status-sounds.ts`.
-#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Copy)]
 struct ToneSpec {
     frequency: f32,
+    #[allow(dead_code)]
     offset: f32,
     duration: f32,
+    #[allow(dead_code)]
     triangle: bool,
 }
 
 /// Production `STATUS_TONES`: the motif played per word status.
-#[cfg(not(target_os = "android"))]
 fn status_tones(status: VocabStatus) -> &'static [ToneSpec] {
     match status {
         VocabStatus::New => &[ToneSpec {
@@ -387,7 +387,6 @@ fn status_tones(status: VocabStatus) -> &'static [ToneSpec] {
 }
 
 /// Production `REVIEW_GRADE_TONES`: one rising sine blip per grade 1–5.
-#[cfg(not(target_os = "android"))]
 fn grade_tone(quality: i32) -> Option<&'static [ToneSpec]> {
     // One literal table per grade (a runtime `frequency` variable would
     // not const-promote to a `&'static` slice).
@@ -741,7 +740,9 @@ pub fn stop_word_async() {
 }
 
 #[cfg(target_os = "android")]
-pub fn stop_word_async() {}
+pub fn stop_word_async() {
+    crate::android_jni::stop_tts_android();
+}
 
 /// Speak a single word asynchronously via Edge TTS on the shared audio worker.
 /// Calling it again cancels any earlier pending/active word utterance so rapid
@@ -772,7 +773,13 @@ pub fn play_status_sound(status: VocabStatus) {
 }
 
 #[cfg(target_os = "android")]
-pub fn play_status_sound(_status: VocabStatus) {}
+pub fn play_status_sound(status: VocabStatus) {
+    let tones: Vec<(f32, u32)> = status_tones(status)
+        .iter()
+        .map(|t| (t.frequency, (t.duration * 1000.0).round() as u32))
+        .collect();
+    crate::android_jni::play_tone_motif(&tones);
+}
 
 /// Play the single pitch blip for a review grade 1–5 (production
 /// `playReviewGradeSound`); unknown grades play nothing. Callers gate
@@ -786,4 +793,12 @@ pub fn play_review_grade_sound(quality: i32) {
 }
 
 #[cfg(target_os = "android")]
-pub fn play_review_grade_sound(_quality: i32) {}
+pub fn play_review_grade_sound(quality: i32) {
+    if let Some(specs) = grade_tone(quality) {
+        let tones: Vec<(f32, u32)> = specs
+            .iter()
+            .map(|t| (t.frequency, (t.duration * 1000.0).round() as u32))
+            .collect();
+        crate::android_jni::play_tone_motif(&tones);
+    }
+}

@@ -2848,6 +2848,12 @@ fn show_import_card(
             }
             drop(st);
             if pick_import_cover {
+                #[cfg(target_os = "android")]
+                {
+                    if !crate::android_jni::open_document_picker_for("library-cover", "image/*") {
+                        app.set_status("Could not open the image picker.");
+                    }
+                }
                 #[cfg(not(target_os = "android"))]
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Cover image", &["jpg", "jpeg", "png", "webp", "gif"])
@@ -3386,13 +3392,30 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
             // Still poll Android SAF picker even if the sheet was dismissed.
             #[cfg(target_os = "android")]
-            if let Some(outcome) = crate::android_jni::poll_document_picker_for("library-import") {
-                match outcome {
-                    Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
-                        Ok(path) => import_picked_file(app, &path),
-                        Err(e) => app.set_status(e),
-                    },
-                    Err(_) => {}
+            {
+                if let Some(picked) = crate::android_jni::poll_document_picker_for("library-cover") {
+                    match picked {
+                        Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
+                            Ok(path) => {
+                                match crate::views::flashcards::encode_uploaded_word_image(&path) {
+                                    Ok(data_url) => state_lock().new_cover_url = data_url,
+                                    Err(e) => app.set_status(e),
+                                }
+                                let _ = std::fs::remove_file(&path);
+                            }
+                            Err(e) => app.set_status(format!("Could not read cover image: {e}")),
+                        },
+                        Err(_) => {}
+                    }
+                }
+                if let Some(outcome) = crate::android_jni::poll_document_picker_for("library-import") {
+                    match outcome {
+                        Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
+                            Ok(path) => import_picked_file(app, &path),
+                            Err(e) => app.set_status(e),
+                        },
+                        Err(_) => {}
+                    }
                 }
             }
             (None, None)

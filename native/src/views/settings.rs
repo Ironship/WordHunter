@@ -420,8 +420,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     });
                     muted_note(ui, tokens, app.t("settings.themeHint"));
 
-                    // Interface scale (production `uiScale`, percent
-                    // 80-150 in 5% steps; applied in App::ui).
+                    // Interface scale (desktop only; pinned to 100% on Android).
+                    #[cfg(not(target_os = "android"))]
                     label_row(
                         ui,
                         tokens,
@@ -2422,6 +2422,25 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 },
             );
+            #[cfg(target_os = "android")]
+            {
+                ui.add_space(6.0);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Open Help & Guide")
+                                .strong()
+                                .color(tokens.ink),
+                        )
+                        .fill(tokens.panel_strong)
+                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                        .min_size(egui::vec2(ui.available_width(), 44.0)),
+                    )
+                    .clicked()
+                {
+                    app.goto(crate::app::View::Help);
+                }
+            }
                 });
             });
         });

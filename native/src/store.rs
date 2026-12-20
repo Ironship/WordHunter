@@ -1204,6 +1204,12 @@ pub struct PersistedUiState {
     pub ai_explained_words: Vec<String>,
     #[serde(default)]
     pub ai_explanation_cache: BTreeMap<String, String>,
+    #[serde(default = "default_pocket_sheet_frac")]
+    pub pocket_sheet_height_frac: f32,
+}
+
+fn default_pocket_sheet_frac() -> f32 {
+    0.48
 }
 
 fn ui_state_path(store_path: &Path, records_dir: Option<&Path>) -> PathBuf {

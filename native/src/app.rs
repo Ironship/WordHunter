@@ -92,6 +92,21 @@ impl View {
         }
     }
 
+    pub fn as_str(self) -> &'static str {
+        match self {
+            View::Library => "library",
+            View::Reader => "reader",
+            View::Translator => "translator",
+            View::Discover => "discover",
+            View::Vocabulary => "vocabulary",
+            View::Flashcards => "flashcards",
+            View::Graphs => "graphs",
+            View::Export => "export",
+            View::Settings => "settings",
+            View::Help => "help",
+        }
+    }
+
     pub fn shortcut(self) -> &'static str {
         match self {
             View::Library => "Alt+B",
@@ -433,6 +448,8 @@ pub struct WordHunterApp {
     pub flashcards: FlashcardState,
     pub gestures: crate::gestures::TouchGestureState,
     pub ui_state: crate::store::PersistedUiState,
+    /// Logical safe-area insets `(top, bottom, left, right, ime_bottom)` in points.
+    pub safe_insets: (f32, f32, f32, f32, f32),
     /// Compact-layout drawer state (hamburger) — ignored on desktop widths.
     pub sidebar_open: bool,
     /// First-run language onboarding (Android/Pocket only, production
@@ -1056,6 +1073,7 @@ impl WordHunterApp {
             flashcards: FlashcardState::default(),
             gestures: crate::gestures::TouchGestureState::default(),
             ui_state,
+            safe_insets: (0.0, 0.0, 0.0, 0.0, 0.0),
             sidebar_open: false,
             show_onboarding,
             onboarding_locale_draft,
@@ -1916,30 +1934,32 @@ impl WordHunterApp {
                     egui::FontId::proportional(15.0),
                     tokens.sidebar_ink,
                 );
-                // Shortcut chip: translucent rounded rect sized to the text,
-                // right-aligned with an 8px inset (production .shortcut-badge).
-                let chip_galley = painter.layout_no_wrap(
-                    view.shortcut().to_string(),
-                    egui::FontId::proportional(10.0),
-                    tokens.muted,
-                );
-                let chip_width = chip_galley.size().x + 16.0;
-                let chip_rect = egui::Rect::from_min_max(
-                    egui::pos2(rect.right() - 8.0 - chip_width, rect.center().y - 9.0),
-                    egui::pos2(rect.right() - 8.0, rect.center().y + 9.0),
-                );
-                painter.rect_filled(
-                    chip_rect,
-                    egui::CornerRadius::same(4),
-                    egui::Color32::from_white_alpha(26),
-                );
-                painter.text(
-                    chip_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    view.shortcut(),
-                    egui::FontId::proportional(10.0),
-                    tokens.muted,
-                );
+                if !compact && !cfg!(target_os = "android") {
+                    // Shortcut chip: translucent rounded rect sized to the text,
+                    // right-aligned with an 8px inset (production .shortcut-badge).
+                    let chip_galley = painter.layout_no_wrap(
+                        view.shortcut().to_string(),
+                        egui::FontId::proportional(10.0),
+                        tokens.muted,
+                    );
+                    let chip_width = chip_galley.size().x + 16.0;
+                    let chip_rect = egui::Rect::from_min_max(
+                        egui::pos2(rect.right() - 8.0 - chip_width, rect.center().y - 9.0),
+                        egui::pos2(rect.right() - 8.0, rect.center().y + 9.0),
+                    );
+                    painter.rect_filled(
+                        chip_rect,
+                        egui::CornerRadius::same(4),
+                        egui::Color32::from_white_alpha(26),
+                    );
+                    painter.text(
+                        chip_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        view.shortcut(),
+                        egui::FontId::proportional(10.0),
+                        tokens.muted,
+                    );
+                }
                 if response.clicked() {
                     if view == View::Reader && self.selected_text_id.is_none() {
                         let lang = self.current_lang();
@@ -1994,19 +2014,7 @@ pub(crate) fn paint_flag(painter: &egui::Painter, rect: egui::Rect, code: &str) 
 
 impl eframe::App for WordHunterApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.ui_state.active_view = match self.view {
-            View::Library => "library",
-            View::Reader => "reader",
-            View::Translator => "translator",
-            View::Discover => "discover",
-            View::Vocabulary => "vocabulary",
-            View::Flashcards => "flashcards",
-            View::Graphs => "graphs",
-            View::Export => "export",
-            View::Settings => "settings",
-            View::Help => "help",
-        }
-        .to_string();
+        self.ui_state.active_view = self.view.as_str().to_string();
         self.ui_state.current_text_id = self.selected_text_id.clone();
         self.ui_state.pdf_zoom = self.reader.pdf_zoom;
         self.ui_state.pdf_view_mode = self.reader.pdf_view_mode.clone();
@@ -2043,16 +2051,58 @@ impl eframe::App for WordHunterApp {
             self.last_applied_theme = Some((theme.clone(), touch_flag));
         }
         let tokens = tokens_for(&theme);
-        // Interface scale (production `uiScale`, percent): sanitize before zoom factor.
-        let raw_scale = self.data.prefs.ui_scale;
-        let ui_scale = if !raw_scale.is_finite() || raw_scale <= 0.0 {
+        // Interface scale (production `uiScale`, percent): pinned to 100% on Android
+        // so it never double-scales on top of OS density.
+        let ui_scale = if cfg!(target_os = "android") {
             100.0
         } else {
-            raw_scale.clamp(80.0, 150.0)
+            let raw_scale = self.data.prefs.ui_scale;
+            if !raw_scale.is_finite() || raw_scale <= 0.0 {
+                100.0
+            } else {
+                raw_scale.clamp(80.0, 150.0)
+            }
         };
         if (ui_scale - self.last_ui_scale).abs() > 0.01 {
             ctx.set_zoom_factor((ui_scale / 100.0) as f32);
             self.last_ui_scale = ui_scale;
+        }
+        #[cfg(target_os = "android")]
+        {
+            let ppp = ctx.pixels_per_point().max(1.0);
+            let px = crate::android_jni::get_insets_px();
+            self.safe_insets = (
+                px[0] as f32 / ppp,
+                px[1] as f32 / ppp,
+                px[2] as f32 / ppp,
+                px[3] as f32 / ppp,
+                px[4] as f32 / ppp,
+            );
+            if crate::android_jni::consume_pause_flush() {
+                self.ui_state.active_view = self.view.as_str().to_string();
+                self.ui_state.current_text_id = self.selected_text_id.clone();
+                let _ = self.store.save_ui_state(&self.ui_state);
+                crate::store::flush_global_writer();
+            }
+            if crate::android_jni::consume_back_requested() {
+                if self.sidebar_open {
+                    self.sidebar_open = false;
+                } else if self.reader.bookmarks_modal_open {
+                    self.reader.bookmarks_modal_open = false;
+                } else if self.reader.edit_modal_open {
+                    self.reader.edit_modal_open = false;
+                } else if self.reader.delete_confirm_open {
+                    self.reader.delete_confirm_open = false;
+                } else if self.reader.find_open {
+                    self.reader.find_open = false;
+                } else if self.view == View::Reader && self.selected_word_key.is_some() {
+                    self.selected_word_key = None;
+                } else if self.view != View::Library {
+                    self.view = View::Library;
+                } else {
+                    crate::android_jni::move_app_to_back();
+                }
+            }
         }
         self.poll_update_check(&ctx);
         crate::tts::set_status_sound_volume(self.data.prefs.status_sound_volume);
@@ -2061,12 +2111,9 @@ impl eframe::App for WordHunterApp {
         // Compact (Pocket-like) layout below this width: hamburger drawer
         // overlay instead of the desktop sidebar.
         let compact = ui.available_width() < 700.0;
-        // Reader focus mode (production `readerFocusMode`, desktop
-        // only): hides the sidebar + page header while reading.
-        let focus_reader = !compact
-            && !cfg!(target_os = "android")
-            && self.view == View::Reader
-            && self.data.prefs.reader_focus_mode;
+        // Reader owns the full viewport on both desktop focus mode and compact/Pocket widths.
+        let focus_reader = (self.view == View::Reader)
+            && (compact || (!cfg!(target_os = "android") && self.data.prefs.reader_focus_mode));
 
         // ---- Left sidebar (desktop column; hamburger drawer when compact) ----
         if !compact && !focus_reader {
@@ -2140,11 +2187,21 @@ impl eframe::App for WordHunterApp {
         // bottom tab bar.
 
         // ---- Main column: page header + active view ----
+        let (safe_top, safe_bot, safe_left, safe_right, ime_bot) = self.safe_insets;
+        let base_pad = if compact && focus_reader { 6.0 } else { 18.0 };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(tokens.bg)
-                    .inner_margin(egui::Margin::same(18)),
+                    .inner_margin(egui::Margin {
+                        left: (base_pad + safe_left).round().clamp(0.0, 127.0) as i8,
+                        right: (base_pad + safe_right).round().clamp(0.0, 127.0) as i8,
+                        top: (base_pad + safe_top).round().clamp(0.0, 127.0) as i8,
+                        bottom: (if compact && focus_reader { 0.0 } else { base_pad }
+                            + safe_bot.max(ime_bot))
+                        .round()
+                        .clamp(0.0, 127.0) as i8,
+                    }),
             )
             .show(ui, |ui| {
                 if !focus_reader {

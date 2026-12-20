@@ -1110,11 +1110,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             });
             ui.add_space(8.0);
 
-            let cols = vocab_columns(ui.available_width());
-            // Column header row (panel_strong band, production thead). Painted
-            // full-width: a Frame sizes to content, which collapsed the
-            // flexible example column in practice (band ended mid-card).
-            {
+            let avail_w_vocab = ui.available_width();
+            let mobile_cards = avail_w_vocab < 560.0;
+            let cols = vocab_columns(avail_w_vocab);
+            // Column header row (desktop/tablet table only; hidden for stacked mobile cards).
+            if !mobile_cards {
                 let avail_w = ui.available_width();
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(avail_w, 30.0), egui::Sense::hover());
@@ -1156,7 +1156,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
             ui.add_space(4.0);
 
-            // Manual rows: fixed cells + flexible example + icon actions (viewport-culled, no hard cap).
+            // Manual rows (or stacked Pocket mobile cards below 560px), viewport-culled.
             let list_max_h = ui.available_height().max(160.0);
     let mut next_armed_delete = state.armed_delete_key.clone();
     let mut inline_tx_drafts_local = state.inline_tx_drafts.clone();
@@ -1183,6 +1183,180 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let min_row_h = 72.0;
                     let mut cursor_y = 0.0_f32;
                     for (row_idx, row) in rows_slice.iter().enumerate() {
+                        if mobile_cards {
+                            let est_h = if row.example.is_empty() { 154.0 } else { 184.0 };
+                            let visible = cursor_y + est_h >= viewport.top() - 160.0
+                                && cursor_y <= viewport.bottom() + 160.0;
+                            cursor_y += est_h + 8.0;
+                            if !visible {
+                                ui.add_space(est_h + 8.0);
+                                continue;
+                            }
+                            let is_selected =
+                                app.selected_word_key.as_deref() == Some(row.key.as_str());
+                            let armed = next_armed_delete.as_deref() == Some(row.key.as_str());
+                            let status_color = match row.status {
+                                VocabStatus::New => tokens.red,
+                                VocabStatus::Learning => tokens.amber,
+                                VocabStatus::Known => tokens.green,
+                                VocabStatus::Ignored => tokens.muted,
+                            };
+                            egui::Frame::new()
+                                .fill(if is_selected {
+                                    tokens.accent.gamma_multiply(0.10)
+                                } else {
+                                    tokens.panel_strong
+                                })
+                                .stroke(egui::Stroke::new(1.0, tokens.line))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width((total_row_w - 22.0).max(200.0));
+                                    ui.horizontal(|ui| {
+                                        let word_resp = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(truncate(&row.headword, 28))
+                                                    .size(16.0)
+                                                    .strong()
+                                                    .color(tokens.ink),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        if word_resp.clicked() {
+                                            clicked_key = Some(row.key.clone());
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                egui::Frame::new()
+                                                    .fill(status_color.gamma_multiply(0.18))
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0,
+                                                        status_color.gamma_multiply(0.6),
+                                                    ))
+                                                    .corner_radius(egui::CornerRadius::same(10))
+                                                    .inner_margin(egui::Margin::symmetric(8, 2))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(status_label(app, row.status))
+                                                                .small()
+                                                                .color(status_color),
+                                                        );
+                                                    });
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                    let draft = inline_tx_drafts_local
+                                        .entry(row.key.clone())
+                                        .or_insert_with(|| row.translation.clone());
+                                    let tx_frame = if draft.trim().is_empty() {
+                                        egui::Frame::new()
+                                            .stroke(egui::Stroke::new(1.0, tokens.amber.gamma_multiply(0.6)))
+                                            .corner_radius(egui::CornerRadius::same(6))
+                                            .inner_margin(egui::Margin::symmetric(6, 4))
+                                    } else {
+                                        egui::Frame::new()
+                                            .stroke(egui::Stroke::new(1.0, tokens.line))
+                                            .corner_radius(egui::CornerRadius::same(6))
+                                            .inner_margin(egui::Margin::symmetric(6, 4))
+                                    };
+                                    let tx_resp = tx_frame
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::TextEdit::multiline(draft)
+                                                    .desired_rows(2)
+                                                    .frame(egui::Frame::NONE)
+                                                    .hint_text(tr_fallback(
+                                                        app,
+                                                        "vocab.addTranslationPlaceholder",
+                                                        "Add translation…",
+                                                    ))
+                                                    .desired_width(ui.available_width()),
+                                            )
+                                        })
+                                        .inner;
+                                    if tx_resp.changed() && draft.trim() != row.translation.trim() {
+                                        next_tx_debounce = Some((
+                                            row.key.clone(),
+                                            draft.trim().to_string(),
+                                            std::time::Instant::now()
+                                                + std::time::Duration::from_millis(350),
+                                        ));
+                                    }
+                                    if tx_resp.lost_focus() && draft.trim() != row.translation.trim() {
+                                        next_tx_debounce = None;
+                                        inline_tx_commit =
+                                            Some((row.key.clone(), draft.trim().to_string()));
+                                    }
+                                    if !row.example.is_empty() {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new(truncate(&row.example, 120))
+                                                .small()
+                                                .color(tokens.muted),
+                                        );
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                        let btn_sz = 40.0;
+                                        let calm_fg = tokens.ink.gamma_multiply(0.85);
+                                        if icon_button(ui, tokens.panel, tokens.line, calm_fg, crate::svg_assets::UiIcon::Edit, btn_sz).on_hover_text("Edit").clicked() {
+                                            clicked_key = Some(row.key.clone());
+                                        }
+                                        if icon_button(ui, tokens.panel, tokens.line, calm_fg, crate::svg_assets::UiIcon::Speaker, btn_sz).on_hover_text("Speak").clicked() {
+                                            speak_request = Some((row.headword.clone(), base_lang.clone()));
+                                        }
+                                        if icon_button(ui, tokens.panel, tokens.line, calm_fg, crate::svg_assets::UiIcon::Video, btn_sz).on_hover_text("YouGlish").clicked() {
+                                            dictionary_url_to_open = Some(format!(
+                                                "https://youglish.com/pronounce/{}/{}",
+                                                percent_encode(&row.word),
+                                                youglish_lang_name(&base_lang)
+                                            ));
+                                        }
+                                        if icon_button(
+                                            ui,
+                                            if row.status == VocabStatus::Learning { tokens.blue.gamma_multiply(0.18) } else { tokens.panel },
+                                            if row.status == VocabStatus::Learning { tokens.blue } else { tokens.line },
+                                            if row.status == VocabStatus::Learning { tokens.blue } else { calm_fg },
+                                            crate::svg_assets::UiIcon::Pencil,
+                                            btn_sz,
+                                        ).on_hover_text("Learning").clicked() {
+                                            quick_status_request = Some((row.key.clone(), VocabStatus::Learning));
+                                        }
+                                        if icon_button(
+                                            ui,
+                                            if row.status == VocabStatus::Known { tokens.green.gamma_multiply(0.18) } else { tokens.panel },
+                                            if row.status == VocabStatus::Known { tokens.green } else { tokens.line },
+                                            if row.status == VocabStatus::Known { tokens.green } else { calm_fg },
+                                            crate::svg_assets::UiIcon::Check,
+                                            btn_sz,
+                                        ).on_hover_text("Known").clicked() {
+                                            quick_status_request = Some((row.key.clone(), VocabStatus::Known));
+                                        }
+                                        if icon_button(
+                                            ui,
+                                            if row.status == VocabStatus::Ignored { tokens.muted.gamma_multiply(0.18) } else { tokens.panel },
+                                            tokens.line,
+                                            calm_fg,
+                                            crate::svg_assets::UiIcon::EyeOff,
+                                            btn_sz,
+                                        ).on_hover_text("Ignore").clicked() {
+                                            quick_status_request = Some((row.key.clone(), VocabStatus::Ignored));
+                                        }
+                                        if armed {
+                                            if ui.add(egui::Button::new(egui::RichText::new("?").color(egui::Color32::WHITE)).min_size(egui::vec2(btn_sz, btn_sz)).fill(tokens.red)).clicked() {
+                                                confirmed_delete_key = Some(row.key.clone());
+                                            }
+                                        } else if delete_icon_button(ui, &tokens, btn_sz).clicked() {
+                                            next_armed_delete = Some(row.key.clone());
+                                        }
+                                    });
+                                });
+                            ui.add_space(8.0);
+                            continue;
+                        }
                         let example_w = cols.example;
                         let lines = estimated_lines(&row.translation, cols.translation, 7.0).max(
                             if example_w > 0.0 {
@@ -1761,8 +1935,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             if state.auto_tx_rx.is_none() {
                 let provider = app.data.prefs.translation_provider.clone();
                 let deepl_key = app.data.prefs.deepl_api_key.clone();
-                let lm_endpoint = app.data.prefs.ai_endpoint.clone();
-                let lm_model = app.data.prefs.ai_model.clone();
+                let lm_endpoint = app.data.prefs.lmstudio_endpoint.clone();
+                let lm_model = app.data.prefs.lmstudio_model.clone();
                 let src_lang = lang.clone();
                 let tx_lang = lang.clone();
                 let tx_key = q_key.clone();

@@ -922,6 +922,9 @@ pub(crate) struct Playback {
     /// Word timings of the playing sentence (spoken order); indexes map
     /// onto `token_range` by word order. Empty = duration interpolation.
     timings: Vec<crate::tts::WordTiming>,
+    /// UTF-16 length of the spoken text (used for Android `onRangeStart` karaoke).
+    #[allow(dead_code)]
+    text_utf16_len: usize,
 }
 
 /// How strongly a token participates in the current find: the current
@@ -5129,7 +5132,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let focus_mode = app.data.prefs.reader_focus_mode;
     let compact_reader = ui.available_width() < 700.0;
 
-    // Compact mobile (< 700px) keeps a top bar for book picker + A-/A+.
+    // Compact mobile (< 700px): 1-line header (Hamburger | Book | Find) + thin progress bar.
     // On desktop, the 1-row toolbar + 2-line reader-meta live INSIDE the
     // left column card so the right Word Panel spans 100% of Reader height.
     if compact_reader {
@@ -5139,15 +5142,34 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .fill(theme_tokens.panel)
                     .stroke(egui::Stroke::new(1.0, theme_tokens.line))
                     .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(10, 8)),
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
             )
             .show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        let btn_w = 40.0;
-                        let combo_w = (ui.available_width() - 2.0 * btn_w - 14.0).max(100.0);
-                        ui.allocate_ui(egui::vec2(combo_w, 34.0), |ui| {
+                        let icon_btn_sz = 34.0;
+                        let nav_btn = ui
+                            .add(
+                                egui::Button::new("")
+                                    .min_size(egui::vec2(icon_btn_sz, icon_btn_sz))
+                                    .fill(theme_tokens.accent)
+                                    .corner_radius(egui::CornerRadius::same(6)),
+                            )
+                            .on_hover_text("Navigation");
+                        crate::svg_assets::paint_icon_at(
+                            ui.ctx(),
+                            ui.painter(),
+                            nav_btn.rect.center(),
+                            18.0,
+                            crate::svg_assets::UiIcon::Menu,
+                            theme_tokens.accent_ink,
+                        );
+                        if nav_btn.clicked() {
+                            app.sidebar_open = !app.sidebar_open;
+                        }
+                        let combo_w = (ui.available_width() - icon_btn_sz - 12.0).max(100.0);
+                        ui.allocate_ui(egui::vec2(combo_w, icon_btn_sz), |ui| {
                             ui.set_max_width(combo_w);
                             egui::ComboBox::from_id_salt("reader-text-select")
                                 .selected_text(current_title.clone())
@@ -5168,70 +5190,69 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     }
                                 });
                         });
-                        if ui
-                            .add_sized(
-                                egui::vec2(btn_w, 34.0),
-                                egui::Button::new(
-                                    egui::RichText::new("A-").small().color(theme_tokens.ink),
-                                )
-                                .fill(theme_tokens.panel_strong)
-                                .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
+                        let find_btn = ui
+                            .add(
+                                egui::Button::new("")
+                                    .min_size(egui::vec2(icon_btn_sz, icon_btn_sz))
+                                    .fill(if app.reader.find_open {
+                                        theme_tokens.accent.gamma_multiply(0.22)
+                                    } else {
+                                        theme_tokens.panel_strong
+                                    })
+                                    .stroke(egui::Stroke::new(1.0, theme_tokens.line))
+                                    .corner_radius(egui::CornerRadius::same(6)),
                             )
-                            .on_hover_text("Decrease font size")
-                            .clicked()
-                        {
-                            app.data.prefs.reader_font_size =
-                                (app.data.prefs.reader_font_size - 1.0).clamp(14.0, 28.0);
-                            app.save_without_vocab_rev();
-                        }
-                        if ui
-                            .add_sized(
-                                egui::vec2(btn_w, 34.0),
-                                egui::Button::new(
-                                    egui::RichText::new("A+").small().color(theme_tokens.ink),
-                                )
-                                .fill(theme_tokens.panel_strong)
-                                .stroke(egui::Stroke::new(1.0, theme_tokens.line)),
-                            )
-                            .on_hover_text("Increase font size")
-                            .clicked()
-                        {
-                            app.data.prefs.reader_font_size =
-                                (app.data.prefs.reader_font_size + 1.0).clamp(14.0, 28.0);
-                            app.save_without_vocab_rev();
+                            .on_hover_text("Find in book");
+                        crate::svg_assets::paint_icon_at(
+                            ui.ctx(),
+                            ui.painter(),
+                            find_btn.rect.center(),
+                            17.0,
+                            crate::svg_assets::UiIcon::Search,
+                            theme_tokens.ink,
+                        );
+                        if find_btn.clicked() {
+                            app.reader.find_open = !app.reader.find_open;
+                            if app.reader.find_open {
+                                app.reader.find_focus_pending = true;
+                            }
                         }
                     });
                     if occurrence_total > 0 && !focus_mode {
                         let total = occurrence_total as f32;
-                        let pct = |c: usize| ((c as f32 / total) * 100.0).round() as i32;
+                        let pct_f = |c: usize| (c as f32 / total).clamp(0.0, 1.0);
+                        let known_pct = ((known_ignored_count as f32 / total) * 100.0).round() as i32;
                         ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.horizontal(|ui| {
+                            let bar_w = (ui.available_width() - 42.0).max(60.0);
+                            let (bar_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(bar_w, 5.0), egui::Sense::hover());
+                            let p = ui.painter();
+                            p.rect_filled(bar_rect, egui::CornerRadius::same(3), theme_tokens.line);
+                            let kw = bar_w * pct_f(known_ignored_count);
+                            let lw = bar_w * pct_f(learning_count);
+                            if kw > 0.5 {
+                                p.rect_filled(
+                                    egui::Rect::from_min_size(bar_rect.min, egui::vec2(kw, 5.0)),
+                                    egui::CornerRadius::same(3),
+                                    theme_tokens.green,
+                                );
+                            }
+                            if lw > 0.5 {
+                                p.rect_filled(
+                                    egui::Rect::from_min_size(
+                                        egui::pos2(bar_rect.min.x + kw, bar_rect.min.y),
+                                        egui::vec2(lw, 5.0),
+                                    ),
+                                    egui::CornerRadius::ZERO,
+                                    theme_tokens.blue,
+                                );
+                            }
                             ui.label(
-                                egui::RichText::new(format!("{}%", pct(known_ignored_count)))
-                                    .small()
+                                egui::RichText::new(format!("{known_pct}%"))
+                                    .size(11.0)
                                     .strong()
                                     .color(theme_tokens.green),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!("{}%", pct(learning_count)))
-                                    .small()
-                                    .strong()
-                                    .color(theme_tokens.blue),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!("{}%", pct(new_count)))
-                                    .small()
-                                    .strong()
-                                    .color(theme_tokens.amber),
-                            );
-                            ui.label(
-                                egui::RichText::new(
-                                    app.t("reader.uniqueSummary")
-                                        .replace("{n}", &unique_total.to_string()),
-                                )
-                                .small()
-                                .color(theme_tokens.muted),
                             );
                         });
                     }
@@ -5467,19 +5488,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
     if compact_reader {
         let content_rect = ui.ctx().content_rect();
-        // Pocket floating bottom action bar (root Area so it always renders
-        // above the CentralPanel content on Android and narrow desktop windows).
+        let bottom_inset = app.safe_insets.1.max(app.safe_insets.4);
+        let bar_h = 54.0_f32;
+        // Pocket floating bottom action bar (54dp tall, anchored above nav/IME inset).
         egui::Area::new(egui::Id::unique("pocket-reader-bar"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(0.0, 0.0))
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(0.0, -bottom_inset))
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
                     .fill(theme_tokens.accent)
-                    .inner_margin(egui::Margin::symmetric(0, 3))
+                    .inner_margin(egui::Margin::symmetric(0, 0))
                     .show(ui, |ui| {
                         let bar_w = content_rect.width().max(240.0);
                         ui.set_width(bar_w);
-                        ui.set_height(42.0);
+                        ui.set_height(bar_h);
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             let slot_w = bar_w / 6.0;
@@ -5489,60 +5511,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     egui::Button::new("")
                                         .fill(egui::Color32::TRANSPARENT)
                                         .stroke(egui::Stroke::NONE)
-                                        .min_size(egui::vec2(slot_w, 42.0)),
+                                        .min_size(egui::vec2(slot_w, bar_h)),
                                 )
                                 .on_hover_text(hover)
                             };
-                            // 1. Navigation hamburger
-                            let nav_r = bar_slot(ui, "Navigation");
-                            crate::svg_assets::paint_icon_at(
-                                ui.ctx(),
-                                ui.painter(),
-                                nav_r.rect.center(),
-                                20.0,
-                                crate::svg_assets::UiIcon::Menu,
-                                fg,
-                            );
-                            if nav_r.clicked() {
-                                app.sidebar_open = !app.sidebar_open;
-                            }
-                            // 2. Toggle word highlighting (matches classic eye button)
-                            let hide_r = bar_slot(ui, "Toggle word highlighting");
-                            crate::svg_assets::paint_icon_at(
-                                ui.ctx(),
-                                ui.painter(),
-                                hide_r.rect.center(),
-                                19.0,
-                                if app.data.prefs.highlight_tokens {
-                                    crate::svg_assets::UiIcon::Eye
-                                } else {
-                                    crate::svg_assets::UiIcon::EyeOff
-                                },
-                                fg,
-                            );
-                            if hide_r.clicked() {
-                                app.data.prefs.highlight_tokens =
-                                    !app.data.prefs.highlight_tokens;
-                                app.save_without_vocab_rev();
-                            }
-                            // 3. Read aloud (play / stop)
-                            let tts_r = bar_slot(ui, "Read aloud");
-                            crate::svg_assets::paint_icon_at(
-                                ui.ctx(),
-                                ui.painter(),
-                                tts_r.rect.center(),
-                                19.0,
-                                if tts_busy(app) {
-                                    crate::svg_assets::UiIcon::Stop
-                                } else {
-                                    crate::svg_assets::UiIcon::Play
-                                },
-                                fg,
-                            );
-                            if tts_r.clicked() {
-                                toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
-                            }
-                            // 4. Previous word chevron
+                            // 1. Previous word chevron
                             let prev_r = bar_slot(ui, "Previous word");
                             crate::svg_assets::paint_icon_at(
                                 ui.ctx(),
@@ -5555,20 +5528,52 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             if prev_r.clicked() {
                                 nav_step_action.set(Some(-1));
                             }
-                            // 5. Next word chevron
-                            let next_r = bar_slot(ui, "Next word");
+                            // 2. Decrease font size
+                            let dec_r = bar_slot(ui, "Decrease font size");
+                            ui.painter().text(
+                                dec_r.rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "A−",
+                                egui::FontId::proportional(15.0),
+                                fg,
+                            );
+                            if dec_r.clicked() {
+                                app.data.prefs.reader_font_size =
+                                    (app.data.prefs.reader_font_size - 1.0).clamp(14.0, 28.0);
+                                app.save_without_vocab_rev();
+                            }
+                            // 3. Increase font size
+                            let inc_r = bar_slot(ui, "Increase font size");
+                            ui.painter().text(
+                                inc_r.rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "A+",
+                                egui::FontId::proportional(16.0),
+                                fg,
+                            );
+                            if inc_r.clicked() {
+                                app.data.prefs.reader_font_size =
+                                    (app.data.prefs.reader_font_size + 1.0).clamp(14.0, 28.0);
+                                app.save_without_vocab_rev();
+                            }
+                            // 4. Read aloud (play / stop)
+                            let tts_r = bar_slot(ui, "Read aloud");
                             crate::svg_assets::paint_icon_at(
                                 ui.ctx(),
                                 ui.painter(),
-                                next_r.rect.center(),
+                                tts_r.rect.center(),
                                 20.0,
-                                crate::svg_assets::UiIcon::ChevronRight,
+                                if tts_busy(app) {
+                                    crate::svg_assets::UiIcon::Stop
+                                } else {
+                                    crate::svg_assets::UiIcon::Play
+                                },
                                 fg,
                             );
-                            if next_r.clicked() {
-                                nav_step_action.set(Some(1));
+                            if tts_r.clicked() {
+                                toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
                             }
-                            // 6. Bookmark ribbon (opens Bookmarks modal)
+                            // 5. Bookmark ribbon (opens Bookmarks modal)
                             let bm_r = bar_slot(ui, "Bookmarks");
                             crate::svg_assets::paint_icon_at(
                                 ui.ctx(),
@@ -5581,7 +5586,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             if bookmark_count_for_text > 0 {
                                 let bp = egui::pos2(
                                     bm_r.rect.center().x + 10.0,
-                                    bm_r.rect.top() + 9.0,
+                                    bm_r.rect.top() + 13.0,
                                 );
                                 ui.painter()
                                     .circle_filled(bp, 7.0, theme_tokens.amber);
@@ -5596,22 +5601,29 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             if bm_r.clicked() {
                                 open_bookmarks_requested.set(true);
                             }
+                            // 6. Next word chevron
+                            let next_r = bar_slot(ui, "Next word");
+                            crate::svg_assets::paint_icon_at(
+                                ui.ctx(),
+                                ui.painter(),
+                                next_r.rect.center(),
+                                20.0,
+                                crate::svg_assets::UiIcon::ChevronRight,
+                                fg,
+                            );
+                            if next_r.clicked() {
+                                nav_step_action.set(Some(1));
+                            }
                         });
                     });
             });
-        // Pocket floating word-panel bottom sheet: only opens when a word IS selected.
+        // Pocket free-height draggable word-panel bottom sheet (24%–86% of viewport).
         if app.selected_word_key.is_some() && app.reader.show_word_panel {
-            let sheet_w = (content_rect.width() - 12.0).clamp(260.0, 520.0);
-            let collapsed_h = (content_rect.height() * 0.40).clamp(200.0, 340.0);
-            let expanded_h = (content_rect.height() * 0.76)
-                .clamp(320.0, (content_rect.height() - 108.0).max(320.0));
-            let base_h = if app.reader.pocket_sheet_expanded {
-                expanded_h
-            } else {
-                collapsed_h
-            };
-            let sheet_max_h = (base_h - app.reader.pocket_sheet_drag_dy.unwrap_or(0.0))
-                .clamp(120.0, expanded_h + 24.0);
+            let sheet_w = (content_rect.width() - 8.0).clamp(260.0, 540.0);
+            let avail_h = (content_rect.height() - bar_h - bottom_inset - app.safe_insets.0).max(220.0);
+            let cur_frac = app.ui_state.pocket_sheet_height_frac.clamp(0.24, 0.86);
+            let live_h = (avail_h * cur_frac - app.reader.pocket_sheet_drag_dy.unwrap_or(0.0))
+                .clamp(avail_h * 0.14, avail_h * 0.90);
             let sheet_drag_dx = if !reader_modal_open
                 && !ui.ctx().egui_wants_keyboard_input()
                 && app.reader.pocket_sheet_drag_dy.is_none()
@@ -5626,26 +5638,29 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             };
             let sheet_area = egui::Area::new(egui::Id::unique("pocket-word-sheet"))
                 .order(egui::Order::Foreground)
-                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(sheet_drag_dx, -54.0))
+                .anchor(
+                    egui::Align2::CENTER_BOTTOM,
+                    egui::vec2(sheet_drag_dx, -(bar_h + bottom_inset + 4.0)),
+                )
                 .show(ui.ctx(), |ui| {
                     word_panel_frame()
                         .outer_margin(egui::Margin::ZERO)
                         .show(ui, |ui| {
-                            ui.set_width((sheet_w - 32.0).max(220.0));
-                            // Interactive sheet grab handle (tap toggles expanded, drag resizes/dismisses).
+                            ui.set_width((sheet_w - 28.0).max(220.0));
+                            // Free-drag grab handle pill + subtle height indicator.
                             let (handle_rect, handle_resp) = ui.allocate_exact_size(
                                 egui::vec2(ui.available_width(), 24.0),
                                 egui::Sense::click_and_drag(),
                             );
                             let handle_resp =
-                                handle_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                handle_resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
                             let pill = egui::Rect::from_center_size(
                                 handle_rect.center(),
-                                egui::vec2(44.0, 4.0),
+                                egui::vec2(48.0, 4.5),
                             );
                             ui.painter().rect_filled(
                                 pill,
-                                egui::CornerRadius::same(2),
+                                egui::CornerRadius::same(3),
                                 if handle_resp.hovered() || handle_resp.dragged() {
                                     theme_tokens.accent
                                 } else {
@@ -5660,32 +5675,84 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             if handle_resp.drag_stopped() {
                                 let dy = app.reader.pocket_sheet_drag_dy.take().unwrap_or(0.0);
                                 let vy = ui.ctx().input(|i| i.pointer.velocity().y);
-                                if app.reader.pocket_sheet_expanded {
-                                    if dy > 160.0 || (dy > 90.0 && vy > 450.0) {
-                                        app.selected_word_key = None;
-                                        app.reader.pocket_sheet_expanded = false;
-                                    } else if dy > 36.0 || vy > 260.0 {
-                                        app.reader.pocket_sheet_expanded = false;
-                                    }
-                                } else if dy < -36.0 || vy < -260.0 {
-                                    app.reader.pocket_sheet_expanded = true;
-                                } else if dy > 72.0 || vy > 360.0 {
+                                let new_frac = (cur_frac - dy / avail_h).clamp(0.0, 0.90);
+                                if new_frac < 0.16 || vy > 700.0 {
                                     app.selected_word_key = None;
+                                } else {
+                                    // Soft snap zones (peek 0.30, mid 0.50, full 0.82), else keep exact dragged height.
+                                    let snapped = [0.30_f32, 0.50, 0.82]
+                                        .into_iter()
+                                        .find(|&target| (new_frac - target).abs() < 0.045)
+                                        .unwrap_or(new_frac)
+                                        .clamp(0.24, 0.86);
+                                    app.ui_state.pocket_sheet_height_frac = snapped;
+                                    let _ = app.store.save_ui_state(&app.ui_state);
                                 }
-                                app.gestures.suppress_clicks(0.30);
+                                app.gestures.suppress_clicks(0.25);
                                 ui.ctx().request_repaint();
                             } else if handle_resp.clicked() && !app.gestures.clicks_suppressed() {
-                                app.reader.pocket_sheet_expanded =
-                                    !app.reader.pocket_sheet_expanded;
+                                let next = if cur_frac < 0.42 {
+                                    0.50
+                                } else if cur_frac < 0.72 {
+                                    0.82
+                                } else {
+                                    0.32
+                                };
+                                app.ui_state.pocket_sheet_height_frac = next;
+                                let _ = app.store.save_ui_state(&app.ui_state);
                             }
-                            ui.add_space(2.0);
+                            // Pocket quick prev/next word chevrons flanking a draggable header bar.
+                            let hdr_resp = ui.horizontal(|ui| {
+                                if ui.small_button("‹").on_hover_text("Previous word").clicked() {
+                                    nav_step_action.set(Some(-1));
+                                }
+                                let mid_w = (ui.available_width() - 32.0).max(40.0);
+                                let (drag_rect, drag_r) = ui.allocate_exact_size(
+                                    egui::vec2(mid_w, 22.0),
+                                    egui::Sense::click_and_drag(),
+                                );
+                                ui.painter().text(
+                                    drag_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Swipe ‹ › or drag ↕",
+                                    egui::FontId::proportional(10.0),
+                                    theme_tokens.muted,
+                                );
+                                if ui.small_button("›").on_hover_text("Next word").clicked() {
+                                    nav_step_action.set(Some(1));
+                                }
+                                drag_r
+                            }).inner;
+                            if hdr_resp.dragged() {
+                                let dy = app.reader.pocket_sheet_drag_dy.get_or_insert(0.0);
+                                *dy += hdr_resp.drag_delta().y;
+                                ui.ctx().request_repaint();
+                            }
+                            if hdr_resp.drag_stopped() {
+                                let dy = app.reader.pocket_sheet_drag_dy.take().unwrap_or(0.0);
+                                let vy = ui.ctx().input(|i| i.pointer.velocity().y);
+                                let new_frac = (cur_frac - dy / avail_h).clamp(0.0, 0.90);
+                                if new_frac < 0.16 || vy > 700.0 {
+                                    app.selected_word_key = None;
+                                } else {
+                                    let snapped = [0.30_f32, 0.50, 0.82]
+                                        .into_iter()
+                                        .find(|&target| (new_frac - target).abs() < 0.045)
+                                        .unwrap_or(new_frac)
+                                        .clamp(0.24, 0.86);
+                                    app.ui_state.pocket_sheet_height_frac = snapped;
+                                    let _ = app.store.save_ui_state(&app.ui_state);
+                                }
+                                app.gestures.suppress_clicks(0.25);
+                                ui.ctx().request_repaint();
+                            }
                             show_word_panel_with_sticky_header(
                                 app,
                                 ui,
                                 &lang,
                                 &word_positions,
                                 &tokenized,
-                                sheet_max_h,
+                                (live_h - 46.0).max(110.0),
                                 "reader-word-panel-scroll",
                             );
                         });
@@ -5704,20 +5771,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     if dy > 0.0 && app.reader.pocket_sheet_scroll_y <= 4.0 {
                         app.gestures.take_completed();
                         app.gestures.suppress_clicks(0.30);
-                        if app.reader.pocket_sheet_expanded {
-                            app.reader.pocket_sheet_expanded = false;
-                        } else if dy > 85.0 {
+                        if dy > 140.0 || cur_frac < 0.30 {
                             app.selected_word_key = None;
+                        } else {
+                            app.ui_state.pocket_sheet_height_frac = (cur_frac - 0.22).max(0.24);
                         }
                         ui.ctx().request_repaint();
                     } else if dy < 0.0
                         && app.reader.pocket_sheet_scroll_y
                             >= (app.reader.pocket_sheet_scroll_max_y - 4.0).max(0.0)
-                        && !app.reader.pocket_sheet_expanded
                     {
                         app.gestures.take_completed();
                         app.gestures.suppress_clicks(0.30);
-                        app.reader.pocket_sheet_expanded = true;
+                        app.ui_state.pocket_sheet_height_frac = (cur_frac + 0.24).min(0.86);
                         ui.ctx().request_repaint();
                     }
                 }
@@ -5841,7 +5907,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .filter(|s| !s.trim().is_empty());
     let mut overlay_word_click: Option<usize> = None;
     let mut overlay_word_dblclick: Option<usize> = None;
-    let bottom_bar_h = if compact_reader { 50.0 } else { 0.0 };
+    let bottom_bar_h = if compact_reader { 58.0 } else { 0.0 };
     let row_height = (ui.available_height() - bottom_bar_h).max(120.0);
     let (clicked, dblclicked, header_page) = ui
         .horizontal(|ui| {
@@ -8845,6 +8911,11 @@ fn stop_tts(app: &mut WordHunterApp) {
     app.reader.tts_receiver = None;
     app.reader.playback = None;
     app.reader.playback_ordinal = None;
+    #[cfg(target_os = "android")]
+    {
+        crate::android_jni::set_keep_screen_on(false);
+        crate::android_jni::dismiss_tts_notification();
+    }
 }
 
 /// Queue a one-off utterance (word/phrase/sentence), replacing any current
@@ -8943,6 +9014,17 @@ fn toggle_read_aloud(
         return;
     }
     app.reader.tts_queue = queue;
+    #[cfg(target_os = "android")]
+    {
+        crate::android_jni::set_keep_screen_on(true);
+        let title = app
+            .selected_text_id
+            .as_deref()
+            .and_then(|id| app.data.text(id))
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| "Word Hunter".to_string());
+        crate::android_jni::show_tts_notification(&title);
+    }
     app.set_status("Reading aloud…");
 }
 
@@ -8951,6 +9033,11 @@ fn toggle_read_aloud(
 /// synthesis when idle. Synthesis runs on a worker thread; only playback
 /// (rodio) touches the UI thread here.
 fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
+    #[cfg(target_os = "android")]
+    if crate::android_jni::consume_tts_stop_requested() {
+        stop_tts(app);
+        return;
+    }
     if let Some(rx) = app.reader.tts_receiver.take() {
         match rx.try_recv() {
             Ok(Ok(audio)) => {
@@ -8964,6 +9051,7 @@ fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
                             duration,
                             token_range: job.token_range,
                             timings,
+                            text_utf16_len: job.text.encode_utf16().count(),
                         });
                     }
                     Err(error) => {
@@ -9001,7 +9089,14 @@ fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
         let finished = if playback.duration > 0.0 {
             elapsed_secs >= playback.duration
         } else {
-            elapsed_secs > 0.3 && !app.reader.tts_player.is_playing()
+            #[cfg(target_os = "android")]
+            {
+                elapsed_secs > 0.3 && !crate::android_jni::is_tts_speaking_android()
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                elapsed_secs > 0.3 && !app.reader.tts_player.is_playing()
+            }
         };
         if finished {
             next_ordinal = Some(None);
@@ -9016,6 +9111,17 @@ fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
                     .unwrap_or(0);
                 lo + index.min(len - 1)
             } else {
+                #[cfg(target_os = "android")]
+                let frac = if let Some((start, _end)) = crate::android_jni::get_tts_range() {
+                    if playback.text_utf16_len > 0 {
+                        (start as f32 / playback.text_utf16_len as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                #[cfg(not(target_os = "android"))]
                 let frac = if playback.duration > 0.0 {
                     (elapsed_secs / playback.duration).clamp(0.0, 1.0)
                 } else {
@@ -9076,6 +9182,7 @@ fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
                             duration: 0.0,
                             token_range: job.token_range,
                             timings: Vec::new(),
+                            text_utf16_len: job.text.encode_utf16().count(),
                         });
                     }
                     Err(error) => {
@@ -9088,6 +9195,16 @@ fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
         }
     }
 
+    if app.reader.playback.is_none()
+        && app.reader.tts_receiver.is_none()
+        && app.reader.tts_queue.is_empty()
+    {
+        #[cfg(target_os = "android")]
+        {
+            crate::android_jni::set_keep_screen_on(false);
+            crate::android_jni::dismiss_tts_notification();
+        }
+    }
     if app.reader.tts_receiver.is_some()
         || app.reader.playback.is_some()
         || !app.reader.tts_queue.is_empty()

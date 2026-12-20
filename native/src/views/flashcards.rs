@@ -1640,6 +1640,33 @@ fn show_column(
             if shuf_resp.clicked() {
                 shuffle_clicked = true;
             }
+            let grade_mode = app.data.prefs.flashcard_swipe_mode != "navigate_only";
+            let swipe_label = if grade_mode {
+                "Swipe: Grade"
+            } else {
+                "Swipe: Nav"
+            };
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new(swipe_label).small().color(tokens.ink))
+                        .fill(if grade_mode {
+                            tokens.accent.gamma_multiply(0.18)
+                        } else {
+                            tokens.panel_strong
+                        })
+                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                        .min_size(egui::vec2(0.0, 32.0)),
+                )
+                .on_hover_text("Toggle swipe action when card answer is revealed")
+                .clicked()
+            {
+                app.data.prefs.flashcard_swipe_mode = if grade_mode {
+                    "navigate_only".to_string()
+                } else {
+                    "grade_when_revealed".to_string()
+                };
+                app.save();
+            }
         });
     });
     ui.separator();
@@ -1987,19 +2014,51 @@ fn show_column(
     let compact_fc = ui.available_width() < 600.0;
     let avail_w = ui.available_width();
     let col_w = avail_w.min(760.0);
-    let raw_drag_dx = if !typing && !app.sidebar_open {
+    let swipe_grade_active = revealed && app.data.prefs.flashcard_swipe_mode != "navigate_only";
+    let ptr_drag_dx: f32 = if !typing && !app.sidebar_open {
         app.flashcards
             .last_card_rect
-            .and_then(|r| app.gestures.live_horizontal_drag(r, 1.2))
+            .and_then(|r| {
+                ui.ctx().input(|i| {
+                    if i.pointer.primary_down() {
+                        if let (Some(orig), Some(cur)) = (i.pointer.press_origin(), i.pointer.latest_pos()) {
+                            if r.contains(orig) {
+                                let dx = cur.x - orig.x;
+                                let dy = cur.y - orig.y;
+                                if dx.abs() > 10.0 && dx.abs() > dy.abs() * 1.15 {
+                                    return Some(dx);
+                                }
+                            }
+                        }
+                    }
+                    None
+                })
+            })
             .unwrap_or(0.0)
     } else {
         0.0
     };
+    let raw_drag_dx = if !typing && !app.sidebar_open {
+        let touch_dx = app
+            .flashcards
+            .last_card_rect
+            .and_then(|r| app.gestures.live_horizontal_drag(r, 1.2))
+            .unwrap_or(0.0);
+        if touch_dx.abs() >= ptr_drag_dx.abs() {
+            touch_dx
+        } else {
+            ptr_drag_dx
+        }
+    } else {
+        0.0
+    };
     let damped_drag_dx = {
-        let factor = if (raw_drag_dx < 0.0 && !can_next) || (raw_drag_dx > 0.0 && !can_prev) {
+        let factor = if !swipe_grade_active
+            && ((raw_drag_dx < 0.0 && !can_next) || (raw_drag_dx > 0.0 && !can_prev))
+        {
             0.15
         } else {
-            0.45
+            0.48
         };
         (raw_drag_dx * factor).clamp(-140.0, 140.0)
     };
@@ -2019,7 +2078,11 @@ fn show_column(
                     let stack_slot_2 = ui.painter().add(egui::Shape::Noop);
                     let stack_slot_1 = ui.painter().add(egui::Shape::Noop);
                     let card_resp = ui.vertical_centered(|ui| {
-                        let card_stroke_color = if raw_drag_dx.abs() > 28.0 {
+                        let card_stroke_color = if swipe_grade_active && raw_drag_dx > 28.0 {
+                            tokens.green
+                        } else if swipe_grade_active && raw_drag_dx < -28.0 {
+                            tokens.red
+                        } else if raw_drag_dx.abs() > 28.0 {
                             let allowed = (raw_drag_dx < 0.0 && can_next)
                                 || (raw_drag_dx > 0.0 && can_prev);
                             if allowed {
@@ -2030,11 +2093,26 @@ fn show_column(
                         } else {
                             tokens.accent
                         };
+                        let card_fill = if swipe_grade_active && raw_drag_dx > 28.0 {
+                            tokens.green.gamma_multiply(((raw_drag_dx - 20.0) / 240.0).clamp(0.04, 0.20))
+                        } else if swipe_grade_active && raw_drag_dx < -28.0 {
+                            tokens.red.gamma_multiply(((-raw_drag_dx - 20.0) / 240.0).clamp(0.04, 0.20))
+                        } else {
+                            tokens.panel_strong
+                        };
                         let right_push = damped_drag_dx.max(0.0);
                         egui::Frame::new()
-                            .fill(tokens.panel_strong)
+                            .fill(if swipe_grade_active && raw_drag_dx.abs() > 28.0 {
+                                egui::Color32::from_rgb(
+                                    ((tokens.panel_strong.r() as f32 * 0.85) + (card_fill.r() as f32 * 0.15)).round() as u8,
+                                    ((tokens.panel_strong.g() as f32 * 0.85) + (card_fill.g() as f32 * 0.15)).round() as u8,
+                                    ((tokens.panel_strong.b() as f32 * 0.85) + (card_fill.b() as f32 * 0.15)).round() as u8,
+                                )
+                            } else {
+                                tokens.panel_strong
+                            })
                             .stroke(egui::Stroke::new(
-                                if raw_drag_dx.abs() > 28.0 { 2.0 } else { 1.5 },
+                                if raw_drag_dx.abs() > 28.0 { 2.5 } else { 1.5 },
                                 card_stroke_color,
                             ))
                             .corner_radius(egui::CornerRadius::same(10))
@@ -2412,37 +2490,78 @@ fn show_column(
                     let card_rect = card_resp.inner.response.rect;
                     app.flashcards.last_card_rect = Some(card_rect);
                     if raw_drag_dx.abs() > 28.0 {
-                        let (label, allowed, align, pos) = if raw_drag_dx < 0.0 {
+                        let (label, pill_color, align, pos) = if swipe_grade_active {
+                            if raw_drag_dx > 0.0 {
+                                (
+                                    "✓ Good (4)",
+                                    tokens.green,
+                                    egui::Align2::LEFT_TOP,
+                                    egui::pos2(card_rect.min.x + 12.0, card_rect.min.y + 10.0),
+                                )
+                            } else {
+                                (
+                                    "✗ Again (1)",
+                                    tokens.red,
+                                    egui::Align2::RIGHT_TOP,
+                                    egui::pos2(card_rect.max.x - 12.0, card_rect.min.y + 10.0),
+                                )
+                            }
+                        } else if raw_drag_dx < 0.0 {
                             (
                                 "Next ›",
-                                can_next,
+                                if can_next { tokens.accent } else { tokens.muted },
                                 egui::Align2::RIGHT_TOP,
                                 egui::pos2(card_rect.max.x - 10.0, card_rect.min.y + 8.0),
                             )
                         } else {
                             (
                                 "‹ Previous",
-                                can_prev,
+                                if can_prev { tokens.accent } else { tokens.muted },
                                 egui::Align2::LEFT_TOP,
                                 egui::pos2(card_rect.min.x + 10.0, card_rect.min.y + 8.0),
                             )
                         };
-                        let pill_color = if allowed { tokens.accent } else { tokens.muted };
                         ui.painter().text(
                             pos,
                             align,
                             label,
-                            egui::FontId::proportional(12.0),
+                            egui::FontId::proportional(if swipe_grade_active { 14.0 } else { 12.0 }),
                             pill_color,
                         );
                     }
                     if !typing && !app.sidebar_open {
+                        let ptr_release_dx = ui.ctx().input(|i| {
+                            if i.pointer.primary_released() {
+                                if let (Some(orig), Some(cur)) = (i.pointer.press_origin(), i.pointer.latest_pos()) {
+                                    if card_rect.contains(orig) {
+                                        let dx = cur.x - orig.x;
+                                        let dy = cur.y - orig.y;
+                                        if dx.abs() > 72.0 && dx.abs() > dy.abs() * 1.25 {
+                                            return Some(dx);
+                                        }
+                                    }
+                                }
+                            }
+                            None
+                        });
                         if let Some(dir) = app.gestures.horizontal_swipe_dir(card_rect, 56.0, 1.2, 90.0) {
                             app.gestures.take_completed();
                             app.gestures.suppress_clicks(0.35);
-                            if dir > 0 && can_next {
+                            if swipe_grade_active {
+                                // `dir > 0` = swiped left (negative dx) => Again (1); `dir < 0` = swiped right => Good (4).
+                                pending_grade = Some(if dir > 0 { 1 } else { 4 });
+                            } else if dir > 0 && can_next {
                                 next_clicked = true;
                             } else if dir < 0 && can_prev {
+                                prev_clicked = true;
+                            }
+                        } else if let Some(dx) = ptr_release_dx {
+                            app.gestures.suppress_clicks(0.25);
+                            if swipe_grade_active {
+                                pending_grade = Some(if dx > 0.0 { 4 } else { 1 });
+                            } else if dx < 0.0 && can_next {
+                                next_clicked = true;
+                            } else if dx > 0.0 && can_prev {
                                 prev_clicked = true;
                             }
                         }
@@ -2910,7 +3029,17 @@ fn show_column(
 
                     // --- Grades (production 1–5 with legend labels, shown when revealed) --
                     if app.flashcards.revealed {
-                        ui.add_space(10.0);
+                        if swipe_grade_active {
+                            ui.add_space(4.0);
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    egui::RichText::new("← Again (1)   |   Good (4) →")
+                                        .small()
+                                        .color(tokens.muted),
+                                );
+                            });
+                        }
+                        ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new(app.t("sm2.prompt"))
                                 .small()

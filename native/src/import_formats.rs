@@ -3211,14 +3211,10 @@ fn yt_group(json: &serde_json::Value, key: &str, auto: bool) -> Vec<YtTrack> {
 // carries caption tracks with direct timedtext baseUrls. Used first,
 // with yt-dlp as the fallback when the page lists no captions
 // (consent/bot-check pages), mirroring production `video_tracks`.
-#[cfg(not(target_os = "android"))]
 const YT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36";
-#[cfg(not(target_os = "android"))]
 const YT_MAX_WATCH_BODY: u64 = 8 * 1024 * 1024;
-#[cfg(not(target_os = "android"))]
 const YT_MAX_CAPTION_BODY: u64 = 5 * 1024 * 1024;
 
-#[cfg(not(target_os = "android"))]
 fn yt_is_video_id(value: &str) -> bool {
     value.len() == 11
         && value
@@ -3226,7 +3222,6 @@ fn yt_is_video_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-#[cfg(not(target_os = "android"))]
 fn yt_video_id_strict(url: &str) -> Result<String, String> {
     let raw = url.trim();
     if yt_is_video_id(raw) {
@@ -3283,7 +3278,6 @@ fn yt_video_id_strict(url: &str) -> Result<String, String> {
 /// Watch-page URL with the production consent-cookie parameters.
 /// `WORDHUNTER_YOUTUBE_WATCH_BASE` (a prefix ending where the video
 /// id goes, e.g. a local mirror) overrides it for tests/fixtures.
-#[cfg(not(target_os = "android"))]
 fn yt_watch_url(id: &str) -> String {
     match std::env::var("WORDHUNTER_YOUTUBE_WATCH_BASE") {
         Ok(base) if !base.trim().is_empty() => format!("{}{id}", base.trim()),
@@ -3291,7 +3285,6 @@ fn yt_watch_url(id: &str) -> String {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 fn yt_fetch_text(url: &str, max_bytes: u64) -> Result<String, String> {
     use std::io::Read as _;
     let agent = ureq::AgentBuilder::new()
@@ -3318,12 +3311,10 @@ fn yt_fetch_text(url: &str, max_bytes: u64) -> Result<String, String> {
     Ok(text)
 }
 
-#[cfg(not(target_os = "android"))]
 fn yt_clean_text(value: &str) -> String {
     decode_entities(value).trim().to_string()
 }
 
-#[cfg(not(target_os = "android"))]
 fn yt_extract_json_object(input: &str) -> Result<&str, String> {
     let mut depth = 0usize;
     let mut in_string = false;
@@ -3354,7 +3345,6 @@ fn yt_extract_json_object(input: &str) -> Result<&str, String> {
     Err("YouTube player response JSON is incomplete".to_string())
 }
 
-#[cfg(not(target_os = "android"))]
 fn yt_player_response_from_html(html: &str) -> Result<serde_json::Value, String> {
     let marker = "ytInitialPlayerResponse";
     let start = html
@@ -3368,7 +3358,6 @@ fn yt_player_response_from_html(html: &str) -> Result<serde_json::Value, String>
     serde_json::from_str(json_text).map_err(|e| e.to_string())
 }
 
-#[cfg(not(target_os = "android"))]
 fn yt_track_name(track: &serde_json::Value) -> Option<String> {
     let value = track.get("name")?;
     if let Some(text) = value.get("simpleText").and_then(|v| v.as_str()) {
@@ -3384,7 +3373,6 @@ fn yt_track_name(track: &serde_json::Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-#[cfg(not(target_os = "android"))]
 fn yt_thumbnail_url(player: &serde_json::Value) -> Option<String> {
     player
         .pointer("/videoDetails/thumbnail/thumbnails")
@@ -3403,7 +3391,6 @@ fn yt_thumbnail_url(player: &serde_json::Value) -> Option<String> {
 /// Video details + caption tracks from the watch page (production
 /// `fetch_video_info` + `page_tracks`): tracks with a direct
 /// `baseUrl`, in page order.
-#[cfg(not(target_os = "android"))]
 fn yt_scrape_video_info(id: &str) -> Result<YtVideoInfo, String> {
     let html = yt_fetch_text(&yt_watch_url(id), YT_MAX_WATCH_BODY)?;
     let player = yt_player_response_from_html(&html)?;
@@ -3453,7 +3440,6 @@ fn yt_scrape_video_info(id: &str) -> Result<YtVideoInfo, String> {
 
 /// Caption URL with `fmt=vtt` (production `format_caption_url`):
 /// an existing `fmt` parameter is replaced, otherwise appended.
-#[cfg(not(target_os = "android"))]
 fn yt_format_caption_url(base_url: &str) -> String {
     for marker in ["?fmt=", "&fmt="] {
         if let Some(pos) = base_url.find(marker) {
@@ -3473,7 +3459,6 @@ fn yt_format_caption_url(base_url: &str) -> String {
 /// → cue lines through the shared subtitle parser (production
 /// `xml_caption_to_text` with a lightweight tag scan instead of a
 /// full XML parser).
-#[cfg(not(target_os = "android"))]
 fn yt_xml_caption_to_text(raw: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut rest = raw;
@@ -3490,7 +3475,6 @@ fn yt_xml_caption_to_text(raw: &str) -> String {
     parse_subtitle_text(&lines.join("\n"))
 }
 
-#[cfg(not(target_os = "android"))]
 fn yt_caption_body_to_text(raw: &str) -> String {
     let trimmed = raw.trim_start();
     if trimmed.starts_with("<?xml") || trimmed.starts_with("<transcript") {
@@ -3499,7 +3483,6 @@ fn yt_caption_body_to_text(raw: &str) -> String {
     parse_subtitle_text(raw)
 }
 
-#[cfg(not(target_os = "android"))]
 fn is_safe_yt_caption_url(url: &str) -> bool {
     let Some(rest) = url.trim().strip_prefix("https://") else {
         return false;
@@ -3524,7 +3507,6 @@ fn is_safe_yt_caption_url(url: &str) -> bool {
         || host.ends_with(".ytimg.com")
 }
 
-#[cfg(not(target_os = "android"))]
 fn is_safe_yt_track_lang(lang: &str) -> bool {
     !lang.is_empty()
         && lang.len() <= 24
@@ -3535,7 +3517,6 @@ fn is_safe_yt_track_lang(lang: &str) -> bool {
 
 /// Direct caption download for a scraped track (production
 /// `download_caption_text_direct`).
-#[cfg(not(target_os = "android"))]
 fn yt_download_caption_direct(base_url: &str) -> Result<String, String> {
     if !is_safe_yt_caption_url(base_url) {
         return Err("Rejected unexpected YouTube caption URL host.".to_string());
@@ -3547,8 +3528,7 @@ fn yt_download_caption_direct(base_url: &str) -> Result<String, String> {
 /// List the caption tracks for a YouTube URL (production
 /// `video_tracks`): the watch page first (60s listing budget shared
 /// with the fallback), and `yt-dlp -J` when the page lists no
-/// captions (consent or bot-check pages).
-#[cfg(not(target_os = "android"))]
+/// captions (desktop only).
 pub fn youtube_video_tracks(url: &str) -> Result<YtVideoInfo, String> {
     let url = url.trim();
     if url.is_empty() {
@@ -3556,19 +3536,27 @@ pub fn youtube_video_tracks(url: &str) -> Result<YtVideoInfo, String> {
     }
     let video_id = yt_video_id_strict(url)
         .map_err(|_| "Enter a valid YouTube video URL or 11-character video ID.".to_string())?;
-    let canonical_url = yt_watch_url(&video_id);
     let (page, page_error): (Option<YtVideoInfo>, String) = match yt_scrape_video_info(&video_id) {
         Ok(info) if !info.tracks.is_empty() => return Ok(info),
         Ok(info) => (Some(info), "the watch page lists no captions".to_string()),
         Err(error) => (None, error),
     };
-    match (ytdlp_video_tracks(&canonical_url, Some(&video_id)), page) {
-        (Ok(Some(found)), _) => Ok(found),
-        // The page was read and lists no captions, and there is no
-        // yt-dlp to ask: the video has none.
-        (Ok(None), Some(page)) => Ok(page),
-        (Ok(None), None) => Err(page_error),
-        (Err(error), _) => Err(format!("{page_error}; yt-dlp: {error}")),
+    #[cfg(not(target_os = "android"))]
+    {
+        let canonical_url = yt_watch_url(&video_id);
+        return match (ytdlp_video_tracks(&canonical_url, Some(&video_id)), page) {
+            (Ok(Some(found)), _) => Ok(found),
+            (Ok(None), Some(page)) => Ok(page),
+            (Ok(None), None) => Err(page_error),
+            (Err(error), _) => Err(format!("{page_error}; yt-dlp: {error}")),
+        };
+    }
+    #[cfg(target_os = "android")]
+    {
+        match page {
+            Some(p) => Ok(p),
+            None => Err(format!("Could not fetch YouTube captions directly: {page_error}")),
+        }
     }
 }
 
@@ -3631,9 +3619,8 @@ fn ytdlp_video_tracks(url: &str, strict_id: Option<&str>) -> Result<Option<YtVid
 
 /// Download one chosen caption track's text (production
 /// `download_caption_text`): scraped tracks with a direct timedtext
-/// URL go straight to the caption endpoint (`fmt=vtt`); yt-dlp-listed
-/// tracks, and any direct failure, fall back to yt-dlp.
-#[cfg(not(target_os = "android"))]
+/// URL go straight to the caption endpoint (`fmt=vtt`); on desktop,
+/// yt-dlp-listed tracks and any direct failure fall back to yt-dlp.
 pub fn youtube_captions_for_track(url: &str, track: &YtTrack) -> Result<String, String> {
     let direct_error = if let Some(base_url) = &track.base_url {
         match yt_download_caption_direct(base_url) {
@@ -3644,11 +3631,21 @@ pub fn youtube_captions_for_track(url: &str, track: &YtTrack) -> Result<String, 
     } else {
         "the track is only available through yt-dlp".to_string()
     };
-    youtube_captions_for_track_via_ytdlp(url, track).map_err(|fallback_error| {
-        format!(
-            "Could not download YouTube captions. Direct captions failed: {direct_error}. yt-dlp fallback failed: {fallback_error}"
-        )
-    })
+    #[cfg(not(target_os = "android"))]
+    {
+        return youtube_captions_for_track_via_ytdlp(url, track).map_err(|fallback_error| {
+            format!(
+                "Could not download YouTube captions. Direct captions failed: {direct_error}. yt-dlp fallback failed: {fallback_error}"
+            )
+        });
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = url;
+        Err(format!(
+            "Could not download YouTube captions directly: {direct_error}"
+        ))
+    }
 }
 
 /// Download one chosen caption track's text via yt-dlp (110s budget,
@@ -3718,20 +3715,6 @@ fn youtube_captions_for_track_via_ytdlp(url: &str, track: &YtTrack) -> Result<St
             }
             Ok(text)
         })
-}
-
-/// YouTube captions need a yt-dlp subprocess, which the Android build has
-/// no way to provide.
-#[cfg(target_os = "android")]
-pub fn youtube_video_tracks(_url: &str) -> Result<YtVideoInfo, String> {
-    Err("YouTube captions are desktop-only in this build.".to_string())
-}
-
-/// YouTube captions need a yt-dlp subprocess, which the Android build has
-/// no way to provide.
-#[cfg(target_os = "android")]
-pub fn youtube_captions_for_track(_url: &str, _track: &YtTrack) -> Result<String, String> {
-    Err("YouTube captions are desktop-only in this build.".to_string())
 }
 
 // ---------------------------------------------------------------------------

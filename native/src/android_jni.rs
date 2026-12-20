@@ -726,7 +726,7 @@ pub fn copy_picker_uri_to_file(uri: &str) -> Result<std::path::PathBuf, String> 
                 .l()?;
             let null_obj = JObject::default();
 
-            const MAX_IMPORT_BYTES: u64 = 128 * 1024 * 1024;
+            const MAX_IMPORT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
             // Display name (for the extension + title), best effort.
             let mut display_name: Option<String> = None;
             let cursor_opt: Option<JObject> = match env.call_method(
@@ -838,6 +838,7 @@ pub fn copy_picker_uri_to_file(uri: &str) -> Result<std::path::PathBuf, String> 
                 .ok_or::<Box<dyn std::error::Error>>("Could not read app files dir".into())?;
             let imports_dir = std::path::PathBuf::from(files_path_str).join("imports");
             std::fs::create_dir_all(&imports_dir)?;
+            prune_stale_imports(&imports_dir);
 
             let stem = filename
                 .rsplit_once('.')
@@ -935,6 +936,36 @@ pub fn render_pdf_page_png_android(path: &str, page: u32, dpi: u32) -> Result<Ve
     let result = with_env(|env| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         use jni::objects::{JByteArray, JObject};
         use jni::JValue;
+
+        if let Some(activity_raw) = activity_jobject_raw() {
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            let path_str = env.new_string(path)?;
+            if let Ok(val) = env.call_method(
+                &activity,
+                jni::jni_str!("renderPdfPageCached"),
+                jni::jni_sig!("(Ljava/lang/String;II)[B"),
+                &[
+                    JValue::Object(&path_str),
+                    JValue::Int(page as i32 - 1),
+                    JValue::Int(dpi as i32),
+                ],
+            ) {
+                if let Ok(obj) = val.l() {
+                    if !obj.is_null() {
+                        // SAFETY: renderPdfPageCached returns byte[].
+                        let bytes: JByteArray = unsafe { JByteArray::from_raw(env, obj.as_raw()) };
+                        let len = bytes.len(env)?;
+                        if len > 0 {
+                            let mut buf = vec![0i8; len as usize];
+                            bytes.get_region(env, 0, &mut buf)?;
+                            return Ok(buf.into_iter().map(|b| b as u8).collect());
+                        }
+                    }
+                }
+            } else {
+                let _ = env.exception_clear();
+            }
+        }
 
         let null_obj = JObject::default();
         // File + ParcelFileDescriptor.open(file, MODE_READ_ONLY).
@@ -1160,4 +1191,399 @@ pub fn render_pdf_page_png_android(path: &str, page: u32, dpi: u32) -> Result<Ve
         ),
     }
     result
+}
+
+/// Remove stale temporary non-PDF files inside `<files>/imports/` older than 24 hours.
+fn prune_stale_imports(imports_dir: &std::path::Path) {
+    let max_age = std::time::Duration::from_secs(24 * 60 * 60);
+    let now = std::time::SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(imports_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "zip" | "txt" | "epub" | "yaml" | "yml" | "tsv" | "srt" | "vtt" | "lua"
+        ) {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if let Ok(modified) = meta.modified() {
+                if now.duration_since(modified).is_ok_and(|age| age > max_age) {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+/// Copy a picker-granted content URI to app storage on a background thread.
+pub fn copy_picker_uri_to_file_async(
+    uri: String,
+) -> std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(copy_picker_uri_to_file(&uri));
+    });
+    rx
+}
+
+/// Stream a local file from disk directly into a `CREATE_DOCUMENT` URI in 64 KiB chunks.
+pub fn write_file_to_picker_uri_streaming(
+    uri: &str,
+    src_path: &std::path::Path,
+) -> Result<(), String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(src_path).map_err(|e| e.to_string())?;
+    with_env(|env| -> Result<(), Box<dyn std::error::Error>> {
+        use jni::objects::{JByteArray, JObject};
+        use jni::JValue;
+
+        let activity_raw = activity_jobject_raw()
+            .ok_or::<Box<dyn std::error::Error>>("no activity jobject".into())?;
+        let activity = unsafe { JObject::from_raw(env, activity_raw) };
+        let resolver: JObject = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getContentResolver"),
+                jni::jni_sig!("()Landroid/content/ContentResolver;"),
+                &[],
+            )?
+            .l()?;
+        let uri_class = env.find_class(jni::jni_str!("android/net/Uri"))?;
+        let uri_str = env.new_string(uri)?;
+        let uri_obj: JObject = env
+            .call_static_method(
+                &uri_class,
+                jni::jni_str!("parse"),
+                jni::jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"),
+                &[JValue::Object(&uri_str)],
+            )?
+            .l()?;
+        let mode_wt = env.new_string("wt")?;
+        let stream: JObject = match env.call_method(
+            &resolver,
+            jni::jni_str!("openOutputStream"),
+            jni::jni_sig!("(Landroid/net/Uri;Ljava/lang/String;)Ljava/io/OutputStream;"),
+            &[JValue::Object(&uri_obj), JValue::Object(&mode_wt)],
+        ) {
+            Ok(v) => {
+                let s = v.l()?;
+                if !s.is_null() {
+                    s
+                } else {
+                    env.call_method(
+                        &resolver,
+                        jni::jni_str!("openOutputStream"),
+                        jni::jni_sig!("(Landroid/net/Uri;)Ljava/io/OutputStream;"),
+                        &[JValue::Object(&uri_obj)],
+                    )?
+                    .l()?
+                }
+            }
+            Err(_) => {
+                env.exception_clear();
+                env.call_method(
+                    &resolver,
+                    jni::jni_str!("openOutputStream"),
+                    jni::jni_sig!("(Landroid/net/Uri;)Ljava/io/OutputStream;"),
+                    &[JValue::Object(&uri_obj)],
+                )?
+                .l()?
+            }
+        };
+        if stream.is_null() {
+            return Err("openOutputStream returned null".into());
+        }
+        let write_res = (|| -> Result<(), Box<dyn std::error::Error>> {
+            const CHUNK: usize = 64 * 1024;
+            let arr: JByteArray = env.new_byte_array(CHUNK)?;
+            let mut raw = vec![0u8; CHUNK];
+            let mut signed = vec![0i8; CHUNK];
+            loop {
+                let n = file.read(&mut raw)?;
+                if n == 0 {
+                    break;
+                }
+                for (dst, src) in signed[..n].iter_mut().zip(raw[..n].iter()) {
+                    *dst = *src as i8;
+                }
+                arr.set_region(env, 0, &signed[..n])?;
+                env.call_method(
+                    &stream,
+                    jni::jni_str!("write"),
+                    jni::jni_sig!("([BII)V"),
+                    &[JValue::Object(&arr), JValue::Int(0), JValue::Int(n as i32)],
+                )?
+                .v()?;
+            }
+            env.call_method(&stream, jni::jni_str!("flush"), jni::jni_sig!("()V"), &[])?
+                .v()?;
+            Ok(())
+        })();
+        close_safely(env, &stream, jni::jni_str!("close"));
+        write_res
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// Safe-area insets `[top, bottom, left, right, imeBottom]` in physical pixels.
+pub fn get_insets_px() -> [i32; 5] {
+    #[cfg(target_os = "android")]
+    {
+        return with_env(|env| -> Result<[i32; 5], jni::errors::Error> {
+            use jni::objects::{JIntArray, JObject};
+            let Some(activity_raw) = activity_jobject_raw() else {
+                return Ok([0; 5]);
+            };
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            let obj = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("getInsets"),
+                    jni::jni_sig!("()[I"),
+                    &[],
+                )?
+                .l()?;
+            if obj.is_null() {
+                return Ok([0; 5]);
+            }
+            let arr: JIntArray = unsafe { JIntArray::from_raw(env, obj.as_raw()) };
+            let mut buf = [0i32; 5];
+            let len = (arr.len(env)? as usize).min(5);
+            arr.get_region(env, 0, &mut buf[..len])?;
+            Ok(buf)
+        })
+        .unwrap_or([0; 5]);
+    }
+    #[cfg(not(target_os = "android"))]
+    [0; 5]
+}
+
+pub fn consume_back_requested() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        return with_env(|env| -> Result<bool, jni::errors::Error> {
+            use jni::objects::JObject;
+            let Some(activity_raw) = activity_jobject_raw() else {
+                return Ok(false);
+            };
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            env.call_method(
+                &activity,
+                jni::jni_str!("consumeBackRequested"),
+                jni::jni_sig!("()Z"),
+                &[],
+            )?
+            .z()
+        })
+        .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "android"))]
+    false
+}
+
+pub fn move_app_to_back() {
+    #[cfg(target_os = "android")]
+    {
+        let _ = with_env(|env| -> Result<(), jni::errors::Error> {
+            use jni::objects::JObject;
+            if let Some(activity_raw) = activity_jobject_raw() {
+                let activity = unsafe { JObject::from_raw(env, activity_raw) };
+                env.call_method(
+                    &activity,
+                    jni::jni_str!("moveAppToBack"),
+                    jni::jni_sig!("()V"),
+                    &[],
+                )?
+                .v()?;
+            }
+            Ok(())
+        });
+    }
+}
+
+pub fn consume_pause_flush() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        return with_env(|env| -> Result<bool, jni::errors::Error> {
+            use jni::objects::JObject;
+            let Some(activity_raw) = activity_jobject_raw() else {
+                return Ok(false);
+            };
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            env.call_method(
+                &activity,
+                jni::jni_str!("consumePauseFlush"),
+                jni::jni_sig!("()Z"),
+                &[],
+            )?
+            .z()
+        })
+        .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "android"))]
+    false
+}
+
+/// Current Android TTS `onRangeStart` UTF-16 `[start, end]` span, if active.
+pub fn get_tts_range() -> Option<(usize, usize)> {
+    #[cfg(target_os = "android")]
+    {
+        return with_env(|env| -> Result<Option<(usize, usize)>, jni::errors::Error> {
+            use jni::objects::{JIntArray, JObject};
+            let Some(activity_raw) = activity_jobject_raw() else {
+                return Ok(None);
+            };
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            let obj = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("getTtsRange"),
+                    jni::jni_sig!("()[I"),
+                    &[],
+                )?
+                .l()?;
+            if obj.is_null() {
+                return Ok(None);
+            }
+            let arr: JIntArray = unsafe { JIntArray::from_raw(env, obj.as_raw()) };
+            let mut buf = [-1i32; 2];
+            arr.get_region(env, 0, &mut buf)?;
+            if buf[0] >= 0 && buf[1] > buf[0] {
+                Ok(Some((buf[0] as usize, buf[1] as usize)))
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap_or(None);
+    }
+    #[cfg(not(target_os = "android"))]
+    None
+}
+
+pub fn set_keep_screen_on(on: bool) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = with_env(|env| -> Result<(), jni::errors::Error> {
+            use jni::objects::JObject;
+            use jni::JValue;
+            if let Some(activity_raw) = activity_jobject_raw() {
+                let activity = unsafe { JObject::from_raw(env, activity_raw) };
+                env.call_method(
+                    &activity,
+                    jni::jni_str!("setKeepScreenOn"),
+                    jni::jni_sig!("(Z)V"),
+                    &[JValue::Bool(on)],
+                )?
+                .v()?;
+            }
+            Ok(())
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = on;
+}
+
+pub fn show_tts_notification(title: &str) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = with_env(|env| -> Result<(), jni::errors::Error> {
+            use jni::objects::JObject;
+            use jni::JValue;
+            if let Some(activity_raw) = activity_jobject_raw() {
+                let activity = unsafe { JObject::from_raw(env, activity_raw) };
+                let s = env.new_string(title)?;
+                env.call_method(
+                    &activity,
+                    jni::jni_str!("showTtsNotification"),
+                    jni::jni_sig!("(Ljava/lang/String;)V"),
+                    &[JValue::Object(&s)],
+                )?
+                .v()?;
+            }
+            Ok(())
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = title;
+}
+
+pub fn dismiss_tts_notification() {
+    #[cfg(target_os = "android")]
+    {
+        let _ = with_env(|env| -> Result<(), jni::errors::Error> {
+            use jni::objects::JObject;
+            if let Some(activity_raw) = activity_jobject_raw() {
+                let activity = unsafe { JObject::from_raw(env, activity_raw) };
+                env.call_method(
+                    &activity,
+                    jni::jni_str!("dismissTtsNotification"),
+                    jni::jni_sig!("()V"),
+                    &[],
+                )?
+                .v()?;
+            }
+            Ok(())
+        });
+    }
+}
+
+pub fn consume_tts_stop_requested() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        return with_env(|env| -> Result<bool, jni::errors::Error> {
+            use jni::objects::JObject;
+            let Some(activity_raw) = activity_jobject_raw() else {
+                return Ok(false);
+            };
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            env.call_method(
+                &activity,
+                jni::jni_str!("consumeTtsStopRequested"),
+                jni::jni_sig!("()Z"),
+                &[],
+            )?
+            .z()
+        })
+        .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "android"))]
+    false
+}
+
+pub fn play_tone_motif(tones: &[(f32, u32)]) {
+    #[cfg(target_os = "android")]
+    {
+        if tones.is_empty() {
+            return;
+        }
+        let _ = with_env(|env| -> Result<(), jni::errors::Error> {
+            use jni::objects::{JFloatArray, JIntArray, JObject};
+            use jni::JValue;
+            if let Some(activity_raw) = activity_jobject_raw() {
+                let activity = unsafe { JObject::from_raw(env, activity_raw) };
+                let freqs: Vec<f32> = tones.iter().map(|(f, _)| *f).collect();
+                let durs: Vec<i32> = tones.iter().map(|(_, d)| *d as i32).collect();
+                let f_arr: JFloatArray = env.new_float_array(freqs.len())?;
+                f_arr.set_region(env, 0, &freqs)?;
+                let d_arr: JIntArray = env.new_int_array(durs.len())?;
+                d_arr.set_region(env, 0, &durs)?;
+                env.call_method(
+                    &activity,
+                    jni::jni_str!("playToneMotif"),
+                    jni::jni_sig!("([F[I)V"),
+                    &[JValue::Object(&f_arr), JValue::Object(&d_arr)],
+                )?
+                .v()?;
+            }
+            Ok(())
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = tones;
 }
