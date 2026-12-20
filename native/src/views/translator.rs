@@ -399,7 +399,90 @@ fn show_panels_inner(
                             }
                             trigger_immediate = true;
                         }
+                        if is_other_profile {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut from_lang)
+                                    .hint_text("src")
+                                    .desired_width(42.0),
+                            );
+                            if from_lang != app.data.prefs.translation_source_language {
+                                let clean = from_lang.trim().to_ascii_lowercase();
+                                if !clean.is_empty() && clean.len() <= 8 {
+                                    state_lock().from_lang = Some(clean.clone());
+                                    app.data.prefs.translation_source_language = clean;
+                                    app.save();
+                                }
+                            }
+                            ui.label("→");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut to_lang)
+                                    .hint_text("dst")
+                                    .desired_width(42.0),
+                            );
+                            if to_lang != app.data.prefs.translation_target_language {
+                                let clean = to_lang.trim().to_ascii_lowercase();
+                                if !clean.is_empty() && clean.len() <= 8 {
+                                    state_lock().to_lang = Some(clean.clone());
+                                    app.data.prefs.translation_target_language = clean;
+                                    app.save();
+                                }
+                            }
+                        }
                     });
+                    #[cfg(not(target_os = "android"))]
+                    if app.data.prefs.translation_provider == "offline"
+                        && !crate::offline_translator::has_pack_or_pivot(&from_lang, &to_lang)
+                    {
+                        static TX_PACK_DL: OnceLock<Mutex<Option<std::sync::mpsc::Receiver<Result<bool, String>>>>> =
+                            OnceLock::new();
+                        let dl_slot = TX_PACK_DL.get_or_init(|| Mutex::new(None));
+                        let mut done_msg: Option<String> = None;
+                        let mut busy = false;
+                        {
+                            let mut g = dl_slot.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(rx) = g.as_ref() {
+                                match rx.try_recv() {
+                                    Ok(Ok(_)) => {
+                                        *g = None;
+                                        done_msg = Some(format!("Offline pack {from_lang}→{to_lang} installed."));
+                                    }
+                                    Ok(Err(e)) => {
+                                        *g = None;
+                                        done_msg = Some(format!("Pack download failed: {e}"));
+                                    }
+                                    Err(std::sync::mpsc::TryRecvError::Disconnected) => *g = None,
+                                    Err(std::sync::mpsc::TryRecvError::Empty) => busy = true,
+                                }
+                            }
+                        }
+                        if let Some(msg) = done_msg {
+                            app.set_status(msg);
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("No offline pack for {from_lang}→{to_lang}."))
+                                    .small()
+                                    .color(tokens.amber),
+                            );
+                            if busy {
+                                ui.spinner();
+                                ui.label("Downloading…");
+                                ui.ctx().request_repaint_after_secs(0.2);
+                            } else if ui
+                                .small_button(format!("Download {from_lang}→{to_lang} pack"))
+                                .clicked()
+                            {
+                                let f = from_lang.clone();
+                                let t = to_lang.clone();
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                *dl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(crate::offline_translator::install_pair(&f, &t));
+                                });
+                            }
+                        });
+                    }
                     ui.add_space(10.0);
 
                     // Source/result fields (two columns on wide layouts, stacked

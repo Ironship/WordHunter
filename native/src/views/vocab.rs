@@ -1964,9 +1964,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     if let Some((word, speak_lang)) = speak_request {
         #[cfg(not(target_os = "android"))]
         {
-            let rate = crate::tts::tts_rate_percent(&app.data.prefs.tts_rate).to_string();
-            let use_edge = app.data.prefs.use_edge_tts && app.data.prefs.online_auto_allowed();
-            crate::tts::speak_word_async(word, speak_lang, rate, use_edge);
+            let tts_cfg = crate::tts::TtsConfig::from_prefs(&app.data.prefs);
+            crate::tts::speak_word_with_config(word, speak_lang, tts_cfg);
         }
         #[cfg(target_os = "android")]
         {

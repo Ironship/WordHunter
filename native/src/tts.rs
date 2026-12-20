@@ -7,10 +7,99 @@
 //! worker thread. Playback (`TtsPlayer`) owns the rodio output stream and
 //! sink and must only be touched from the UI thread.
 
-use crate::model::VocabStatus;
+use crate::model::{Prefs, VocabStatus};
+use std::collections::BTreeMap;
 use std::fmt;
 
 pub const DESKTOP_ONLY_ERROR: &str = "Text-to-speech is desktop-only in this build.";
+
+/// Unified TTS configuration resolved from `Prefs` across all 4 engines:
+/// `"edge"` | `"system"` | `"piper"` | `"openai_compat"`.
+#[derive(Debug, Clone)]
+pub struct TtsConfig {
+    pub engine: String,
+    pub rate_preset: String,
+    pub online_allowed: bool,
+    pub voice_overrides: BTreeMap<String, String>,
+    pub piper_path: String,
+    pub piper_model_path: String,
+    pub custom_endpoint: String,
+    pub custom_api_key: String,
+    pub custom_model: String,
+    pub custom_voice: String,
+}
+
+impl TtsConfig {
+    pub fn from_prefs(prefs: &Prefs) -> Self {
+        let engine = if !prefs.tts_engine.trim().is_empty() {
+            prefs.tts_engine.trim().to_ascii_lowercase()
+        } else if prefs.use_edge_tts {
+            "edge".to_string()
+        } else {
+            "system".to_string()
+        };
+        let online_allowed = prefs.online_auto_allowed();
+        Self {
+            engine,
+            rate_preset: prefs.tts_rate.clone(),
+            online_allowed,
+            voice_overrides: prefs.tts_voice_overrides.clone(),
+            piper_path: prefs.tts_piper_path.clone(),
+            piper_model_path: prefs.tts_piper_model_path.clone(),
+            custom_endpoint: prefs.tts_custom_endpoint.clone(),
+            custom_api_key: prefs.tts_custom_api_key.clone(),
+            custom_model: prefs.tts_custom_model.clone(),
+            custom_voice: prefs.tts_custom_voice.clone(),
+        }
+    }
+
+    pub fn effective_engine(&self) -> &str {
+        match self.engine.as_str() {
+            "edge" if !self.online_allowed => "system",
+            "openai_compat" if !self.online_allowed && !is_local_tts_url(&self.custom_endpoint) => {
+                "system"
+            }
+            "edge" | "system" | "piper" | "openai_compat" => self.engine.as_str(),
+            _ => {
+                if self.online_allowed {
+                    "edge"
+                } else {
+                    "system"
+                }
+            }
+        }
+    }
+
+    pub fn edge_voice_for(&self, lang: &str) -> String {
+        let lower = lang.to_lowercase();
+        let prefix = lower.split(['-', '_']).next().unwrap_or("");
+        if let Some(ov) = self
+            .voice_overrides
+            .get(&lower)
+            .or_else(|| self.voice_overrides.get(prefix))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return ov.to_string();
+        }
+        voice_for(lang).to_string()
+    }
+}
+
+fn is_local_tts_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or("");
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(inner) = host_port.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
 
 /// One spoken word and when it occurs in the synthesized audio, as reported
 /// by Edge TTS word-boundary metadata. `offset` is from the start of the
@@ -27,22 +116,22 @@ pub struct WordTiming {
 /// for). Unknown languages use `en-US-AriaNeural`.
 // Unused on Android, where `synthesize` is a stub.
 #[allow(dead_code)]
-fn voice_for(lang: &str) -> &'static str {
+pub fn voice_for(lang: &str) -> &'static str {
     let lower = lang.to_lowercase();
     let prefix = lower.split(['-', '_']).next().unwrap_or("");
     match prefix {
         "pl" => "pl-PL-MarekNeural",
-        "de" => "de-DE-ConradNeural",
+        "de" => "de-DE-FlorianMultilingualNeural",
         "es" => "es-ES-AlvaroNeural",
-        "fr" => "fr-FR-HenriNeural",
-        "it" => "it-IT-DiegoNeural",
+        "fr" => "fr-FR-RemyMultilingualNeural",
+        "it" => "it-IT-GiuseppeMultilingualNeural",
         "uk" => "uk-UA-OstapNeural",
         "ru" => "ru-RU-DmitryNeural",
         "ja" => "ja-JP-KeitaNeural",
         "zh" => "zh-CN-YunjianNeural",
         "el" | "grc" => "el-GR-NestorasNeural",
-        "pt" => "pt-BR-FranciscaNeural",
-        _ => "en-US-AriaNeural",
+        "pt" => "pt-BR-ThalitaMultilingualNeural",
+        _ => "en-US-AvaMultilingualNeural",
     }
 }
 
@@ -99,18 +188,144 @@ pub fn synthesize_timed(
 }
 
 #[cfg(not(target_os = "android"))]
+mod lru_cache {
+    use super::WordTiming;
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, OnceLock};
+
+    const MAX_ENTRIES: usize = 64;
+    type Entry = (String, Vec<u8>, Vec<WordTiming>);
+
+    fn store() -> &'static Mutex<VecDeque<Entry>> {
+        static CACHE: OnceLock<Mutex<VecDeque<Entry>>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+    }
+
+    pub fn get(key: &str) -> Option<(Vec<u8>, Vec<WordTiming>)> {
+        let mut q = store().lock().unwrap_or_else(|e| e.into_inner());
+        let idx = q.iter().position(|(k, _, _)| k == key)?;
+        let entry = q.remove(idx)?;
+        let out = (entry.1.clone(), entry.2.clone());
+        q.push_back(entry);
+        Some(out)
+    }
+
+    pub fn put(key: String, audio: Vec<u8>, timings: Vec<WordTiming>) {
+        if audio.is_empty() || audio.len() > 2 * 1024 * 1024 {
+            return;
+        }
+        let mut q = store().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = q.iter().position(|(k, _, _)| k == &key) {
+            q.remove(idx);
+        }
+        while q.len() >= MAX_ENTRIES {
+            q.pop_front();
+        }
+        q.push_back((key, audio, timings));
+    }
+}
+
+/// Unified 4-tier synthesis with 64-entry LRU cache (desktop).
+#[cfg(not(target_os = "android"))]
+pub fn synthesize_with_config(
+    text: &str,
+    lang: &str,
+    config: &TtsConfig,
+) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("Nothing to speak.".to_string());
+    }
+    let engine = config.effective_engine();
+    let rate_pct = tts_rate_percent(&config.rate_preset);
+    let voice_key = match engine {
+        "edge" => config.edge_voice_for(lang),
+        "openai_compat" => format!("{}:{}", config.custom_model, config.custom_voice),
+        "piper" => config.piper_model_path.clone(),
+        _ => lang.to_string(),
+    };
+    let cache_key = format!("{engine}|{lang}|{voice_key}|{rate_pct}|{text}");
+    if let Some(hit) = lru_cache::get(&cache_key) {
+        return Ok(hit);
+    }
+    let res = match engine {
+        "edge" => synthesize_edge(text, lang, rate_pct, &config.edge_voice_for(lang)),
+        "piper" => synthesize_piper(text, config),
+        "openai_compat" => synthesize_openai_compat(text, config),
+        _ => synthesize_os_native(text, lang, tts_rate_factor(&config.rate_preset)),
+    };
+    let (audio, timings) = match res {
+        Ok(ok) => ok,
+        Err(err) if engine == "edge" => {
+            // Graceful offline/network fallback to local OS speech.
+            synthesize_os_native(text, lang, tts_rate_factor(&config.rate_preset))
+                .map_err(|_| err)?
+        }
+        Err(err) => return Err(err),
+    };
+    lru_cache::put(cache_key, audio.clone(), timings.clone());
+    Ok((audio, timings))
+}
+
+#[cfg(target_os = "android")]
+pub fn synthesize_with_config(
+    _text: &str,
+    _lang: &str,
+    _config: &TtsConfig,
+) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
+    Err(DESKTOP_ONLY_ERROR.to_string())
+}
+
+/// Prefetch a sentence into the LRU cache on a detached low-priority worker.
+#[cfg(not(target_os = "android"))]
+pub fn prefetch_with_config(text: String, lang: String, config: TtsConfig) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("wh-tts-prefetch".to_string())
+        .spawn(move || {
+            let _ = synthesize_with_config(&text, &lang, &config);
+        });
+}
+
+#[cfg(target_os = "android")]
+pub fn prefetch_with_config(_text: String, _lang: String, _config: TtsConfig) {}
+
+#[cfg(not(target_os = "android"))]
 fn synthesize_full(
     text: &str,
     lang: &str,
     rate_percent: &str,
     use_edge: bool,
 ) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
-    // Production falls back to the local speechSynthesis when Edge
-    // TTS is off; native has no local engine, so synthesis fails
-    // (callers surface/discard the error like a synth failure).
     if !use_edge {
-        return Err("Edge TTS is disabled in Settings.".to_string());
+        let factor = if rate_percent.starts_with('-') {
+            0.75
+        } else if rate_percent.starts_with("+2") || rate_percent.starts_with("+3") {
+            1.25
+        } else {
+            1.0
+        };
+        return synthesize_os_native(text, lang, factor);
     }
+    let voice = voice_for(lang).to_string();
+    let cache_key = format!("edge|{lang}|{voice}|{rate_percent}|{}", text.trim());
+    if let Some(hit) = lru_cache::get(&cache_key) {
+        return Ok(hit);
+    }
+    let (audio, timings) = synthesize_edge(text, lang, rate_percent, &voice)?;
+    lru_cache::put(cache_key, audio.clone(), timings.clone());
+    Ok((audio, timings))
+}
+
+#[cfg(not(target_os = "android"))]
+fn synthesize_edge(
+    text: &str,
+    _lang: &str,
+    rate_percent: &str,
+    voice: &str,
+) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
     use edge_tts_rust::{Boundary, EdgeTtsClient, SpeakOptions};
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
@@ -129,7 +344,6 @@ fn synthesize_full(
             .enable_all()
             .build()
             .map_err(|error| error.to_string())?;
-        // Only successes are cached: a failed build is retried next call.
         Ok(RUNTIME.get_or_init(move || built))
     }
 
@@ -138,8 +352,6 @@ fn synthesize_full(
             return Ok(client.clone());
         }
         let built = EdgeTtsClient::builder()
-            // Dropping a timed-out synthesis is not cancellation-safe for
-            // pooled sockets (mirrors production src-tauri/src/tts.rs).
             .ws_pool_size(0)
             .ws_warmup(false)
             .build()
@@ -149,7 +361,7 @@ fn synthesize_full(
     }
 
     let client = client()?;
-    let voice = voice_for(lang).to_string();
+    let voice = voice.to_string();
     let text = text.to_string();
     let rate = rate_percent.to_string();
     let result = runtime()?.block_on(async move {
@@ -157,8 +369,6 @@ fn synthesize_full(
             voice,
             rate,
             boundary: Boundary::Word,
-            // edge-tts-rust 0.1.7 defaults to WebM/Opus, which rodio cannot
-            // decode (live probe: Decoder end-of-stream). Force MP3.
             output_format: edge_tts_rust::DEFAULT_OUTPUT_FORMAT_MP3.to_string(),
             ..SpeakOptions::default()
         };
@@ -170,8 +380,6 @@ fn synthesize_full(
         .map_err(|_| format!("TTS request timed out after {TIMEOUT_SECONDS} seconds"))?
         .map_err(|error| error.to_string())
     })?;
-    // `client.synthesize` already collects the metadata the server sends
-    // for `Boundary::Word` into `SynthesisResult::boundaries`, in order.
     let timings = result
         .boundaries
         .into_iter()
@@ -183,6 +391,220 @@ fn synthesize_full(
         })
         .collect();
     Ok((result.audio, timings))
+}
+
+/// In-process Windows WinRT `SpeechSynthesizer` (zero `powershell.exe` spawn!).
+#[cfg(windows)]
+fn synthesize_os_native(
+    text: &str,
+    lang: &str,
+    rate_factor: f32,
+) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
+    use windows::core::HSTRING;
+    use windows::Media::SpeechSynthesis::SpeechSynthesizer;
+    use windows::Storage::Streams::DataReader;
+
+    let synth = SpeechSynthesizer::new().map_err(|e| format!("WinRT TTS init failed: {e}"))?;
+    let target_prefix = lang
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !target_prefix.is_empty() {
+        if let Ok(voices) = SpeechSynthesizer::AllVoices() {
+            let count = voices.Size().unwrap_or(0);
+            for i in 0..count {
+                if let Ok(v) = voices.GetAt(i) {
+                    if let Ok(vlang) = v.Language() {
+                        let vl = vlang.to_string_lossy().to_ascii_lowercase();
+                        if vl == lang.to_ascii_lowercase()
+                            || vl.starts_with(&format!("{target_prefix}-"))
+                            || vl == target_prefix
+                        {
+                            let _ = synth.SetVoice(&v);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(opts) = synth.Options() {
+        let _ = opts.SetSpeakingRate((rate_factor as f64).clamp(0.5, 2.5));
+    }
+    let stream = synth
+        .SynthesizeTextToStreamAsync(&HSTRING::from(text))
+        .map_err(|e| format!("WinRT TTS async failed: {e}"))?
+        .join()
+        .map_err(|e| format!("WinRT TTS synthesis failed: {e}"))?;
+    let size = stream
+        .Size()
+        .map_err(|e| format!("WinRT TTS stream size failed: {e}"))? as usize;
+    if size == 0 || size > 16 * 1024 * 1024 {
+        return Err("WinRT TTS returned empty or oversized audio.".to_string());
+    }
+    let input = stream
+        .GetInputStreamAt(0)
+        .map_err(|e| format!("WinRT TTS stream read failed: {e}"))?;
+    let reader = DataReader::CreateDataReader(&input)
+        .map_err(|e| format!("WinRT DataReader failed: {e}"))?;
+    reader
+        .LoadAsync(size as u32)
+        .map_err(|e| format!("WinRT DataReader load failed: {e}"))?
+        .join()
+        .map_err(|e| format!("WinRT DataReader load join failed: {e}"))?;
+    let mut bytes = vec![0u8; size];
+    reader
+        .ReadBytes(&mut bytes)
+        .map_err(|e| format!("WinRT ReadBytes failed: {e}"))?;
+    Ok((bytes, Vec::new()))
+}
+
+#[cfg(all(not(windows), not(target_os = "android")))]
+fn synthesize_os_native(
+    text: &str,
+    lang: &str,
+    rate_factor: f32,
+) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!("wh-os-tts-{}-{seq}.wav", std::process::id()));
+    let prefix = lang.split(['-', '_']).next().unwrap_or("en");
+    #[cfg(target_os = "macos")]
+    {
+        let wpm = ((180.0 * rate_factor).round() as i32).clamp(90, 360).to_string();
+        let status = std::process::Command::new("say")
+            .args(["-r", &wpm, "-o", &tmp.to_string_lossy(), "--data-format=LEI16@22050", "--", text])
+            .status()
+            .map_err(|e| format!("say failed: {e}"))?;
+        let _ = prefix;
+        if !status.success() {
+            return Err("say exited with error".to_string());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let wpm = ((165.0 * rate_factor).round() as i32).clamp(80, 360).to_string();
+        let status = std::process::Command::new("espeak-ng")
+            .args(["-v", prefix, "-s", &wpm, "-w", &tmp.to_string_lossy(), "--", text])
+            .status()
+            .or_else(|_| {
+                std::process::Command::new("espeak")
+                    .args(["-v", prefix, "-s", &wpm, "-w", &tmp.to_string_lossy(), "--", text])
+                    .status()
+            })
+            .map_err(|e| format!("espeak-ng failed: {e}"))?;
+        if !status.success() {
+            return Err("espeak exited with error".to_string());
+        }
+    }
+    let bytes = std::fs::read(&tmp).map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&tmp);
+    Ok((bytes?, Vec::new()))
+}
+
+#[cfg(not(target_os = "android"))]
+fn synthesize_piper(text: &str, config: &TtsConfig) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
+    use std::io::Write;
+    let bin = config.piper_path.trim();
+    let model = config.piper_model_path.trim();
+    if bin.is_empty() || model.is_empty() {
+        return Err("Configure Piper binary and .onnx model path in Settings.".to_string());
+    }
+    let tmp = std::env::temp_dir().join(format!(
+        "wh-piper-{}.wav",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["--model", model, "--output_file", &tmp.to_string_lossy()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("Piper start failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("Piper failed: {e}"))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "Piper exited with {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let bytes = std::fs::read(&tmp).map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&tmp);
+    Ok((bytes?, Vec::new()))
+}
+
+#[cfg(not(target_os = "android"))]
+fn synthesize_openai_compat(
+    text: &str,
+    config: &TtsConfig,
+) -> Result<(Vec<u8>, Vec<WordTiming>), String> {
+    use std::io::Read;
+    let raw = config.custom_endpoint.trim().trim_end_matches('/');
+    if raw.is_empty() {
+        return Err("Configure an OpenAI-compatible TTS endpoint in Settings.".to_string());
+    }
+    let url = if raw.ends_with("/audio/speech") {
+        raw.to_string()
+    } else if raw.ends_with("/v1") {
+        format!("{raw}/audio/speech")
+    } else {
+        format!("{raw}/v1/audio/speech")
+    };
+    let model = if config.custom_model.trim().is_empty() {
+        "kokoro"
+    } else {
+        config.custom_model.trim()
+    };
+    let voice = if config.custom_voice.trim().is_empty() {
+        "af_heart"
+    } else {
+        config.custom_voice.trim()
+    };
+    let body = serde_json::json!({
+        "model": model,
+        "input": text,
+        "voice": voice,
+        "response_format": "mp3",
+        "speed": tts_rate_factor(&config.rate_preset),
+    })
+    .to_string();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(25))
+        .build();
+    let mut req = agent.post(&url).set("Content-Type", "application/json");
+    if !config.custom_api_key.trim().is_empty() {
+        req = req.set(
+            "Authorization",
+            &format!("Bearer {}", config.custom_api_key.trim()),
+        );
+    }
+    let resp = req
+        .send_string(&body)
+        .map_err(|e| format!("Custom TTS request failed: {e}"))?;
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take(8 * 1024 * 1024)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.is_empty() {
+        return Err("Custom TTS returned empty audio.".to_string());
+    }
+    Ok((buf, Vec::new()))
 }
 
 #[cfg(target_os = "android")]
@@ -509,6 +931,7 @@ mod audio_worker {
     enum Msg {
         Tones(&'static [super::ToneSpec]),
         Speech { generation: u64, mp3: Vec<u8> },
+        Stop,
     }
 
     const IDLE_RELEASE: Duration = Duration::from_secs(5);
@@ -559,6 +982,12 @@ mod audio_worker {
                     }
                     last_active = Instant::now();
                 }
+                Ok(Msg::Stop) => {
+                    if let Some(s) = speech_sink.as_ref() {
+                        s.stop();
+                    }
+                    last_active = Instant::now();
+                }
                 Ok(Msg::Speech { generation, mp3 }) => {
                     if generation != SPEECH_GEN.load(Ordering::Acquire) {
                         continue;
@@ -601,7 +1030,7 @@ mod audio_worker {
         }
     }
 
-    pub fn speak_word_async(text: String, lang: String, rate: String, use_edge: bool) {
+    pub fn speak_word_with_config(text: String, lang: String, config: super::TtsConfig) {
         if text.trim().is_empty() {
             return;
         }
@@ -612,20 +1041,39 @@ mod audio_worker {
                 if generation != SPEECH_GEN.load(Ordering::Acquire) {
                     return;
                 }
-                if !use_edge {
-                    speak_system_fallback(&text, &rate, generation);
-                    return;
-                }
-                if let Ok(mp3) = super::synthesize(&text, &lang, &rate, use_edge) {
+                if let Ok((mp3, _)) = super::synthesize_with_config(&text, &lang, &config) {
                     if generation == SPEECH_GEN.load(Ordering::Acquire) {
                         let _ = sender().send(Msg::Speech { generation, mp3 });
                     }
                     return;
                 }
                 if generation == SPEECH_GEN.load(Ordering::Acquire) {
-                    speak_system_fallback(&text, &rate, generation);
+                    speak_system_fallback(&text, super::tts_rate_percent(&config.rate_preset), generation);
                 }
             });
+    }
+
+    pub fn speak_word_async(text: String, lang: String, rate: String, use_edge: bool) {
+        let config = super::TtsConfig {
+            engine: if use_edge { "edge" } else { "system" }.to_string(),
+            rate_preset: if rate.starts_with('-') {
+                "slow"
+            } else if rate.starts_with("+2") || rate.starts_with("+3") {
+                "fast"
+            } else {
+                "normal"
+            }
+            .to_string(),
+            online_allowed: use_edge,
+            voice_overrides: std::collections::BTreeMap::new(),
+            piper_path: String::new(),
+            piper_model_path: String::new(),
+            custom_endpoint: String::new(),
+            custom_api_key: String::new(),
+            custom_model: String::new(),
+            custom_voice: String::new(),
+        };
+        speak_word_with_config(text, lang, config);
     }
 
     static ACTIVE_PROC: OnceLock<std::sync::Mutex<Option<std::process::Child>>> = OnceLock::new();
@@ -636,6 +1084,7 @@ mod audio_worker {
 
     pub fn stop_system_fallback() {
         SPEECH_GEN.fetch_add(1, Ordering::AcqRel);
+        let _ = sender().send(Msg::Stop);
         if let Ok(mut guard) = active_proc().lock() {
             if let Some(mut child) = guard.take() {
                 let _ = child.kill();
@@ -750,6 +1199,16 @@ pub fn stop_word_async() {
 #[cfg(not(target_os = "android"))]
 pub fn speak_word_async(text: String, lang: String, rate: String, use_edge: bool) {
     audio_worker::speak_word_async(text, lang, rate, use_edge);
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn speak_word_with_config(text: String, lang: String, config: TtsConfig) {
+    audio_worker::speak_word_with_config(text, lang, config);
+}
+
+#[cfg(target_os = "android")]
+pub fn speak_word_with_config(text: String, lang: String, config: TtsConfig) {
+    let _ = speak_android(&text, &lang, &config.rate_preset);
 }
 
 #[cfg(target_os = "android")]

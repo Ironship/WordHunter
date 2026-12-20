@@ -278,6 +278,35 @@ fn diagnostics_lock() -> std::sync::MutexGuard<'static, StoreDiagnostics> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Directory holding downloaded Argos/CTranslate2 translation packs
+/// (shared with classic Tauri at `<data_dir>/argos-packages`).
+/// Honors `WORDHUNTER_NATIVE_DATA` so isolated runs never touch live packs.
+pub fn argos_packages_dir() -> Result<PathBuf, String> {
+    let base = if let Ok(v) = std::env::var("WORDHUNTER_NATIVE_DATA") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let is_yaml = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"))
+                .unwrap_or(false);
+            if is_yaml {
+                p.parent().map(Path::to_path_buf).unwrap_or(p)
+            } else {
+                p
+            }
+        } else {
+            default_production_dir()
+        }
+    } else {
+        default_production_dir()
+    };
+    let dir = base.join("argos-packages");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
 pub fn store_diagnostics() -> StoreDiagnostics {
     diagnostics_lock().clone()
 }

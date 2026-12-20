@@ -1282,7 +1282,7 @@ pub fn translate_text(
         // Production's offline (Argos/CTranslate2) provider has no
         // native engine; fail with a clear message instead of the
         // generic unknown-provider error.
-        "offline" => Err("The offline translator is not available in this build.".to_string()),
+        "offline" | "argos" => crate::offline_translator::translate_pair(text, &src, &target),
         other => Err(format!("Unknown translation provider: {other}")),
     }
 }
@@ -4741,18 +4741,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         if keys.key_m || keys.key_y {
             if let Some(text) = selected_action_text(app, &word_positions, &tokenized) {
                 if keys.key_m {
-                    // m: dictionary, same {{word}} template as the panel
-                    // button (production openDictionary; its Argos offline
-                    // branch has no native reader equivalent).
-                    let template = {
-                        let url = app.data.prefs.dictionary_url.clone();
-                        if url.is_empty() {
-                            "https://en.wiktionary.org/wiki/{{word}}".to_string()
-                        } else {
-                            url
-                        }
-                    };
-                    open_url(&template.replace("{{word}}", &percent_encode(&text)));
+                    // m: dictionary; when offline/Argos provider is active, open
+                    // the in-app Quick Translator modal instead of a browser URL.
+                    if matches!(
+                        app.data.prefs.translation_provider.as_str(),
+                        "offline" | "argos"
+                    ) {
+                        app.open_quick_translator(Some(text));
+                    } else {
+                        let template = {
+                            let url = app.data.prefs.dictionary_url.clone();
+                            if url.is_empty() {
+                                "https://en.wiktionary.org/wiki/{{word}}".to_string()
+                            } else {
+                                url
+                            }
+                        };
+                        open_url(&template.replace("{{word}}", &percent_encode(&text)));
+                    }
                 } else {
                     // y: YouGlish. Production (youglish.ts youglishPageUrl)
                     // opens https://youglish.com/pronounce/<word>/<lang
@@ -9347,16 +9353,21 @@ fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
         if let Some(job) = app.reader.tts_queue.pop_front() {
             #[cfg(not(target_os = "android"))]
             {
+                let tts_cfg = crate::tts::TtsConfig::from_prefs(&app.data.prefs);
+                // 1-sentence lookahead prefetch into LRU cache for gapless Read-Aloud transitions.
+                if let Some(next_job) = app.reader.tts_queue.front() {
+                    crate::tts::prefetch_with_config(
+                        next_job.text.clone(),
+                        next_job.lang.clone(),
+                        tts_cfg.clone(),
+                    );
+                }
                 let (tx, rx) = mpsc::channel();
                 app.reader.tts_receiver = Some(rx);
                 std::thread::spawn(move || {
                     let text = job.text.clone();
                     let lang = job.lang.clone();
-                    let rate = job.rate.clone();
-                    let use_edge = job.use_edge;
-                    // Timed synthesis: same Edge call as synthesize(), plus
-                    // the per-word boundary timings used for read-along.
-                    let result = crate::tts::synthesize_timed(&text, &lang, &rate, use_edge)
+                    let result = crate::tts::synthesize_with_config(&text, &lang, &tts_cfg)
                         .map(|(mp3, timings)| TtsAudio { mp3, job, timings });
                     let _ = tx.send(result);
                 });
@@ -9510,9 +9521,10 @@ fn select_word(
         let can_edge = app.data.prefs.use_edge_tts && app.data.prefs.online_auto_allowed();
         #[cfg(not(target_os = "android"))]
         {
-            let rate = crate::tts::tts_rate_percent(&app.data.prefs.tts_rate);
+            let _ = can_edge;
             stop_tts(app);
-            crate::tts::speak_word_async(headword, lang.to_string(), rate.to_string(), can_edge);
+            let tts_cfg = crate::tts::TtsConfig::from_prefs(&app.data.prefs);
+            crate::tts::speak_word_with_config(headword, lang.to_string(), tts_cfg);
         }
         #[cfg(target_os = "android")]
         {
@@ -9963,6 +9975,11 @@ fn show_word_panel(
     let mut speak_requested = false;
     let mut delete_requested = false;
     let mut dictionary_url_to_open: Option<String> = None;
+    let mut quick_translate_word: Option<String> = None;
+    let offline_tx_active = matches!(
+        app.data.prefs.translation_provider.as_str(),
+        "offline" | "argos"
+    );
     let mut image_picker_request_word: Option<String> = None;
     let mut apply_suggestion_word: Option<String> = None;
     let mut article_suggestion_to_apply: Option<(String, String)> = None;
@@ -10047,10 +10064,14 @@ fn show_word_panel(
                                 )
                                 .clicked()
                                 {
-                                    dictionary_url_to_open = Some(
-                                        dictionary_template
-                                            .replace("{{word}}", &percent_encode(&entry.word)),
-                                    );
+                                    if offline_tx_active {
+                                        quick_translate_word = Some(entry.word.clone());
+                                    } else {
+                                        dictionary_url_to_open = Some(
+                                            dictionary_template
+                                                .replace("{{word}}", &percent_encode(&entry.word)),
+                                        );
+                                    }
                                 }
                             }
                             "speech" => {
@@ -10877,6 +10898,9 @@ fn show_word_panel(
     }
     if let Some(url) = dictionary_url_to_open {
         open_url(&url);
+    }
+    if let Some(word) = quick_translate_word {
+        app.open_quick_translator(Some(word));
     }
     if let Some(word) = image_picker_request_word {
         open_reader_image_picker(app, ui.ctx(), lang, &word);

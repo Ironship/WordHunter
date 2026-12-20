@@ -4,6 +4,7 @@ mod app;
 pub mod gestures;
 pub mod import_formats;
 mod model;
+pub mod offline_translator;
 pub mod profiler;
 mod srs;
 pub mod starter_books;

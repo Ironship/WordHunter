@@ -64,11 +64,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: native
-      - name: Ensure NSIS is installed
+      - name: Ensure NSIS and CMake are installed
         shell: pwsh
         run: |
           if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
             choco install nsis -y --no-progress
+          }
+          if (-not (Get-Command cmake.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files\CMake\bin\cmake.exe")) {
+            choco install cmake -y --no-progress
           }
       - name: Build and package Windows installer and portable ZIP
         shell: pwsh
@@ -93,6 +96,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: native
+      - name: Ensure CMake is installed
+        run: command -v cmake || brew install cmake
       - name: Build and package macOS DMG
         run: bash native/scripts/package-macos.sh
       - uses: actions/upload-artifact@v4
@@ -110,7 +115,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential pkg-config libgtk-3-dev libasound2-dev \
+            build-essential cmake pkg-config libgtk-3-dev libasound2-dev \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
             libxi-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl-dev \
             libfontconfig1-dev libdbus-1-dev desktop-file-utils curl \

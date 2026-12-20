@@ -1419,16 +1419,174 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             }
                         }
                     });
-                    // Edge Neural TTS (desktop only; Android uses system TTS).
+                    // Modern 4-tier TTS Engine selector (desktop; Android uses system TTS).
                     #[cfg(not(target_os = "android"))]
                     {
-                        label_row(ui, tokens, &app.t("settings.useEdgeTts"), |ui| {
-                            let r = ui.checkbox(&mut app.data.prefs.use_edge_tts, "");
-                            if r.changed() {
+                        label_row(ui, tokens, "TTS engine", |ui| {
+                            let current = app.data.prefs.tts_engine.clone();
+                            let label = match current.as_str() {
+                                "system" => "OS Native (WinRT / Offline)",
+                                "piper" => "Piper Neural (Local CLI)",
+                                "openai_compat" => "OpenAI-Compat (Kokoro / Speaches)",
+                                _ => "Edge Neural (Online)",
+                            };
+                            let mut chosen: Option<&str> = None;
+                            egui::ComboBox::from_id_salt("settings-tts-engine")
+                                .selected_text(label)
+                                .show_ui(ui, |ui| {
+                                    for (code, text) in [
+                                        ("edge", "Edge Neural (Online)"),
+                                        ("system", "OS Native (WinRT / Offline)"),
+                                        ("piper", "Piper Neural (Local CLI)"),
+                                        ("openai_compat", "OpenAI-Compat (Kokoro / Speaches)"),
+                                    ] {
+                                        if ui.selectable_label(current == code, text).clicked() {
+                                            chosen = Some(code);
+                                        }
+                                    }
+                                });
+                            if let Some(code) = chosen {
+                                app.data.prefs.tts_engine = code.to_string();
+                                app.data.prefs.use_edge_tts = code == "edge";
                                 app.save();
                             }
                         });
-                        muted_note(ui, tokens, app.t("settings.useEdgeTtsHint"));
+                        let active_eng = app.data.prefs.tts_engine.clone();
+                        if active_eng == "edge" || active_eng.is_empty() {
+                            let active_lang = app.current_lang();
+                            let prefix = active_lang
+                                .split(['-', '_'])
+                                .next()
+                                .unwrap_or("en")
+                                .to_ascii_lowercase();
+                            let default_voice = crate::tts::voice_for(&prefix);
+                            label_row(ui, tokens, &format!("Edge voice ({prefix})"), |ui| {
+                                let mut draft = app
+                                    .data
+                                    .prefs
+                                    .tts_voice_overrides
+                                    .get(&prefix)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut draft)
+                                        .hint_text(default_voice)
+                                        .desired_width(240.0),
+                                );
+                                if r.changed() {
+                                    if draft.trim().is_empty() {
+                                        app.data.prefs.tts_voice_overrides.remove(&prefix);
+                                    } else {
+                                        app.data
+                                            .prefs
+                                            .tts_voice_overrides
+                                            .insert(prefix.clone(), draft.trim().to_string());
+                                    }
+                                    app.save();
+                                }
+                            });
+                        } else if active_eng == "piper" {
+                            label_row(ui, tokens, "Piper binary", |ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut app.data.prefs.tts_piper_path)
+                                            .hint_text("piper.exe")
+                                            .desired_width(240.0),
+                                    )
+                                    .changed()
+                                {
+                                    app.save();
+                                }
+                            });
+                            label_row(ui, tokens, "Piper .onnx model", |ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut app.data.prefs.tts_piper_model_path,
+                                        )
+                                        .hint_text("en_US-lessac-medium.onnx")
+                                        .desired_width(240.0),
+                                    )
+                                    .changed()
+                                {
+                                    app.save();
+                                }
+                            });
+                        } else if active_eng == "openai_compat" {
+                            label_row(ui, tokens, "TTS endpoint", |ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut app.data.prefs.tts_custom_endpoint,
+                                        )
+                                        .hint_text("http://127.0.0.1:8880")
+                                        .desired_width(240.0),
+                                    )
+                                    .changed()
+                                {
+                                    app.save();
+                                }
+                            });
+                            label_row(ui, tokens, "Model / Voice", |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut app.data.prefs.tts_custom_model,
+                                            )
+                                            .hint_text("kokoro")
+                                            .desired_width(110.0),
+                                        )
+                                        .changed()
+                                    {
+                                        app.save();
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut app.data.prefs.tts_custom_voice,
+                                            )
+                                            .hint_text("af_heart")
+                                            .desired_width(120.0),
+                                        )
+                                        .changed()
+                                    {
+                                        app.save();
+                                    }
+                                });
+                            });
+                            label_row(ui, tokens, "API key (optional)", |ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut app.data.prefs.tts_custom_api_key,
+                                        )
+                                        .password(true)
+                                        .desired_width(240.0),
+                                    )
+                                    .changed()
+                                {
+                                    app.save();
+                                }
+                            });
+                        }
+                        if ui.small_button("Test voice").clicked() {
+                            let cfg = crate::tts::TtsConfig::from_prefs(&app.data.prefs);
+                            let sample_lang = app.current_lang();
+                            let sample = match sample_lang.split(['-', '_']).next().unwrap_or("en") {
+                                "de" => "Guten Tag! Diese Stimme funktioniert wunderbar.",
+                                "pl" => "Dzień dobry! Ten głos działa znakomicie.",
+                                "fr" => "Bonjour ! Cette voix fonctionne très bien.",
+                                "es" => "¡Hola! Esta voz funciona muy bien.",
+                                "it" => "Buongiorno! Questa voce funziona molto bene.",
+                                _ => "Hello! This voice is ready for Word Hunter.",
+                            };
+                            crate::tts::speak_word_with_config(
+                                sample.to_string(),
+                                sample_lang,
+                                cfg,
+                            );
+                        }
                     }
                     // Auto-read focused word (production
                     // `autoTtsOnWordFocus`).
@@ -2007,6 +2165,102 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
                 muted_note(ui, tokens, app.t("settings.argosAsDictHint"));
+                #[cfg(not(target_os = "android"))]
+                {
+                    static PACK_DL_RX: OnceLock<Mutex<Option<std::sync::mpsc::Receiver<Result<String, String>>>>> =
+                        OnceLock::new();
+                    static PACK_FROM: OnceLock<Mutex<String>> = OnceLock::new();
+                    static PACK_TO: OnceLock<Mutex<String>> = OnceLock::new();
+                    let dl_slot = PACK_DL_RX.get_or_init(|| Mutex::new(None));
+                    let from_slot = PACK_FROM.get_or_init(|| Mutex::new("en".to_string()));
+                    let to_slot = PACK_TO.get_or_init(|| Mutex::new("de".to_string()));
+                    let mut dl_done: Option<String> = None;
+                    let mut dl_busy = false;
+                    {
+                        let mut g = dl_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(rx) = g.as_ref() {
+                            match rx.try_recv() {
+                                Ok(Ok(msg)) | Ok(Err(msg)) => {
+                                    *g = None;
+                                    dl_done = Some(msg);
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => *g = None,
+                                Err(std::sync::mpsc::TryRecvError::Empty) => dl_busy = true,
+                            }
+                        }
+                    }
+                    if let Some(msg) = dl_done {
+                        app.set_status(msg);
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Offline Language Packs (Argos / CTranslate2)")
+                            .small()
+                            .strong()
+                            .color(tokens.ink),
+                    );
+                    let packs = crate::offline_translator::installed_packs();
+                    if packs.is_empty() {
+                        muted_note(ui, tokens, "No offline packs installed yet.".to_string());
+                    } else {
+                        let mut del_pair: Option<(String, String)> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for pack in &packs {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{}→{} ({})",
+                                            pack.from, pack.to, pack.tokenizer
+                                        ))
+                                        .small()
+                                        .color(tokens.ink),
+                                    );
+                                    if ui.small_button("Delete").clicked() {
+                                        del_pair = Some((pack.from.clone(), pack.to.clone()));
+                                    }
+                                });
+                            }
+                        });
+                        if let Some((f, t)) = del_pair {
+                            match crate::offline_translator::delete_pack(&f, &t) {
+                                Ok(()) => app.set_status(format!("Deleted offline pack {f}→{t}.")),
+                                Err(e) => app.set_status(format!("Could not delete pack: {e}")),
+                            }
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        let mut f = from_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        ui.add(egui::TextEdit::singleline(&mut *f).desired_width(48.0).hint_text("from"));
+                        let from_code = f.trim().to_ascii_lowercase();
+                        drop(f);
+                        ui.label("→");
+                        let mut t = to_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        ui.add(egui::TextEdit::singleline(&mut *t).desired_width(48.0).hint_text("to"));
+                        let to_code = t.trim().to_ascii_lowercase();
+                        drop(t);
+                        if dl_busy {
+                            ui.spinner();
+                            ui.label("Downloading pack…");
+                            ui.ctx().request_repaint_after_secs(0.2);
+                        } else if ui.small_button("Download pack").clicked()
+                            && !from_code.is_empty()
+                            && !to_code.is_empty()
+                        {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            *dl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                            let fc = from_code.clone();
+                            let tc = to_code.clone();
+                            std::thread::spawn(move || {
+                                let msg = match crate::offline_translator::install_pair(&fc, &tc) {
+                                    Ok(true) => format!("Installed offline pack {fc}→{tc}."),
+                                    Ok(false) => format!("Offline pack {fc}→{tc} already installed."),
+                                    Err(e) => format!("Offline pack install failed: {e}"),
+                                };
+                                let _ = tx.send(Ok(msg));
+                            });
+                        }
+                    });
+                }
                 // Show provider-specific fields only for the active provider.
                 let is_deepl = app.data.prefs.translation_provider == "deepl";
                 let is_lmstudio = app.data.prefs.translation_provider == "lmstudio";

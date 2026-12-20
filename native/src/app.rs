@@ -489,6 +489,21 @@ pub struct WordHunterApp {
     update_check_manual: bool,
     /// Latest release tag when the update dialog should be shown.
     pub update_available: Option<String>,
+    /// Quick Translator popup state (`Ctrl+Shift+M` globally; `M` in Reader when offline/Argos).
+    pub quick_translator: QuickTranslatorState,
+}
+
+#[derive(Default)]
+pub struct QuickTranslatorState {
+    pub open: bool,
+    pub input: String,
+    pub output: String,
+    pub error: Option<String>,
+    pub busy: bool,
+    pub from_lang: String,
+    pub to_lang: String,
+    pub rx: Option<Receiver<Result<String, String>>>,
+    pub focus_input: bool,
 }
 
 /// Interface locales shipped by production (order from
@@ -1130,6 +1145,7 @@ impl WordHunterApp {
             pending_update_check: None,
             update_check_manual: false,
             update_available: None,
+            quick_translator: QuickTranslatorState::default(),
         };
         // Word-panel visibility is persisted (production
         // readerWordPanelVisible); seed the session state from it.
@@ -1382,6 +1398,171 @@ impl WordHunterApp {
     /// Skip this version, Don't remind me again, See what's new.
     /// Note the comparison is against this native crate's version
     /// (`CARGO_PKG_VERSION`), which may lag production releases.
+    pub fn open_quick_translator(&mut self, prefill: Option<String>) {
+        let from_lang = self.current_lang();
+        let to_lang = crate::views::reader::effective_translation_target(&self.data.prefs);
+        self.quick_translator.open = true;
+        self.quick_translator.from_lang = from_lang;
+        self.quick_translator.to_lang = to_lang;
+        self.quick_translator.error = None;
+        self.quick_translator.focus_input = true;
+        if let Some(text) = prefill {
+            let trimmed = text.trim().to_string();
+            if !trimmed.is_empty() {
+                self.quick_translator.input = trimmed;
+                self.quick_translator.output.clear();
+                self.trigger_quick_translate();
+            }
+        }
+    }
+
+    fn trigger_quick_translate(&mut self) {
+        let text = self.quick_translator.input.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let provider = self.data.prefs.translation_provider.clone();
+        let deepl_key = self.data.prefs.deepl_api_key.clone();
+        let lm_endpoint = self.data.prefs.lmstudio_endpoint.clone();
+        let lm_model = self.data.prefs.lmstudio_model.clone();
+        let src = self.quick_translator.from_lang.clone();
+        let dst = self.quick_translator.to_lang.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.quick_translator.busy = true;
+        self.quick_translator.error = None;
+        self.quick_translator.rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::views::reader::translate_text(
+                &provider,
+                &deepl_key,
+                &lm_endpoint,
+                &lm_model,
+                &text,
+                &src,
+                &dst,
+            );
+            let _ = tx.send(res);
+        });
+    }
+
+    fn show_quick_translator_window(&mut self, ctx: &egui::Context) {
+        // Poll worker result.
+        if let Some(rx) = &self.quick_translator.rx {
+            match rx.try_recv() {
+                Ok(Ok(translated)) => {
+                    self.quick_translator.output = translated;
+                    self.quick_translator.error = None;
+                    self.quick_translator.busy = false;
+                    self.quick_translator.rx = None;
+                }
+                Ok(Err(err)) => {
+                    self.quick_translator.error = Some(err);
+                    self.quick_translator.busy = false;
+                    self.quick_translator.rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.quick_translator.busy = false;
+                    self.quick_translator.rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                }
+            }
+        }
+        let tokens = tokens_for(&self.data.prefs.theme);
+        let mut open = self.quick_translator.open;
+        let mut do_translate = false;
+        let mut do_copy = false;
+        let from_badge = self.quick_translator.from_lang.to_ascii_uppercase();
+        let to_badge = self.quick_translator.to_lang.to_ascii_uppercase();
+        let max_w = (ctx.content_rect().width() - 32.0).clamp(260.0, 440.0);
+        egui::Window::new("Quick Translator")
+            .id(egui::Id::unique("quick-translator-modal"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(max_w, 0.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{from_badge} → {to_badge}"))
+                            .strong()
+                            .small()
+                            .color(tokens.accent),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(&self.data.prefs.translation_provider)
+                                .small()
+                                .color(tokens.muted),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.quick_translator.input)
+                        .hint_text("Type a word or phrase…")
+                        .desired_width(f32::INFINITY),
+                );
+                if self.quick_translator.focus_input {
+                    resp.request_focus();
+                    self.quick_translator.focus_input = false;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    do_translate = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if self.quick_translator.busy {
+                        ui.spinner();
+                        ui.label(egui::RichText::new("Translating…").small().color(tokens.muted));
+                    } else if ui.button("Translate").clicked() {
+                        do_translate = true;
+                    }
+                    if !self.quick_translator.output.is_empty() && ui.button("Copy").clicked() {
+                        do_copy = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        self.quick_translator.open = false;
+                    }
+                });
+                if let Some(err) = &self.quick_translator.error {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(err).small().color(tokens.red));
+                }
+                if !self.quick_translator.output.is_empty() {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(tokens.panel_strong)
+                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let mut text = self.quick_translator.output.clone();
+                            ui.add(
+                                egui::TextEdit::multiline(&mut text)
+                                    .desired_rows(3)
+                                    .desired_width(f32::INFINITY)
+                                    .interactive(true),
+                            );
+                        });
+                }
+            });
+        if !open {
+            self.quick_translator.open = false;
+        }
+        if do_translate {
+            self.trigger_quick_translate();
+        }
+        if do_copy {
+            let copied = self.quick_translator.output.clone();
+            ctx.copy_text(copied);
+            self.set_status("Copied translation.");
+        }
+    }
+
     fn show_update_window(&mut self, ctx: &egui::Context) {
         let Some(latest) = self.update_available.clone() else {
             return;
@@ -1711,10 +1892,12 @@ impl WordHunterApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        // Universal Ctrl+E (AI explain) and F5 (reload) work even inside text inputs.
-        let (ai_explain_key, reload_key, cycle_theme_key, scale_delta) = ctx.input(|i| {
+        // Universal Ctrl+E (AI explain), Ctrl+Shift+M (Quick Translator), and F5 (reload).
+        let (ai_explain_key, quick_tx_key, esc_key, reload_key, cycle_theme_key, scale_delta) = ctx.input(|i| {
             let cmd = i.modifiers.ctrl || i.modifiers.mac_cmd || i.modifiers.command;
             let ai = cmd && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::E);
+            let qtx = cmd && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::M);
+            let esc = i.key_pressed(egui::Key::Escape);
             let f5 = !cmd && !i.modifiers.alt && i.key_pressed(egui::Key::F5);
             let theme_k = cmd && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::T);
             let scale = if cmd && i.modifiers.alt && !i.modifiers.shift {
@@ -1730,8 +1913,20 @@ impl WordHunterApp {
             } else {
                 None
             };
-            (ai, f5, theme_k, scale)
+            (ai, qtx, esc, f5, theme_k, scale)
         });
+        if quick_tx_key {
+            if self.quick_translator.open {
+                self.quick_translator.open = false;
+            } else {
+                self.open_quick_translator(None);
+            }
+            return;
+        }
+        if esc_key && self.quick_translator.open {
+            self.quick_translator.open = false;
+            return;
+        }
         if ai_explain_key {
             self.global_ai_explain_requested = true;
             return;
@@ -2126,6 +2321,8 @@ impl eframe::App for WordHunterApp {
             if crate::android_jni::consume_back_requested() {
                 if self.sidebar_open {
                     self.sidebar_open = false;
+                } else if self.quick_translator.open {
+                    self.quick_translator.open = false;
                 } else if self.reader.bookmarks_modal_open {
                     self.reader.bookmarks_modal_open = false;
                 } else if self.reader.edit_modal_open {
@@ -2746,6 +2943,9 @@ impl eframe::App for WordHunterApp {
         }
         if self.update_available.is_some() {
             self.show_update_window(ui.ctx());
+        }
+        if self.quick_translator.open {
+            self.show_quick_translator_window(ui.ctx());
         }
         crate::profiler::end_frame(ui.ctx());
     }
