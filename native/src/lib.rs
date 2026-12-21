@@ -796,12 +796,161 @@ impl Drop for SingleInstanceGuard {
 }
 
 #[cfg(windows)]
-pub(crate) fn apply_window_appearance(dark: bool, glass: bool, backdrop_id: u8, _win_alpha: u8) {
+static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(windows)]
+fn find_main_hwnd() -> Option<windows::Win32::Foundation::HWND> {
     use std::ffi::c_void;
-    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
-        SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED,
+        EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+    };
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindow(hwnd: HWND) -> i32;
+    }
+
+    let cached = MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed);
+    if cached != 0 {
+        let h = HWND(cached as *mut c_void);
+        if unsafe { IsWindow(h) != 0 && IsWindowVisible(h).as_bool() } {
+            return Some(h);
+        }
+        MAIN_HWND.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    struct Search {
+        pid: u32,
+        hwnd: HWND,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let search = &mut *(lparam.0 as *mut Search);
+        let mut wp = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut wp));
+        if wp != search.pid || !IsWindowVisible(hwnd).as_bool() {
+            return windows::core::BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok()
+            && (rect.right - rect.left) > 200
+            && (rect.bottom - rect.top) > 200
+        {
+            search.hwnd = hwnd;
+            return windows::core::BOOL(0);
+        }
+        windows::core::BOOL(1)
+    }
+
+    let mut search = Search {
+        pid: std::process::id(),
+        hwnd: HWND::default(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut search as *mut Search as isize));
+    }
+    if search.hwnd.0.is_null() {
+        None
+    } else {
+        MAIN_HWND.store(search.hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
+        Some(search.hwnd)
+    }
+}
+
+#[cfg(windows)]
+fn windows_transparency_effects_enabled() -> bool {
+    use std::ffi::c_void;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+    // HKEY_CURRENT_USER = (HKEY)(LONG)0x80000001
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let value: Vec<u16> = "EnableTransparency\0".encode_utf16().collect();
+    let mut data: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    if status == 0 {
+        data != 0
+    } else {
+        true
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_os_transparency_enabled() -> bool {
+    windows_transparency_effects_enabled()
+}
+
+/// Zeroes the Win32 GDI redirection bitmap behind wgpu's DX12 DirectComposition
+/// visual (`BLACKNESS` writes `0x00000000` ARGB so DWM treats uncovered pixels
+/// as fully transparent instead of showing the unzeroed white GDI surface).
+#[cfg(windows)]
+pub(crate) fn clear_window_redirection_surface() -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{HWND, RECT};
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDC(hwnd: HWND) -> *mut c_void;
+        fn ReleaseDC(hwnd: HWND, hdc: *mut c_void) -> i32;
+        fn GetClientRect(hwnd: HWND, lp_rect: *mut RECT) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn PatBlt(hdc: *mut c_void, x: i32, y: i32, w: i32, h: i32, rop: u32) -> i32;
+    }
+    const BLACKNESS: u32 = 0x0000_0042;
+
+    let Some(hwnd) = find_main_hwnd() else {
+        return false;
+    };
+    unsafe {
+        let mut cr = RECT::default();
+        if GetClientRect(hwnd, &mut cr) == 0 {
+            return false;
+        }
+        let w = (cr.right - cr.left).max(0);
+        let h = (cr.bottom - cr.top).max(0);
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let hdc = GetDC(hwnd);
+        if hdc.is_null() {
+            return false;
+        }
+        let _ = PatBlt(hdc, 0, 0, w, h, BLACKNESS);
+        let _ = ReleaseDC(hwnd, hdc);
+    }
+    true
+}
+
+#[cfg(windows)]
+pub(crate) fn apply_window_appearance(dark: bool, glass: bool, backdrop_id: u8, win_alpha: u8) -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED,
     };
 
     #[repr(C)]
@@ -843,6 +992,11 @@ pub(crate) fn apply_window_appearance(dark: bool, glass: bool, backdrop_id: u8, 
         fn DwmExtendFrameIntoClientArea(hwnd: HWND, p_mar_inset: *const Margins) -> i32;
         fn DwmEnableBlurBehindWindow(hwnd: HWND, p_blur_behind: *const DwmBlurBehind) -> i32;
     }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> *mut c_void;
+        fn DeleteObject(ho: *mut c_void) -> i32;
+    }
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
@@ -875,38 +1029,35 @@ pub(crate) fn apply_window_appearance(dark: bool, glass: bool, backdrop_id: u8, 
         set_wca(hwnd, &mut data) != 0
     }
 
-    struct Search {
-        pid: u32,
-        hwnd: HWND,
-    }
-    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
-        let search = &mut *(lparam.0 as *mut Search);
-        let mut wp = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut wp));
-        if wp != search.pid || !IsWindowVisible(hwnd).as_bool() {
-            return windows::core::BOOL(1);
+    unsafe fn enable_empty_rgn_transparency(hwnd: HWND) {
+        let rgn = CreateRectRgn(0, 0, -1, -1);
+        let bb = DwmBlurBehind {
+            dw_flags: 3, // DWM_BB_ENABLE | DWM_BB_BLURREGION
+            f_enable: 1,
+            h_rgn_blur: rgn,
+            f_transition_on_maximized: 0,
+        };
+        let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+        if !rgn.is_null() {
+            let _ = DeleteObject(rgn);
         }
-        let mut rect = windows::Win32::Foundation::RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_ok()
-            && (rect.right - rect.left) > 200
-            && (rect.bottom - rect.top) > 200
-        {
-            search.hwnd = hwnd;
-            return windows::core::BOOL(0);
-        }
-        windows::core::BOOL(1)
     }
 
-    unsafe {
-        let mut search = Search {
-            pid: std::process::id(),
-            hwnd: HWND::default(),
+    unsafe fn disable_blur_behind(hwnd: HWND) {
+        let bb = DwmBlurBehind {
+            dw_flags: 1, // DWM_BB_ENABLE
+            f_enable: 0,
+            h_rgn_blur: std::ptr::null_mut(),
+            f_transition_on_maximized: 0,
         };
-        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut search as *mut Search as isize));
-        if search.hwnd.0.is_null() {
-            return;
-        }
-        let hwnd = search.hwnd;
+        let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+    }
+
+    let Some(hwnd) = find_main_hwnd() else {
+        return false;
+    };
+
+    unsafe {
         const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
         const DWMWA_BORDER_COLOR: u32 = 34;
         const DWMWA_CAPTION_COLOR: u32 = 35;
@@ -930,32 +1081,55 @@ pub(crate) fn apply_window_appearance(dark: bool, glass: bool, backdrop_id: u8, 
                 (&dark_val as *const i32).cast(),
                 std::mem::size_of::<i32>() as u32,
             );
-            if crate::app::os_glass_blur_supported() {
-                // Disable winit's legacy empty-region DwmEnableBlurBehindWindow so Win11 Acrylic applies cleanly.
-                let bb = DwmBlurBehind {
-                    dw_flags: 1, // DWM_BB_ENABLE
-                    f_enable: 0,
-                    h_rgn_blur: std::ptr::null_mut(),
-                    f_transition_on_maximized: 0,
-                };
-                let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
-                let margins = Margins {
-                    left: -1,
-                    right: -1,
-                    top: -1,
-                    bottom: -1,
-                };
-                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-                let backdrop: i32 = DWMSBT_TRANSIENTWINDOW;
-                let hr = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_SYSTEMBACKDROP_TYPE,
-                    (&backdrop as *const i32).cast(),
-                    std::mem::size_of::<i32>() as u32,
-                );
-                if hr < 0 && !set_accent_policy(hwnd, true) {
-                    crate::app::set_os_glass_blur_supported(false);
+            if crate::app::os_glass_blur_supported() && win_alpha < 254 {
+                if windows_transparency_effects_enabled() {
+                    // Disable winit's legacy empty-region DwmEnableBlurBehindWindow so Win11 Acrylic applies cleanly.
+                    disable_blur_behind(hwnd);
+                    let margins = Margins {
+                        left: -1,
+                        right: -1,
+                        top: -1,
+                        bottom: -1,
+                    };
+                    let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+                    let backdrop: i32 = DWMSBT_TRANSIENTWINDOW;
+                    let hr = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_SYSTEMBACKDROP_TYPE,
+                        (&backdrop as *const i32).cast(),
+                        std::mem::size_of::<i32>() as u32,
+                    );
+                    if hr < 0 && !set_accent_policy(hwnd, true) {
+                        let zero_margins = Margins {
+                            left: 0,
+                            right: 0,
+                            top: 0,
+                            bottom: 0,
+                        };
+                        let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
+                        enable_empty_rgn_transparency(hwnd);
+                    }
+                } else {
+                    // OS Transparency Effects are disabled: DWM Acrylic/WCA would force an opaque slab.
+                    // Use pure per-pixel DirectComposition alpha translucency instead.
+                    let backdrop: i32 = DWMSBT_NONE;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_SYSTEMBACKDROP_TYPE,
+                        (&backdrop as *const i32).cast(),
+                        std::mem::size_of::<i32>() as u32,
+                    );
+                    let _ = set_accent_policy(hwnd, false);
+                    let margins = Margins {
+                        left: 0,
+                        right: 0,
+                        top: 0,
+                        bottom: 0,
+                    };
+                    let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+                    enable_empty_rgn_transparency(hwnd);
                 }
+                let _ = clear_window_redirection_surface();
             } else {
                 let backdrop: i32 = DWMSBT_NONE;
                 let hr = DwmSetWindowAttribute(
@@ -974,6 +1148,7 @@ pub(crate) fn apply_window_appearance(dark: bool, glass: bool, backdrop_id: u8, 
                     bottom: 0,
                 };
                 let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+                disable_blur_behind(hwnd);
             }
             let caption_color: u32 = DWMWA_COLOR_DEFAULT;
             let border_color: u32 = match backdrop_id {
@@ -1018,6 +1193,7 @@ pub(crate) fn apply_window_appearance(dark: bool, glass: bool, backdrop_id: u8, 
                 bottom: 0,
             };
             let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            disable_blur_behind(hwnd);
             let default_col: u32 = DWMWA_COLOR_DEFAULT;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -1033,6 +1209,7 @@ pub(crate) fn apply_window_appearance(dark: bool, glass: bool, backdrop_id: u8, 
             );
         }
     }
+    true
 }
 
 #[cfg(not(target_os = "android"))]

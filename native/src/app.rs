@@ -508,11 +508,11 @@ fn paint_kde_glass_backdrop(
     let h = rect.height().max(1.0);
     let diag = (w * w + h * h).sqrt();
     let (base_a, orb_scale, wash_hi, wash_mid): (u8, f32, u8, u8) =
-        if cfg!(target_os = "android") || !os_glass_blur_supported() {
+        if cfg!(target_os = "android") || !os_glass_blur_supported() || window_opacity >= 0.995 {
             (255, 1.0, 16, 6)
         } else {
             let t = ((window_opacity.clamp(0.20, 1.0) - 0.20) / 0.80).clamp(0.0, 1.0);
-            let veil = 0.42 + t * 0.34;
+            let veil = 0.36 + t * 0.54;
             ((veil * 255.0).round() as u8, 0.28 + t * 0.28, 10, 4)
         };
     let with_a = |hex: u32| {
@@ -1057,7 +1057,15 @@ pub struct WordHunterApp {
     pub(crate) last_applied_theme: Option<(String, bool)>,
     last_applied_glass: Option<(u32, u8)>,
     #[cfg(windows)]
-    last_win_appearance: Option<(bool, bool, u8, u8)>,
+    last_win_appearance: Option<(bool, bool, u8, bool, bool)>,
+    #[cfg(windows)]
+    last_glass_surface_key: Option<(u32, u32, u32)>,
+    #[cfg(windows)]
+    glass_clear_frames_left: u8,
+    #[cfg(windows)]
+    last_win_focused: bool,
+    #[cfg(windows)]
+    last_os_trans_check: Option<(std::time::Instant, bool)>,
     /// Cached topbar vocabulary summary `(lang, data_rev, total_non_ignored, known, learning, session_added)`.
     topbar_counts_cache: Option<(String, u64, usize, usize, usize, usize)>,
     /// Vocabulary keys already present at app boot / last full data replace (used by
@@ -1737,6 +1745,14 @@ impl WordHunterApp {
             last_applied_glass: None,
             #[cfg(windows)]
             last_win_appearance: None,
+            #[cfg(windows)]
+            last_glass_surface_key: None,
+            #[cfg(windows)]
+            glass_clear_frames_left: 0,
+            #[cfg(windows)]
+            last_win_focused: false,
+            #[cfg(windows)]
+            last_os_trans_check: None,
             topbar_counts_cache: None,
             initial_vocab_keys,
             global_ai_explain_requested: false,
@@ -3044,7 +3060,10 @@ pub(crate) fn paint_flag(painter: &egui::Painter, rect: egui::Rect, code: &str) 
 impl eframe::App for WordHunterApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         #[cfg(not(target_os = "android"))]
-        if self.data.prefs.theme == "glass" && os_glass_blur_supported() {
+        if self.data.prefs.theme == "glass"
+            && os_glass_blur_supported()
+            && self.data.prefs.glass_window_opacity < 0.995
+        {
             return [0.0, 0.0, 0.0, 0.0];
         }
         tokens_for(&self.data.prefs.theme).bg.to_normalized_gamma_f32()
@@ -3107,16 +3126,60 @@ impl eframe::App for WordHunterApp {
         let tokens = tokens_for(&theme);
         #[cfg(windows)]
         {
-            let win_alpha = if tokens.glass {
-                (self.data.prefs.glass_window_opacity.clamp(0.20, 1.0) * 255.0).round() as u8
-            } else {
-                255
+            let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+            let focus_gained = focused && !self.last_win_focused;
+            let os_trans = match self.last_os_trans_check {
+                Some((when, val))
+                    if !focus_gained && when.elapsed() < std::time::Duration::from_secs(2) =>
+                {
+                    val
+                }
+                _ => {
+                    let val = crate::windows_os_transparency_enabled();
+                    self.last_os_trans_check = Some((std::time::Instant::now(), val));
+                    val
+                }
             };
-            let key = (tokens.dark, tokens.glass, glass_bd_id, win_alpha);
+            let opaque_100 = !tokens.glass || self.data.prefs.glass_window_opacity >= 0.995;
+            let win_alpha = if opaque_100 {
+                255
+            } else {
+                (self.data.prefs.glass_window_opacity.clamp(0.20, 1.0) * 255.0).round() as u8
+            };
+            let key = (tokens.dark, tokens.glass, glass_bd_id, opaque_100, os_trans);
             if self.last_win_appearance != Some(key) {
-                crate::apply_window_appearance(tokens.dark, tokens.glass, glass_bd_id, win_alpha);
-                self.last_win_appearance = Some(key);
+                let applied =
+                    crate::apply_window_appearance(tokens.dark, tokens.glass, glass_bd_id, win_alpha);
+                if applied {
+                    self.last_win_appearance = Some(key);
+                    if tokens.glass && !opaque_100 {
+                        self.glass_clear_frames_left = 4;
+                    }
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
             }
+            if tokens.glass && !opaque_100 && os_glass_blur_supported() {
+                let rect = ctx.content_rect();
+                let ppp = ctx.pixels_per_point().max(0.5);
+                let phys_w = (rect.width() * ppp).round().max(0.0) as u32;
+                let phys_h = (rect.height() * ppp).round().max(0.0) as u32;
+                let surf_key = (phys_w, phys_h, ppp.to_bits());
+                if self.last_glass_surface_key != Some(surf_key)
+                    || focus_gained
+                    || self.glass_clear_frames_left > 0
+                {
+                    if crate::clear_window_redirection_surface() {
+                        self.last_glass_surface_key = Some(surf_key);
+                        self.glass_clear_frames_left =
+                            self.glass_clear_frames_left.saturating_sub(1);
+                        if self.glass_clear_frames_left > 0 {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+                        }
+                    }
+                }
+            }
+            self.last_win_focused = focused;
         }
         if tokens.glass {
             paint_kde_glass_backdrop(
