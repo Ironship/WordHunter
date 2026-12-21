@@ -1,0 +1,183 @@
+name: Packaging
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Packaging target to validate
+        required: false
+        type: choice
+        default: all
+        options: [all, snap, aur, nix, scoop, chocolatey]
+  pull_request:
+    paths:
+      - snap/**
+      - packaging/**
+      - .github/workflows/packaging.yml
+      - .github/scripts/validate-*.sh
+      - .github/scripts/smoke-gui.sh
+  push:
+    branches:
+      - main
+    paths:
+      - snap/**
+      - packaging/**
+      - .github/workflows/packaging.yml
+      - .github/scripts/validate-*.sh
+      - .github/scripts/smoke-gui.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packaging-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  snap:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'snap' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./.github/scripts/validate-snap.sh --verify-source
+      - id: snapcraft
+        uses: snapcore/action-build@3bdaa03e1ba6bf59a65f84a751d943d549a54e79
+        with:
+          build-info: true
+          snapcraft-channel: 9.x/stable
+      - uses: actions/upload-artifact@v4
+        with:
+          name: word-hunter-snap-${{ github.sha }}
+          path: ${{ steps.snapcraft.outputs.snap }}
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+      - run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes squashfs-tools xvfb
+      - run: ./.github/scripts/validate-snap.sh --test "${{ steps.snapcraft.outputs.snap }}"
+
+  aur:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'aur' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: archlinux:base-devel
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: pacman -Sy --noconfirm --disable-download-timeout --needed appstream dbus desktop-file-utils namcap sudo xorg-server-xvfb
+      - run: ./.github/scripts/validate-aur.sh
+
+  nix:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'nix' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      NIXPKGS_COMMIT: 2ed212fb5baa53d54fe7b4d50364ef9ab28c71c7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@b4b293eae0b79aac8a161bb32925a5508c9cca93
+        with:
+          nix_path: nixpkgs=https://github.com/NixOS/nixpkgs/archive/2ed212fb5baa53d54fe7b4d50364ef9ab28c71c7.tar.gz
+          enable_kvm: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends appstream dbus-x11 desktop-file-utils jq xvfb
+      - run: ./.github/scripts/validate-nix.sh
+
+  scoop:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'scoop' }}
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $manifest = Get-Content -LiteralPath "packaging/scoop/wordhunter.json" -Raw | ConvertFrom-Json
+          if ($manifest.architecture.'64bit'.hash -notmatch '^[0-9a-f]{64}$') { throw "Invalid Scoop SHA-256" }
+          $expectedUrl = "https://github.com/Ironship/WordHunter/releases/download/WordHunter$($manifest.version)/Word.Hunter.portable.zip"
+          if ($manifest.architecture.'64bit'.url -ne $expectedUrl) { throw "Scoop URL does not match version $($manifest.version)" }
+
+          $scoopRoot = Join-Path $env:RUNNER_TEMP "scoop-source"
+          git init --quiet $scoopRoot
+          git -C $scoopRoot remote add origin https://github.com/ScoopInstaller/Scoop.git
+          git -C $scoopRoot fetch --quiet --depth 1 origin b588a06e41d920d2123ec70aee682bae14935939
+          git -C $scoopRoot checkout --quiet FETCH_HEAD
+          & (Join-Path $scoopRoot "bin/checkver.ps1") -App wordhunter -Dir (Resolve-Path "packaging/scoop")
+          if ($LASTEXITCODE -ne 0) { throw "Scoop checkver failed ($LASTEXITCODE)" }
+
+          $archive = Join-Path $env:RUNNER_TEMP "Word.Hunter.portable.zip"
+          curl.exe --fail --location --retry 3 --output $archive $manifest.architecture.'64bit'.url
+          if ($LASTEXITCODE -ne 0) { throw "Download failed ($LASTEXITCODE)" }
+          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $manifest.architecture.'64bit'.hash) { throw "SHA-256 mismatch: $actualHash" }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($archive)
+          try {
+            $entries = @($zip.Entries | ForEach-Object FullName)
+            foreach ($req in @("wordhunter-native.exe", "LICENSE", "THIRD-PARTY-NOTICES.md")) {
+              if ($req -notin $entries) { throw "Missing $req in portable ZIP" }
+            }
+          } finally { $zip.Dispose() }
+
+  chocolatey:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'chocolatey' }}
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          [xml]$nuspec = Get-Content -LiteralPath "packaging/chocolatey/wordhunter.nuspec" -Raw
+          $version = $nuspec.package.metadata.version
+          $installScript = Get-Content -LiteralPath "packaging/chocolatey/tools/chocolateyInstall.ps1" -Raw
+          $expectedUrl = "https://github.com/Ironship/WordHunter/releases/download/WordHunter$version/Word.Hunter.Setup.exe"
+          if ($installScript -notmatch [regex]::Escape($expectedUrl)) { throw "Chocolatey URL mismatch for $version" }
+          if ($installScript -notmatch "checksum64\s*=\s*'[0-9a-f]{64}'") { throw "Missing lowercase SHA-256 checksum" }
+
+          $out = Join-Path $env:RUNNER_TEMP "chocolatey-package"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          choco pack "packaging/chocolatey/wordhunter.nuspec" --outputdirectory $out --limit-output
+          if ($LASTEXITCODE -ne 0) { throw "choco pack failed ($LASTEXITCODE)" }
+
+          choco install wordhunter --version $version --source $out --yes --no-progress --limit-output
+          if ($LASTEXITCODE -ne 0) { throw "choco install failed ($LASTEXITCODE)" }
+          choco upgrade wordhunter --version $version --source $out --force --yes --no-progress --limit-output
+          if ($LASTEXITCODE -ne 0) { throw "choco upgrade failed ($LASTEXITCODE)" }
+
+          $roots = @(
+            "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
+            "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
+            "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*"
+          )
+          if (-not (Get-ItemProperty -Path $roots -ErrorAction SilentlyContinue | Where-Object DisplayName -Like "Word Hunter*")) {
+            throw "Word Hunter not registered after install"
+          }
+      - if: ${{ always() }}
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath (Join-Path $env:ChocolateyInstall "lib\wordhunter")) {
+            choco uninstall wordhunter --yes --no-progress --limit-output
+            if ($LASTEXITCODE -ne 0) { throw "choco uninstall failed ($LASTEXITCODE)" }
+          }
+          $roots = @(
+            "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
+            "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
+            "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*"
+          )
+          if (Get-ItemProperty -Path $roots -ErrorAction SilentlyContinue | Where-Object DisplayName -Like "Word Hunter*") {
+            throw "Word Hunter remains registered after uninstall"
+          }

@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: git diff --check
+      - uses: ./.github/actions/setup-linux-native
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: clippy
+      - run: cargo check --manifest-path native/Cargo.toml --bin wordhunter-native
+      - run: cargo clippy --manifest-path native/Cargo.toml --bin wordhunter-native
+
+  native-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-android
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: aarch64-linux-android
+      - run: cargo check --manifest-path native/Cargo.toml --lib --target aarch64-linux-android
+
+  web-and-i18n:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: node scripts/validate-json-i18n.mjs
+      - run: npm run check:frontend
+      - run: node --experimental-vm-modules --test frontend-tests/shared/*.test.js frontend-tests/desktop/*.test.js frontend-tests/android/*.test.js

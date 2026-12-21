@@ -1,0 +1,48 @@
+name: Set up Android SDK and NDK
+description: Install JDK 17, Android SDK/NDK, cross-compile env vars, and optionally cargo-apk.
+
+inputs:
+  api-level:
+    description: Android platform and build-tools major version
+    required: false
+    default: "35"
+  ndk-version:
+    description: Android NDK version
+    required: false
+    default: "27.0.12077973"
+  install-cargo-apk:
+    description: Install pinned cargo-apk CLI
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: "17"
+    - uses: android-actions/setup-android@40fd30fb8d7440372e1316f5d1809ec01dcd3699
+      with:
+        packages: platform-tools
+    - shell: bash
+      env:
+        API_LEVEL: ${{ inputs.api-level }}
+        NDK_VERSION: ${{ inputs.ndk-version }}
+      run: |
+        set -euo pipefail
+        sdkmanager "platform-tools" "platforms;android-${API_LEVEL}" "build-tools;${API_LEVEL}.0.0" "ndk;${NDK_VERSION}"
+        ndk_home="${ANDROID_HOME}/ndk/${NDK_VERSION}"
+        ndk_bin="${ndk_home}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+        {
+          echo "ANDROID_SDK_ROOT=${ANDROID_HOME}"
+          echo "ANDROID_NDK_HOME=${ndk_home}"
+          echo "NDK_HOME=${ndk_home}"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${ndk_bin}/aarch64-linux-android24-clang"
+          echo "CC_aarch64_linux_android=${ndk_bin}/aarch64-linux-android24-clang"
+          echo "CXX_aarch64_linux_android=${ndk_bin}/aarch64-linux-android24-clang++"
+          echo "AR_aarch64_linux_android=${ndk_bin}/llvm-ar"
+        } >> "$GITHUB_ENV"
+    - if: ${{ inputs.install-cargo-apk == 'true' }}
+      shell: bash
+      run: cargo install cargo-apk --version 0.10.0 --locked

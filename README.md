@@ -427,15 +427,16 @@ Three GitHub Actions pipelines cover the repository:
 
 | Pipeline | Trigger | Purpose |
 | --- | --- | --- |
-| `validate.yml` | every PR, pushes to `main` / `feat/**` / `release/**`, manual | the core gate (same checks as `scripts/validate.sh`) |
-| `packaging-validation.yml` | PRs, pushes to `main`, manual — path-scoped per job | builds and smoke-tests each store recipe: Snap, Flatpak, AUR, Nix, Scoop, Chocolatey |
-| `artifact-validation.yml` | manual (`Actions → Release artifact validation → Run workflow`) | full release pipeline: signs and validates APK/AAB, Windows installer + portable, macOS DMG, Flatpak, AppImage, DEB, then attaches them to a draft release |
+| `ci.yml` | every PR, pushes to `main`, manual | native desktop `check`/`clippy`, Android `aarch64` `check`, web/i18n tests |
+| `packaging.yml` | PRs & pushes touching `snap/` or `packaging/`, manual | builds and smoke-tests each store recipe: Snap, AUR, Nix, Scoop, Chocolatey |
+| `release.yml` | version tags (`WordHunter*`) or manual | builds and smoke-tests Windows, macOS, Linux, and Android native artifacts, generates `SHA256SUMS.txt`, and publishes the release |
 
-To cut a release: create the release as a **draft** on the target tag, run
-`artifact-validation.yml` with `release_tag=<tag>` (optionally tick
-*Skip the Flatpak build* during Flathub outages). Every platform builds in
-parallel; a single failed platform no longer blocks the others' assets. The
-draft publishes automatically only when all platforms succeed.
+To cut a release: push a `WordHunter<version>` tag (or dispatch `release.yml`
+with `release_tag=<tag>`, or leave it empty for a dry-run build). If the draft
+release does not exist yet, `release.yml` creates it automatically using
+`docs/releases/<version>.md`. When all four platforms succeed, the release is
+published automatically (`--prerelease` for tags with `-`, `--latest` for stable
+tags).
 
 ```powershell
 .\scripts\build.bat test         # run shared, desktop, and Android frontend tests

@@ -10,8 +10,8 @@ packaging files under `0BSD`, as recommended by the AUR submission guidance.
 
 ## Validation
 
-The `AUR package validation` GitHub Actions workflow starts from a
-digest-pinned official Arch Linux `base-devel` container. It:
+The `Packaging` GitHub Actions workflow (`.github/workflows/packaging.yml`, job `aur`, using `.github/scripts/validate-aur.sh`) starts from an
+official Arch Linux `base-devel` container. It:
 
 1. regenerates `.SRCINFO` and requires an exact match;
 2. downloads the stable AppImage and verifies its pinned SHA-256;

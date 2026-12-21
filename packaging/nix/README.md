@@ -22,7 +22,7 @@ Because this expression wraps upstream native binaries, its metadata declares
 
 ## CI validation
 
-`.github/workflows/packaging-validation.yml` (job `nix`) installs Nix only on a disposable GitHub
+`.github/workflows/packaging.yml` (job `nix`, using `.github/scripts/validate-nix.sh`) installs Nix only on a disposable GitHub
 Actions runner. It pins both the installer action and the exact `nixpkgs`
 revision used for evaluation and building. The workflow:
 

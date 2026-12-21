@@ -53,7 +53,7 @@ connections.
 
 ## CI validation
 
-`.github/workflows/packaging-validation.yml` (job `snap`) is build-only. On an Ubuntu 24.04
+`.github/workflows/packaging.yml` (job `snap`, using `.github/scripts/validate-snap.sh`) is build-only. On an Ubuntu 24.04
 GitHub-hosted runner it:
 
 1. builds the Snap with the official Snapcraft build action, pinned to its
