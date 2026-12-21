@@ -1,6 +1,6 @@
 name: word-hunter
 base: core24
-version: '1.1.6'
+version: '1.2.0'
 summary: Local-first reader and vocabulary trainer
 description: |
   Read real texts, save vocabulary with its original context, and review it
@@ -34,7 +34,7 @@ plugs:
 
 apps:
   word-hunter:
-    command: usr/bin/word-hunter-rustified
+    command: usr/bin/wordhunter-native
     desktop: usr/share/applications/word-hunter.desktop
     common-id: com.wordhunter.app
     extensions: [gnome]
@@ -57,35 +57,41 @@ apps:
 parts:
   word-hunter:
     plugin: dump
-    source: https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.6/word-hunter_1.1.6_amd64.deb
+    source: https://github.com/Ironship/WordHunter/releases/download/WordHunter1.2.0/word-hunter_1.2.0_amd64.deb
     source-type: deb
-    source-checksum: sha256/4d506878e412b5b87246f4358a699db6f296763b844a52bb3e43513836b7485a
+    source-checksum: sha256/6bc82dd94f23b6ff66aed1bc38f2dc10b2a1d87bf669400be724c8e88f454a63
     stage-packages:
       - dbus-daemon
       - dbus-session-bus-common
-      - gstreamer1.0-plugins-base
-      - gstreamer1.0-plugins-good
       - poppler-utils
-      - calibre
       # Runs the pinned yt-dlp of the part below.
       - python3
-      - libxdo3
+      - libasound2t64
     override-build: |
       craftctl default
 
-      desktop="$CRAFT_PART_INSTALL/usr/share/applications/Word Hunter.desktop"
+      desktop="$CRAFT_PART_INSTALL/usr/share/applications/com.wordhunter.app.desktop"
       canonical_desktop="$CRAFT_PART_INSTALL/usr/share/applications/word-hunter.desktop"
-      appstream="$CRAFT_PART_INSTALL/usr/share/metainfo/com.wordhunter.app.metainfo.xml"
       test -f "$desktop"
-      test -f "$appstream"
       mv "$desktop" "$canonical_desktop"
       sed -i \
         -e 's|^Exec=.*$|Exec=word-hunter|' \
         -e 's|^Icon=.*$|Icon=${SNAP}/usr/share/icons/hicolor/256x256/apps/com.wordhunter.app.png|' \
         "$canonical_desktop"
+
+  metainfo:
+    # The 1.2.0 native .deb does not ship AppStream metainfo yet; stage it from
+    # the repository template and rewrite the desktop/binary references.
+    plugin: nil
+    source: packaging/linux
+    source-type: local
+    override-build: |
+      install -Dm644 "$CRAFT_PART_SRC/com.wordhunter.app.metainfo.xml" \
+        "$CRAFT_PART_INSTALL/usr/share/metainfo/com.wordhunter.app.metainfo.xml"
       sed -i \
         -e 's|<launchable type="desktop-id">[^<]*</launchable>|<launchable type="desktop-id">word-hunter.desktop</launchable>|' \
-        "$appstream"
+        -e 's|<binary>word-hunter-rustified</binary>|<binary>wordhunter-native</binary>|' \
+        "$CRAFT_PART_INSTALL/usr/share/metainfo/com.wordhunter.app.metainfo.xml"
 
   yt-dlp:
     # The upstream release from PyPI, pinned. Noble's yt-dlp package is too

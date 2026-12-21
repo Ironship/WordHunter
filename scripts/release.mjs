@@ -20,6 +20,7 @@
 //     "debian": ["...", "..."],                        // optional, defaults to highlights
 //     "fastlane": "..."                                // Play/F-Droid changelog body
 //   }
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -204,9 +205,23 @@ async function pinStores(version) {
   const pinUrls = (text) => text
     .replace(new RegExp(`releases/(download|tag)/WordHunter${anyVersion}`, "g"), `releases/$1/${tag(version)}`)
     .replace(new RegExp(`(blob|tree)/WordHunter${anyVersion}`, "g"), `$1/${tag(version)}`)
+    .replace(new RegExp(`Ironship/WordHunter/WordHunter${anyVersion}`, "g"), `Ironship/WordHunter/${tag(version)}`)
     .replace(new RegExp(`@WordHunter${anyVersion}`, "g"), `@${tag(version)}`)
     .replace(new RegExp(`word-hunter_${anyVersion}_amd64`, "g"), `word-hunter_${version}_amd64`)
     .replace(new RegExp(`WordHunter-${anyVersion}-(x86_64|aarch64)`, "g"), `WordHunter-${version}-$1`);
+
+  let metainfoSha256 = null;
+  if (option("--digests")) {
+    metainfoSha256 = createHash("sha256")
+      .update(readFileSync(join(root, "packaging/linux/com.wordhunter.app.metainfo.xml")))
+      .digest("hex");
+  } else {
+    const metainfoResponse = await fetch(`https://raw.githubusercontent.com/${REPO}/${tag(version)}/packaging/linux/com.wordhunter.app.metainfo.xml`);
+    if (metainfoResponse.ok) {
+      const metainfoBytes = Buffer.from(await metainfoResponse.arrayBuffer());
+      metainfoSha256 = createHash("sha256").update(metainfoBytes).digest("hex");
+    }
+  }
 
   write(
     "snap/snapcraft.yaml",
@@ -226,6 +241,7 @@ async function pinStores(version) {
   scoop.version = version;
   scoop.architecture["64bit"].url = download(version, "Word.Hunter.portable.zip");
   scoop.architecture["64bit"].hash = zip.sha256;
+  scoop.shortcuts = [["wordhunter-native.exe", "Word Hunter"]];
   write("packaging/scoop/wordhunter.json", `${JSON.stringify(scoop, null, 4)}\n`);
 
   // The four Chocolatey files must name the same URL and digest.
@@ -245,30 +261,36 @@ async function pinStores(version) {
     );
   }
 
-  write(
-    "packaging/aur/PKGBUILD",
-    read("packaging/aur/PKGBUILD")
-      .replace(/^pkgver=.+$/m, `pkgver=${version}`)
-      .replace(/^pkgrel=.+$/m, "pkgrel=1")
-      .replace(/sha256sums_x86_64=\('[^']*'\)/, `sha256sums_x86_64=('${appImage.sha256}')`),
-  );
-  write(
-    "packaging/aur/.SRCINFO",
-    pinUrls(read("packaging/aur/.SRCINFO"))
-      .replace(/pkgver = .+/, `pkgver = ${version}`)
-      .replace(/pkgrel = .+/, "pkgrel = 1")
-      .replace(/provides = wordhunter=.+/, `provides = wordhunter=${version}`)
-      .replace(/sha256sums_x86_64 = .+/, `sha256sums_x86_64 = ${appImage.sha256}`),
-  );
+  let pkgbuild = read("packaging/aur/PKGBUILD")
+    .replace(/^pkgver=.+$/m, `pkgver=${version}`)
+    .replace(/^pkgrel=.+$/m, "pkgrel=1")
+    .replace(/sha256sums_x86_64=\('[^']*'\)/, `sha256sums_x86_64=('${appImage.sha256}')`);
+  if (metainfoSha256 && /^sha256sums=\('/m.test(pkgbuild)) {
+    pkgbuild = pkgbuild.replace(/^sha256sums=\('[^']*'\)/m, `sha256sums=('${metainfoSha256}')`);
+  }
+  write("packaging/aur/PKGBUILD", pkgbuild);
+
+  let srcinfo = pinUrls(read("packaging/aur/.SRCINFO"))
+    .replace(/pkgver = .+/, `pkgver = ${version}`)
+    .replace(/pkgrel = .+/, "pkgrel = 1")
+    .replace(/provides = wordhunter=.+/, `provides = wordhunter=${version}`)
+    .replace(/wordhunter-\d+\.\d+\.\d+(?:-rc\.\d+)?\.metainfo\.xml/g, `wordhunter-${version}.metainfo.xml`)
+    .replace(/sha256sums_x86_64 = .+/, `sha256sums_x86_64 = ${appImage.sha256}`);
+  if (metainfoSha256 && /^\tsha256sums = /m.test(srcinfo)) {
+    srcinfo = srcinfo.replace(/^\tsha256sums = .+$/m, `\tsha256sums = ${metainfoSha256}`);
+  }
+  write("packaging/aur/.SRCINFO", srcinfo);
 
   // Nix takes the same SHA-256 as an SRI hash.
   const sri = `sha256-${Buffer.from(appImage.sha256, "hex").toString("base64")}`;
-  write(
-    "packaging/nix/package.nix",
-    read("packaging/nix/package.nix")
-      .replace(/version = "[^"]+";/, `version = "${version}";`)
-      .replace(/hash = "sha256-[^"]+";/, `hash = "${sri}";`),
-  );
+  let nix = read("packaging/nix/package.nix")
+    .replace(/version = "[^"]+";/, `version = "${version}";`)
+    .replace(/(src = fetchurl \{[\s\S]*?hash = )"sha256-[^"]+";/, `$1"${sri}";`);
+  if (metainfoSha256 && /metainfo = fetchurl \{/.test(nix)) {
+    const metainfoSri = `sha256-${Buffer.from(metainfoSha256, "hex").toString("base64")}`;
+    nix = nix.replace(/(metainfo = fetchurl \{[\s\S]*?hash = )"sha256-[^"]+";/, `$1"${metainfoSri}";`);
+  }
+  write("packaging/nix/package.nix", nix);
 
   // README: versioned download links, CLI examples and release status. The
   // unversioned assets use releases/latest and need no edit.

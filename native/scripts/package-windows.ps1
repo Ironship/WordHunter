@@ -60,6 +60,11 @@ New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 $OutputDir = (Resolve-Path -LiteralPath $OutputDir).Path
 
 $requiredFiles = @("wordhunter-native.exe", "LICENSE", "THIRD-PARTY-NOTICES.md") + $runtimeDlls
+$licenseHtml = Join-Path $repoRoot "THIRD-PARTY-LICENSES.html"
+if (Test-Path -LiteralPath $licenseHtml) {
+    Copy-Item -LiteralPath $licenseHtml -Destination (Join-Path $stageDir "THIRD-PARTY-LICENSES.html") -Force
+    $requiredFiles += "THIRD-PARTY-LICENSES.html"
+}
 
 $zipOut = Join-Path $OutputDir "Word.Hunter.portable.zip"
 if (Test-Path -LiteralPath $zipOut) {

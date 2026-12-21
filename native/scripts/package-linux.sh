@@ -53,11 +53,16 @@ StartupWMClass=Word Hunter
 EOF
 desktop-file-validate "$DESKTOP_FILE"
 
+METAINFO_FILE="$WORK_DIR/com.wordhunter.app.metainfo.xml"
+sed 's|<binary>word-hunter-rustified</binary>|<binary>wordhunter-native</binary>|' \
+  "$REPO_ROOT/packaging/linux/com.wordhunter.app.metainfo.xml" > "$METAINFO_FILE"
+
 # --- .deb package ---
 DEB_ROOT="$WORK_DIR/deb-root"
 mkdir -p "$DEB_ROOT/DEBIAN" \
   "$DEB_ROOT/usr/bin" \
   "$DEB_ROOT/usr/share/applications" \
+  "$DEB_ROOT/usr/share/metainfo" \
   "$DEB_ROOT/usr/share/doc/word-hunter"
 
 install -m 0755 "$BIN" "$DEB_ROOT/usr/bin/wordhunter-native"
@@ -66,6 +71,7 @@ if [[ -d "$REPO_ROOT/src-tauri/ocr-runtime" ]]; then
   cp -r "$REPO_ROOT/src-tauri/ocr-runtime" "$DEB_ROOT/usr/lib/wordhunter-native/ocr-runtime"
 fi
 install -m 0644 "$DESKTOP_FILE" "$DEB_ROOT/usr/share/applications/com.wordhunter.app.desktop"
+install -m 0644 "$METAINFO_FILE" "$DEB_ROOT/usr/share/metainfo/com.wordhunter.app.metainfo.xml"
 
 for sz in 32 48 64 128 256; do
   icon_dir="$DEB_ROOT/usr/share/icons/hicolor/${sz}x${sz}/apps"
@@ -114,12 +120,14 @@ chmod 0755 "$APPIMAGETOOL"
 APPDIR="$WORK_DIR/WordHunter.AppDir"
 mkdir -p "$APPDIR/usr/bin" \
   "$APPDIR/usr/share/applications" \
+  "$APPDIR/usr/share/metainfo" \
   "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
   "$APPDIR/usr/share/doc/word-hunter"
 
 install -m 0755 "$BIN" "$APPDIR/usr/bin/wordhunter-native"
 install -m 0644 "$DESKTOP_FILE" "$APPDIR/com.wordhunter.app.desktop"
 install -m 0644 "$DESKTOP_FILE" "$APPDIR/usr/share/applications/com.wordhunter.app.desktop"
+install -m 0644 "$METAINFO_FILE" "$APPDIR/usr/share/metainfo/com.wordhunter.app.metainfo.xml"
 install -m 0644 "$REPO_ROOT/src/assets/icon-256.png" "$APPDIR/com.wordhunter.app.png"
 install -m 0644 "$REPO_ROOT/src/assets/icon-256.png" "$APPDIR/.DirIcon"
 install -m 0644 "$REPO_ROOT/src/assets/icon-256.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/com.wordhunter.app.png"

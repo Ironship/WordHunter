@@ -55,7 +55,7 @@ overlays, and Android Pocket touch gestures.
 | Platform | Recommended download | Other supported option |
 | --- | --- | --- |
 | **Windows** | [Installer (`.exe`)](https://github.com/Ironship/WordHunter/releases/latest/download/Word.Hunter.Setup.exe) | [Portable ZIP](https://github.com/Ironship/WordHunter/releases/latest/download/Word.Hunter.portable.zip) |
-| **Android** | [Word Hunter Pocket APK](https://github.com/Ironship/WordHunter/releases/latest/download/Word.Hunter.Pocket.release.apk) | Installs side-by-side with 1.1.x Pocket (`com.wordhunter.native`) · [F-Droid: packaging requested](https://gitlab.com/fdroid/rfp/-/work_items/4109) |
+| **Android** | [Word Hunter Pocket APK](https://github.com/Ironship/WordHunter/releases/latest/download/Word.Hunter.Pocket.release.apk) | Installs side-by-side with 1.1.x Pocket (`com.wordhunter.native`) · [F-Droid (`com.wordhunter.pocket`)](https://f-droid.org/packages/com.wordhunter.pocket/) |
 | **macOS** | [Apple Silicon DMG](https://github.com/Ironship/WordHunter/releases/download/WordHunter1.2.0/WordHunter-1.2.0-aarch64.dmg) | Intel Macs and iOS are not supported. |
 | **Linux** | [AppImage](https://github.com/Ironship/WordHunter/releases/download/WordHunter1.2.0/WordHunter-1.2.0-x86_64.AppImage) | [DEB](https://github.com/Ironship/WordHunter/releases/download/WordHunter1.2.0/word-hunter_1.2.0_amd64.deb) · [Homebrew tap](https://github.com/Ironship/homebrew-wordhunter) |
 
@@ -66,12 +66,12 @@ overlays, and Android Pocket touch gestures.
 > under `docs/releases/`.
 
 > [!NOTE]
-> **F-Droid:** Word Hunter Pocket is not available on F-Droid yet, but a
-> source-built packaging request is open at
-> [fdroid/rfp#4109 (app ID `com.wordhunter.pocket`)](https://gitlab.com/fdroid/rfp/-/work_items/4109) —
-> requested 2026-07-12 and still waiting for an F-Droid reviewer. Track the
-> request there; the direct APK download above remains the quickest way to
-> install meanwhile.
+> **F-Droid:** Word Hunter Pocket (`com.wordhunter.pocket`) is live on
+> [F-Droid](https://f-droid.org/packages/com.wordhunter.pocket/), built from
+> source and auto-updating from release tags (currently on the Tauri Android
+> codebase; migrating the F-Droid recipe to the native Rust/egui build is
+> planned once in-place data migration lands). The direct APK above installs
+> side-by-side as `com.wordhunter.native`.
 
 <details>
 <summary><strong>Command-line installation</strong></summary>

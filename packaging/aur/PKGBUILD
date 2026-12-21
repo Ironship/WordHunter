@@ -1,20 +1,28 @@
 # Maintainer: Ironship <25068602+Ironship at users dot noreply dot github dot com>
 
 pkgname=wordhunter-bin
-pkgver=1.1.6
+pkgver=1.2.0
 pkgrel=1
 pkgdesc="Local-first reader and vocabulary trainer (binary AppImage release)"
 arch=('x86_64')
 url="https://ironship.github.io/WordHunter-site/"
 license=('AGPL-3.0-or-later')
 depends=(
+  'alsa-lib'
   'fontconfig'
-  'fribidi'
+  'gcc-libs'
   'glibc'
-  'harfbuzz'
   'hicolor-icon-theme'
   'libglvnd'
+  'libx11'
+  'libxcb'
+  'libxcursor'
+  'libxi'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'libxrandr'
   'mesa'
+  'wayland'
   'xdg-utils'
 )
 provides=("wordhunter=${pkgver}")
@@ -22,11 +30,16 @@ conflicts=('wordhunter')
 options=('!strip')
 
 _appimage="WordHunter-${pkgver}-x86_64.AppImage"
+_metainfo="wordhunter-${pkgver}.metainfo.xml"
+source=(
+  "${_metainfo}::https://raw.githubusercontent.com/Ironship/WordHunter/WordHunter${pkgver}/packaging/linux/com.wordhunter.app.metainfo.xml"
+)
+sha256sums=('2f6efb152840ef8a407f1e00ff4941a54997569bb39fe5291998f5f3738ca934')
 source_x86_64=(
   "${_appimage}::https://github.com/Ironship/WordHunter/releases/download/WordHunter${pkgver}/${_appimage}"
 )
 # Maintainers refresh the AppImage sha256 at publish time; offline edits use SKIP.
-sha256sums_x86_64=('d08cebe9403f3e2a2f54001084dc09e235ee50779c17032a3c62fefba6ea2be3')
+sha256sums_x86_64=('efe503f557b58d4442a950ca6cb7e28269b4a2e45b36ea8c6b63ae5c04e5746f')
 noextract=("${_appimage}")
 
 prepare() {
@@ -37,9 +50,9 @@ prepare() {
   "./${_appimage}" --appimage-extract >/dev/null
 
   test -x squashfs-root/AppRun
-  test -x squashfs-root/usr/bin/word-hunter-rustified
-  test -f "squashfs-root/usr/share/applications/Word Hunter.desktop"
-  test -f squashfs-root/usr/share/metainfo/com.wordhunter.app.metainfo.xml
+  test -x squashfs-root/usr/bin/wordhunter-native
+  test -f squashfs-root/usr/share/applications/com.wordhunter.app.desktop
+  test -f "${_metainfo}"
 
   while IFS= read -r -d '' link; do
     target="$(readlink "${link}")"
@@ -60,13 +73,13 @@ exec /opt/wordhunter/AppRun "$@"
 EOF
 
   install -Dm644 \
-    "${srcdir}/squashfs-root/usr/share/applications/Word Hunter.desktop" \
+    "${srcdir}/squashfs-root/usr/share/applications/com.wordhunter.app.desktop" \
     "${pkgdir}/usr/share/applications/com.wordhunter.app.desktop"
   sed -i 's|^Exec=.*$|Exec=wordhunter|' \
     "${pkgdir}/usr/share/applications/com.wordhunter.app.desktop"
 
   install -Dm644 \
-    "${srcdir}/squashfs-root/usr/share/metainfo/com.wordhunter.app.metainfo.xml" \
+    "${srcdir}/${_metainfo}" \
     "${pkgdir}/usr/share/metainfo/com.wordhunter.app.metainfo.xml"
   sed -i \
     -e 's|<launchable type="desktop-id">[^<]*</launchable>|<launchable type="desktop-id">com.wordhunter.app.desktop</launchable>|' \

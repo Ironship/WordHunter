@@ -1,23 +1,33 @@
 pkgbase = wordhunter-bin
 	pkgdesc = Local-first reader and vocabulary trainer (binary AppImage release)
-	pkgver = 1.1.6
+	pkgver = 1.2.0
 	pkgrel = 1
 	url = https://ironship.github.io/WordHunter-site/
 	arch = x86_64
 	license = AGPL-3.0-or-later
+	depends = alsa-lib
 	depends = fontconfig
-	depends = fribidi
+	depends = gcc-libs
 	depends = glibc
-	depends = harfbuzz
 	depends = hicolor-icon-theme
 	depends = libglvnd
+	depends = libx11
+	depends = libxcb
+	depends = libxcursor
+	depends = libxi
+	depends = libxkbcommon
+	depends = libxkbcommon-x11
+	depends = libxrandr
 	depends = mesa
+	depends = wayland
 	depends = xdg-utils
-	provides = wordhunter=1.1.6
+	provides = wordhunter=1.2.0
 	conflicts = wordhunter
-	noextract = WordHunter-1.1.6-x86_64.AppImage
+	noextract = WordHunter-1.2.0-x86_64.AppImage
 	options = !strip
-	source_x86_64 = WordHunter-1.1.6-x86_64.AppImage::https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.6/WordHunter-1.1.6-x86_64.AppImage
-	sha256sums_x86_64 = d08cebe9403f3e2a2f54001084dc09e235ee50779c17032a3c62fefba6ea2be3
+	source = wordhunter-1.2.0.metainfo.xml::https://raw.githubusercontent.com/Ironship/WordHunter/WordHunter1.2.0/packaging/linux/com.wordhunter.app.metainfo.xml
+	sha256sums = 2f6efb152840ef8a407f1e00ff4941a54997569bb39fe5291998f5f3738ca934
+	source_x86_64 = WordHunter-1.2.0-x86_64.AppImage::https://github.com/Ironship/WordHunter/releases/download/WordHunter1.2.0/WordHunter-1.2.0-x86_64.AppImage
+	sha256sums_x86_64 = efe503f557b58d4442a950ca6cb7e28269b4a2e45b36ea8c6b63ae5c04e5746f
 
 pkgname = wordhunter-bin

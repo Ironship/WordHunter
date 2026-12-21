@@ -213,7 +213,7 @@ jobs:
           rm -rf "$root"
           unsquashfs -no-progress -d "$root" "$SNAP_PATH"
 
-          test -x "$root/usr/bin/word-hunter-rustified"
+          test -x "$root/usr/bin/wordhunter-native"
           test -x "$root/usr/bin/dbus-run-session"
           test -r "$root/usr/share/dbus-1/session.conf"
           test -f "$root/usr/share/applications/word-hunter.desktop"
@@ -225,21 +225,16 @@ jobs:
           test -x "$root/snap/command-chain/desktop-launch"
           test -x "$root/usr/bin/yt-dlp"
           test -f "$root/usr/lib/word-hunter/yt-dlp/yt_dlp/__main__.py"
-          test -x "$root/usr/lib/Word Hunter/ocr-runtime/bin/wordhunter-paddleocr"
-          test -f "$root/usr/lib/Word Hunter/ocr-runtime/bin/libpdfium.so"
-          test -f "$root/usr/lib/Word Hunter/ocr-runtime/bin/libwebgpu_dawn.so"
           test ! -e "$root/usr/lib/x86_64-linux-gnu/libEGL_mesa.so.0.0.0"
           test ! -e "$root/usr/lib/x86_64-linux-gnu/dri/swrast_dri.so"
-
-          model_count="$(find "$root/usr/lib/Word Hunter/ocr-runtime/models" \
-            -maxdepth 1 -type f -name '*.onnx' -print | wc -l)"
-          test "$model_count" -ge 3
 
           grep -Fx 'Exec=word-hunter' \
             "$root/usr/share/applications/word-hunter.desktop"
           grep -Fx 'Icon=${SNAP}/usr/share/icons/hicolor/256x256/apps/com.wordhunter.app.png' \
             "$root/usr/share/applications/word-hunter.desktop"
           grep -Fq '<launchable type="desktop-id">word-hunter.desktop</launchable>' \
+            "$root/usr/share/metainfo/com.wordhunter.app.metainfo.xml"
+          grep -Fq '<binary>wordhunter-native</binary>' \
             "$root/usr/share/metainfo/com.wordhunter.app.metainfo.xml"
           grep -Fx 'name: word-hunter' "$root/meta/snap.yaml"
           actual_version="$(sed -nE "s/^version: ['\"]?([^'\"]+)['\"]?$/\1/p" "$root/meta/snap.yaml")"
@@ -249,7 +244,6 @@ jobs:
           grep -Fq 'default-provider: gnome-46-2404' "$root/meta/snap.yaml"
           grep -Fq 'default-provider: mesa-2404' "$root/meta/snap.yaml"
           grep -Fq 'snap/command-chain/gpu-2404-wrapper' "$root/meta/snap.yaml"
-          grep -Fq 'webkit2gtk-4.1' "$root/meta/snap.yaml"
 
       - name: Smoke-test strict Snap
         env:
@@ -283,10 +277,9 @@ jobs:
             ! grep -Fq "<standard_session_servicedirs" "$session_config"
             ! grep -Fq "<include" "$session_config"
             grep -Fq "<apparmor mode=\"disabled\"/>" "$session_config"
-            export GDK_DEBUG=nogl
-            export WEBKIT_DISABLE_COMPOSITING_MODE=1
-            export WEBKIT_DISABLE_DMABUF_RENDERER=1
-            exec "$SNAP/usr/bin/dbus-run-session" --config-file="$session_config" -- "$SNAP/usr/bin/word-hunter-rustified"' \
+            export LIBGL_ALWAYS_SOFTWARE=1
+            export WORDHUNTER_NATIVE_RENDERER=glow
+            exec "$SNAP/usr/bin/dbus-run-session" --config-file="$session_config" -- "$SNAP/usr/bin/wordhunter-native"' \
             >"$RUNNER_TEMP/word-hunter-snap-smoke.log" 2>&1
           status=$?
           set -e
@@ -369,6 +362,16 @@ jobs:
           # The AppImage sha256 lives only in PKGBUILD/.SRCINFO; fetch the
           # release asset and cross-check it against that single source of
           # truth instead of duplicating the digest in this workflow.
+          metainfo_asset="${AUR_BUILD_DIR}/wordhunter-${WH_APP_VERSION}.metainfo.xml"
+          expected_metainfo="$(sed -n 's/^[[:space:]]*sha256sums = //p' "${AUR_BUILD_DIR}/.SRCINFO")"
+          if [[ -n "${expected_metainfo}" ]]; then
+            actual_metainfo="$(sha256sum "${metainfo_asset}" | cut -d' ' -f1)"
+            test "${actual_metainfo}" = "${expected_metainfo}" || {
+              printf 'Metainfo sha256 %s does not match .SRCINFO (%s).\n' \
+                "${actual_metainfo}" "${expected_metainfo}" >&2
+              exit 1
+            }
+          fi
           asset="${AUR_BUILD_DIR}/WordHunter-${WH_APP_VERSION}-x86_64.AppImage"
           expected="$(sed -n 's/^[[:space:]]*sha256sums_x86_64 = //p' "${AUR_BUILD_DIR}/.SRCINFO")"
           test -n "${expected}"
@@ -418,11 +421,7 @@ jobs:
 
           for required in \
             opt/wordhunter/AppRun \
-            opt/wordhunter/usr/bin/word-hunter-rustified \
-            opt/wordhunter/usr/lib/libcairo.so.2 \
-            opt/wordhunter/usr/lib/libgdk_pixbuf-2.0.so.0 \
-            opt/wordhunter/usr/lib/libpango-1.0.so.0 \
-            opt/wordhunter/usr/lib/librsvg-2.so.2 \
+            opt/wordhunter/usr/bin/wordhunter-native \
             usr/bin/wordhunter \
             usr/share/applications/com.wordhunter.app.desktop \
             usr/share/icons/hicolor/256x256/apps/com.wordhunter.app.png \
@@ -432,8 +431,6 @@ jobs:
               exit 1
             }
           done
-          grep -Eq '^opt/wordhunter/usr/lib/.*/ocr-runtime/bin/wordhunter-paddleocr$' \
-            "${contents}"
 
           if grep -Eq '\.AppImage$' "${contents}"; then
             echo 'The package must contain extracted files, not a FUSE-backed AppImage.' >&2
@@ -443,13 +440,21 @@ jobs:
           grep -Fxq 'pkgname = wordhunter-bin' "${metadata}"
           grep -Fxq "pkgver = ${WH_APP_VERSION}-1" "${metadata}"
           for dependency in \
+            alsa-lib \
             fontconfig \
-            fribidi \
+            gcc-libs \
             glibc \
-            harfbuzz \
             hicolor-icon-theme \
             libglvnd \
+            libx11 \
+            libxcb \
+            libxcursor \
+            libxi \
+            libxkbcommon \
+            libxkbcommon-x11 \
+            libxrandr \
             mesa \
+            wayland \
             xdg-utils; do
             grep -Fxq "depend = ${dependency}" "${metadata}"
           done
@@ -495,37 +500,18 @@ jobs:
             exit 1
           }
 
-          main=/opt/wordhunter/usr/bin/word-hunter-rustified
-          ocr_runner="$(
-            find /opt/wordhunter/usr/lib -type f \
-              -path '*/ocr-runtime/bin/wordhunter-paddleocr' -print -quit
-          )"
-          for executable in "${main}" "${ocr_runner}"; do
-            test -x "${executable}" || {
-              printf 'Expected executable is missing or not executable: %s\n' \
-                "${executable:-<empty path>}" >&2
-              exit 1
-            }
-          done
+          main=/opt/wordhunter/usr/bin/wordhunter-native
+          test -x "${main}" || {
+            printf 'Expected executable is missing or not executable: %s\n' \
+              "${main}" >&2
+            exit 1
+          }
 
-          for executable in "${main}" "${ocr_runner}"; do
-            ldd_output="$(ldd "${executable}" 2>&1 || true)"
-            if grep -F 'not found' <<<"${ldd_output}"; then
-              printf 'Unresolved dynamic dependency in %s\n' "${executable}" >&2
-              exit 1
-            fi
-          done
-          ocr_help="$("${ocr_runner}" --help 2>&1)" || {
-            status=$?
-            printf '%s\nOCR helper --help exited with status %s.\n' \
-              "${ocr_help}" "${status}" >&2
+          ldd_output="$(ldd "${main}" 2>&1 || true)"
+          if grep -F 'not found' <<<"${ldd_output}"; then
+            printf 'Unresolved dynamic dependency in %s\n' "${main}" >&2
             exit 1
-          }
-          printf '%s\n' "${ocr_help}"
-          grep -Fq 'wordhunter-paddleocr' <<<"${ocr_help}" || {
-            echo 'OCR helper output does not identify wordhunter-paddleocr.' >&2
-            exit 1
-          }
+          fi
 
           Xvfb :99 -screen 0 1280x800x24 -ac -nolisten tcp \
             >"${RUNNER_TEMP}/wordhunter-xvfb.log" 2>&1 &
@@ -545,6 +531,8 @@ jobs:
           runuser -u aur-builder -- env \
             DISPLAY=:99 \
             HOME=/home/aur-builder \
+            LIBGL_ALWAYS_SOFTWARE=1 \
+            WORDHUNTER_NATIVE_RENDERER=glow \
             timeout 20s dbus-run-session -- wordhunter
           status=$?
           set -e
@@ -665,26 +653,7 @@ jobs:
       - name: Verify the AppImage contents
         run: |
           set -euo pipefail
-          test -x "${NIX_APPIMAGE_CONTENTS}/usr/bin/word-hunter-rustified"
-          ocr_runner="$(
-            find "${NIX_APPIMAGE_CONTENTS}/usr/lib" -type f \
-              -path '*/ocr-runtime/bin/wordhunter-paddleocr' -print -quit
-          )"
-          test -n "${ocr_runner}"
-          test -x "${ocr_runner}"
-          # The desktop binary relies on the FHS environment supplied by
-          # wrapAppImage and is exercised through that final wrapper below.
-          # The standalone OCR runtime must remain self-contained.
-          ldd_output="$(ldd "${ocr_runner}" 2>&1 || true)"
-          if grep -Fq 'not found' <<<"${ldd_output}"; then
-            printf 'Unresolved dynamic dependency in %s\n%s\n' \
-              "${ocr_runner}" "${ldd_output}" >&2
-            exit 1
-          fi
-
-          ocr_help="$("${ocr_runner}" --help 2>&1)"
-          printf '%s\n' "${ocr_help}"
-          grep -Fq 'wordhunter-paddleocr' <<<"${ocr_help}"
+          test -x "${NIX_APPIMAGE_CONTENTS}/usr/bin/wordhunter-native"
 
       - name: Validate installed desktop metadata
         run: |
@@ -757,6 +726,8 @@ jobs:
               XDG_CONFIG_HOME="${home}/.config" \
               XDG_DATA_HOME="${home}/.local/share" \
               XDG_RUNTIME_DIR="${runtime}" \
+              LIBGL_ALWAYS_SOFTWARE=1 \
+              WORDHUNTER_NATIVE_RENDERER=glow \
               "${NIX_PACKAGE}/bin/wordhunter"
           status=$?
           set -e
@@ -832,9 +803,9 @@ jobs:
           try {
             $entries = @($zip.Entries | ForEach-Object FullName)
             foreach ($required in @(
-              "Word.Hunter.portable.exe",
-              "THIRD-PARTY-NOTICES.md",
-              "THIRD-PARTY-LICENSES.html"
+              "wordhunter-native.exe",
+              "LICENSE",
+              "THIRD-PARTY-NOTICES.md"
             )) {
               if ($required -notin $entries) {
                 throw "Portable archive does not contain $required"
