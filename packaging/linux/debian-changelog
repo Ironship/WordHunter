@@ -1,3 +1,12 @@
+word-hunter (1.2.0) unstable; urgency=medium
+
+  * Switch Word Hunter to the standalone native Rust/egui client with GPU acceleration and OpenGL fallback.
+  * Make the translucent KDE Glass theme the new default with panel and window opacity controls.
+  * Add smooth collapsible sidebar, integrated word-panel toggle, Focus Mode (F11), continuous scroll, and underline style options.
+  * Restore interactive PDF OCR page overlays, refine responsive layouts, and speed up single-record saves.
+
+ -- Word Hunter maintainers <maintainers@wordhunter.app>  Mon, 21 Dec 2026 12:00:00 +0000
+
 word-hunter (1.2.0-rc.1) unstable; urgency=medium
 
   * Added the optional Pixel Art theme with bundled Pixelify Sans typography.

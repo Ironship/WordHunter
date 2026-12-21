@@ -27,26 +27,37 @@ data.
 > New here? Install the current stable release, open a text, and click an
 > unfamiliar word. No account or cloud setup is required.
 
+## Demo video
+
+<p align="center">
+  <a href="https://youtu.be/dNViYSrc1HI">
+    <img src="docs/screenshots/promo-video-thumb.png" width="860" alt="Watch the Word Hunter 1.2.0 demo video on YouTube">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://youtu.be/dNViYSrc1HI"><strong>Watch the 53-second KDE Glass demo on YouTube</strong></a> — native Rust speed, Library, Reader, Focus Mode (F11), Flashcards, CEFR Graphs, and live desktop translucency.
+</p>
+
 ## Download and install
 
 The recommended version for new users is
-**[Word Hunter 1.1.6](https://github.com/Ironship/WordHunter/releases/tag/WordHunter1.1.6)**.
+**[Word Hunter 1.2.0](https://github.com/Ironship/WordHunter/releases/tag/WordHunter1.2.0)**.
 Choose your platform below. All direct downloads come from the official GitHub
 Release.
 
-Version 1.1.6 keeps your current flashcard across midnight. The **1.2.0 beta
-prerelease** adds the optional Pixel Art theme, calmer reader underlines, an
-explicit first-run privacy choice, clearer Day-1 review messaging with
-“Practice ahead”, responsive vocabulary and Pocket layouts, chart and
-accessibility fixes, a language-coverage notice for OCR, refreshed
-documentation and screenshots, and new benchmarks.
+Version 1.2.0 moves Word Hunter to a standalone native Rust/egui interface with
+GPU acceleration (DX12, Vulkan, Metal, OpenGL fallback), far lower memory usage
+(~110 MB RAM), the translucent **KDE Glass** theme enabled by default, Focus
+Mode (`F11`), continuous scrolling, selectable underline styles, PDF OCR page
+overlays, and Android Pocket touch gestures.
 
 | Platform | Recommended download | Other supported option |
 | --- | --- | --- |
 | **Windows** | [Installer (`.exe`)](https://github.com/Ironship/WordHunter/releases/latest/download/Word.Hunter.Setup.exe) | [Portable ZIP](https://github.com/Ironship/WordHunter/releases/latest/download/Word.Hunter.portable.zip) |
-| **Android** | [Word Hunter Pocket APK](https://github.com/Ironship/WordHunter/releases/latest/download/Word.Hunter.Pocket.release.apk) | [F-Droid: packaging requested](https://gitlab.com/fdroid/rfp/-/work_items/4109) · Android may ask you to allow installation from your browser or file manager. |
-| **macOS** | [Apple Silicon DMG](https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.6/WordHunter-1.1.6-aarch64.dmg) | Intel Macs and iOS are not supported. |
-| **Linux** | [Flatpak bundle](https://github.com/Ironship/WordHunter/releases/latest/download/WordHunter.flatpak) | [AppImage](https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.6/WordHunter-1.1.6-x86_64.AppImage) · [DEB](https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.6/word-hunter_1.1.6_amd64.deb) · [Homebrew tap](https://github.com/Ironship/homebrew-wordhunter) |
+| **Android** | [Word Hunter Pocket APK](https://github.com/Ironship/WordHunter/releases/latest/download/Word.Hunter.Pocket.release.apk) | Installs side-by-side with 1.1.x Pocket (`com.wordhunter.native`) · [F-Droid: packaging requested](https://gitlab.com/fdroid/rfp/-/work_items/4109) |
+| **macOS** | [Apple Silicon DMG](https://github.com/Ironship/WordHunter/releases/download/WordHunter1.2.0/WordHunter-1.2.0-aarch64.dmg) | Intel Macs and iOS are not supported. |
+| **Linux** | [AppImage](https://github.com/Ironship/WordHunter/releases/download/WordHunter1.2.0/WordHunter-1.2.0-x86_64.AppImage) | [DEB](https://github.com/Ironship/WordHunter/releases/download/WordHunter1.2.0/word-hunter_1.2.0_amd64.deb) · [Homebrew tap](https://github.com/Ironship/homebrew-wordhunter) |
 
 > [!TIP]
 > **Testing prereleases?** Development and beta builds are published as
@@ -78,18 +89,15 @@ scoop install wordhunter/wordhunter
 # Linux x86_64 — project-maintained Homebrew tap
 brew install --cask Ironship/wordhunter/wordhunter
 
-# Linux — install a downloaded Flatpak bundle
-flatpak install --user ./WordHunter.flatpak
-
 # Linux — run a downloaded AppImage
-chmod +x WordHunter-1.1.6-x86_64.AppImage
-./WordHunter-1.1.6-x86_64.AppImage
+chmod +x WordHunter-1.2.0-x86_64.AppImage
+./WordHunter-1.2.0-x86_64.AppImage
 
 # Debian/Ubuntu — install the downloaded DEB
-sudo apt install ./word-hunter_1.1.6_amd64.deb
+sudo apt install ./word-hunter_1.2.0_amd64.deb
 ```
 
-> **Linux system requirement:** WebKitGTK **4.1** (≥ 2.40) — e.g. Ubuntu 22.04+, Debian 12+, Fedora 38+. The DEB declares `libwebkit2gtk-4.1-0` as a dependency; on older distros the app cannot start. For PDF backgrounds and MOBI/AZW imports also install `poppler-utils` and (for MOBI/AZW) Calibre.
+> **Linux system note:** Word Hunter 1.2.0 is a native GPU-accelerated app and no longer requires WebKitGTK. For desktop OCR install `tesseract-ocr` / `poppler-utils` (or configure an external PaddleOCR runner); for MOBI/AZW imports also install Calibre.
 
 </details>
 
@@ -145,8 +153,8 @@ You can start locally and move data later with a ZIP transfer package from the
 
 ## Release status
 
-- **Stable:** [1.1.6](https://github.com/Ironship/WordHunter/releases/tag/WordHunter1.1.6)
-- **Beta prerelease:** [Word Hunter 1.2.0 Beta 1 (1.2.0-rc.1)](https://github.com/Ironship/WordHunter/releases/tag/WordHunter1.2.0-rc.1) — optional Pixel Art theme, quality and privacy fixes; use the stable release for everyday work.
+- **Stable:** [1.2.0](https://github.com/Ironship/WordHunter/releases/tag/WordHunter1.2.0) — standalone native Rust/egui release with KDE Glass as the default theme.
+- **Previous Tauri stable:** [1.1.6](https://github.com/Ironship/WordHunter/releases/tag/WordHunter1.1.6)
 
 <details>
 <summary><strong>Upgrading an older installation</strong></summary>
@@ -216,16 +224,17 @@ codes under Translator & Dictionary settings before using automatic translation.
 
 ### Themes
 
-Settings offers Familiar, Alternative familiar, Pixel Art, and Word Hunter
-Classic themes. Familiar is the default and uses a cool blue palette.
-Alternative familiar uses aubergine and orange. On desktop both Familiar themes
-stay dark; on Android Pocket they follow the system light/dark preference.
-Classic preserves the previous Word Hunter appearance and also provides
-explicit light and dark variants. Pixel Art is an optional always-dark retro
-theme with bundled Pixelify Sans typography, square pixel controls and
-hard-edged panels; it is available in Settings and in the top-bar theme cycle.
-Existing theme preferences are migrated without changing books, vocabulary, or
-reading progress.
+**KDE Glass** is the default theme in Word Hunter 1.2.0, offering frosted
+translucent surfaces over Plasma Aurora, Ocean, or Dusk atmospheres with live
+panel and desktop window opacity sliders in Settings. When OpenGL fallback is
+used or on Android, KDE Glass renders its frosted atmosphere inside the window.
+
+Settings also includes **Familiar**, **Alternative familiar**, **Classic Auto**,
+**Classic Light**, **Classic Dark**, and the optional retro **Pixel Art** theme
+(with bundled Pixelify Sans typography). Existing theme preferences are
+preserved without changing books, vocabulary, or reading progress.
+
+<img src="docs/screenshots/pc-settings-glass.png" width="860" alt="Word Hunter settings in KDE Glass showing atmosphere selector and live window opacity slider">
 
 ### Library, Import, and OCR
 
@@ -266,8 +275,6 @@ optimized for reading and review on Android, with a compact card list, large
 touch targets, collapsible search filters, and a side import drawer for lighter
 mobile imports. OCR for scanned/image-only PDFs is not available in Pocket —
 import them through the desktop version (local OCR runtime).
-
-"<img width="2537" height="1380" alt="{953014A0-B7A5-4189-9D98-CF6A9BB5C940}" src="https://github.com/user-attachments/assets/765efecf-21ad-4c52-acbe-302689664cad" />
 
 ### Reader, Highlighting, and Word Panel
 

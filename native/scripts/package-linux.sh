@@ -12,7 +12,7 @@ if [[ -z "$VERSION" ]]; then
   exit 1
 fi
 DEB_VERSION="$(printf '%s' "$VERSION" | sed -E 's/-(alpha|beta|rc)\./~\1./')"
-echo "Packaging Word Hunter Native $VERSION (deb $DEB_VERSION) for Linux (x86_64)..."
+echo "Packaging Word Hunter $VERSION (deb $DEB_VERSION) for Linux (x86_64)..."
 
 cargo build --release --bin wordhunter-native --manifest-path "$NATIVE_DIR/Cargo.toml"
 
@@ -38,13 +38,13 @@ trap cleanup EXIT
 
 mkdir -p "$OUTPUT_DIR"
 
-DESKTOP_FILE="$WORK_DIR/com.wordhunter.native.desktop"
+DESKTOP_FILE="$WORK_DIR/com.wordhunter.app.desktop"
 cat > "$DESKTOP_FILE" <<'EOF'
 [Desktop Entry]
-Name=Word Hunter (Native)
+Name=Word Hunter
 Comment=Read, look up, and learn vocabulary in context
 Exec=wordhunter-native
-Icon=com.wordhunter.native
+Icon=com.wordhunter.app
 Type=Application
 Categories=Education;Languages;
 Terminal=false
@@ -58,28 +58,28 @@ DEB_ROOT="$WORK_DIR/deb-root"
 mkdir -p "$DEB_ROOT/DEBIAN" \
   "$DEB_ROOT/usr/bin" \
   "$DEB_ROOT/usr/share/applications" \
-  "$DEB_ROOT/usr/share/doc/word-hunter-native"
+  "$DEB_ROOT/usr/share/doc/word-hunter"
 
 install -m 0755 "$BIN" "$DEB_ROOT/usr/bin/wordhunter-native"
 if [[ -d "$REPO_ROOT/src-tauri/ocr-runtime" ]]; then
   mkdir -p "$DEB_ROOT/usr/lib/wordhunter-native"
   cp -r "$REPO_ROOT/src-tauri/ocr-runtime" "$DEB_ROOT/usr/lib/wordhunter-native/ocr-runtime"
 fi
-install -m 0644 "$DESKTOP_FILE" "$DEB_ROOT/usr/share/applications/com.wordhunter.native.desktop"
+install -m 0644 "$DESKTOP_FILE" "$DEB_ROOT/usr/share/applications/com.wordhunter.app.desktop"
 
 for sz in 32 48 64 128 256; do
   icon_dir="$DEB_ROOT/usr/share/icons/hicolor/${sz}x${sz}/apps"
   mkdir -p "$icon_dir"
-  install -m 0644 "$REPO_ROOT/src/assets/icon-${sz}.png" "$icon_dir/com.wordhunter.native.png"
+  install -m 0644 "$REPO_ROOT/src/assets/icon-${sz}.png" "$icon_dir/com.wordhunter.app.png"
 done
 
-install -m 0644 "$REPO_ROOT/packaging/linux/debian-copyright" "$DEB_ROOT/usr/share/doc/word-hunter-native/copyright"
-install -m 0644 "$REPO_ROOT/LICENSE" "$DEB_ROOT/usr/share/doc/word-hunter-native/LICENSE"
-install -m 0644 "$REPO_ROOT/THIRD-PARTY-NOTICES.md" "$DEB_ROOT/usr/share/doc/word-hunter-native/THIRD-PARTY-NOTICES.md"
+install -m 0644 "$REPO_ROOT/packaging/linux/debian-copyright" "$DEB_ROOT/usr/share/doc/word-hunter/copyright"
+install -m 0644 "$REPO_ROOT/LICENSE" "$DEB_ROOT/usr/share/doc/word-hunter/LICENSE"
+install -m 0644 "$REPO_ROOT/THIRD-PARTY-NOTICES.md" "$DEB_ROOT/usr/share/doc/word-hunter/THIRD-PARTY-NOTICES.md"
 
 INSTALLED_SIZE="$(du -sk "$DEB_ROOT/usr" | awk '{print $1}')"
 cat > "$DEB_ROOT/DEBIAN/control" <<EOF
-Package: word-hunter-native
+Package: word-hunter
 Version: ${DEB_VERSION}
 Section: education
 Priority: optional
@@ -88,12 +88,12 @@ Maintainer: Word Hunter maintainers <maintainers@wordhunter.app>
 Depends: libc6, libgcc-s1, libstdc++6, libasound2, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, libwayland-cursor0, libwayland-egl1, libgl1, libfontconfig1
 Installed-Size: ${INSTALLED_SIZE}
 Homepage: https://github.com/Ironship/WordHunter
-Description: Word Hunter native desktop app (pre-release)
+Description: Word Hunter — local-first reader and vocabulary trainer
  Read books and articles, look up words in context, and review vocabulary
  with spaced repetition in a standalone native Rust/egui desktop client.
 EOF
 
-DEB_OUT="$OUTPUT_DIR/word-hunter-native_${VERSION}_amd64.deb"
+DEB_OUT="$OUTPUT_DIR/word-hunter_${VERSION}_amd64.deb"
 rm -f "$DEB_OUT"
 dpkg-deb --root-owner-group --build "$DEB_ROOT" "$DEB_OUT"
 ls -lh "$DEB_OUT"
@@ -111,20 +111,20 @@ if [[ "$ACTUAL_SHA" != "$APPIMAGETOOL_SHA256" ]]; then
 fi
 chmod 0755 "$APPIMAGETOOL"
 
-APPDIR="$WORK_DIR/WordHunterNative.AppDir"
+APPDIR="$WORK_DIR/WordHunter.AppDir"
 mkdir -p "$APPDIR/usr/bin" \
   "$APPDIR/usr/share/applications" \
   "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
-  "$APPDIR/usr/share/doc/word-hunter-native"
+  "$APPDIR/usr/share/doc/word-hunter"
 
 install -m 0755 "$BIN" "$APPDIR/usr/bin/wordhunter-native"
-install -m 0644 "$DESKTOP_FILE" "$APPDIR/com.wordhunter.native.desktop"
-install -m 0644 "$DESKTOP_FILE" "$APPDIR/usr/share/applications/com.wordhunter.native.desktop"
-install -m 0644 "$REPO_ROOT/src/assets/icon-256.png" "$APPDIR/com.wordhunter.native.png"
+install -m 0644 "$DESKTOP_FILE" "$APPDIR/com.wordhunter.app.desktop"
+install -m 0644 "$DESKTOP_FILE" "$APPDIR/usr/share/applications/com.wordhunter.app.desktop"
+install -m 0644 "$REPO_ROOT/src/assets/icon-256.png" "$APPDIR/com.wordhunter.app.png"
 install -m 0644 "$REPO_ROOT/src/assets/icon-256.png" "$APPDIR/.DirIcon"
-install -m 0644 "$REPO_ROOT/src/assets/icon-256.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/com.wordhunter.native.png"
-install -m 0644 "$REPO_ROOT/LICENSE" "$APPDIR/usr/share/doc/word-hunter-native/LICENSE"
-install -m 0644 "$REPO_ROOT/THIRD-PARTY-NOTICES.md" "$APPDIR/usr/share/doc/word-hunter-native/THIRD-PARTY-NOTICES.md"
+install -m 0644 "$REPO_ROOT/src/assets/icon-256.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/com.wordhunter.app.png"
+install -m 0644 "$REPO_ROOT/LICENSE" "$APPDIR/usr/share/doc/word-hunter/LICENSE"
+install -m 0644 "$REPO_ROOT/THIRD-PARTY-NOTICES.md" "$APPDIR/usr/share/doc/word-hunter/THIRD-PARTY-NOTICES.md"
 
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
@@ -133,7 +133,7 @@ exec "$HERE/usr/bin/wordhunter-native" "$@"
 EOF
 chmod 0755 "$APPDIR/AppRun"
 
-APPIMAGE_OUT="$OUTPUT_DIR/WordHunter-Native-${VERSION}-x86_64.AppImage"
+APPIMAGE_OUT="$OUTPUT_DIR/WordHunter-${VERSION}-x86_64.AppImage"
 rm -f "$APPIMAGE_OUT"
 APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$APPIMAGETOOL" --no-appstream "$APPDIR" "$APPIMAGE_OUT"
 chmod 0755 "$APPIMAGE_OUT"

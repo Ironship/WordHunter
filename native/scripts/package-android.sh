@@ -148,7 +148,7 @@ PY
 "$ZIPALIGN" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
 
 mkdir -p "$OUTPUT_DIR"
-OUT_APK="$OUTPUT_DIR/Word.Hunter.Native.Pocket.apk"
+OUT_APK="$OUTPUT_DIR/Word.Hunter.Pocket.release.apk"
 rm -f "$OUT_APK"
 
 "$APKSIGNER" sign \

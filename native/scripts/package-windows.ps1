@@ -16,7 +16,7 @@ if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
     throw "Could not read package version from native/Cargo.toml"
 }
 $version = $Matches[1]
-Write-Host "Packaging Word Hunter Native $version for Windows..."
+Write-Host "Packaging Word Hunter $version for Windows..."
 
 if (-not $SkipBuild) {
     & cargo build --release --bin wordhunter-native --manifest-path (Join-Path $nativeDir "Cargo.toml")
@@ -61,7 +61,7 @@ $OutputDir = (Resolve-Path -LiteralPath $OutputDir).Path
 
 $requiredFiles = @("wordhunter-native.exe", "LICENSE", "THIRD-PARTY-NOTICES.md") + $runtimeDlls
 
-$zipOut = Join-Path $OutputDir "Word.Hunter.Native.portable.zip"
+$zipOut = Join-Path $OutputDir "Word.Hunter.portable.zip"
 if (Test-Path -LiteralPath $zipOut) {
     Remove-Item -LiteralPath $zipOut -Force
 }
@@ -104,7 +104,7 @@ if (-not $makensis) {
 Write-Host "Using NSIS: $makensis"
 
 $nsiPath = Join-Path $nativeDir "packaging\windows\installer.nsi"
-$setupOut = Join-Path $OutputDir "Word.Hunter.Native.Setup.exe"
+$setupOut = Join-Path $OutputDir "Word.Hunter.Setup.exe"
 if (Test-Path -LiteralPath $setupOut) {
     Remove-Item -LiteralPath $setupOut -Force
 }

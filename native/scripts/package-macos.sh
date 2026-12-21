@@ -11,7 +11,7 @@ if [[ -z "$VERSION" ]]; then
   echo "Failed to parse version from native/Cargo.toml" >&2
   exit 1
 fi
-echo "Packaging Word Hunter Native $VERSION for macOS (aarch64)..."
+echo "Packaging Word Hunter $VERSION for macOS (aarch64)..."
 
 rustup target add aarch64-apple-darwin >/dev/null 2>&1 || true
 cargo build --release --target aarch64-apple-darwin --bin wordhunter-native --manifest-path "$NATIVE_DIR/Cargo.toml"
@@ -50,7 +50,7 @@ sips -z 512  512  "$ICON_SRC" --out "$ICONSET_DIR/icon_512x512.png" >/dev/null
 sips -z 1024 1024 "$ICON_SRC" --out "$ICONSET_DIR/icon_512x512@2x.png" >/dev/null
 iconutil -c icns "$ICONSET_DIR" -o "$ICNS_PATH"
 
-APP_DIR="$WORK_DIR/Word Hunter Native.app"
+APP_DIR="$WORK_DIR/Word Hunter.app"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN" "$APP_DIR/Contents/MacOS/wordhunter-native"
 chmod 0755 "$APP_DIR/Contents/MacOS/wordhunter-native"
@@ -66,9 +66,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <key>CFBundleIdentifier</key>
   <string>com.wordhunter.native</string>
   <key>CFBundleName</key>
-  <string>Word Hunter Native</string>
+  <string>Word Hunter</string>
   <key>CFBundleDisplayName</key>
-  <string>Word Hunter Native</string>
+  <string>Word Hunter</string>
   <key>CFBundleExecutable</key>
   <string>wordhunter-native</string>
   <key>CFBundleIconFile</key>
@@ -110,8 +110,8 @@ mkdir -p "$DMG_STAGE" "$OUTPUT_DIR"
 cp -R "$APP_DIR" "$DMG_STAGE/"
 ln -s /Applications "$DMG_STAGE/Applications"
 
-OUT_DMG="$OUTPUT_DIR/WordHunter-Native-${VERSION}-aarch64.dmg"
+OUT_DMG="$OUTPUT_DIR/WordHunter-${VERSION}-aarch64.dmg"
 rm -f "$OUT_DMG"
-hdiutil create -volname "Word Hunter Native" -srcfolder "$DMG_STAGE" -ov -format UDZO "$OUT_DMG"
+hdiutil create -volname "Word Hunter" -srcfolder "$DMG_STAGE" -ov -format UDZO "$OUT_DMG"
 hdiutil verify "$OUT_DMG"
 ls -lh "$OUT_DMG"

@@ -1004,7 +1004,7 @@ impl<'de> Deserialize<'de> for BookmarkItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Prefs {
-    /// familiar | alt | classic-light | classic-dark | pixel
+    /// glass | familiar | alt | classic-auto | classic-light | classic-dark | pixel
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default = "default_locale")]
@@ -1473,7 +1473,7 @@ fn default_lmstudio_endpoint() -> String {
 }
 
 fn default_theme() -> String {
-    "familiar".to_string()
+    "glass".to_string()
 }
 fn default_locale() -> String {
     "en".to_string()

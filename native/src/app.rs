@@ -847,13 +847,13 @@ pub fn tokens_for_with_system(theme: &str, system_dark: bool) -> ThemeTokens {
 
 pub fn theme_names() -> [&'static str; 7] {
     [
+        "glass",
         "familiar",
         "alt",
         "classic-auto",
         "classic-light",
         "classic-dark",
         "pixel",
-        "glass",
     ]
 }
 

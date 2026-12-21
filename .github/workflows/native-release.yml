@@ -1,14 +1,13 @@
-name: Native Release (Pre-release)
+name: Native Release
 
 on:
   push:
     tags:
-      - 'WordHunter*-rc.*'
-      - 'WordHunter*-alpha.*'
+      - 'WordHunter[0-9]*.[0-9]*.[0-9]*'
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing draft prerelease tag to receive native prerelease artifacts
+        description: Existing draft release tag to receive native release artifacts
         required: true
         type: string
 
@@ -22,8 +21,9 @@ jobs:
       contents: write
     outputs:
       release_tag: ${{ steps.check.outputs.release_tag }}
+      is_prerelease: ${{ steps.check.outputs.is_prerelease }}
     steps:
-      - name: Validate draft prerelease target
+      - name: Validate draft release target
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -33,7 +33,11 @@ jobs:
         run: |
           set -euo pipefail
           RELEASE_TAG="${INPUT_TAG:-$REF_NAME}"
-          echo "Checking draft prerelease $RELEASE_TAG against $EXPECTED_SHA..."
+          IS_TAG_PRE="false"
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            IS_TAG_PRE="true"
+          fi
+          echo "Checking draft release $RELEASE_TAG (expected prerelease=$IS_TAG_PRE) against $EXPECTED_SHA..."
           META="$(gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" --json isDraft,isPrerelease,targetCommitish)"
           echo "$META"
           IS_DRAFT="$(echo "$META" | jq -r '.isDraft')"
@@ -43,8 +47,8 @@ jobs:
             echo "Release $RELEASE_TAG must be a draft before native CI uploads assets." >&2
             exit 1
           fi
-          if [[ "$IS_PRE" != "true" ]]; then
-            echo "Release $RELEASE_TAG must be marked as a prerelease." >&2
+          if [[ "$IS_PRE" != "$IS_TAG_PRE" ]]; then
+            echo "Release $RELEASE_TAG has isPrerelease=$IS_PRE, expected $IS_TAG_PRE." >&2
             exit 1
           fi
           if [[ "$TARGET_SHA" != "$EXPECTED_SHA" ]]; then
@@ -52,6 +56,7 @@ jobs:
             exit 1
           fi
           echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_TAG_PRE" >> "$GITHUB_OUTPUT"
 
   windows:
     needs: release-preflight
@@ -82,8 +87,8 @@ jobs:
           name: native-windows
           if-no-files-found: error
           path: |
-            outputs/Word.Hunter.Native.Setup.exe
-            outputs/Word.Hunter.Native.portable.zip
+            outputs/Word.Hunter.Setup.exe
+            outputs/Word.Hunter.portable.zip
 
   macos:
     needs: release-preflight
@@ -105,7 +110,7 @@ jobs:
         with:
           name: native-macos
           if-no-files-found: error
-          path: outputs/WordHunter-Native-*-aarch64.dmg
+          path: outputs/WordHunter-*-aarch64.dmg
 
   linux:
     needs: release-preflight
@@ -131,7 +136,7 @@ jobs:
       - name: Smoke-test deb package
         run: |
           set -euo pipefail
-          DEB_FILE="$(ls outputs/word-hunter-native_*_amd64.deb | head -n1)"
+          DEB_FILE="$(ls outputs/word-hunter_*_amd64.deb | head -n1)"
           sudo apt-get install -y "./$DEB_FILE"
           ldd /usr/bin/wordhunter-native | tee /tmp/deb-ldd.txt
           if grep -q "not found" /tmp/deb-ldd.txt; then
@@ -148,11 +153,11 @@ jobs:
             echo "Expected deb smoke run to stay alive until timeout (124), got $RC" >&2
             exit 1
           fi
-          sudo apt-get remove -y word-hunter-native
+          sudo apt-get remove -y word-hunter
       - name: Smoke-test AppImage
         run: |
           set -euo pipefail
-          APPIMAGE_FILE="$(ls outputs/WordHunter-Native-*-x86_64.AppImage | head -n1)"
+          APPIMAGE_FILE="$(ls outputs/WordHunter-*-x86_64.AppImage | head -n1)"
           mkdir -p "$RUNNER_TEMP/wh-appimage-smoke"
           set +e
           APPIMAGE_EXTRACT_AND_RUN=1 timeout 10s xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 WORDHUNTER_NATIVE_RENDERER=glow WORDHUNTER_NATIVE_DATA="$RUNNER_TEMP/wh-appimage-smoke/state.yaml" "./$APPIMAGE_FILE" > "$RUNNER_TEMP/appimage-smoke.log" 2>&1
@@ -168,8 +173,8 @@ jobs:
           name: native-linux
           if-no-files-found: error
           path: |
-            outputs/word-hunter-native_*_amd64.deb
-            outputs/WordHunter-Native-*-x86_64.AppImage
+            outputs/word-hunter_*_amd64.deb
+            outputs/WordHunter-*-x86_64.AppImage
 
   android:
     needs: release-preflight
@@ -235,7 +240,7 @@ jobs:
         with:
           name: native-android
           if-no-files-found: error
-          path: outputs/Word.Hunter.Native.Pocket.apk
+          path: outputs/Word.Hunter.Pocket.release.apk
 
   publish-release:
     needs: [release-preflight, windows, macos, linux, android]
@@ -274,18 +279,18 @@ jobs:
             done
           }
           if [[ "${{ needs.windows.result }}" == "success" ]]; then
-            check_glob "Word.Hunter.Native.Setup.exe"
-            check_glob "Word.Hunter.Native.portable.zip"
+            check_glob "Word.Hunter.Setup.exe"
+            check_glob "Word.Hunter.portable.zip"
           fi
           if [[ "${{ needs.macos.result }}" == "success" ]]; then
-            check_glob "WordHunter-Native-*-aarch64.dmg"
+            check_glob "WordHunter-*-aarch64.dmg"
           fi
           if [[ "${{ needs.linux.result }}" == "success" ]]; then
-            check_glob "word-hunter-native_*_amd64.deb"
-            check_glob "WordHunter-Native-*-x86_64.AppImage"
+            check_glob "word-hunter_*_amd64.deb"
+            check_glob "WordHunter-*-x86_64.AppImage"
           fi
           if [[ "${{ needs.android.result }}" == "success" ]]; then
-            check_glob "Word.Hunter.Native.Pocket.apk"
+            check_glob "Word.Hunter.Pocket.release.apk"
           fi
           if [[ "$EXPECTED_COUNT" -eq 0 ]]; then
             echo "No platform assets succeeded to upload." >&2
@@ -295,25 +300,31 @@ jobs:
           (cd release-assets && LC_ALL=C sha256sum * | sort -k2) > "$SUMS_TMP"
           mv "$SUMS_TMP" release-assets/SHA256SUMS.txt
           cat release-assets/SHA256SUMS.txt
-      - name: Upload assets to prerelease
+      - name: Upload assets to release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.release-preflight.outputs.release_tag }}
         run: |
           set -euo pipefail
           gh release upload "$RELEASE_TAG" release-assets/* --repo "${{ github.repository }}" --clobber
-      - name: Publish prerelease when all 4 platforms succeed
+      - name: Publish release when all 4 platforms succeed
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.release-preflight.outputs.release_tag }}
+          IS_PRE: ${{ needs.release-preflight.outputs.is_prerelease }}
         run: |
           set -euo pipefail
           if [[ "${{ needs.windows.result }}" == "success" \
              && "${{ needs.macos.result }}" == "success" \
              && "${{ needs.linux.result }}" == "success" \
              && "${{ needs.android.result }}" == "success" ]]; then
-            gh release edit "$RELEASE_TAG" --repo "${{ github.repository }}" --draft=false --prerelease
-            echo "Published prerelease $RELEASE_TAG."
+            if [[ "$IS_PRE" == "true" ]]; then
+              gh release edit "$RELEASE_TAG" --repo "${{ github.repository }}" --draft=false --prerelease
+              echo "Published prerelease $RELEASE_TAG."
+            else
+              gh release edit "$RELEASE_TAG" --repo "${{ github.repository }}" --draft=false --prerelease=false --latest
+              echo "Published stable release $RELEASE_TAG as Latest."
+            fi
           else
             echo "::warning::Not all platforms succeeded (windows=${{ needs.windows.result }}, macos=${{ needs.macos.result }}, linux=${{ needs.linux.result }}, android=${{ needs.android.result }}). Keeping $RELEASE_TAG as draft."
           fi

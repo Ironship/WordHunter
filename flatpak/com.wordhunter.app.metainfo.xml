@@ -37,6 +37,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.2.0" date="2026-12-21">
+      <description>
+        <ul>
+          <li>Standalone native Rust/egui app with GPU acceleration (DX12, Vulkan, Metal, OpenGL fallback) and far lower memory usage.</li>
+          <li>Translucent KDE Glass is now the default theme with Plasma Aurora, Ocean, and Dusk atmospheres and opacity sliders.</li>
+          <li>Smooth KDE-style collapsible sidebar, integrated Reader word-panel toggle, Focus Mode (F11), and continuous reading mode.</li>
+          <li>Selectable underline styles, interactive PDF OCR page overlay viewer, Android touch gestures, and instant single-record saves.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.2.0~rc.1" date="2026-12-14" type="development">
       <url>https://github.com/Ironship/WordHunter/releases/tag/WordHunter1.2.0-rc.1</url>
     </release>
