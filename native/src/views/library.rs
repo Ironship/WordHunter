@@ -2462,13 +2462,14 @@ fn show_move_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut keep_open = true;
     let mut do_move = false;
     let mut do_cancel = false;
+    let move_modal_w = (ui.ctx().content_rect().width() - 40.0).clamp(260.0, 316.0);
     egui::Window::new(tr(app, "moveBook.title", "Move Book"))
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(false)
-        .default_width(340.0)
+        .default_width(move_modal_w + 24.0)
         .show(ui.ctx(), |ui| {
-            ui.set_width(316.0);
+            ui.set_width(move_modal_w);
             if !book_title.is_empty() {
                 ui.label(egui::RichText::new(book_title).strong().color(tokens.ink));
                 ui.add_space(4.0);
@@ -3036,13 +3037,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     if let Some((path, title, lang, ext)) = ocr_confirm {
         let mut start_now = false;
         let mut cancel_now = false;
+        let ocr_modal_w = (ui.ctx().content_rect().width() - 40.0).clamp(260.0, 380.0);
         egui::Window::new(tr(app, "import.ocrWholeBookTitle", "Import PDF / Image?"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .default_width(400.0)
+            .default_width(ocr_modal_w + 20.0)
             .show(ui.ctx(), |ui| {
-                ui.set_width(380.0);
+                ui.set_width(ocr_modal_w);
                 ui.label(format!(
                     "Start importing '{title}' (.{ext})? Scanned PDFs and images run OCR in the background and may take a moment."
                 ));
@@ -3412,9 +3414,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         built
     };
 
-    // --- Import column (docked only on wide desktop >= 940px content; modal otherwise) ---
+    // --- Import column (docked only on wide desktop >= 1040px content; modal otherwise) ---
     let compact = ui.available_width() < 560.0;
-    let dock_import = ui.available_width() >= 940.0;
+    let dock_import = ui.available_width() >= 1040.0;
     let import_card_frame = crate::app::card_frame(&tokens, 8, egui::Margin::same(16))
         .outer_margin(egui::Margin::same(8));
     let (add_request, youtube_request) = if !dock_import {
@@ -3556,11 +3558,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             (None, None)
         }
     } else {
+        let max_import_w = (ui.available_width() * 0.34).max(280.0);
+        let default_import_w = crate::model::clamp_library_sidebar_width(
+            app.data.prefs.library_sidebar_width,
+        )
+        .min(max_import_w as i64) as f32;
         egui::Panel::right("library-import")
-            .default_size(crate::model::clamp_library_sidebar_width(
-                app.data.prefs.library_sidebar_width,
-            ) as f32)
+            .default_size(default_import_w.max(280.0))
             .min_size(280.0)
+            .max_size(max_import_w)
             .frame(
                 egui::Frame::new()
                     .fill(if tokens.glass {
@@ -3669,6 +3675,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let mut st = state_lock();
         let filter_resp = crate::app::card_frame(&tokens, 8, egui::Margin::same(16))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 let books_font = crate::app::heading_font(20.0, &app.data.prefs.theme);
                 let title_block = |ui: &mut egui::Ui| {
                     ui.vertical(|ui| {

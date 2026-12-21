@@ -1661,13 +1661,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             ui.add_space(discover_pad);
         }
         ui.vertical(|ui| {
-            ui.set_width(main_w);
+            ui.set_min_width(main_w);
+            ui.set_max_width(main_w);
+            let inner_w = (main_w - 30.0).max(200.0);
             egui::Frame::new()
         .fill(tokens.panel)
         .stroke(egui::Stroke::new(1.0, tokens.line))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
             let heading = match active_source {
                 DiscoverSource::Gutenberg => tr(app, "discover.heading", "Book search"),
                 DiscoverSource::Wikipedia => {
@@ -1708,7 +1712,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             ui.label(egui::RichText::new(info_text).small().color(tokens.muted));
             ui.add_space(8.0);
             {
-                let mut clicked_source: Option<DiscoverSource> = None;
+                let clicked_source = std::cell::Cell::new(None::<DiscoverSource>);
                 let current_sort = state_lock().sort;
                 let picked_sort = std::cell::Cell::new(None::<DiscoverSort>);
                 let current_level = state_lock().level.clone();
@@ -1722,8 +1726,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         mediawiki_source_name(app, MediaWikiSource::Wikinews)
                     }
                 };
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
+                let show_source_picker = |ui: &mut egui::Ui, width: f32| {
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new(tr(app, "discover.source", "Source"))
@@ -1732,8 +1735,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .color(tokens.muted),
                         );
                         egui::ComboBox::from_id_salt("discover-source")
-                            .selected_text(active_source_label)
-                            .width(126.0)
+                            .selected_text(active_source_label.clone())
+                            .width(width)
                             .show_ui(ui, |ui| {
                                 if ui
                                     .selectable_label(
@@ -1742,7 +1745,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     )
                                     .clicked()
                                 {
-                                    clicked_source = Some(DiscoverSource::Gutenberg);
+                                    clicked_source.set(Some(DiscoverSource::Gutenberg));
                                 }
                                 for (source, key, fallback) in [
                                     (
@@ -1764,93 +1767,125 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         )
                                     });
                                     if exists && resp.inner.clicked() {
-                                        clicked_source = Some(source.discover());
+                                        clicked_source.set(Some(source.discover()));
                                     }
                                 }
                             });
                     });
-                    // Progressive disclosure: hide Sort on Wikipedia (relevance-only)
-                    // and hide Gutenberg-only CEFR topic Level on MediaWiki sources.
-                    if active_source != DiscoverSource::Wikipedia {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new(tr(app, "discover.sort", "Sort"))
-                                    .small()
-                                    .strong()
-                                    .color(tokens.muted),
-                            );
-                            let sort_label = if active_source == DiscoverSource::Wikinews {
-                                match current_sort {
-                                    DiscoverSort::Descending => "Newest",
-                                    DiscoverSort::Ascending => "Oldest",
-                                    _ => "Relevance",
-                                }
-                                .to_string()
-                            } else {
-                                let (key, fallback) = current_sort.label();
-                                tr(app, key, fallback)
-                            };
-                            egui::ComboBox::from_id_salt("discover-sort")
-                                .selected_text(sort_label)
-                                .width(116.0)
-                                .show_ui(ui, |ui| {
-                                    if active_source == DiscoverSource::Wikinews {
-                                        for (opt, lbl) in [
-                                            (DiscoverSort::Popular, "Relevance"),
-                                            (DiscoverSort::Descending, "Newest"),
-                                            (DiscoverSort::Ascending, "Oldest"),
-                                        ] {
-                                            if ui
-                                                .selectable_label(current_sort == opt, lbl)
-                                                .clicked()
-                                            {
-                                                picked_sort.set(Some(opt));
-                                            }
-                                        }
-                                    } else {
-                                        for option in DiscoverSort::ALL {
-                                            let (opt_key, opt_fallback) = option.label();
-                                            if ui
-                                                .selectable_label(
-                                                    current_sort == option,
-                                                    tr(app, opt_key, opt_fallback),
-                                                )
-                                                .clicked()
-                                            {
-                                                picked_sort.set(Some(option));
-                                            }
+                };
+                let show_sort_picker = |ui: &mut egui::Ui, width: f32| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr(app, "discover.sort", "Sort"))
+                                .small()
+                                .strong()
+                                .color(tokens.muted),
+                        );
+                        let sort_label = if active_source == DiscoverSource::Wikinews {
+                            match current_sort {
+                                DiscoverSort::Descending => "Newest",
+                                DiscoverSort::Ascending => "Oldest",
+                                _ => "Relevance",
+                            }
+                            .to_string()
+                        } else {
+                            let (key, fallback) = current_sort.label();
+                            tr(app, key, fallback)
+                        };
+                        egui::ComboBox::from_id_salt("discover-sort")
+                            .selected_text(sort_label)
+                            .width(width)
+                            .show_ui(ui, |ui| {
+                                if active_source == DiscoverSource::Wikinews {
+                                    for (opt, lbl) in [
+                                        (DiscoverSort::Popular, "Relevance"),
+                                        (DiscoverSort::Descending, "Newest"),
+                                        (DiscoverSort::Ascending, "Oldest"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(current_sort == opt, lbl)
+                                            .clicked()
+                                        {
+                                            picked_sort.set(Some(opt));
                                         }
                                     }
-                                });
-                        });
-                    }
-                    if active_source == DiscoverSource::Gutenberg {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new(tr(app, "discover.level", "Level"))
-                                    .small()
-                                    .strong()
-                                    .color(tokens.muted),
-                            );
-                            egui::ComboBox::from_id_salt("discover-level")
-                                .selected_text(level_label(app, &current_level))
-                                .width(136.0)
-                                .show_ui(ui, |ui| {
-                                    for option in ["", "A1", "A2", "B1", "B2", "C1", "C2"] {
+                                } else {
+                                    for option in DiscoverSort::ALL {
+                                        let (opt_key, opt_fallback) = option.label();
                                         if ui
                                             .selectable_label(
-                                                current_level == option,
-                                                level_label(app, option),
+                                                current_sort == option,
+                                                tr(app, opt_key, opt_fallback),
                                             )
                                             .clicked()
                                         {
-                                            picked_level.set(Some(option.to_string()));
+                                            picked_sort.set(Some(option));
                                         }
                                     }
-                                });
-                        });
+                                }
+                            });
+                    });
+                };
+                let show_level_picker = |ui: &mut egui::Ui, width: f32| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr(app, "discover.level", "Level"))
+                                .small()
+                                .strong()
+                                .color(tokens.muted),
+                        );
+                        egui::ComboBox::from_id_salt("discover-level")
+                            .selected_text(level_label(app, &current_level))
+                            .width(width)
+                            .show_ui(ui, |ui| {
+                                for option in ["", "A1", "A2", "B1", "B2", "C1", "C2"] {
+                                    if ui
+                                        .selectable_label(
+                                            current_level == option,
+                                            level_label(app, option),
+                                        )
+                                        .clicked()
+                                    {
+                                        picked_level.set(Some(option.to_string()));
+                                    }
+                                }
+                            });
+                    });
+                };
+                // Progressive disclosure: hide Sort on Wikipedia (relevance-only)
+                // and hide Gutenberg-only CEFR topic Level on MediaWiki sources.
+                if inner_w >= 430.0 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
+                        show_source_picker(ui, 126.0);
+                        if active_source != DiscoverSource::Wikipedia {
+                            show_sort_picker(ui, 116.0);
+                        }
+                        if active_source == DiscoverSource::Gutenberg {
+                            show_level_picker(ui, 136.0);
+                        }
+                    });
+                } else {
+                    let col_w = ((inner_w - 10.0) / 2.0).max(96.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        show_source_picker(
+                            ui,
+                            if active_source == DiscoverSource::Wikipedia {
+                                inner_w
+                            } else {
+                                col_w
+                            },
+                        );
+                        if active_source != DiscoverSource::Wikipedia {
+                            show_sort_picker(ui, col_w);
+                        }
+                    });
+                    if active_source == DiscoverSource::Gutenberg {
+                        ui.add_space(6.0);
+                        show_level_picker(ui, col_w);
                     }
-                });
+                }
                 if active_source == DiscoverSource::Gutenberg {
                     ui.label(
                         egui::RichText::new(tr(
@@ -1863,7 +1898,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     );
                 }
                 // Production source/sort changes reset to page 1 and search.
-                if let Some(source) = clicked_source {
+                if let Some(source) = clicked_source.take() {
                     if source != active_source {
                         {
                             let mut st = state_lock();
@@ -1906,20 +1941,26 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     };
                     if language.is_empty() {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Searching Project Gutenberg (gutendex.com) — no language filter{level_suffix}."
-                            ))
-                            .small()
-                            .color(tokens.muted),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "Searching Project Gutenberg (gutendex.com) — no language filter{level_suffix}."
+                                ))
+                                .small()
+                                .color(tokens.muted),
+                            )
+                            .wrap(),
                         );
                     } else {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Searching Project Gutenberg (gutendex.com) · language filter: {language}{level_suffix}"
-                            ))
-                            .small()
-                            .color(tokens.muted),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "Searching Project Gutenberg (gutendex.com) · language filter: {language}{level_suffix}"
+                                ))
+                                .small()
+                                .color(tokens.muted),
+                            )
+                            .wrap(),
                         );
                     }
                 }
@@ -1929,14 +1970,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     } else {
                         MediaWikiSource::Wikinews
                     };
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Searching {} · language filter: {}",
-                            mediawiki_source_name(app, source),
-                            wiki_api_lang
-                        ))
-                        .small()
-                        .color(tokens.muted),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "Searching {} · language filter: {}",
+                                mediawiki_source_name(app, source),
+                                wiki_api_lang
+                            ))
+                            .small()
+                            .color(tokens.muted),
+                        )
+                        .wrap(),
                     );
                 }
             }
@@ -1963,7 +2007,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .size()
                         .x;
                     let btn_w = (stw + 46.0).max(96.0);
-                    let input_width = (ui.available_width() - btn_w - 8.0).max(160.0);
+                    let input_width = (inner_w - btn_w - 8.0).max(100.0);
                     let search_id = ui.make_persistent_id("discover-search-input");
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut st.query)

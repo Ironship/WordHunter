@@ -838,6 +838,12 @@ pub struct WordHunterApp {
     pub safe_insets: (f32, f32, f32, f32, f32),
     /// Compact-layout drawer state (hamburger) — ignored on desktop widths.
     pub sidebar_open: bool,
+    /// Single source of truth for compact (Pocket) layout shared across views.
+    pub(crate) compact_layout: bool,
+    /// Tracks narrow-desktop band (`720 <= window_w < 1080`) for auto-collapsing sidebar.
+    last_narrow_desktop: Option<bool>,
+    /// Temporary user override for sidebar collapsed state inside the narrow-desktop band.
+    runtime_sidebar_override: Option<bool>,
     /// First-run language onboarding (Android/Pocket only, production
     /// `showLanguageOnboardingIfNeeded`): true until dismissed once.
     show_onboarding: bool,
@@ -1525,6 +1531,9 @@ impl WordHunterApp {
             ui_state,
             safe_insets: (0.0, 0.0, 0.0, 0.0, 0.0),
             sidebar_open: false,
+            compact_layout: false,
+            last_narrow_desktop: None,
+            runtime_sidebar_override: None,
             show_onboarding,
             onboarding_locale_draft,
             onboarding_lang_draft,
@@ -2003,12 +2012,13 @@ impl WordHunterApp {
         let mut skip = false;
         let mut disable = false;
         let mut open = false;
+        let update_modal_w = (ctx.content_rect().width() - 40.0).clamp(260.0, 340.0);
         egui::Window::new(self.t("update.title"))
             .collapsible(false)
             .resizable(false)
-            .default_width(360.0)
+            .default_width(update_modal_w + 20.0)
             .show(ctx, |ui| {
-                ui.set_width(340.0);
+                ui.set_width(update_modal_w);
                 ui.label(message);
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
@@ -2972,14 +2982,27 @@ impl eframe::App for WordHunterApp {
         self.handle_shortcuts(&ctx);
         self.gestures.begin_frame(&ctx);
         // Compact (Pocket-like) layout below this width: hamburger drawer
-        // overlay instead of the desktop sidebar.
-        let compact = ui.available_width() < 700.0;
+        // overlay instead of the desktop sidebar. Stored on `self` so views
+        // (especially Reader) use the exact same viewport breakpoint.
+        let window_w = ui.available_width();
+        let compact = window_w < 720.0;
+        self.compact_layout = compact;
+        let narrow_desktop = !compact && window_w < 1080.0;
+        if self.last_narrow_desktop != Some(narrow_desktop) {
+            self.runtime_sidebar_override = None;
+            self.last_narrow_desktop = Some(narrow_desktop);
+        }
+        let effective_sidebar_collapsed = if narrow_desktop {
+            self.runtime_sidebar_override.unwrap_or(true)
+        } else {
+            self.ui_state.sidebar_collapsed
+        };
         // Reader owns the full viewport on both desktop focus mode and compact/Pocket widths.
         let focus_reader = (self.view == View::Reader)
             && (compact || (!cfg!(target_os = "android") && self.data.prefs.reader_focus_mode));
 
         // ---- Left sidebar (desktop animated column + Breeze edge chevron; Pocket drawer when compact) ----
-        let sidebar_target_open = !compact && !self.ui_state.sidebar_collapsed && !focus_reader;
+        let sidebar_target_open = !compact && !effective_sidebar_collapsed && !focus_reader;
         let sidebar_t = if compact {
             0.0
         } else {
@@ -3033,7 +3056,7 @@ impl eframe::App for WordHunterApp {
             let screen = ctx.content_rect();
             let toggle_tip = if focus_reader {
                 self.t("nav.exitFocusShowSidebar")
-            } else if self.ui_state.sidebar_collapsed {
+            } else if effective_sidebar_collapsed {
                 self.t("nav.showSidebar")
             } else {
                 self.t("nav.hideSidebar")
@@ -3103,10 +3126,13 @@ impl eframe::App for WordHunterApp {
                 if focus_reader {
                     self.data.prefs.reader_focus_mode = false;
                     self.ui_state.sidebar_collapsed = false;
+                    self.runtime_sidebar_override = Some(false);
                     self.save_without_vocab_rev();
                     self.store.save_ui_state(&self.ui_state);
                     let msg = self.t("toast.exitedFocusMode");
                     self.set_status(msg);
+                } else if narrow_desktop {
+                    self.runtime_sidebar_override = Some(!effective_sidebar_collapsed);
                 } else {
                     self.ui_state.sidebar_collapsed = !self.ui_state.sidebar_collapsed;
                     self.store.save_ui_state(&self.ui_state);
@@ -3460,102 +3486,178 @@ impl eframe::App for WordHunterApp {
                     } else {
                         let mut topbar_reload = false;
                         let mut topbar_theme = false;
+                        let topbar_avail_w = ui.available_width();
+                        let topbar_narrow = topbar_avail_w < 640.0;
+                        let stat_gap = if topbar_avail_w < 780.0 { 8.0 } else { 12.0 };
                         let mut render_desktop_topbar = |ui: &mut egui::Ui| {
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(&eyebrow_text)
-                                            .font(crate::app::semibold_font(
-                                                11.5,
-                                                &self.data.prefs.theme,
-                                            ))
-                                            .color(tokens.muted),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(self.t(self.view.i18n_key()))
-                                            .size(26.0)
-                                            .font(crate::app::heading_font(
-                                                26.0,
-                                                &self.data.prefs.theme,
-                                            ))
-                                            .color(tokens.ink),
-                                    );
-                                });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
+                            let render_title = |ui: &mut egui::Ui, max_w: f32| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(max_w, 44.0),
+                                    egui::Layout::top_down(egui::Align::Min),
                                     |ui| {
-                                        if circle_icon_btn(ui, active_theme_icon, 17.0, &theme_tip) {
-                                            topbar_theme = true;
-                                        }
-                                        if circle_icon_btn(
-                                            ui,
-                                            crate::svg_assets::UiIcon::Reload,
-                                            16.0,
-                                            &reload_tip,
-                                        ) {
-                                            topbar_reload = true;
-                                        }
-                                        ui.add_space(8.0);
-                                        ui.label(
-                                            egui::RichText::new(&total_label)
-                                                .font(crate::app::heading_font(
-                                                    14.0,
-                                                    &self.data.prefs.theme,
-                                                ))
-                                                .color(tokens.ink),
-                                        )
-                                        .on_hover_text(total_tip.as_str());
-                                        ui.add_space(12.0);
-                                        ui.label(
-                                            egui::RichText::new(format!("{new_words}"))
-                                                .font(crate::app::semibold_font(
-                                                    13.5,
-                                                    &self.data.prefs.theme,
-                                                ))
-                                                .color(tokens.purple),
-                                        )
-                                        .on_hover_text(new_tip.as_str());
-                                        crate::svg_assets::inline_icon(
-                                            ui,
-                                            14.0,
-                                            crate::svg_assets::UiIcon::Star,
-                                            tokens.purple,
+                                        ui.set_max_width(max_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&eyebrow_text)
+                                                    .font(crate::app::semibold_font(
+                                                        11.5,
+                                                        &self.data.prefs.theme,
+                                                    ))
+                                                    .color(tokens.muted),
+                                            )
+                                            .truncate(),
                                         );
-                                        ui.add_space(12.0);
-                                        ui.label(
-                                            egui::RichText::new(format!("{learning}"))
-                                                .font(crate::app::semibold_font(
-                                                    13.5,
-                                                    &self.data.prefs.theme,
-                                                ))
-                                                .color(tokens.blue),
-                                        )
-                                        .on_hover_text(learning_tip.as_str());
-                                        crate::svg_assets::inline_icon(
-                                            ui,
-                                            14.0,
-                                            crate::svg_assets::UiIcon::Pencil,
-                                            tokens.blue,
-                                        );
-                                        ui.add_space(12.0);
-                                        ui.label(
-                                            egui::RichText::new(format!("{known}"))
-                                                .font(crate::app::semibold_font(
-                                                    13.5,
-                                                    &self.data.prefs.theme,
-                                                ))
-                                                .color(tokens.green),
-                                        )
-                                        .on_hover_text(known_tip.as_str());
-                                        crate::svg_assets::inline_icon(
-                                            ui,
-                                            14.0,
-                                            crate::svg_assets::UiIcon::Check,
-                                            tokens.green,
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(self.t(self.view.i18n_key()))
+                                                    .size(26.0)
+                                                    .font(crate::app::heading_font(
+                                                        26.0,
+                                                        &self.data.prefs.theme,
+                                                    ))
+                                                    .color(tokens.ink),
+                                            )
+                                            .truncate(),
                                         );
                                     },
                                 );
-                            });
+                            };
+                            if topbar_narrow {
+                                ui.horizontal(|ui| {
+                                    let title_w = (ui.available_width() - 80.0).max(100.0);
+                                    render_title(ui, title_w);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if circle_icon_btn(ui, active_theme_icon, 17.0, &theme_tip) {
+                                                topbar_theme = true;
+                                            }
+                                            if circle_icon_btn(
+                                                ui,
+                                                crate::svg_assets::UiIcon::Reload,
+                                                16.0,
+                                                &reload_tip,
+                                            ) {
+                                                topbar_reload = true;
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    for (icon, count, color, tip) in [
+                                        (crate::svg_assets::UiIcon::Check, known, tokens.green, known_tip.as_str()),
+                                        (crate::svg_assets::UiIcon::Pencil, learning, tokens.blue, learning_tip.as_str()),
+                                        (crate::svg_assets::UiIcon::Star, new_words, tokens.purple, new_tip.as_str()),
+                                    ] {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                            crate::svg_assets::inline_icon(ui, 13.5, icon, color);
+                                            ui.label(
+                                                egui::RichText::new(format!("{count}"))
+                                                    .font(crate::app::semibold_font(
+                                                        13.0,
+                                                        &self.data.prefs.theme,
+                                                    ))
+                                                    .color(color),
+                                            )
+                                            .on_hover_text(tip);
+                                        });
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(&total_label)
+                                            .font(crate::app::heading_font(
+                                                13.5,
+                                                &self.data.prefs.theme,
+                                            ))
+                                            .color(tokens.ink),
+                                    )
+                                    .on_hover_text(total_tip.as_str());
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    let total_est = total_label.chars().count() as f32 * 7.8;
+                                    let stats_reserve = (76.0 + 3.0 * (48.0 + stat_gap) + total_est + 28.0)
+                                        .min(ui.available_width() * 0.62);
+                                    let title_w = (ui.available_width() - stats_reserve).max(110.0);
+                                    render_title(ui, title_w);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if circle_icon_btn(ui, active_theme_icon, 17.0, &theme_tip) {
+                                                topbar_theme = true;
+                                            }
+                                            if circle_icon_btn(
+                                                ui,
+                                                crate::svg_assets::UiIcon::Reload,
+                                                16.0,
+                                                &reload_tip,
+                                            ) {
+                                                topbar_reload = true;
+                                            }
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                egui::RichText::new(&total_label)
+                                                    .font(crate::app::heading_font(
+                                                        14.0,
+                                                        &self.data.prefs.theme,
+                                                    ))
+                                                    .color(tokens.ink),
+                                            )
+                                            .on_hover_text(total_tip.as_str());
+                                            ui.add_space(stat_gap);
+                                            ui.label(
+                                                egui::RichText::new(format!("{new_words}"))
+                                                    .font(crate::app::semibold_font(
+                                                        13.5,
+                                                        &self.data.prefs.theme,
+                                                    ))
+                                                    .color(tokens.purple),
+                                            )
+                                            .on_hover_text(new_tip.as_str());
+                                            crate::svg_assets::inline_icon(
+                                                ui,
+                                                14.0,
+                                                crate::svg_assets::UiIcon::Star,
+                                                tokens.purple,
+                                            );
+                                            ui.add_space(stat_gap);
+                                            ui.label(
+                                                egui::RichText::new(format!("{learning}"))
+                                                    .font(crate::app::semibold_font(
+                                                        13.5,
+                                                        &self.data.prefs.theme,
+                                                    ))
+                                                    .color(tokens.blue),
+                                            )
+                                            .on_hover_text(learning_tip.as_str());
+                                            crate::svg_assets::inline_icon(
+                                                ui,
+                                                14.0,
+                                                crate::svg_assets::UiIcon::Pencil,
+                                                tokens.blue,
+                                            );
+                                            ui.add_space(stat_gap);
+                                            ui.label(
+                                                egui::RichText::new(format!("{known}"))
+                                                    .font(crate::app::semibold_font(
+                                                        13.5,
+                                                        &self.data.prefs.theme,
+                                                    ))
+                                                    .color(tokens.green),
+                                            )
+                                            .on_hover_text(known_tip.as_str());
+                                            crate::svg_assets::inline_icon(
+                                                ui,
+                                                14.0,
+                                                crate::svg_assets::UiIcon::Check,
+                                                tokens.green,
+                                            );
+                                        },
+                                    );
+                                });
+                            }
                             ui.add_space(8.0);
                             ui.separator();
                             ui.add_space(10.0);
@@ -3563,7 +3665,7 @@ impl eframe::App for WordHunterApp {
                         if topbar_t >= 0.999 {
                             render_desktop_topbar(ui);
                         } else {
-                            let full_h = 66.0_f32;
+                            let full_h = if topbar_narrow { 92.0_f32 } else { 66.0_f32 };
                             let vis_h = (full_h * topbar_t).round();
                             let avail_w = ui.available_width();
                             let (clip_rect, _) = ui.allocate_exact_size(

@@ -314,12 +314,16 @@ fn show_panels_inner(
         }
         ui.vertical(|ui| {
             ui.set_width(col_w);
+            ui.set_max_width(col_w);
+            let inner_w = (col_w - 38.0).max(160.0);
             egui::Frame::new()
                 .fill(tokens.panel)
                 .stroke(egui::Stroke::new(1.0, tokens.line))
                 .corner_radius(egui::CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(18))
                 .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
                     // Language controls row (production translator-controls).
                     let current_lang = app.current_lang();
                     let is_other_profile = app.data.prefs.learning_language == "other";
@@ -373,50 +377,88 @@ fn show_panels_inner(
                         )
                     };
                     let mut trigger_immediate = false;
+                    let combo_narrow = inner_w < 410.0;
+                    let from_row = |ui: &mut egui::Ui, from_lang: &mut String, changed: &mut bool, save_other: &mut bool| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("FROM")
+                                    .small()
+                                    .strong()
+                                    .color(tokens.muted),
+                            );
+                            if let Some(picked) = lang_combo(ui, "translator-from", from_lang) {
+                                *from_lang = picked;
+                                *changed = true;
+                                *save_other = true;
+                            }
+                        });
+                    };
+                    let to_row = |ui: &mut egui::Ui, to_lang: &mut String, changed: &mut bool, save_other: &mut bool| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("TO")
+                                    .small()
+                                    .strong()
+                                    .color(tokens.muted),
+                            );
+                            if let Some(picked) = lang_combo(ui, "translator-to", to_lang) {
+                                *to_lang = picked;
+                                *changed = true;
+                                *save_other = true;
+                            }
+                        });
+                    };
+                    let mut from_changed = false;
+                    let mut to_changed = false;
+                    let mut save_from_other = false;
+                    let mut save_to_other = false;
+                    let mut swap_clicked = false;
+                    if combo_narrow {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            from_row(ui, &mut from_lang, &mut from_changed, &mut save_from_other);
+                            swap_clicked = ui.button("<->").clicked();
+                        });
+                        ui.add_space(4.0);
+                        to_row(ui, &mut to_lang, &mut to_changed, &mut save_to_other);
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                            from_row(ui, &mut from_lang, &mut from_changed, &mut save_from_other);
+                            swap_clicked = ui.button("<->").clicked();
+                            to_row(ui, &mut to_lang, &mut to_changed, &mut save_to_other);
+                        });
+                    }
+                    if from_changed {
+                        state_lock().from_lang = Some(from_lang.clone());
+                        if is_other_profile && save_from_other {
+                            app.data.prefs.translation_source_language = from_lang.clone();
+                            app.save();
+                        }
+                        trigger_immediate = true;
+                    }
+                    if to_changed {
+                        state_lock().to_lang = Some(to_lang.clone());
+                        if is_other_profile && save_to_other {
+                            app.data.prefs.translation_target_language = to_lang.clone();
+                            app.save();
+                        }
+                        trigger_immediate = true;
+                    }
+                    if swap_clicked {
+                        std::mem::swap(&mut from_lang, &mut to_lang);
+                        let mut st = state_lock();
+                        st.from_lang = Some(from_lang.clone());
+                        st.to_lang = Some(to_lang.clone());
+                        drop(st);
+                        if is_other_profile {
+                            app.data.prefs.translation_source_language = from_lang.clone();
+                            app.data.prefs.translation_target_language = to_lang.clone();
+                            app.save();
+                        }
+                        trigger_immediate = true;
+                    }
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new("FROM")
-                                .small()
-                                .strong()
-                                .color(tokens.muted),
-                        );
-                        if let Some(picked) = lang_combo(ui, "translator-from", &from_lang) {
-                            from_lang = picked;
-                            state_lock().from_lang = Some(from_lang.clone());
-                            if is_other_profile {
-                                app.data.prefs.translation_source_language = from_lang.clone();
-                                app.save();
-                            }
-                            trigger_immediate = true;
-                        }
-                        if ui.button("<->").clicked() {
-                            std::mem::swap(&mut from_lang, &mut to_lang);
-                            let mut st = state_lock();
-                            st.from_lang = Some(from_lang.clone());
-                            st.to_lang = Some(to_lang.clone());
-                            drop(st);
-                            if is_other_profile {
-                                app.data.prefs.translation_source_language = from_lang.clone();
-                                app.data.prefs.translation_target_language = to_lang.clone();
-                                app.save();
-                            }
-                            trigger_immediate = true;
-                        }
-                        ui.label(
-                            egui::RichText::new("TO")
-                                .small()
-                                .strong()
-                                .color(tokens.muted),
-                        );
-                        if let Some(picked) = lang_combo(ui, "translator-to", &to_lang) {
-                            to_lang = picked;
-                            state_lock().to_lang = Some(to_lang.clone());
-                            if is_other_profile {
-                                app.data.prefs.translation_target_language = to_lang.clone();
-                                app.save();
-                            }
-                            trigger_immediate = true;
-                        }
                         if is_other_profile {
                             let from_r = ui.add(
                                 egui::TextEdit::singleline(&mut from_draft)

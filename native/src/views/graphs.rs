@@ -529,51 +529,59 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             (mature, tokens.green, app.t("graphs.mature")),
                             (active_srs, tokens.blue, app.t("graphs.active")),
                         ];
-                        ui.horizontal(|ui| {
-                            // Subtract the 4 inter-column item spacings: without
-                            // this the row is `avail + 4 * gap` wide and pushes
-                            // the whole card past the right edge on narrow
-                            // (Pocket) widths.
-                            let gap = ui.spacing().item_spacing.x;
-                            let col_w = ((ui.available_width() - gap * 4.0) / 5.0).max(40.0);
-                            let col_h = if col_w < 72.0 { 68.0 } else { 52.0 };
-                            for (idx, (value, color, label)) in stats.iter().enumerate() {
-                                let resp = ui.allocate_ui_with_layout(
-                                    egui::vec2(col_w, col_h),
-                                    egui::Layout::top_down(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new(value.to_string())
-                                                .size(22.0)
-                                                .strong()
-                                                .font(crate::app::heading_font(
-                                                    22.0,
-                                                    &app.data.prefs.theme,
-                                                ))
-                                                .color(*color),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(label.to_uppercase())
-                                                    .size(10.0)
-                                                    .color(tokens.muted),
-                                            )
-                                            .wrap(),
-                                        );
-                                    },
-                                );
-                                if idx < stats.len() - 1 {
-                                    let rect = resp.response.rect;
-                                    ui.painter().line_segment(
-                                        [
-                                            rect.right_top() + egui::vec2(0.0, 4.0),
-                                            rect.right_bottom() - egui::vec2(0.0, 4.0),
-                                        ],
-                                        egui::Stroke::new(1.0, tokens.line.gamma_multiply(0.6)),
+                        let render_stats_row = |ui: &mut egui::Ui, row_stats: &[(i64, egui::Color32, String)]| {
+                            ui.horizontal(|ui| {
+                                let n = row_stats.len() as f32;
+                                let gap = ui.spacing().item_spacing.x;
+                                let col_w = ((ui.available_width() - gap * (n - 1.0)) / n).max(40.0);
+                                let col_h = if col_w < 84.0 { 64.0 } else { 52.0 };
+                                for (idx, (value, color, label)) in row_stats.iter().enumerate() {
+                                    let resp = ui.allocate_ui_with_layout(
+                                        egui::vec2(col_w, col_h),
+                                        egui::Layout::top_down(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(value.to_string())
+                                                    .size(22.0)
+                                                    .strong()
+                                                    .font(crate::app::heading_font(
+                                                        22.0,
+                                                        &app.data.prefs.theme,
+                                                    ))
+                                                    .color(*color),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(label.to_uppercase())
+                                                        .size(10.0)
+                                                        .color(tokens.muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                        },
                                     );
+                                    if idx < row_stats.len() - 1 {
+                                        let rect = resp.response.rect;
+                                        ui.painter().line_segment(
+                                            [
+                                                rect.right_top() + egui::vec2(0.0, 4.0),
+                                                rect.right_bottom() - egui::vec2(0.0, 4.0),
+                                            ],
+                                            egui::Stroke::new(1.0, tokens.line.gamma_multiply(0.6)),
+                                        );
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        };
+                        if ui.available_width() < 520.0 {
+                            render_stats_row(ui, &stats[0..3]);
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                            render_stats_row(ui, &stats[3..5]);
+                        } else {
+                            render_stats_row(ui, &stats);
+                        }
                         ui.add_space(10.0);
                         ui.separator();
 
@@ -2573,7 +2581,7 @@ pub(crate) fn heatmap(
     let step: f32 = cell + gap;
     let labels_h: f32 = 16.0;
     let show_year = total_slots > 420;
-    let size = egui::vec2(cols * step - gap, labels_h + 7.0 * step - gap);
+    let size = egui::vec2(cols * step - gap + 20.0, labels_h + 7.0 * step - gap);
     let mut nonzero: Vec<i64> = reviews
         .iter()
         .filter(|(iso, c)| {
@@ -2630,7 +2638,7 @@ pub(crate) fn heatmap(
                 .get(month.saturating_sub(1))
                 .copied()
                 .unwrap_or("");
-            if !base.is_empty() {
+            if !base.is_empty() && x + 26.0 <= outer.right() {
                 let label = if show_year && !year_short.is_empty() {
                     format!("{base} '{year_short}")
                 } else {

@@ -2105,14 +2105,15 @@ fn show_reader_edit_word_modal(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut open = true;
     let mut save_clicked = false;
     let mut cancel_clicked = false;
+    let edit_modal_w = (ui.ctx().content_rect().width() - 40.0).clamp(260.0, 420.0);
     egui::Window::new(title)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .default_width(440.0)
+        .default_width(edit_modal_w + 20.0)
         .show(ui.ctx(), |ui| {
-            ui.set_width(420.0);
+            ui.set_width(edit_modal_w);
             ui.label(egui::RichText::new("Word").small().color(tokens.muted));
             ui.add(
                 egui::TextEdit::singleline(&mut app.reader.edit_modal_word)
@@ -2240,14 +2241,15 @@ fn show_reader_delete_confirm_modal(
     let mut open = true;
     let mut confirm = false;
     let mut cancel = false;
+    let del_modal_w = (ui.ctx().content_rect().width() - 40.0).clamp(260.0, 360.0);
     egui::Window::new("Delete word?")
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .default_width(380.0)
+        .default_width(del_modal_w + 20.0)
         .show(ui.ctx(), |ui| {
-            ui.set_width(360.0);
+            ui.set_width(del_modal_w);
             ui.label(format!(
                 "Remove '{}' from your vocabulary? Translation, note, examples, and review progress will be lost.",
                 app.reader.delete_confirm_word
@@ -4123,13 +4125,14 @@ fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut open = true;
     let mut save_clicked = false;
     let mut cancel_clicked = false;
+    let ocr_corr_w = (ui.ctx().content_rect().width() - 40.0).clamp(260.0, 540.0);
     egui::Window::new(title)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_width(560.0)
+        .default_width(ocr_corr_w + 20.0)
         .show(ui.ctx(), |ui| {
-            ui.set_width(540.0);
+            ui.set_width(ocr_corr_w);
             if !hint.is_empty() {
                 ui.label(egui::RichText::new(&hint).small());
                 ui.add_space(6.0);
@@ -4141,7 +4144,7 @@ fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             let response = ui.add(
                 egui::TextEdit::multiline(&mut app.reader.ocr_correction_draft)
                     .id(ocr_correction_edit_id())
-                    .desired_width(540.0)
+                    .desired_width(ocr_corr_w)
                     .desired_rows(if sentence_range.is_some() { 7 } else { 18 }),
             );
             if focus_pending {
@@ -5704,7 +5707,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .get(&text_id)
         .map_or(0, |items| items.len());
     let focus_mode = app.data.prefs.reader_focus_mode;
-    let compact_reader = ui.available_width() < 700.0;
+    let compact_reader = app.compact_layout;
 
     // Compact mobile (< 700px): calm Tauri Pocket header (book dropdown + circular find)
     // and compact stats + hairline progress bar. Menu lives on the deep-navy bottom bar.
@@ -6057,7 +6060,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .and_then(|key| app.data.profiles.get(&lang).and_then(|p| p.vocab.get(key)))
         .map(|entry| entry.status);
     let compact_word_mode = compact_reader || cfg!(target_os = "android");
-    let word_panel_frame = || {
+    let word_panel_surface = || {
         let tint_amt = if theme_tokens.glass { 0.26 } else { 0.76 };
         let base_panel = if theme_tokens.glass {
             crate::app::glass_elevated_fill(&theme_tokens, 176)
@@ -6103,10 +6106,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 fill = egui::Color32::from_rgba_unmultiplied(r, g, b, a.max(220));
             }
         }
+        (fill, border)
+    };
+    let (wp_fill, wp_border) = word_panel_surface();
+    let word_panel_frame = || {
         let radius = if compact_reader || theme_tokens.glass { 12 } else { 8 };
         let mut frame = egui::Frame::new()
-            .fill(fill)
-            .stroke(egui::Stroke::new(1.0, border))
+            .fill(wp_fill)
+            .stroke(egui::Stroke::new(1.0, wp_border))
             .corner_radius(egui::CornerRadius::same(radius))
             .inner_margin(egui::Margin::same(14))
             .outer_margin(egui::Margin::ZERO);
@@ -6779,11 +6786,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let row_height = (ui.available_height() - bottom_bar_h).max(120.0);
     let row_origin = ui.cursor().min;
     let (clicked, dblclicked, header_page, long_press_ord, word_panel_handle_info) = ui
-        .horizontal(|ui| {
+        .horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let total_avail_w = ui.available_width();
             let row_right = row_origin.x + total_avail_w;
-            let mut word_panel_handle_info: Option<(f32, f32, f32)> = None;
+            let mut word_panel_handle_info: Option<(f32, f32, f32, f32)> = None;
             let panel_t = if compact_reader {
                 0.0
             } else {
@@ -6794,27 +6801,46 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     crate::anim::LONG_DUR,
                 )
             };
-            let target_panel_w = word_panel_width
-                .max(300.0)
-                .min((total_avail_w * 0.42).max(300.0));
-            let effective_panel_w = (target_panel_w * panel_t).round();
-            let splitter_w = if panel_t > 0.02 {
-                (18.0 * panel_t).round().max(1.0)
+            let desktop_overlay_panel = !compact_reader && total_avail_w < 640.0;
+            let splitter_w = if !desktop_overlay_panel && panel_t > 0.02 {
+                (16.0 * panel_t).round().max(1.0)
             } else {
                 0.0
             };
-            // Outer document card spans 100% of remaining row width (flush with top);
-            // Word Panel starts flush at the very top so it gets 100% of Reader height.
-            let doc_width_raw = if panel_t > 0.002 {
-                (total_avail_w - effective_panel_w - splitter_w).max(240.0)
+            let (target_panel_w, effective_panel_w, doc_width_raw) = if desktop_overlay_panel {
+                let ow = word_panel_width.clamp(260.0, (total_avail_w - 12.0).max(260.0));
+                (ow, 0.0, total_avail_w)
             } else {
-                total_avail_w
+                let min_doc_w = 340.0_f32;
+                let max_panel_w = (total_avail_w - splitter_w - min_doc_w)
+                    .max(260.0)
+                    .min((total_avail_w * 0.44).max(260.0));
+                let min_panel_w = 276.0_f32.min(max_panel_w);
+                let tp = word_panel_width.clamp(min_panel_w, max_panel_w);
+                let ep = (tp * panel_t)
+                    .round()
+                    .min((total_avail_w - splitter_w).max(0.0));
+                let dw = if panel_t > 0.002 {
+                    (total_avail_w - ep - splitter_w).max(0.0)
+                } else {
+                    total_avail_w
+                };
+                (tp, ep, dw)
             };
+            let (doc_col_rect, _) = ui.allocate_exact_size(
+                egui::vec2(doc_width_raw, row_height),
+                egui::Sense::hover(),
+            );
+            let doc_inner_w = (doc_width_raw - if compact_reader { 26.0 } else { 38.0 }).max(160.0);
+            let doc_inner_min_h = (row_height - if compact_reader { 26.0 } else { 22.0 }).max(120.0);
+            let doc_inner_bottom = doc_col_rect.bottom() - if compact_reader { 13.0 } else { 11.0 };
             let clicked = ui
-                .allocate_ui_with_layout(
-                    egui::vec2(doc_width_raw, row_height),
-                    egui::Layout::top_down(egui::Align::Min),
+                .scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(doc_col_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
                     |ui| {
+                        ui.set_clip_rect(doc_col_rect);
                         let doc_frame = if theme_tokens.glass {
                             crate::app::card_frame(
                                 &theme_tokens,
@@ -6838,6 +6864,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 })
                         };
                         let doc_resp = doc_frame.show(ui, |ui| {
+                                ui.set_width(doc_inner_w);
+                                ui.set_max_width(doc_inner_w);
+                                ui.set_min_height(doc_inner_min_h);
                                 let mut clicked: Option<(ClickedWord, bool)> = None;
                                 let mut dblclicked: Option<ClickedWord> = None;
                                 let mut long_press_ord: Option<usize> = None;
@@ -6891,30 +6920,28 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     let pdf_overlay_ui =
                                         is_pdf_source && app.reader.pdf_view_mode != "text";
                                     let show_font_controls = !pdf_overlay_ui;
-                                    ui.horizontal(|ui| {
-                                        ui.set_height(34.0);
-                                        ui.spacing_mut().item_spacing.x = 0.0;
-                                        let avail_w = ui.available_width();
-                                        let show_font_slider =
-                                            show_font_controls && avail_w >= 690.0;
-                                        let nav_w = 68.0_f32;
-                                        let div_w = 13.0_f32;
-                                        let font_w = if show_font_slider {
-                                            142.0 + div_w
-                                        } else if show_font_controls {
-                                            86.0 + div_w
-                                        } else {
-                                            0.0
-                                        };
-                                        let actions_w = 5.0 * 32.0
-                                            + 4.0 * 6.0
-                                            + if focus_mode { 92.0 } else { 0.0 };
-                                        let fixed_w =
-                                            10.0 + nav_w + div_w + font_w + actions_w + 8.0;
-                                        let combo_w = (avail_w - fixed_w).clamp(130.0, 460.0);
-                                        let combo_focus_pending =
-                                            app.reader.book_selector_focus_pending;
-                                        app.reader.book_selector_focus_pending = false;
+                                    let avail_w = ui.available_width();
+                                    let show_font_slider =
+                                        show_font_controls && avail_w >= 690.0;
+                                    let nav_w = 68.0_f32;
+                                    let div_w = 13.0_f32;
+                                    let font_w = if show_font_slider {
+                                        154.0 + div_w
+                                    } else if show_font_controls {
+                                        104.0 + div_w
+                                    } else {
+                                        0.0
+                                    };
+                                    let actions_w = 5.0 * 32.0
+                                        + 4.0 * 6.0
+                                        + if focus_mode { 92.0 } else { 0.0 };
+                                    let fixed_w =
+                                        10.0 + nav_w + div_w + font_w + actions_w + 8.0;
+                                    let single_row_toolbar = avail_w >= fixed_w + 150.0;
+                                    let combo_focus_pending =
+                                        app.reader.book_selector_focus_pending;
+                                    app.reader.book_selector_focus_pending = false;
+                                    let render_book_combo = |ui: &mut egui::Ui, combo_w: f32| {
                                         ui.allocate_ui_with_layout(
                                             egui::vec2(combo_w, 32.0),
                                             egui::Layout::left_to_right(egui::Align::Center),
@@ -6947,7 +6974,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 }
                                             },
                                         );
-                                        ui.add_space(10.0);
+                                    };
+                                    let mut render_action_groups = |ui: &mut egui::Ui| {
                                         let tb_icon_btn = |ui: &mut egui::Ui,
                                                            icon: crate::svg_assets::UiIcon,
                                                            hover: &str,
@@ -6996,8 +7024,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             resp
                                         };
                                         let tb_divider = |ui: &mut egui::Ui| {
+                                            let div_w = if single_row_toolbar { 13.0 } else { 9.0 };
                                             let (r, _) = ui.allocate_exact_size(
-                                                egui::vec2(13.0, 32.0),
+                                                egui::vec2(div_w, 32.0),
                                                 egui::Sense::hover(),
                                             );
                                             ui.painter().vline(
@@ -7156,7 +7185,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         {
                                             toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
                                         }
-                                        ui.add_space(6.0);
+                                        let action_gap = if single_row_toolbar { 6.0 } else { 4.0 };
+                                        ui.add_space(action_gap);
                                         let hl_off = !app.data.prefs.highlight_tokens;
                                         if tb_icon_btn(
                                             ui,
@@ -7179,7 +7209,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 !app.data.prefs.highlight_tokens;
                                             app.save_without_vocab_rev();
                                         }
-                                        ui.add_space(6.0);
+                                        ui.add_space(action_gap);
                                         let bm_btn = tb_icon_btn(
                                             ui,
                                             crate::svg_assets::UiIcon::Bookmark,
@@ -7204,7 +7234,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         if bm_btn.clicked() {
                                             open_bookmarks_requested.set(true);
                                         }
-                                        ui.add_space(6.0);
+                                        ui.add_space(action_gap);
                                         if tb_icon_btn(
                                             ui,
                                             crate::svg_assets::UiIcon::Search,
@@ -7220,7 +7250,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             }
                                         }
                                         if !compact_reader && focus_mode {
-                                            ui.add_space(6.0);
+                                            ui.add_space(action_gap);
                                             let exit_label = {
                                                 let s = app.t("reader.exitFocus");
                                                 if s == "reader.exitFocus" {
@@ -7252,7 +7282,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 app.set_status(msg);
                                             }
                                         }
-                                        ui.add_space(6.0);
+                                        ui.add_space(action_gap);
                                         let opt_btn = tb_icon_btn(
                                             ui,
                                             crate::svg_assets::UiIcon::MoreHorizontal,
@@ -7358,7 +7388,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 app.save_without_vocab_rev();
                                             }
                                         });
-                                    });
+                                    };
+                                    if single_row_toolbar {
+                                        let combo_w = (avail_w - fixed_w).clamp(150.0, 460.0);
+                                        ui.horizontal(|ui| {
+                                            ui.set_height(34.0);
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            render_book_combo(ui, combo_w);
+                                            ui.add_space(10.0);
+                                            render_action_groups(ui);
+                                        });
+                                    } else {
+                                        render_book_combo(ui, avail_w.max(120.0));
+                                        ui.add_space(6.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 6.0);
+                                            render_action_groups(ui);
+                                        });
+                                    }
                                     if app.reader.find_open {
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
@@ -7423,33 +7470,76 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         } else {
                                             None
                                         };
-                                        ui.horizontal(|ui| {
-                                            let stats_budget = 340.0_f32.min(ui.available_width() * 0.46);
-                                            let title_w = (ui.available_width() - stats_budget - 8.0).max(120.0);
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(title_w, 42.0),
-                                                egui::Layout::top_down(egui::Align::Min),
-                                                |ui| {
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(&eyebrow)
-                                                                .size(10.5)
-                                                                .strong()
-                                                                .color(theme_tokens.muted),
-                                                        );
-                                                        if let Some(u) = ext_url {
-                                                            if ui
-                                                                .small_button("↗")
-                                                                .on_hover_text(u)
-                                                                .clicked()
-                                                            {
-                                                                open_url(u);
+                                        let meta_avail_w = ui.available_width();
+                                        let paint_progress_bar = |ui: &mut egui::Ui, bar_w: f32| {
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(bar_w.max(80.0), 5.5),
+                                                egui::Sense::hover(),
+                                            );
+                                            let painter = ui.painter();
+                                            painter.rect_filled(
+                                                rect,
+                                                egui::CornerRadius::same(3),
+                                                theme_tokens.panel_strong,
+                                            );
+                                            let mut sx = rect.min.x;
+                                            for (frac, color) in [
+                                                (known_frac, theme_tokens.green),
+                                                (learning_frac, theme_tokens.blue),
+                                            ] {
+                                                let sw = frac * rect.width();
+                                                if sw > 0.0 {
+                                                    painter.rect_filled(
+                                                        egui::Rect::from_min_max(
+                                                            egui::pos2(sx, rect.min.y),
+                                                            egui::pos2(
+                                                                (sx + sw).min(rect.right()),
+                                                                rect.max.y,
+                                                            ),
+                                                        ),
+                                                        egui::CornerRadius::same(3),
+                                                        color,
+                                                    );
+                                                }
+                                                sx += sw;
+                                            }
+                                        };
+                                        if meta_avail_w >= 540.0 {
+                                            ui.horizontal(|ui| {
+                                                let stats_budget =
+                                                    340.0_f32.min(meta_avail_w * 0.46);
+                                                let title_w = (meta_avail_w - stats_budget - 8.0)
+                                                    .max(120.0);
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(title_w, 42.0),
+                                                    egui::Layout::top_down(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.set_max_width(title_w);
+                                                        ui.horizontal(|ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(&eyebrow)
+                                                                        .size(10.5)
+                                                                        .strong()
+                                                                        .color(theme_tokens.muted),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                            if let Some(u) = ext_url {
+                                                                if ui
+                                                                    .small_button("↗")
+                                                                    .on_hover_text(u)
+                                                                    .clicked()
+                                                                {
+                                                                    open_url(u);
+                                                                }
                                                             }
-                                                        }
-                                                    });
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(current_title.clone())
+                                                        });
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(
+                                                                    current_title.clone(),
+                                                                )
                                                                 .size(18.5)
                                                                 .strong()
                                                                 .font(crate::app::heading_font(
@@ -7457,91 +7547,170 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                     &app.data.prefs.theme,
                                                                 ))
                                                                 .color(theme_tokens.ink),
-                                                        )
-                                                        .truncate(),
-                                                    );
-                                                },
-                                            );
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(stats_budget, 42.0),
-                                                egui::Layout::top_down(egui::Align::Max),
-                                                |ui| {
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 12.0;
-                                                        // Enclosing layout is top_down(Align::Max), which lays out child
-                                                        // horizontals right-to-left: emit new, learning, known/ignored so
-                                                        // they read left-to-right matching the green -> blue progress bar.
-                                                        ui.label(
-                                                            egui::RichText::new(format!("{}% {}", pct(new_frac), app.t("reader.statsNew")))
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                );
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(stats_budget, 42.0),
+                                                    egui::Layout::top_down(egui::Align::Max),
+                                                    |ui| {
+                                                        ui.set_max_width(stats_budget);
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 12.0;
+                                                            // Enclosing layout is top_down(Align::Max), which lays out child
+                                                            // horizontals right-to-left: emit new, learning, known/ignored so
+                                                            // they read left-to-right matching the green -> blue progress bar.
+                                                            ui.label(
+                                                                egui::RichText::new(format!(
+                                                                    "{}% {}",
+                                                                    pct(new_frac),
+                                                                    app.t("reader.statsNew")
+                                                                ))
                                                                 .font(crate::app::semibold_font(
                                                                     13.0,
                                                                     &app.data.prefs.theme,
                                                                 ))
                                                                 .color(theme_tokens.amber),
-                                                        );
-                                                        ui.label(
-                                                            egui::RichText::new(format!("{}% {}", pct(learning_frac), app.t("reader.statsLearning")))
+                                                            );
+                                                            ui.label(
+                                                                egui::RichText::new(format!(
+                                                                    "{}% {}",
+                                                                    pct(learning_frac),
+                                                                    app.t("reader.statsLearning")
+                                                                ))
                                                                 .font(crate::app::semibold_font(
                                                                     13.0,
                                                                     &app.data.prefs.theme,
                                                                 ))
                                                                 .color(theme_tokens.blue),
-                                                        );
-                                                        ui.label(
-                                                            egui::RichText::new(format!("{}% {}", pct(known_frac), app.t("reader.statsKnownIgnored")))
+                                                            );
+                                                            ui.label(
+                                                                egui::RichText::new(format!(
+                                                                    "{}% {}",
+                                                                    pct(known_frac),
+                                                                    app.t(
+                                                                        "reader.statsKnownIgnored"
+                                                                    )
+                                                                ))
                                                                 .font(crate::app::semibold_font(
                                                                     13.0,
                                                                     &app.data.prefs.theme,
                                                                 ))
                                                                 .color(theme_tokens.green),
-                                                        );
-                                                    });
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(
-                                                                app.t("reader.uniqueSummary")
-                                                                    .replace("{n}", &unique_total.to_string()),
-                                                            )
-                                                            .size(12.0)
-                                                            .color(theme_tokens.muted),
-                                                        );
-                                                    });
-                                                    // 2-segment progress bar matching classic: green known + blue learning only.
-                                                    let bar_w = stats_budget.max(120.0);
-                                                    let (rect, _) = ui.allocate_exact_size(
-                                                        egui::vec2(bar_w, 5.5),
-                                                        egui::Sense::hover(),
-                                                    );
-                                                    let painter = ui.painter();
-                                                    painter.rect_filled(
-                                                        rect,
-                                                        egui::CornerRadius::same(3),
-                                                        theme_tokens.panel_strong,
-                                                    );
-                                                    let mut sx = rect.min.x;
-                                                    for (frac, color) in [
-                                                        (known_frac, theme_tokens.green),
-                                                        (learning_frac, theme_tokens.blue),
-                                                    ] {
-                                                        let sw = frac * rect.width();
-                                                        if sw > 0.0 {
-                                                            painter.rect_filled(
-                                                                egui::Rect::from_min_max(
-                                                                    egui::pos2(sx, rect.min.y),
-                                                                    egui::pos2(
-                                                                        (sx + sw).min(rect.right()),
-                                                                        rect.max.y,
-                                                                    ),
-                                                                ),
-                                                                egui::CornerRadius::same(3),
-                                                                color,
                                                             );
-                                                        }
-                                                        sx += sw;
+                                                        });
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    app.t("reader.uniqueSummary")
+                                                                        .replace(
+                                                                            "{n}",
+                                                                            &unique_total
+                                                                                .to_string(),
+                                                                        ),
+                                                                )
+                                                                .size(12.0)
+                                                                .color(theme_tokens.muted),
+                                                            );
+                                                        });
+                                                        // 2-segment progress bar matching classic: green known + blue learning only.
+                                                        paint_progress_bar(
+                                                            ui,
+                                                            stats_budget.max(120.0),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        } else {
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&eyebrow)
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .color(theme_tokens.muted),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                if let Some(u) = ext_url {
+                                                    if ui
+                                                        .small_button("↗")
+                                                        .on_hover_text(u)
+                                                        .clicked()
+                                                    {
+                                                        open_url(u);
                                                     }
-                                                },
+                                                }
+                                            });
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(current_title.clone())
+                                                        .size(17.5)
+                                                        .strong()
+                                                        .font(crate::app::heading_font(
+                                                            17.5,
+                                                            &app.data.prefs.theme,
+                                                        ))
+                                                        .color(theme_tokens.ink),
+                                                )
+                                                .truncate(),
                                             );
-                                        });
+                                            ui.add_space(2.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing =
+                                                    egui::vec2(10.0, 2.0);
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{}% {}",
+                                                        pct(known_frac),
+                                                        app.t("reader.statsKnownIgnored")
+                                                    ))
+                                                    .font(crate::app::semibold_font(
+                                                        12.5,
+                                                        &app.data.prefs.theme,
+                                                    ))
+                                                    .color(theme_tokens.green),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{}% {}",
+                                                        pct(learning_frac),
+                                                        app.t("reader.statsLearning")
+                                                    ))
+                                                    .font(crate::app::semibold_font(
+                                                        12.5,
+                                                        &app.data.prefs.theme,
+                                                    ))
+                                                    .color(theme_tokens.blue),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{}% {}",
+                                                        pct(new_frac),
+                                                        app.t("reader.statsNew")
+                                                    ))
+                                                    .font(crate::app::semibold_font(
+                                                        12.5,
+                                                        &app.data.prefs.theme,
+                                                    ))
+                                                    .color(theme_tokens.amber),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        app.t("reader.uniqueSummary").replace(
+                                                            "{n}",
+                                                            &unique_total.to_string(),
+                                                        ),
+                                                    )
+                                                    .size(11.5)
+                                                    .color(theme_tokens.muted),
+                                                );
+                                            });
+                                            ui.add_space(3.0);
+                                            paint_progress_bar(ui, meta_avail_w);
+                                        }
                                     }
                                     ui.add_space(4.0);
                                     ui.separator();
@@ -7697,9 +7866,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         )
                                     });
                                     if pdf_overlay_renders_body {
-                                        let pdf_footer_h = if pdf_page_total > 1 { 42.0 } else { 0.0 };
+                                        let pdf_footer_h = if pdf_page_total > 1 { 54.0 } else { 4.0 };
                                         let pdf_scroll_h =
-                                            (ui.available_height() - pdf_footer_h).max(160.0);
+                                            (doc_inner_bottom - ui.cursor().min.y - pdf_footer_h)
+                                                .max(120.0);
                                         let (img_rect, tb_action) = show_pdf_ocr_viewer(
                                             ui,
                                             &text_id,
@@ -8078,11 +8248,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 } else {
                                     0.0
                                 };
-                                let max_scroll_h = if reserve_footer_h > 0.0 {
-                                    (ui.available_height() - reserve_footer_h).max(120.0)
+                                let footer_reserve = if reserve_footer_h > 0.0 {
+                                    reserve_footer_h + 10.0
                                 } else {
-                                    f32::INFINITY
+                                    4.0
                                 };
+                                let max_scroll_h =
+                                    (doc_inner_bottom - ui.cursor().min.y - footer_reserve)
+                                        .max(120.0);
 
                                 // Resolve scroll jump target before creating ScrollArea.
                                 let mut jump_scroll_y: Option<f32> =
@@ -9632,7 +9805,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     },
                 )
                 .inner;
-            if panel_t > 0.002 {
+            if panel_t > 0.002 && !desktop_overlay_panel {
                 // Draggable vertical resizer between reading pane and word panel.
                 let (split_rect, split_resp) =
                     ui.allocate_exact_size(egui::vec2(splitter_w, row_height), egui::Sense::drag());
@@ -9672,15 +9845,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     egui::vec2(effective_panel_w, row_height),
                     egui::Sense::hover(),
                 );
-                if !compact_reader {
-                    word_panel_handle_info = Some((panel_t, col_clip_rect.min.x, row_right));
-                }
                 let slide_col_rect = egui::Rect::from_min_size(
                     col_clip_rect.min,
                     egui::vec2(target_panel_w, row_height),
                 );
+                let mut actual_panel_rect = col_clip_rect;
                 ui.scope_builder(
-                    egui::UiBuilder::new().max_rect(slide_col_rect),
+                    egui::UiBuilder::new()
+                        .max_rect(slide_col_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
                     |ui| {
                         ui.set_clip_rect(col_clip_rect);
                         ui.multiply_opacity(panel_t.powf(0.55));
@@ -9693,18 +9866,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         let shortcuts_card_h = if focus_mode || row_height <= 420.0 {
                             0.0
                         } else {
-                            crate::anim::lerp(36.0, 150.0, sc_t).round()
+                            crate::anim::lerp(38.0, 150.0, sc_t).round()
                         };
                         let gap_h = if shortcuts_card_h > 0.0 { 8.0 } else { 0.0 };
                         let panel_h = (row_height - shortcuts_card_h - gap_h).max(200.0);
                         // Inner margin: 14 top + 14 bottom + 2 border = 30 px.
                         let inner_panel_h = (panel_h - 30.0).max(120.0);
+                        let panel_inner_w = (target_panel_w - 30.0).max(220.0);
                         ui.allocate_ui_with_layout(
                             egui::vec2(target_panel_w, panel_h),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 let panel_resp = word_panel_frame().show(ui, |ui| {
-                                    ui.set_width((target_panel_w - 30.0).max(220.0));
+                                    ui.set_width(panel_inner_w);
+                                    ui.set_max_width(panel_inner_w);
                                     ui.set_min_height(inner_panel_h);
                                     ui.set_max_height(inner_panel_h);
                                     show_word_panel_with_sticky_header(
@@ -9722,6 +9897,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     );
                                 });
                                 let panel_rect = panel_resp.response.rect;
+                                actual_panel_rect = panel_rect;
                                 crate::app::paint_glass_sheen(
                                     ui.painter(),
                                     panel_rect,
@@ -9753,7 +9929,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             )
                             .outer_margin(egui::Margin::ZERO)
                             .show(ui, |ui| {
-                                    ui.set_width((target_panel_w - 30.0).max(220.0));
+                                    ui.set_width(panel_inner_w);
+                                    ui.set_max_width(panel_inner_w);
                                     let toggle_resp = ui
                                         .horizontal(|ui| {
                                             ui.label(
@@ -9831,8 +10008,100 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     },
                 );
+                if !compact_reader {
+                    word_panel_handle_info = Some((
+                        panel_t,
+                        actual_panel_rect.left(),
+                        actual_panel_rect.top(),
+                        row_right,
+                    ));
+                }
+            } else if panel_t > 0.002 && desktop_overlay_panel {
+                // Narrow desktop with left sidebar manually expanded: slide Word Panel
+                // over the right edge of the Reader column so it never clips or covers the sidebar.
+                let overlay_order = if reader_modal_open {
+                    egui::Order::Middle
+                } else {
+                    egui::Order::Foreground
+                };
+                let scrim_rect = egui::Rect::from_min_size(
+                    row_origin,
+                    egui::vec2(total_avail_w, row_height),
+                );
+                let scrim = egui::Area::new(egui::Id::unique("reader-overlay-word-scrim"))
+                    .order(overlay_order)
+                    .interactable(!reader_modal_open)
+                    .fixed_pos(scrim_rect.min)
+                    .movable(false)
+                    .constrain(false)
+                    .show(ui.ctx(), |ui| {
+                        let (sr, resp) =
+                            ui.allocate_exact_size(scrim_rect.size(), egui::Sense::click());
+                        ui.painter().rect_filled(
+                            sr,
+                            egui::CornerRadius::ZERO,
+                            egui::Color32::from_black_alpha((90.0 * panel_t).round() as u8),
+                        );
+                        resp.clicked()
+                    });
+                let overlay_left_x = (row_right - target_panel_w * panel_t)
+                    .max(row_origin.x + 12.0);
+                let inner_panel_h = (row_height - 30.0).max(120.0);
+                let panel_inner_w = (target_panel_w - 30.0).max(220.0);
+                let mut actual_panel_rect = egui::Rect::from_min_size(
+                    egui::pos2(overlay_left_x, row_origin.y),
+                    egui::vec2(target_panel_w, row_height),
+                );
+                egui::Area::new(egui::Id::unique("reader-overlay-word-panel"))
+                    .order(overlay_order)
+                    .interactable(!reader_modal_open)
+                    .fixed_pos(egui::pos2(overlay_left_x, row_origin.y))
+                    .movable(false)
+                    .constrain(false)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_clip_rect(scrim_rect);
+                        ui.multiply_opacity(panel_t.powf(0.55));
+                        let panel_resp = word_panel_frame().show(ui, |ui| {
+                            ui.set_width(panel_inner_w);
+                            ui.set_max_width(panel_inner_w);
+                            ui.set_min_height(inner_panel_h);
+                            ui.set_max_height(inner_panel_h);
+                            show_word_panel_with_sticky_header(
+                                app,
+                                ui,
+                                &lang,
+                                &title,
+                                &paragraphs,
+                                word_positions,
+                                tokenized,
+                                inner_panel_h,
+                                "reader-word-panel-scroll-overlay",
+                                false,
+                                compact_word_mode,
+                            );
+                        });
+                        actual_panel_rect = panel_resp.response.rect;
+                        crate::app::paint_glass_sheen(
+                            ui.painter(),
+                            actual_panel_rect,
+                            12,
+                            &theme_tokens,
+                        );
+                        app.reader.desktop_word_panel_rect = Some(actual_panel_rect);
+                    });
+                if scrim.inner && desktop_panel && !reader_modal_open {
+                    app.reader.show_word_panel = false;
+                    app.data.prefs.reader_word_panel_visible = false;
+                    app.save_without_vocab_rev();
+                }
+                word_panel_handle_info = Some((
+                    panel_t,
+                    actual_panel_rect.left(),
+                    actual_panel_rect.top(),
+                    row_right,
+                ));
             } else if !compact_reader {
-                word_panel_handle_info = Some((0.0, row_right, row_right));
+                word_panel_handle_info = Some((0.0, row_right, row_origin.y, row_right));
             }
             (
                 clicked.0,
@@ -9845,13 +10114,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .inner;
 
     if !compact_reader {
-        if let Some((panel_t, panel_left_x, row_right)) = word_panel_handle_info {
+        if let Some((panel_t, panel_left_x, panel_top_y, row_right)) = word_panel_handle_info {
             let screen_right = ui.ctx().content_rect().right();
-            // At panel_t == 1.0: flush against Word Panel's left border (panel_left_x).
-            // At panel_t == 0.0: flush against window's right edge (screen_right, inside the 18px margin).
-            // During slide animation: glides seamlessly along with the Word Panel edge.
-            let handle_right_x = panel_left_x + (screen_right - row_right) * (1.0 - panel_t);
-            let handle_y = row_origin.y + 16.0;
+            // When open (panel_t == 1.0): fused flush onto the Word Panel's left border
+            // (+1px overlap covers the card's left stroke with zero seam or air gap).
+            // When collapsed (panel_t == 0.0): flush against window right edge.
+            let handle_right_x = if panel_t > 0.002 {
+                panel_left_x + 1.0 + (screen_right - row_right - 1.0) * (1.0 - panel_t)
+            } else {
+                screen_right
+            };
+            // Anchor below the rounded top-left corner (12px/8px) so the tab sits squarely
+            // on the straight vertical edge of the Word Panel card.
+            let handle_y = panel_top_y + 24.0;
             let toggle_tip = if desktop_panel {
                 app.t("reader.collapseWordPanel")
             } else {
@@ -9886,43 +10161,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         egui::pos2(hit_rect.max.x - tab_w, hit_rect.min.y),
                         hit_rect.max,
                     );
-                    let alpha = if desktop_panel {
-                        crate::anim::lerp(0.88, 1.0, ht)
+                    let (base_fill, base_stroke) = if panel_t > 0.002 {
+                        (wp_fill, wp_border)
                     } else {
-                        crate::anim::lerp(0.84, 1.0, ht)
-                    };
-                    let (fill, stroke_c) = if theme_tokens.glass {
-                        let f = crate::anim::lerp_color(
-                            crate::app::glass_elevated_fill(&theme_tokens, 196),
-                            theme_tokens.sidebar_active,
-                            ht * 0.45,
-                        );
-                        let [sr, sg, sb, sa] = crate::anim::lerp_color(
+                        (
+                            if theme_tokens.glass {
+                                crate::app::glass_elevated_fill(&theme_tokens, 196)
+                            } else {
+                                theme_tokens.panel_strong
+                            },
                             theme_tokens.line,
-                            theme_tokens.accent,
-                            ht,
-                        )
-                        .to_srgba_unmultiplied();
-                        (
-                            f,
-                            egui::Color32::from_rgba_unmultiplied(sr, sg, sb, sa.max(96)),
-                        )
-                    } else {
-                        (
-                            crate::anim::lerp_color(
-                                theme_tokens.panel_strong,
-                                theme_tokens.sidebar_active,
-                                ht * 0.45,
-                            )
-                            .gamma_multiply(alpha),
-                            crate::anim::lerp_color(
-                                theme_tokens.line,
-                                theme_tokens.accent,
-                                ht,
-                            )
-                            .gamma_multiply(alpha),
                         )
                     };
+                    let fill = crate::anim::lerp_color(base_fill, theme_tokens.sidebar_active, ht * 0.45);
+                    let stroke_c = crate::anim::lerp_color(base_stroke, theme_tokens.accent, ht);
                     let cr = egui::CornerRadius {
                         nw: 7,
                         sw: 7,
@@ -9935,6 +10187,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         cr,
                         egui::Stroke::new(1.0, stroke_c),
                         egui::StrokeKind::Inside,
+                    );
+                    // Erase the right vertical stroke so the tab fuses seamlessly into the
+                    // Word Panel border (when open) or window right edge (when collapsed).
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(tab_rect.right() - 1.5, tab_rect.top() + 1.0),
+                            egui::pos2(tab_rect.right() + 0.5, tab_rect.bottom() - 1.0),
+                        ),
+                        egui::CornerRadius::ZERO,
+                        fill,
                     );
                     let icon = if desktop_panel {
                         crate::svg_assets::UiIcon::ChevronRight
@@ -11717,37 +11979,47 @@ fn panel_action_button(
     } else {
         tokens.ink
     };
+    let mut show_kbd_badge = false;
+    let mut kbd_galley_w = 0.0_f32;
     if let Some(badge) = kbd {
-        let icon_rect = egui::Rect::from_min_size(
-            egui::pos2(response.rect.left() + 6.0, response.rect.top()),
-            egui::vec2(24.0, response.rect.height()),
-        );
-        paint_panel_action_icon(ui.painter(), icon_rect, icon, fg);
-        let galley = ui.painter().layout_no_wrap(
+        let g = ui.painter().layout_no_wrap(
             badge.to_string(),
             egui::FontId::proportional(10.0),
             tokens.muted,
         );
-        let bw = galley.size().x + 9.0;
-        let br = egui::Rect::from_min_max(
-            egui::pos2(
-                response.rect.right() - 6.0 - bw,
-                response.rect.center().y - 9.0,
-            ),
-            egui::pos2(response.rect.right() - 6.0, response.rect.center().y + 9.0),
-        );
-        ui.painter().rect_filled(
-            br,
-            egui::CornerRadius::same(4),
-            tokens.ink.gamma_multiply(0.10),
-        );
-        ui.painter().text(
-            br.center(),
-            egui::Align2::CENTER_CENTER,
-            badge,
-            egui::FontId::proportional(10.0),
-            tokens.muted,
-        );
+        let bw = g.size().x + 9.0;
+        if btn_width >= 30.0 + bw + 12.0 {
+            show_kbd_badge = true;
+            kbd_galley_w = bw;
+        }
+    }
+    if show_kbd_badge {
+        if let Some(badge) = kbd {
+            let icon_rect = egui::Rect::from_min_size(
+                egui::pos2(response.rect.left() + 6.0, response.rect.top()),
+                egui::vec2(24.0, response.rect.height()),
+            );
+            paint_panel_action_icon(ui.painter(), icon_rect, icon, fg);
+            let br = egui::Rect::from_min_max(
+                egui::pos2(
+                    response.rect.right() - 6.0 - kbd_galley_w,
+                    response.rect.center().y - 9.0,
+                ),
+                egui::pos2(response.rect.right() - 6.0, response.rect.center().y + 9.0),
+            );
+            ui.painter().rect_filled(
+                br,
+                egui::CornerRadius::same(4),
+                tokens.ink.gamma_multiply(0.10),
+            );
+            ui.painter().text(
+                br.center(),
+                egui::Align2::CENTER_CENTER,
+                badge,
+                egui::FontId::proportional(10.0),
+                tokens.muted,
+            );
+        }
     } else {
         let icon_sz = if compact_mode { 19.0 } else { 17.0 };
         let svg_icon = match icon {
@@ -12351,7 +12623,7 @@ fn show_word_panel(
                 "status" => {
                     flush_panel_actions!();
                     let btn_h = if compact_mode { 46.0 } else { 38.0 };
-                    let status_col_width = ((ui.available_width() - 8.0) / 2.0).max(96.0);
+                    let status_col_width = ((ui.available_width() - 8.0) / 2.0).max(80.0);
                     egui::Grid::new("word-panel-status-grid")
                         .num_columns(2)
                         .spacing([8.0, 8.0])
@@ -12435,47 +12707,68 @@ fn show_word_panel(
                                         text_color,
                                     );
                                 } else {
+                                    let galley = ui.painter().layout_no_wrap(
+                                        label.clone(),
+                                        font.clone(),
+                                        text_color,
+                                    );
+                                    let lw = galley.size().x;
+                                    let show_badge = 29.0 + lw + 28.0 <= resp.rect.width();
+                                    let text_clip = egui::Rect::from_min_max(
+                                        egui::pos2(resp.rect.left() + 26.0, resp.rect.top()),
+                                        egui::pos2(
+                                            if show_badge {
+                                                resp.rect.right() - 28.0
+                                            } else {
+                                                resp.rect.right() - 6.0
+                                            },
+                                            resp.rect.bottom(),
+                                        ),
+                                    );
                                     crate::svg_assets::paint_icon_at(
                                         ui.ctx(),
                                         ui.painter(),
-                                        egui::pos2(resp.rect.left() + 16.0, resp.rect.center().y),
+                                        egui::pos2(resp.rect.left() + 15.0, resp.rect.center().y),
                                         14.0,
                                         status_icon,
                                         if active { status_color } else { tokens.muted },
                                     );
-                                    ui.painter().text(
-                                        egui::pos2(resp.rect.left() + 29.0, resp.rect.center().y),
+                                    let text_painter = ui.painter().with_clip_rect(text_clip);
+                                    text_painter.text(
+                                        egui::pos2(resp.rect.left() + 28.0, resp.rect.center().y),
                                         egui::Align2::LEFT_CENTER,
                                         label.as_str(),
                                         font,
                                         text_color,
                                     );
-                                    let br = egui::Rect::from_min_max(
-                                        egui::pos2(
-                                            resp.rect.right() - 25.0,
-                                            resp.rect.center().y - 9.0,
-                                        ),
-                                        egui::pos2(
-                                            resp.rect.right() - 7.0,
-                                            resp.rect.center().y + 9.0,
-                                        ),
-                                    );
-                                    ui.painter().rect_filled(
-                                        br,
-                                        egui::CornerRadius::same(4),
-                                        if active {
-                                            status_color.gamma_multiply(0.18)
-                                        } else {
-                                            tokens.ink.gamma_multiply(0.10)
-                                        },
-                                    );
-                                    ui.painter().text(
-                                        br.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        (index + 1).to_string(),
-                                        egui::FontId::proportional(10.0),
-                                        if active { status_color } else { tokens.muted },
-                                    );
+                                    if show_badge {
+                                        let br = egui::Rect::from_min_max(
+                                            egui::pos2(
+                                                resp.rect.right() - 25.0,
+                                                resp.rect.center().y - 9.0,
+                                            ),
+                                            egui::pos2(
+                                                resp.rect.right() - 7.0,
+                                                resp.rect.center().y + 9.0,
+                                            ),
+                                        );
+                                        ui.painter().rect_filled(
+                                            br,
+                                            egui::CornerRadius::same(4),
+                                            if active {
+                                                status_color.gamma_multiply(0.18)
+                                            } else {
+                                                tokens.ink.gamma_multiply(0.10)
+                                            },
+                                        );
+                                        ui.painter().text(
+                                            br.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            (index + 1).to_string(),
+                                            egui::FontId::proportional(10.0),
+                                            if active { status_color } else { tokens.muted },
+                                        );
+                                    }
                                 }
                                 if resp.clicked() {
                                     if srs::set_entry_status(entry, *status) != *status {
