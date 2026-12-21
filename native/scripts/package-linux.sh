@@ -140,6 +140,7 @@ HERE="$(dirname "$(readlink -f "${0}")")"
 exec "$HERE/usr/bin/wordhunter-native" "$@"
 EOF
 chmod 0755 "$APPDIR/AppRun"
+chmod -R u+rwX,go+rX,go-w "$APPDIR"
 
 APPIMAGE_OUT="$OUTPUT_DIR/WordHunter-${VERSION}-x86_64.AppImage"
 rm -f "$APPIMAGE_OUT"

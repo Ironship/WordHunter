@@ -66,6 +66,7 @@ prepare() {
 package() {
   install -d "${pkgdir}/opt/wordhunter"
   cp -a "${srcdir}/squashfs-root/." "${pkgdir}/opt/wordhunter/"
+  chmod -R u+rwX,go+rX,go-w "${pkgdir}/opt/wordhunter"
 
   install -Dm755 /dev/stdin "${pkgdir}/usr/bin/wordhunter" <<'EOF'
 #!/bin/sh
