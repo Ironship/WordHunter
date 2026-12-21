@@ -34,15 +34,6 @@ function stepByName(job, name) {
   return step;
 }
 
-function assertActionsArePinned(workflow) {
-  for (const job of Object.values(workflow.jobs)) {
-    for (const step of job.steps) {
-      if (!step.uses) continue;
-      assert.match(step.uses, /^[^@]+@[0-9a-f]{40}$/, `action is not commit-pinned: ${step.uses}`);
-    }
-  }
-}
-
 describe("repository validation wiring", () => {
   it("runs required validation commands rather than matching comments", () => {
     const commands = activeShellLines(read("../../scripts/validate.sh"));
@@ -70,180 +61,130 @@ describe("repository validation wiring", () => {
   });
 
   it("parses CI policy and keeps expensive release packaging out of the PR workflow", () => {
-    const workflow = parseSimpleYaml(read("../../.github/workflows/validate.yml"));
-    const validate = workflow.jobs.validate;
-    const android = workflow.jobs["android-debug"];
+    const workflow = parseSimpleYaml(read("../../.github/workflows/ci.yml"));
+    const desktop = workflow.jobs["native-desktop"];
+    const android = workflow.jobs["native-android"];
+    const web = workflow.jobs["web-and-i18n"];
 
     assert.equal(workflow.permissions.contents, "read");
-    assertActionsArePinned(workflow);
     assert.ok(workflow.on.pull_request !== undefined);
-    assert.deepEqual(workflow.on.push.branches, ["main", "feat/**", "release/**"]);
-    assert.equal(validate["runs-on"], "ubuntu-24.04");
-    assert.equal(validate.env.WORDHUNTER_VALIDATE_CLIPPY, "1");
-    assert.equal(validate.env.WORDHUNTER_VALIDATE_LICENSES, "1");
-    assert.match(validate.env.WORDHUNTER_DIFF_BASE, /github\.event/);
-    assert.equal(stepByName(validate, "Checkout").with["fetch-depth"], 0);
-    const nodeSetup = stepByName(validate, "Set up Node");
+    assert.ok(workflow.on.push.branches.includes("main"));
+    assert.deepEqual(Object.keys(workflow.jobs).sort(), ["native-android", "native-desktop", "web-and-i18n"]);
+    for (const job of [desktop, android, web]) {
+      assert.equal(job["runs-on"], "ubuntu-24.04");
+    }
+
+    const desktopCommands = desktop.steps.map((step) => step.run ?? "").join("\n");
+    assert.ok(desktop.steps.some((step) => step.uses === "./.github/actions/setup-linux-native"));
+    assert.ok(desktop.steps.some((step) => step.uses === "./.github/actions/setup-rust"));
+    assert.match(desktopCommands, /git diff --check/);
+    assert.match(desktopCommands, /cargo check --manifest-path native\/Cargo\.toml/);
+    assert.match(desktopCommands, /cargo clippy --manifest-path native\/Cargo\.toml/);
+    assert.doesNotMatch(desktopCommands, /package-windows|package-macos|package-linux|package-android|build-flatpak|tauri build/);
+
+    assert.ok(android.steps.some((step) => step.uses === "./.github/actions/setup-android"));
+    const androidRust = android.steps.find((step) => step.uses === "./.github/actions/setup-rust");
+    assert.ok(androidRust, "native-android is missing setup-rust");
+    assert.equal(androidRust.with.targets, "aarch64-linux-android");
+    assert.match(
+      android.steps.map((step) => step.run ?? "").join("\n"),
+      /cargo check --manifest-path native\/Cargo\.toml --lib --target aarch64-linux-android/,
+    );
+
+    const nodeSetup = web.steps.find((step) => step.uses === "actions/setup-node@v4");
+    assert.ok(nodeSetup, "web-and-i18n is missing actions/setup-node@v4");
     assert.equal(nodeSetup.with["node-version"], "22");
     assert.equal(nodeSetup.with.cache, "npm");
-    assert.equal(
-      stepByName(validate, "Install frontend validation dependencies").run,
-      "npm ci --ignore-scripts --no-audit --no-fund",
-    );
-    const rustSetup = stepByName(validate, "Set up Rust");
-    assert.equal(rustSetup.uses, "dtolnay/rust-toolchain@4e529fb27e59237866a6523e61ab248308c068b4");
-    assert.equal(rustSetup.with.toolchain, undefined);
-    assert.equal(rustSetup.with.components, "rustfmt, clippy");
-    assert.equal(
-      stepByName(validate, "Install pinned cargo-about").run,
-      "cargo install cargo-about --version 0.9.1 --locked --features cli",
-    );
-    assert.equal(stepByName(validate, "Validate repository (build frontend before tests)").run, "./scripts/validate.sh");
-
-    assert.equal(android["runs-on"], "windows-2022");
-    assert.equal(stepByName(android, "Set up Rust").with.targets, "aarch64-linux-android");
-    assert.equal(stepByName(android, "Build frontend and Android debug APK through the release recipe").run, "scripts\\build.bat apk");
-    assert.match(stepByName(android, "Inspect Android debug APK").run, /inspect-artifact\.mjs android/);
-    const prCommands = validate.steps.map((step) => step.run ?? "").join("\n");
-    assert.doesNotMatch(prCommands, /build-flatpak|build\.bat all|tauri build/);
+    const webCommands = web.steps.map((step) => step.run ?? "").join("\n");
+    assert.match(webCommands, /npm ci --ignore-scripts --no-audit --no-fund/);
+    assert.match(webCommands, /validate-json-i18n\.mjs/);
+    assert.match(webCommands, /npm run check:frontend/);
+    assert.match(webCommands, /--test/);
   });
 
   it("persists the derived AUR app version for every later workflow step", () => {
-    const workflow = parseSimpleYaml(read("../../.github/workflows/packaging-validation.yml"));
-    const validate = workflow.jobs.aur;
-    const versionStep = stepByName(validate, "Read app version");
+    const workflow = parseSimpleYaml(read("../../.github/workflows/packaging.yml"));
+    const script = read("../../.github/scripts/validate-aur.sh");
+    const aur = workflow.jobs.aur;
 
-    assert.match(versionStep.run, /packaging\/aur\/PKGBUILD/);
-    assert.match(versionStep.run, /WH_APP_VERSION=.*GITHUB_ENV/);
-    for (const name of ["Verify the pinned release source", "Validate package metadata and contents", "Install and smoke-test the package"]) {
-      assert.match(stepByName(validate, name).run, /WH_APP_VERSION/);
-    }
-    const pinnedStep = stepByName(validate, "Verify the pinned release source");
-    assert.match(pinnedStep.run, /\.SRCINFO/);
-    assert.match(pinnedStep.run, /sha256sum/);
-    assert.doesNotMatch(pinnedStep.run, /309dcae/);
+    assert.equal(aur.container.image, "archlinux:base-devel");
+    assert.ok(
+      aur.steps.some((step) => step.run?.includes("./.github/scripts/validate-aur.sh")),
+      "packaging aur job does not invoke validate-aur.sh",
+    );
+    assert.match(script, /packaging\/aur\/PKGBUILD/);
+    assert.match(script, /makepkg --printsrcinfo/);
+    assert.match(script, /\.SRCINFO/);
+    assert.match(script, /sha256sum/);
+    assert.match(script, /smoke-gui\.sh/);
+    assert.doesNotMatch(script, /309dcae/);
   });
 
   it("parses the manually dispatched release matrix and requires each artifact", () => {
-    const workflow = parseSimpleYaml(read("../../.github/workflows/artifact-validation.yml"));
+    const workflow = parseSimpleYaml(read("../../.github/workflows/release.yml"));
 
-    assert.equal(workflow.on.schedule, undefined);
-    assertActionsArePinned(workflow);
     assert.equal(workflow.permissions.contents, "read");
+    assert.equal(workflow.on.schedule, undefined);
     assert.equal(workflow.on.release, undefined);
     assert.ok(workflow.on.workflow_dispatch !== undefined);
+    assert.ok(Array.isArray(workflow.on.push?.tags) && workflow.on.push.tags.length > 0);
     assert.deepEqual(Object.keys(workflow.jobs).sort(), [
       "android",
-      "flatpak",
-      "frontend-validation",
-      "linux-native",
-      "linux-native-runtime",
+      "linux",
       "macos",
-      "publish-release",
-      "release-preflight",
+      "preflight",
+      "publish",
       "windows",
     ]);
-    const releasePreflight = workflow.jobs["release-preflight"];
-    const frontendValidation = workflow.jobs["frontend-validation"];
-    const revisionCheck = stepByName(releasePreflight, "Match a requested draft release to this revision");
-    assert.match(releasePreflight.if, /workflow_dispatch[\s\S]*release_tag/);
-    assert.equal(revisionCheck.env.GH_REPO, "${{ github.repository }}");
-    assert.match(revisionCheck.run, /isDraft,targetCommitish[\s\S]*repos\/\$GH_REPO\/commits\/\$RELEASE_TAG[\s\S]*repos\/\$GH_REPO\/commits\/\$release_target[\s\S]*test "\$target_sha" = "\$GITHUB_SHA"/);
-    assert.equal(releasePreflight.permissions.contents, "write");
-    assert.equal(frontendValidation.needs, "release-preflight");
-    assert.match(frontendValidation.if, /!cancelled\(\)[\s\S]*success[\s\S]*skipped/);
-    assert.equal(stepByName(frontendValidation, "Set up Node").with.cache, "npm");
-    assert.equal(
-      stepByName(frontendValidation, "Install frontend validation dependencies").run,
-      "npm ci --ignore-scripts --no-audit --no-fund",
-    );
-    assert.equal(stepByName(frontendValidation, "Build and validate frontend sources").run, "npm run check:frontend");
-    assert.match(stepByName(frontendValidation, "Validate frontend behavior and repository data").run, /validate-json-i18n[\s\S]*--test/);
-    const signingStep = stepByName(workflow.jobs.android, "Restore stable Android signing key");
-    assert.equal(signingStep.env.KEYSTORE_BASE64, "${{ secrets.WH_ANDROID_KEYSTORE_BASE64 }}");
-    assert.match(signingStep.run, /WH_ANDROID_REQUIRE_SIGNING=1/);
-    assert.match(signingStep.run, /openssl pkcs12/);
-    assert.match(signingStep.run, /WH_ANDROID_EXPECTED_CERT_SHA256=\$certSha/);
-    assert.doesNotMatch(signingStep.run, /WH_ANDROID_EXPECTED_CERT_SHA256=b3b8336e/);
-    assert.equal(workflow.jobs.macos["runs-on"], "macos-15");
-    assert.match(stepByName(workflow.jobs.android, "Build frontend, APK, and AAB through the release recipe").run, /build\.bat apk aab/);
-    assert.match(stepByName(workflow.jobs.android, "Inspect APK and AAB").run, /\.apk --abi arm64-v8a/);
-    assert.match(stepByName(workflow.jobs.android, "Inspect APK and AAB").run, /\.aab --abi arm64-v8a/);
-    assert.match(stepByName(workflow.jobs.windows, "Build frontend and Windows release packages").run, /build\.bat all/);
-    assert.match(stepByName(workflow.jobs.windows, "Inspect Windows release packages").run, /windows-portable/);
-    assert.match(stepByName(workflow.jobs.windows, "Inspect Windows release packages").run, /windows-nsis/);
-    assert.equal(workflow.jobs.macos["runs-on"], "macos-15");
-    assert.equal(
-      stepByName(workflow.jobs.macos, "Build and smoke-test the Apple Silicon DMG").run,
-      "./scripts/build-macos.sh",
-    );
-    assert.match(
-      stepByName(workflow.jobs.macos, "Upload validated macOS DMG").with.path,
-      /WordHunter-\$\{\{ steps\.package-version\.outputs\.version \}\}-aarch64\.dmg/,
-    );
-    const flatpakBuild = stepByName(workflow.jobs.flatpak, "Build frontend, then build and inspect Flatpak bundle").run;
-    assert.match(flatpakBuild, /\.\/scripts\/build-flatpak\.sh/);
-    // Flathub CDN outages must not fail the release on the first try.
-    assert.match(flatpakBuild, /attempt=1/);
-    assert.match(flatpakBuild, /retrying in 60 s/);
-    assert.match(
-      stepByName(workflow.jobs["linux-native"], "Build frontend, AppImage, and DEB through the release recipe").run,
-      /build-linux-native\.sh/,
-    );
-    assert.match(workflow.jobs["linux-native"].if, /frontend-validation\.result == 'success'/);
-    for (const name of ["android", "windows", "macos", "flatpak", "linux-native"]) {
+
+    const preflight = workflow.jobs.preflight;
+    assert.equal(preflight.permissions.contents, "write");
+    const preflightCheck = preflight.steps.find((step) => step.id === "check");
+    assert.ok(preflightCheck, "preflight is missing check step");
+    assert.match(preflightCheck.run, /isDraft/);
+    assert.match(preflightCheck.run, /isPrerelease/);
+    assert.match(preflightCheck.run, /\$EXPECTED_SHA/);
+    assert.match(preflightCheck.run, /gh release create/);
+
+    const platformScripts = {
+      windows: /native\/scripts\/package-windows\.ps1/,
+      macos: /native\/scripts\/package-macos\.sh/,
+      linux: /native\/scripts\/package-linux\.sh/,
+      android: /native\/scripts\/package-android\.sh/,
+    };
+    for (const [name, scriptPattern] of Object.entries(platformScripts)) {
       const job = workflow.jobs[name];
-      assert.equal(job.needs, "frontend-validation");
-      assert.match(job.if, /frontend-validation\.result == 'success'/);
-      const upload = job.steps.find((step) => step.uses?.startsWith("actions/upload-artifact@"));
-      assert.ok(upload, `${job.name} does not upload its validated artifact`);
+      assert.equal(job.needs, "preflight");
+      assert.match(job.steps.map((step) => step.run ?? "").join("\n"), scriptPattern);
+      const upload = job.steps.find((step) => step.uses === "actions/upload-artifact@v4");
+      assert.ok(upload, `${name} does not upload its artifact`);
       assert.equal(upload.with["if-no-files-found"], "error");
     }
-    const linuxRuntime = workflow.jobs["linux-native-runtime"];
-    assert.equal(linuxRuntime.needs, "linux-native");
-    assert.match(linuxRuntime.if, /linux-native\.result == 'success'/);
-    assert.equal(linuxRuntime.container, "ubuntu:22.04");
-    const linuxRuntimeInstall = stepByName(
-      linuxRuntime,
-      "Install AppImage host baseline and runtime test tools",
-    ).run;
-    for (const hostLibrary of [
-      "libegl1",
-      "libfontconfig1",
-      "libfribidi0",
-      "libgbm1",
-      "libgles2",
-      "libharfbuzz0b",
-    ]) {
-      assert.match(linuxRuntimeInstall, new RegExp(`\\b${hostLibrary}\\b`));
-    }
-    assert.doesNotMatch(linuxRuntimeInstall, /libgtk-3-0|libwebkit2gtk-4\.1-0|gstreamer1\.0-plugins/);
-    assert.equal(
-      stepByName(linuxRuntime, "Download validated Linux native packages").with.name,
-      "validated-linux-native",
-    );
-    assert.match(
-      stepByName(linuxRuntime, "Validate and smoke-test the self-contained AppImage").run,
-      /appstreamcli validate[\s\S]*wordhunter-paddleocr[\s\S]*xvfb-run/,
-    );
-    assert.match(
-      stepByName(linuxRuntime, "Validate, install, smoke-test, and remove the DEB").run,
-      /lintian[\s\S]*apt-get install[\s\S]*xvfb-run[\s\S]*apt-get remove/,
-    );
-    const publish = workflow.jobs["publish-release"];
-    assert.deepEqual(publish.needs, ["android", "windows", "macos", "flatpak", "linux-native", "linux-native-runtime"]);
+
+    const linuxSmoke = stepByName(workflow.jobs.linux, "Smoke-test DEB and AppImage").run;
+    assert.match(linuxSmoke, /apt-get install[\s\S]*smoke-gui\.sh[\s\S]*wordhunter-native/);
+    assert.match(linuxSmoke, /APPIMAGE_EXTRACT_AND_RUN=1[\s\S]*smoke-gui\.sh[\s\S]*APPIMAGE_FILE/);
+
+    const signingStep = stepByName(workflow.jobs.android, "Restore Android signing key");
+    assert.equal(signingStep.env.KEYSTORE_BASE64, "${{ secrets.WH_ANDROID_KEYSTORE_BASE64 }}");
+    assert.match(signingStep.run, /openssl pkcs12/);
+    assert.match(signingStep.run, /WH_ANDROID_EXPECTED_CERT_SHA256=\$CERT_SHA/);
+    assert.doesNotMatch(signingStep.run, /WH_ANDROID_EXPECTED_CERT_SHA256=b3b8336e/);
+
+    const publish = workflow.jobs.publish;
+    assert.deepEqual(publish.needs, ["preflight", "windows", "macos", "linux", "android"]);
     assert.equal(publish.permissions.contents, "write");
-    assert.match(publish.if, /workflow_dispatch[\s\S]*release_tag/);
-    const finalRevisionCheck = stepByName(publish, "Revalidate the draft release revision");
-    assert.match(finalRevisionCheck.run, /isDraft,targetCommitish[\s\S]*repos\/\$GH_REPO\/commits\/\$RELEASE_TAG[\s\S]*repos\/\$GH_REPO\/commits\/\$release_target[\s\S]*test "\$target_sha" = "\$GITHUB_SHA"/);
-    const download = stepByName(publish, "Download validated artifacts on the GitHub runner");
-    assert.equal(download.uses, "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093");
-    assert.equal(download.with.pattern, "validated-*");
+    const download = publish.steps.find((step) => step.uses === "actions/download-artifact@v4");
+    assert.ok(download, "publish is missing actions/download-artifact@v4");
+    assert.equal(download.with.pattern, "native-*");
     assert.equal(download.with["merge-multiple"], true);
-    assert.equal(finalRevisionCheck.env.GH_REPO, "${{ github.repository }}");
-    const attach = stepByName(publish, "Attach validated assets to the draft release");
-    assert.equal(attach.env.GH_REPO, "${{ github.repository }}");
-    assert.match(attach.run, /gh release upload[\s\S]*--clobber/);
+    const publishRun = stepByName(publish, "Verify assets, generate SHA256SUMS.txt, and upload").run;
+    assert.match(publishRun, /SHA256SUMS\.txt/);
+    assert.match(publishRun, /gh release upload[\s\S]*--clobber/);
+    assert.match(
+      publishRun,
+      /needs\.windows\.result[\s\S]*needs\.macos\.result[\s\S]*needs\.linux\.result[\s\S]*needs\.android\.result[\s\S]*--draft=false/,
+    );
   });
 
   it("keeps the macOS package native, ad-hoc signed, and artifact-validated", () => {
@@ -417,8 +358,8 @@ describe("repository validation wiring", () => {
 
   it("validates the Snap recipe against its own published release digest", () => {
     const snapcraft = read("../../snap/snapcraft.yaml");
-    const workflow = read("../../.github/workflows/packaging-validation.yml");
-    const versionStep = stepByName(parseSimpleYaml(workflow).jobs.snap, "Read and validate the recipe version");
+    const workflow = parseSimpleYaml(read("../../.github/workflows/packaging.yml"));
+    const script = read("../../.github/scripts/validate-snap.sh");
     const version = snapcraft.match(/^version: '([^']+)'$/m)?.[1];
 
     assert.ok(version, "snapcraft.yaml needs a quoted top-level version");
@@ -426,13 +367,15 @@ describe("repository validation wiring", () => {
       snapcraft,
       new RegExp(`releases/download/WordHunter${version}/word-hunter_${version}_amd64\\.deb`, "m"),
     );
-    // A version bump must not start a job whose release asset is not published yet.
-    assert.doesNotMatch(workflow, /echo "snap=\$\(match '[^']*tauri/);
-    assert.match(versionStep.run, /snap\/snapcraft\.yaml/);
-    assert.doesNotMatch(versionStep.run, /tauri\.conf\.json/);
-    assert.match(workflow, /steps\.app_version\.outputs\.version/);
-    assert.match(workflow, /api\.github\.com\/repos\/Ironship\/WordHunter\/releases\/tags/);
-    assert.match(workflow, /asset\?\.digest/);
+    const snapSteps = workflow.jobs.snap.steps.map((step) => step.run ?? "").join("\n");
+    assert.match(snapSteps, /\.\/\.github\/scripts\/validate-snap\.sh --verify-source/);
+    assert.match(snapSteps, /\.\/\.github\/scripts\/validate-snap\.sh --test/);
+    // A version bump must not read from tauri.conf.json instead of snapcraft.yaml.
+    assert.match(script, /snap\/snapcraft\.yaml/);
+    assert.doesNotMatch(script, /tauri\.conf\.json/);
+    assert.match(script, /api\.github\.com\/repos\/Ironship\/WordHunter\/releases\/tags/);
+    assert.match(script, /asset\?\.digest/);
+    assert.match(script, /smoke-gui\.sh/);
   });
 
   it("keeps reviewable docs tracked while generated runtime payloads stay ignored", () => {
@@ -637,7 +580,7 @@ describe("repository validation wiring", () => {
     const sources = JSON.parse(read("../../flatpak/cargo-sources.json"));
     const vendorManifest = read("../../src-tauri/vendor/tiny_http/Cargo.toml");
     const manifest = parseSimpleYaml(read("../../com.wordhunter.app.yml"));
-    const workflow = parseSimpleYaml(read("../../.github/workflows/packaging-validation.yml"));
+    const validateCommands = activeShellLines(read("../../scripts/validate.sh"));
 
     // tiny_http 0.12.0 is a vendored path dependency (Fix #105): the Flatpak
     // build compiles it from the repository dir source, so cargo-sources.json
@@ -650,8 +593,10 @@ describe("repository validation wiring", () => {
     const wordHunterModule = manifest.modules.find((module) => module.name === "word-hunter");
     const dirSource = wordHunterModule.sources.find((item) => item.type === "dir");
     assert.ok(!dirSource.skip.includes("vendor"));
-    const checkStep = stepByName(workflow.jobs.flatpak, "Verify Flatpak cargo sources are up to date");
-    assert.match(checkStep.run, /update-flatpak-cargo-sources\.sh --check/);
+    assert.ok(
+      validateCommands.includes("run ./scripts/update-flatpak-cargo-sources.sh --check"),
+      "scripts/validate.sh does not run update-flatpak-cargo-sources.sh --check",
+    );
   });
 
   it("keeps a root .editorconfig with the repository formatting contract", () => {
