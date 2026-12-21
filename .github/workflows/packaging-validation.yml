@@ -297,7 +297,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     container:
-      image: archlinux:base-devel-20260712.0.555161@sha256:212b1e518e94ee9c52be55e8a32da75fcf11e7b5610b80b49479e67880102406
+      image: archlinux:base-devel-20261213.0.638843@sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a
     defaults:
       run:
         shell: bash
@@ -688,11 +688,15 @@ jobs:
           # exit; the package itself is not modified.
           userns_setting=kernel.apparmor_restrict_unprivileged_userns
           userns_original=""
+          created_opengl_driver=0
           xvfb_pid=""
           cleanup() {
             if [[ -n "${xvfb_pid}" ]]; then
               kill "${xvfb_pid}" 2>/dev/null || true
               wait "${xvfb_pid}" 2>/dev/null || true
+            fi
+            if [[ "${created_opengl_driver}" -eq 1 ]]; then
+              sudo rm -f /run/opengl-driver || true
             fi
             if [[ -n "${userns_original}" ]]; then
               sudo sysctl -w "${userns_setting}=${userns_original}" >/dev/null \
@@ -700,6 +704,12 @@ jobs:
             fi
           }
           trap cleanup EXIT
+
+          if [[ ! -e /run/opengl-driver ]]; then
+            mesa_path="$(nix-build --no-out-link -E '(import <nixpkgs> { }).mesa')"
+            sudo ln -sfn "${mesa_path}" /run/opengl-driver
+            created_opengl_driver=1
+          fi
 
           if userns_original="$(sysctl -n "${userns_setting}" 2>/dev/null)"; then
             if [[ "${userns_original}" != 0 ]]; then
@@ -726,6 +736,8 @@ jobs:
               XDG_CONFIG_HOME="${home}/.config" \
               XDG_DATA_HOME="${home}/.local/share" \
               XDG_RUNTIME_DIR="${runtime}" \
+              LIBGL_DRIVERS_PATH="/run/opengl-driver/lib/dri" \
+              __EGL_VENDOR_LIBRARY_DIRS="/run/opengl-driver/share/glvnd/egl_vendor.d" \
               LIBGL_ALWAYS_SOFTWARE=1 \
               WORDHUNTER_NATIVE_RENDERER=glow \
               "${NIX_PACKAGE}/bin/wordhunter"

@@ -25,20 +25,6 @@ appimageTools.wrapAppImage {
 
   src = appimageContents;
 
-  extraPkgs =
-    pkgs: with pkgs; [
-      alsa-lib
-      fontconfig
-      libglvnd
-      libxkbcommon
-      wayland
-      xorg.libX11
-      xorg.libXcursor
-      xorg.libXi
-      xorg.libXrandr
-      xorg.libxcb
-    ];
-
   extraInstallCommands = ''
     install -m 444 -D \
       "${appimageContents}/usr/share/applications/com.wordhunter.app.desktop" \
