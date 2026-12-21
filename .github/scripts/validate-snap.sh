@@ -30,45 +30,45 @@ verify_source() {
 
 test_snap() {
   local snap_path="$1"
-  local app_version root actual_version
+  local app_version actual_version
   app_version="$(sed -nE "s/^version: '([^']+)'$/\1/p" snap/snapcraft.yaml)"
   test -f "$snap_path"
 
-  root="${RUNNER_TEMP:-/tmp}/word-hunter-snap-root"
-  rm -rf "$root"
-  trap 'rm -rf "$root"' EXIT
-  unsquashfs -no-progress -d "$root" "$snap_path"
+  SNAP_UNPACK_ROOT="${RUNNER_TEMP:-/tmp}/word-hunter-snap-root"
+  rm -rf "$SNAP_UNPACK_ROOT"
+  trap 'rm -rf "${SNAP_UNPACK_ROOT:-}"' EXIT
+  unsquashfs -no-progress -d "$SNAP_UNPACK_ROOT" "$snap_path"
 
-  test -x "$root/usr/bin/wordhunter-native"
-  test -x "$root/usr/bin/dbus-run-session"
-  test -r "$root/usr/share/dbus-1/session.conf"
-  test -f "$root/usr/share/applications/word-hunter.desktop"
-  test -f "$root/usr/share/icons/hicolor/256x256/apps/com.wordhunter.app.png"
-  test -f "$root/usr/share/metainfo/com.wordhunter.app.metainfo.xml"
-  test -f "$root/snap/manifest.yaml"
-  test -f "$root/snap/snapcraft.yaml"
-  test -x "$root/snap/command-chain/gpu-2404-wrapper"
-  test -x "$root/snap/command-chain/desktop-launch"
-  test -x "$root/usr/bin/yt-dlp"
-  test -f "$root/usr/lib/word-hunter/yt-dlp/yt_dlp/__main__.py"
-  test ! -e "$root/usr/lib/x86_64-linux-gnu/libEGL_mesa.so.0.0.0"
-  test ! -e "$root/usr/lib/x86_64-linux-gnu/dri/swrast_dri.so"
+  test -x "$SNAP_UNPACK_ROOT/usr/bin/wordhunter-native"
+  test -x "$SNAP_UNPACK_ROOT/usr/bin/dbus-run-session"
+  test -r "$SNAP_UNPACK_ROOT/usr/share/dbus-1/session.conf"
+  test -f "$SNAP_UNPACK_ROOT/usr/share/applications/word-hunter.desktop"
+  test -f "$SNAP_UNPACK_ROOT/usr/share/icons/hicolor/256x256/apps/com.wordhunter.app.png"
+  test -f "$SNAP_UNPACK_ROOT/usr/share/metainfo/com.wordhunter.app.metainfo.xml"
+  test -f "$SNAP_UNPACK_ROOT/snap/manifest.yaml"
+  test -f "$SNAP_UNPACK_ROOT/snap/snapcraft.yaml"
+  test -x "$SNAP_UNPACK_ROOT/snap/command-chain/gpu-2404-wrapper"
+  test -x "$SNAP_UNPACK_ROOT/snap/command-chain/desktop-launch"
+  test -x "$SNAP_UNPACK_ROOT/usr/bin/yt-dlp"
+  test -f "$SNAP_UNPACK_ROOT/usr/lib/word-hunter/yt-dlp/yt_dlp/__main__.py"
+  test ! -e "$SNAP_UNPACK_ROOT/usr/lib/x86_64-linux-gnu/libEGL_mesa.so.0.0.0"
+  test ! -e "$SNAP_UNPACK_ROOT/usr/lib/x86_64-linux-gnu/dri/swrast_dri.so"
 
-  grep -Fx 'Exec=word-hunter' "$root/usr/share/applications/word-hunter.desktop"
+  grep -Fx 'Exec=word-hunter' "$SNAP_UNPACK_ROOT/usr/share/applications/word-hunter.desktop"
   grep -Fx 'Icon=${SNAP}/usr/share/icons/hicolor/256x256/apps/com.wordhunter.app.png' \
-    "$root/usr/share/applications/word-hunter.desktop"
+    "$SNAP_UNPACK_ROOT/usr/share/applications/word-hunter.desktop"
   grep -Fq '<launchable type="desktop-id">word-hunter.desktop</launchable>' \
-    "$root/usr/share/metainfo/com.wordhunter.app.metainfo.xml"
+    "$SNAP_UNPACK_ROOT/usr/share/metainfo/com.wordhunter.app.metainfo.xml"
   grep -Fq '<binary>wordhunter-native</binary>' \
-    "$root/usr/share/metainfo/com.wordhunter.app.metainfo.xml"
-  grep -Fx 'name: word-hunter' "$root/meta/snap.yaml"
-  actual_version="$(sed -nE "s/^version: ['\"]?([^'\"]+)['\"]?$/\1/p" "$root/meta/snap.yaml")"
+    "$SNAP_UNPACK_ROOT/usr/share/metainfo/com.wordhunter.app.metainfo.xml"
+  grep -Fx 'name: word-hunter' "$SNAP_UNPACK_ROOT/meta/snap.yaml"
+  actual_version="$(sed -nE "s/^version: ['\"]?([^'\"]+)['\"]?$/\1/p" "$SNAP_UNPACK_ROOT/meta/snap.yaml")"
   test "$actual_version" = "$app_version"
-  grep -Fx 'base: core24' "$root/meta/snap.yaml"
-  grep -Fx 'confinement: strict' "$root/meta/snap.yaml"
-  grep -Fq 'default-provider: gnome-46-2404' "$root/meta/snap.yaml"
-  grep -Fq 'default-provider: mesa-2404' "$root/meta/snap.yaml"
-  grep -Fq 'snap/command-chain/gpu-2404-wrapper' "$root/meta/snap.yaml"
+  grep -Fx 'base: core24' "$SNAP_UNPACK_ROOT/meta/snap.yaml"
+  grep -Fx 'confinement: strict' "$SNAP_UNPACK_ROOT/meta/snap.yaml"
+  grep -Fq 'default-provider: gnome-46-2404' "$SNAP_UNPACK_ROOT/meta/snap.yaml"
+  grep -Fq 'default-provider: mesa-2404' "$SNAP_UNPACK_ROOT/meta/snap.yaml"
+  grep -Fq 'snap/command-chain/gpu-2404-wrapper' "$SNAP_UNPACK_ROOT/meta/snap.yaml"
 
   sudo snap install --dangerous "$snap_path"
   snap list word-hunter
