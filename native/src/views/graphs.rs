@@ -182,7 +182,7 @@ fn format_thousands(value: i64) -> String {
 fn card_frame(tokens: &crate::app::ThemeTokens) -> egui::Frame {
     egui::Frame::new()
         .fill(tokens.panel)
-        .stroke(egui::Stroke::new(1.0, tokens.line))
+        .stroke(egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(18))
 }
@@ -785,7 +785,7 @@ fn ai_summary_section(
                 .color(tokens.ink),
         )
         .fill(tokens.panel_strong)
-        .stroke(egui::Stroke::new(1.0, tokens.line)),
+        .stroke(egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line)),
     );
     let clicked = button.clicked();
     if !configured {
@@ -849,7 +849,7 @@ fn ai_summary_section(
         ui.add_space(6.0);
         egui::Frame::new()
             .fill(tokens.panel_strong)
-            .stroke(egui::Stroke::new(1.0, tokens.line))
+            .stroke(egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
@@ -1141,7 +1141,7 @@ fn cefr_chart(
     painter.rect_stroke(
         plot,
         egui::CornerRadius::ZERO,
-        egui::Stroke::new(1.0, tokens.line),
+        egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line),
         egui::StrokeKind::Inside,
     );
 
@@ -1343,7 +1343,7 @@ fn cefr_chart(
             painter.rect_stroke(
                 tip_rect,
                 4.0,
-                egui::Stroke::new(1.0, tokens.line),
+                egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line),
                 egui::StrokeKind::Inside,
             );
             painter.text(
@@ -1468,7 +1468,7 @@ pub(crate) fn paint_bar_chart(
     painter.rect_stroke(
         plot,
         egui::CornerRadius::ZERO,
-        egui::Stroke::new(1.0, tokens.line),
+        egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line),
         egui::StrokeKind::Inside,
     );
     let n = bins.len() as f32;
@@ -1548,7 +1548,7 @@ pub(crate) fn paint_bar_chart(
             painter.rect_stroke(
                 tip,
                 4.0,
-                egui::Stroke::new(1.0, tokens.line),
+                egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line),
                 egui::StrokeKind::Inside,
             );
             painter.text(
@@ -1573,7 +1573,7 @@ fn chart_cell(
 ) {
     egui::Frame::new()
         .fill(tokens.panel_strong)
-        .stroke(egui::Stroke::new(1.0, tokens.line))
+        .stroke(egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
@@ -2163,7 +2163,7 @@ fn paint_scatter(
     painter.rect_stroke(
         plot,
         egui::CornerRadius::ZERO,
-        egui::Stroke::new(1.0, tokens.line),
+        egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line),
         egui::StrokeKind::Inside,
     );
     let hover_pos = response.hover_pos();
@@ -2201,7 +2201,7 @@ fn paint_scatter(
         painter.rect_stroke(
             tip,
             4.0,
-            egui::Stroke::new(1.0, tokens.line),
+            egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line),
             egui::StrokeKind::Inside,
         );
         painter.galley(tip.min + egui::vec2(6.0, 4.0), galley, tokens.ink);

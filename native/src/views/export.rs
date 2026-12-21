@@ -125,7 +125,7 @@ fn full_width_spacer(ui: &mut egui::Ui) {
 fn card_frame(tokens: ThemeTokens) -> egui::Frame {
     egui::Frame::new()
         .fill(tokens.panel)
-        .stroke(egui::Stroke::new(1.0, tokens.line))
+        .stroke(crate::app::glass_card_stroke(&tokens))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(16))
 }

@@ -1666,7 +1666,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             let inner_w = (main_w - 30.0).max(200.0);
             egui::Frame::new()
         .fill(tokens.panel)
-        .stroke(egui::Stroke::new(1.0, tokens.line))
+        .stroke(crate::app::glass_card_stroke(&tokens))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
@@ -2371,7 +2371,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     };
                     egui::Frame::new()
                         .fill(tokens.panel)
-                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                        .stroke(crate::app::glass_card_stroke(&tokens))
                         .corner_radius(egui::CornerRadius::same(8))
                         .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
@@ -2552,7 +2552,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 };
                 egui::Frame::new()
                     .fill(tokens.panel)
-                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                    .stroke(crate::app::glass_card_stroke(&tokens))
                     .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
@@ -2821,7 +2821,7 @@ fn show_added_books_sidebar(
     let confirm_id = state_lock().confirm_remove_id.clone();
     egui::Frame::new()
         .fill(tokens.panel)
-        .stroke(egui::Stroke::new(1.0, tokens.line))
+        .stroke(crate::app::glass_card_stroke(&tokens))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
@@ -2860,7 +2860,7 @@ fn show_added_books_sidebar(
                         let armed = confirm_id.as_deref() == Some(doc.id.as_str());
                         egui::Frame::new()
                             .fill(tokens.panel_strong)
-                            .stroke(egui::Stroke::new(1.0, tokens.line))
+                            .stroke(crate::app::glass_card_stroke(&tokens))
                             .corner_radius(egui::CornerRadius::same(6))
                             .inner_margin(egui::Margin::same(8))
                             .show(ui, |ui| {

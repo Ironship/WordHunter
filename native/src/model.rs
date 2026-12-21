@@ -1450,7 +1450,7 @@ fn default_glass_opacity() -> f32 {
     0.62
 }
 fn default_glass_window_opacity() -> f32 {
-    1.0
+    0.55
 }
 fn default_glass_backdrop() -> String {
     "aurora".to_string()

@@ -3383,9 +3383,17 @@ fn paint_pdf_icon_btn(
     enabled: bool,
     tokens: &crate::app::ThemeTokens,
 ) -> egui::Response {
-    let [fr, fg, fb, _] = tokens.panel_strong.to_srgba_unmultiplied();
-    let base_fill = egui::Color32::from_rgba_unmultiplied(fr, fg, fb, 240);
-    let hover_fill = crate::app::blend_color(base_fill, tokens.accent, 0.22);
+    let base_fill = if tokens.glass {
+        crate::app::glass_control_fill(tokens, false, false)
+    } else {
+        let [fr, fg, fb, _] = tokens.panel_strong.to_srgba_unmultiplied();
+        egui::Color32::from_rgba_unmultiplied(fr, fg, fb, 240)
+    };
+    let hover_fill = if tokens.glass {
+        crate::app::glass_control_fill(tokens, true, false)
+    } else {
+        crate::app::blend_color(base_fill, tokens.accent, 0.22)
+    };
     let size = egui::vec2(34.0, 34.0);
     let (rect, resp) = ui.allocate_exact_size(
         size,
@@ -3403,24 +3411,26 @@ fn paint_pdf_icon_btn(
     } else {
         base_fill
     };
-    let stroke_c = if hovered {
-        tokens.accent
+    let stroke = if tokens.glass {
+        let s = crate::app::glass_control_stroke(tokens, hovered, false);
+        egui::Stroke::new(s.width, s.color.gamma_multiply(if enabled { 1.0 } else { 0.55 }))
     } else {
-        tokens.line.gamma_multiply(if enabled { 1.0 } else { 0.55 })
+        let stroke_c = if hovered {
+            tokens.accent
+        } else {
+            tokens.line.gamma_multiply(if enabled { 1.0 } else { 0.55 })
+        };
+        egui::Stroke::new(1.0, stroke_c)
     };
     let icon_c = if enabled {
         tokens.ink
     } else {
         tokens.muted.gamma_multiply(0.55)
     };
+    let cr = egui::CornerRadius::same(if tokens.glass { 8 } else { 7 });
+    ui.painter().rect_filled(rect, cr, fill);
     ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(7), fill);
-    ui.painter().rect_stroke(
-        rect,
-        egui::CornerRadius::same(7),
-        egui::Stroke::new(1.0, stroke_c),
-        egui::StrokeKind::Inside,
-    );
+        .rect_stroke(rect, cr, stroke, egui::StrokeKind::Inside);
     crate::svg_assets::paint_icon_at(
         ui.ctx(),
         ui.painter(),
@@ -3467,9 +3477,9 @@ fn show_pdf_pagination_footer(
                 current_page > 1,
                 egui::Button::new(egui::RichText::new("‹").size(15.0).color(tokens.ink))
                     .min_size(egui::vec2(32.0, 28.0))
-                    .corner_radius(egui::CornerRadius::same(7))
-                    .fill(tokens.panel_strong)
-                    .stroke(egui::Stroke::new(1.0, tokens.line)),
+                    .corner_radius(egui::CornerRadius::same(if tokens.glass { 8 } else { 7 }))
+                    .fill(crate::app::glass_control_fill(tokens, false, false))
+                    .stroke(crate::app::glass_control_stroke(tokens, false, false)),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(prev_tip);
@@ -3495,9 +3505,9 @@ fn show_pdf_pagination_footer(
                 current_page < total_pages,
                 egui::Button::new(egui::RichText::new("›").size(15.0).color(tokens.ink))
                     .min_size(egui::vec2(32.0, 28.0))
-                    .corner_radius(egui::CornerRadius::same(7))
-                    .fill(tokens.panel_strong)
-                    .stroke(egui::Stroke::new(1.0, tokens.line)),
+                    .corner_radius(egui::CornerRadius::same(if tokens.glass { 8 } else { 7 }))
+                    .fill(crate::app::glass_control_fill(tokens, false, false))
+                    .stroke(crate::app::glass_control_stroke(tokens, false, false)),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(next_tip);
@@ -3895,7 +3905,12 @@ fn show_pdf_ocr_viewer(
                         {
                             action = Some(PdfToolbarAction::ZoomOut);
                         }
-                        let [fr, fg, fb, _] = tokens.panel_strong.to_srgba_unmultiplied();
+                        let pct_fill = if tokens.glass {
+                            crate::app::glass_control_fill(tokens, false, false)
+                        } else {
+                            let [fr, fg, fb, _] = tokens.panel_strong.to_srgba_unmultiplied();
+                            egui::Color32::from_rgba_unmultiplied(fr, fg, fb, 240)
+                        };
                         let pct_btn = ui
                             .add(
                                 egui::Button::new(
@@ -3905,9 +3920,9 @@ fn show_pdf_ocr_viewer(
                                         .color(tokens.ink),
                                 )
                                 .min_size(egui::vec2(54.0, 34.0))
-                                .corner_radius(egui::CornerRadius::same(7))
-                                .fill(egui::Color32::from_rgba_unmultiplied(fr, fg, fb, 240))
-                                .stroke(egui::Stroke::new(1.0, tokens.line)),
+                                .corner_radius(egui::CornerRadius::same(if tokens.glass { 8 } else { 7 }))
+                                .fill(pct_fill)
+                                .stroke(crate::app::glass_control_stroke(tokens, false, false)),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(zoom_reset_label);
@@ -5723,26 +5738,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let tb_resp = egui::Panel::top("reader-toolbar-compact")
             .frame(
                 egui::Frame::new()
-                    .fill(if theme_tokens.glass {
-                        crate::app::glass_elevated_fill(&theme_tokens, 196)
+                    .fill(theme_tokens.panel)
+                    .stroke(if theme_tokens.glass {
+                        crate::app::glass_card_stroke(&theme_tokens)
                     } else {
-                        theme_tokens.panel
+                        egui::Stroke::new(
+                            1.0,
+                            crate::app::blend_color(theme_tokens.panel, theme_tokens.line, 0.72),
+                        )
                     })
-                    .stroke(egui::Stroke::new(
-                        1.0,
-                        crate::app::blend_color(theme_tokens.panel, theme_tokens.line, 0.72),
-                    ))
                     .corner_radius(egui::CornerRadius::same(if theme_tokens.glass { 10 } else { 8 }))
-                    .shadow(if theme_tokens.glass {
-                        egui::Shadow {
-                            offset: [0, 4],
-                            blur: 14,
-                            spread: 0,
-                            color: egui::Color32::from_black_alpha(64),
-                        }
-                    } else {
-                        egui::Shadow::NONE
-                    })
                     .inner_margin(egui::Margin::symmetric(10, 7)),
             )
             .show(ui, |ui| {
@@ -6061,9 +6066,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         .map(|entry| entry.status);
     let compact_word_mode = compact_reader || cfg!(target_os = "android");
     let word_panel_surface = || {
-        let tint_amt = if theme_tokens.glass { 0.26 } else { 0.76 };
-        let base_panel = if theme_tokens.glass {
-            crate::app::glass_elevated_fill(&theme_tokens, 176)
+        let tint_amt = if theme_tokens.glass { 0.24 } else { 0.76 };
+        let base_panel = if theme_tokens.glass && compact_reader {
+            crate::app::glass_elevated_fill(&theme_tokens, 216)
         } else {
             theme_tokens.panel
         };
@@ -6073,7 +6078,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 crate::app::blend_color(
                     theme_tokens.line,
                     theme_tokens.amber,
-                    if theme_tokens.glass { 0.42 } else { 0.34 },
+                    if theme_tokens.glass { 0.40 } else { 0.34 },
                 ),
             ),
             Some(VocabStatus::Learning) => (
@@ -6081,7 +6086,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 crate::app::blend_color(
                     theme_tokens.line,
                     theme_tokens.blue,
-                    if theme_tokens.glass { 0.42 } else { 0.34 },
+                    if theme_tokens.glass { 0.40 } else { 0.34 },
                 ),
             ),
             Some(VocabStatus::Known) => (
@@ -6089,7 +6094,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 crate::app::blend_color(
                     theme_tokens.line,
                     theme_tokens.green,
-                    if theme_tokens.glass { 0.42 } else { 0.34 },
+                    if theme_tokens.glass { 0.40 } else { 0.34 },
                 ),
             ),
             Some(VocabStatus::Ignored) => (
@@ -6100,24 +6105,32 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         };
         if theme_tokens.glass {
             let [br, bg, bb, ba] = border.to_srgba_unmultiplied();
-            border = egui::Color32::from_rgba_unmultiplied(br, bg, bb, ba.max(88));
+            let target_a = if selected_status.is_some() {
+                ba.clamp(64, 74)
+            } else {
+                ba.min(54)
+            };
+            border = egui::Color32::from_rgba_unmultiplied(br, bg, bb, target_a);
             if compact_reader {
                 let [r, g, b, a] = fill.to_srgba_unmultiplied();
-                fill = egui::Color32::from_rgba_unmultiplied(r, g, b, a.max(220));
+                fill = egui::Color32::from_rgba_unmultiplied(r, g, b, a.max(216));
             }
         }
         (fill, border)
     };
     let (wp_fill, wp_border) = word_panel_surface();
-    let word_panel_frame = || {
+    let word_panel_frame = |floating: bool| {
         let radius = if compact_reader || theme_tokens.glass { 12 } else { 8 };
         let mut frame = egui::Frame::new()
             .fill(wp_fill)
-            .stroke(egui::Stroke::new(1.0, wp_border))
+            .stroke(egui::Stroke::new(
+                if theme_tokens.glass { 1.25 } else { 1.0 },
+                wp_border,
+            ))
             .corner_radius(egui::CornerRadius::same(radius))
             .inner_margin(egui::Margin::same(14))
             .outer_margin(egui::Margin::ZERO);
-        if theme_tokens.glass {
+        if theme_tokens.glass && floating {
             frame = frame.shadow(egui::Shadow {
                 offset: [0, 8],
                 blur: 22,
@@ -6445,7 +6458,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ui.multiply_opacity(0.35 + 0.65 * sheet_open_t);
                     let inner_w = (sheet_w - 30.0).max(220.0);
                     let inner_h = (live_h - 30.0).max(120.0);
-                    let frame_resp = word_panel_frame()
+                    let frame_resp = word_panel_frame(true)
                         .outer_margin(egui::Margin::ZERO)
                         .show(ui, |ui| {
                             ui.set_width(inner_w);
@@ -6851,7 +6864,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     egui::Margin::symmetric(18, 10)
                                 },
                             )
-                            .fill(crate::app::glass_elevated_fill(&theme_tokens, 178))
                         } else {
                             egui::Frame::new()
                                 .fill(theme_tokens.panel)
@@ -6985,16 +6997,35 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             let fill = if danger {
                                                 theme_tokens.red.gamma_multiply(0.22)
                                             } else if active {
-                                                theme_tokens.accent.gamma_multiply(0.18)
+                                                crate::app::glass_control_fill(
+                                                    &theme_tokens,
+                                                    false,
+                                                    true,
+                                                )
                                             } else {
-                                                theme_tokens.panel_strong
+                                                crate::app::glass_control_fill(
+                                                    &theme_tokens,
+                                                    false,
+                                                    false,
+                                                )
                                             };
                                             let stroke = if danger {
-                                                theme_tokens.red
+                                                egui::Stroke::new(
+                                                    if theme_tokens.glass { 1.25 } else { 1.0 },
+                                                    theme_tokens.red,
+                                                )
                                             } else if active {
-                                                theme_tokens.accent
+                                                crate::app::glass_control_stroke(
+                                                    &theme_tokens,
+                                                    false,
+                                                    true,
+                                                )
                                             } else {
-                                                theme_tokens.line
+                                                crate::app::glass_control_stroke(
+                                                    &theme_tokens,
+                                                    false,
+                                                    false,
+                                                )
                                             };
                                             let fg = if danger {
                                                 theme_tokens.red
@@ -7009,7 +7040,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         .corner_radius(egui::CornerRadius::same(16))
                                                         .min_size(egui::vec2(32.0, 32.0))
                                                         .fill(fill)
-                                                        .stroke(egui::Stroke::new(1.0, stroke)),
+                                                        .stroke(stroke),
                                                 )
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                 .on_hover_text(hover);
@@ -7067,8 +7098,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         if show_font_controls {
                                             let mut font_changed = false;
                                             egui::Frame::new()
-                                                .fill(theme_tokens.panel_strong)
-                                                .stroke(egui::Stroke::new(1.0, theme_tokens.line))
+                                                .fill(crate::app::glass_control_fill(
+                                                    &theme_tokens,
+                                                    false,
+                                                    false,
+                                                ))
+                                                .stroke(crate::app::glass_control_stroke(
+                                                    &theme_tokens,
+                                                    false,
+                                                    false,
+                                                ))
                                                 .corner_radius(egui::CornerRadius::same(16))
                                                 .inner_margin(egui::Margin::symmetric(6, 0))
                                                 .show(ui, |ui| {
@@ -9640,7 +9679,30 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             .small()
                                             .color(theme_tokens.muted),
                                         );
-                                        if ui.small_button("Top").clicked() {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Top")
+                                                        .small()
+                                                        .color(theme_tokens.ink),
+                                                )
+                                                .fill(crate::app::glass_control_fill(
+                                                    &theme_tokens,
+                                                    false,
+                                                    false,
+                                                ))
+                                                .stroke(crate::app::glass_control_stroke(
+                                                    &theme_tokens,
+                                                    false,
+                                                    false,
+                                                ))
+                                                .corner_radius(egui::CornerRadius::same(
+                                                    if theme_tokens.glass { 8 } else { 4 },
+                                                ))
+                                                .min_size(egui::vec2(0.0, 22.0)),
+                                            )
+                                            .clicked()
+                                        {
                                             app.reader.pending_scroll_offset = Some(0.0);
                                         }
                                     });
@@ -9650,7 +9712,23 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     let mut goto_page: Option<usize> = None;
                                     ui.horizontal(|ui| {
                                         if ui
-                                            .add_enabled(current_page > 1, egui::Button::new("‹"))
+                                            .add_enabled(
+                                                current_page > 1,
+                                                egui::Button::new("‹")
+                                                    .fill(crate::app::glass_control_fill(
+                                                        &theme_tokens,
+                                                        false,
+                                                        false,
+                                                    ))
+                                                    .stroke(crate::app::glass_control_stroke(
+                                                        &theme_tokens,
+                                                        false,
+                                                        false,
+                                                    ))
+                                                    .corner_radius(egui::CornerRadius::same(
+                                                        if theme_tokens.glass { 8 } else { 6 },
+                                                    )),
+                                            )
                                             .on_hover_text(app.t("reader.prevPageTitle"))
                                             .clicked()
                                         {
@@ -9877,7 +9955,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             egui::vec2(target_panel_w, panel_h),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
-                                let panel_resp = word_panel_frame().show(ui, |ui| {
+                                let panel_resp = word_panel_frame(false).show(ui, |ui| {
                                     ui.set_width(panel_inner_w);
                                     ui.set_max_width(panel_inner_w);
                                     ui.set_min_height(inner_panel_h);
@@ -10061,7 +10139,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .show(ui.ctx(), |ui| {
                         ui.set_clip_rect(scrim_rect);
                         ui.multiply_opacity(panel_t.powf(0.55));
-                        let panel_resp = word_panel_frame().show(ui, |ui| {
+                        let panel_resp = word_panel_frame(true).show(ui, |ui| {
                             ui.set_width(panel_inner_w);
                             ui.set_max_width(panel_inner_w);
                             ui.set_min_height(inner_panel_h);
@@ -10166,37 +10244,26 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     } else {
                         (
                             if theme_tokens.glass {
-                                crate::app::glass_elevated_fill(&theme_tokens, 196)
+                                egui::Color32::from_rgba_unmultiplied(20, 40, 64, 136)
                             } else {
                                 theme_tokens.panel_strong
                             },
-                            theme_tokens.line,
+                            if theme_tokens.glass {
+                                crate::app::glass_control_stroke(&theme_tokens, false, false).color
+                            } else {
+                                theme_tokens.line
+                            },
                         )
                     };
                     let fill = crate::anim::lerp_color(base_fill, theme_tokens.sidebar_active, ht * 0.45);
                     let stroke_c = crate::anim::lerp_color(base_stroke, theme_tokens.accent, ht);
-                    let cr = egui::CornerRadius {
-                        nw: 7,
-                        sw: 7,
-                        ne: 0,
-                        se: 0,
-                    };
-                    ui.painter().rect_filled(tab_rect, cr, fill);
-                    ui.painter().rect_stroke(
+                    crate::app::paint_edge_tab(
+                        ui.painter(),
                         tab_rect,
-                        cr,
-                        egui::Stroke::new(1.0, stroke_c),
-                        egui::StrokeKind::Inside,
-                    );
-                    // Erase the right vertical stroke so the tab fuses seamlessly into the
-                    // Word Panel border (when open) or window right edge (when collapsed).
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(tab_rect.right() - 1.5, tab_rect.top() + 1.0),
-                            egui::pos2(tab_rect.right() + 0.5, tab_rect.bottom() - 1.0),
-                        ),
-                        egui::CornerRadius::ZERO,
+                        7.0,
+                        true,
                         fill,
+                        egui::Stroke::new(if theme_tokens.glass { 1.25 } else { 1.0 }, stroke_c),
                     );
                     let icon = if desktop_panel {
                         crate::svg_assets::UiIcon::ChevronRight
@@ -11935,9 +12002,9 @@ fn paint_toolbar_icon(
 
 fn paint_keycap(ui: &mut egui::Ui, tokens: &crate::app::ThemeTokens, label: &str) {
     egui::Frame::new()
-        .fill(tokens.panel_strong)
-        .stroke(egui::Stroke::new(1.0, tokens.line))
-        .corner_radius(egui::CornerRadius::same(3))
+        .fill(crate::app::glass_keycap_fill(tokens))
+        .stroke(crate::app::glass_card_stroke(tokens))
+        .corner_radius(egui::CornerRadius::same(if tokens.glass { 5 } else { 3 }))
         .inner_margin(egui::Margin::symmetric(5, 1))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(label).size(10.0).color(tokens.muted));
@@ -11968,9 +12035,17 @@ fn panel_action_button(
     let response = ui
         .add(
             egui::Button::new("")
-                .fill(tokens.panel)
-                .stroke(egui::Stroke::new(1.0, tokens.line))
-                .corner_radius(egui::CornerRadius::same(6))
+                .fill(if tokens.glass {
+                    crate::app::glass_control_fill(tokens, false, false)
+                } else {
+                    tokens.panel
+                })
+                .stroke(if tokens.glass {
+                    crate::app::glass_control_stroke(tokens, false, false)
+                } else {
+                    egui::Stroke::new(1.0, tokens.line)
+                })
+                .corner_radius(egui::CornerRadius::same(if tokens.glass { 8 } else { 6 }))
                 .min_size(egui::vec2(btn_width, btn_h)),
         )
         .on_hover_text(hover);
@@ -12116,8 +12191,16 @@ fn show_word_panel_with_sticky_header(
                         egui::Button::new("")
                             .corner_radius(egui::CornerRadius::same((close_sz * 0.5) as u8))
                             .min_size(egui::vec2(close_sz, close_sz))
-                            .fill(tokens.panel)
-                            .stroke(egui::Stroke::new(1.0, tokens.line)),
+                            .fill(if tokens.glass {
+                                crate::app::glass_control_fill(&tokens, false, false)
+                            } else {
+                                tokens.panel
+                            })
+                            .stroke(if tokens.glass {
+                                crate::app::glass_control_stroke(&tokens, false, false)
+                            } else {
+                                egui::Stroke::new(1.0, tokens.line)
+                            }),
                     )
                     .on_hover_text("Close word panel");
                 crate::svg_assets::paint_icon_at(
@@ -12659,11 +12742,29 @@ fn show_word_panel(
                                     ),
                                 };
                                 let (fill, stroke_color, stroke_w, text_color) = if active {
+                                    if tokens.glass {
+                                        let [sr, sg, sb, _] = status_color.to_srgba_unmultiplied();
+                                        (
+                                            egui::Color32::from_rgba_unmultiplied(sr, sg, sb, 72),
+                                            egui::Color32::from_rgba_unmultiplied(sr, sg, sb, 198),
+                                            1.25,
+                                            status_color,
+                                        )
+                                    } else {
+                                        (
+                                            active_soft,
+                                            crate::app::blend_color(tokens.line, status_color, 0.45),
+                                            1.2,
+                                            status_color,
+                                        )
+                                    }
+                                } else if tokens.glass {
+                                    let s = crate::app::glass_control_stroke(&tokens, false, false);
                                     (
-                                        active_soft,
-                                        crate::app::blend_color(tokens.line, status_color, 0.45),
-                                        1.2,
-                                        status_color,
+                                        crate::app::glass_control_fill(&tokens, false, false),
+                                        s.color,
+                                        s.width,
+                                        tokens.ink,
                                     )
                                 } else {
                                     (tokens.panel, tokens.line, 1.0, tokens.ink)
@@ -12672,7 +12773,9 @@ fn show_word_panel(
                                     egui::Button::new("")
                                         .fill(fill)
                                         .stroke(egui::Stroke::new(stroke_w, stroke_color))
-                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .corner_radius(egui::CornerRadius::same(
+                                            if tokens.glass { 8 } else { 6 },
+                                        ))
                                         .min_size(egui::vec2(status_col_width, btn_h)),
                                 );
                                 let font_sz = if compact_mode { 15.0 } else { 13.5 };
@@ -12828,11 +12931,17 @@ fn show_word_panel(
                                             }),
                                         )
                                         .fill(if active {
-                                            tokens.accent
+                                            if tokens.glass {
+                                                crate::app::glass_control_fill(&tokens, false, true)
+                                            } else {
+                                                tokens.accent
+                                            }
                                         } else {
-                                            tokens.panel_strong
+                                            crate::app::glass_control_fill(&tokens, false, false)
                                         })
-                                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                                        .stroke(crate::app::glass_control_stroke(
+                                            &tokens, false, active,
+                                        ))
                                         .corner_radius(egui::CornerRadius::same(10))
                                         .min_size(egui::vec2(0.0, 22.0)),
                                     )
@@ -12942,9 +13051,19 @@ fn show_word_panel(
                         }
                         let btn_resp = ui.add(
                             egui::Button::new("")
-                                .fill(tokens.panel)
-                                .stroke(egui::Stroke::new(1.0, tokens.line))
-                                .corner_radius(egui::CornerRadius::same(6))
+                                .fill(if tokens.glass {
+                                    crate::app::glass_control_fill(&tokens, false, false)
+                                } else {
+                                    tokens.panel
+                                })
+                                .stroke(if tokens.glass {
+                                    crate::app::glass_control_stroke(&tokens, false, false)
+                                } else {
+                                    egui::Stroke::new(1.0, tokens.line)
+                                })
+                                .corner_radius(egui::CornerRadius::same(
+                                    if tokens.glass { 8 } else { 6 },
+                                ))
                                 .min_size(egui::vec2(ui.available_width(), 42.0)),
                         );
                         ui.painter().text(
@@ -12996,9 +13115,15 @@ fn show_word_panel(
                         let before_translation = entry.translation.clone();
                         let tx_font_sz = if compact_mode { 15.5 } else { 15.0 };
                         let translation_response = egui::Frame::new()
-                            .fill(tokens.bg)
-                            .stroke(egui::Stroke::new(1.0, tokens.line))
-                            .corner_radius(egui::CornerRadius::same(6))
+                            .fill(crate::app::glass_input_fill(&tokens))
+                            .stroke(if tokens.glass {
+                                crate::app::glass_control_stroke(&tokens, false, false)
+                            } else {
+                                egui::Stroke::new(1.0, tokens.line)
+                            })
+                            .corner_radius(egui::CornerRadius::same(
+                                if tokens.glass { 8 } else { 6 },
+                            ))
                             .inner_margin(egui::Margin::symmetric(12, 10))
                             .show(ui, |ui| {
                                 ui.add(
@@ -13145,9 +13270,15 @@ fn show_word_panel(
                         );
                     } else {
                         let ctx_font_sz = if compact_mode { 15.0 } else { 14.5 };
+                        let quote_cr = egui::CornerRadius::same(if tokens.glass { 8 } else { 6 });
                         let quote_response = egui::Frame::new()
-                            .fill(tokens.panel_strong)
-                            .corner_radius(egui::CornerRadius::same(6))
+                            .fill(crate::app::glass_subpanel_fill(&tokens))
+                            .stroke(if tokens.glass {
+                                crate::app::glass_card_stroke(&tokens)
+                            } else {
+                                egui::Stroke::NONE
+                            })
+                            .corner_radius(quote_cr)
                             .inner_margin(egui::Margin {
                                 left: 16,
                                 right: 14,
@@ -13257,12 +13388,18 @@ fn show_word_panel(
                                 }
                             });
                         let quote_rect = quote_response.response.rect;
+                        let stripe_r = if tokens.glass { 8 } else { 6 };
                         ui.painter().rect_filled(
                             egui::Rect::from_min_max(
                                 quote_rect.min,
                                 egui::pos2(quote_rect.min.x + 4.0, quote_rect.max.y),
                             ),
-                            egui::CornerRadius::ZERO,
+                            egui::CornerRadius {
+                                nw: stripe_r,
+                                sw: stripe_r,
+                                ne: 0,
+                                se: 0,
+                            },
                             tokens.green,
                         );
                     }
@@ -13273,9 +13410,19 @@ fn show_word_panel(
                     let btn_resp = ui.add_enabled(
                         !ai_loading,
                         egui::Button::new("")
-                            .fill(tokens.panel)
-                            .stroke(egui::Stroke::new(1.0, tokens.line))
-                            .corner_radius(egui::CornerRadius::same(6))
+                            .fill(if tokens.glass {
+                                crate::app::glass_control_fill(&tokens, false, false)
+                            } else {
+                                tokens.panel
+                            })
+                            .stroke(if tokens.glass {
+                                crate::app::glass_control_stroke(&tokens, false, false)
+                            } else {
+                                egui::Stroke::new(1.0, tokens.line)
+                            })
+                            .corner_radius(egui::CornerRadius::same(
+                                if tokens.glass { 8 } else { 6 },
+                            ))
                             .min_size(egui::vec2(ui.available_width(), if compact_mode { 42.0 } else { 36.0 })),
                     );
                     crate::svg_assets::paint_icon_at(

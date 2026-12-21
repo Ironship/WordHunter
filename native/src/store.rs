@@ -2485,14 +2485,14 @@ fn parse_records_dir_full(
             },
             "glassOpacity" => match yf64(value) {
                 Some(v) if v.is_finite() => {
-                    data.prefs.glass_opacity = (v as f32).clamp(0.35, 0.90);
+                    data.prefs.glass_opacity = (v as f32).clamp(0.25, 0.90);
                     true
                 }
                 _ => false,
             },
             "glassWindowOpacity" => match yf64(value) {
                 Some(v) if v.is_finite() => {
-                    data.prefs.glass_window_opacity = (v as f32).clamp(0.70, 1.0);
+                    data.prefs.glass_window_opacity = (v as f32).clamp(0.20, 1.0);
                     true
                 }
                 _ => false,
@@ -4423,11 +4423,11 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
         ),
         (
             "glassOpacity",
-            f64::from(prefs.glass_opacity.clamp(0.35, 0.90)).into(),
+            f64::from(prefs.glass_opacity.clamp(0.25, 0.90)).into(),
         ),
         (
             "glassWindowOpacity",
-            f64::from(prefs.glass_window_opacity.clamp(0.70, 1.0)).into(),
+            f64::from(prefs.glass_window_opacity.clamp(0.20, 1.0)).into(),
         ),
         (
             "glassBackdrop",

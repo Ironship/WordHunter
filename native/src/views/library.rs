@@ -1843,7 +1843,7 @@ fn library_filter_row(
                         } else {
                             tokens.panel_strong
                         })
-                        .stroke(egui::Stroke::new(1.0, tokens.line)),
+                        .stroke(crate::app::glass_card_stroke(&tokens)),
                 )
                 .on_hover_text(hover);
             crate::svg_assets::paint_icon_at(
@@ -2036,7 +2036,7 @@ fn library_filter_row_desktop(
                     } else {
                         tokens.panel_strong
                     })
-                    .stroke(egui::Stroke::new(1.0, tokens.line)),
+                    .stroke(crate::app::glass_card_stroke(&tokens)),
             )
             .on_hover_text(hover);
         crate::svg_assets::paint_icon_at(
@@ -2612,7 +2612,7 @@ fn show_import_card(
                         egui::Button::new(egui::RichText::new("×").size(18.0).color(tokens.ink))
                             .min_size(egui::vec2(32.0, 32.0))
                             .fill(tokens.panel_strong)
-                            .stroke(egui::Stroke::new(1.0, tokens.line)),
+                            .stroke(crate::app::glass_card_stroke(&tokens)),
                     )
                     .clicked()
                 {
@@ -2737,7 +2737,7 @@ fn show_import_card(
                         egui::RichText::new("Import WordHunterWoW (.lua)").color(tokens.ink),
                     )
                     .fill(egui::Color32::TRANSPARENT)
-                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                    .stroke(crate::app::glass_card_stroke(&tokens))
                     .min_size(egui::vec2(ui.available_width(), 38.0)),
                 )
                 .clicked()
@@ -2774,7 +2774,7 @@ fn show_import_card(
             let choose_resp = ui.add(
                 egui::Button::new("")
                     .fill(tokens.panel_strong)
-                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                    .stroke(crate::app::glass_card_stroke(&tokens))
                     .min_size(egui::vec2(ui.available_width(), 38.0)),
             );
             let font = egui::FontId::proportional(14.5);
@@ -2838,7 +2838,7 @@ fn show_import_card(
                 ui.add_space(8.0);
                 egui::Frame::new()
                     .fill(tokens.panel_strong.gamma_multiply(0.85))
-                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                    .stroke(crate::app::glass_card_stroke(&tokens))
                     .corner_radius(egui::CornerRadius::same(6))
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
@@ -3456,7 +3456,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 .frame(
                     egui::Frame::new()
                         .fill(crate::app::glass_elevated_fill(&tokens, 218))
-                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                        .stroke(crate::app::glass_card_stroke(&tokens))
                         .corner_radius(egui::CornerRadius::same(if tokens.glass { 12 } else { 10 }))
                         .shadow(if tokens.glass {
                             egui::Shadow {
@@ -3705,7 +3705,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             .color(tokens.ink),
                                     )
                                     .fill(egui::Color32::TRANSPARENT)
-                                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                                    .stroke(crate::app::glass_card_stroke(&tokens))
                                     .min_size(egui::vec2(72.0, 34.0)),
                                 )
                                 .clicked()
@@ -3718,7 +3718,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         .corner_radius(egui::CornerRadius::same(17))
                                         .min_size(egui::vec2(34.0, 34.0))
                                         .fill(egui::Color32::TRANSPARENT)
-                                        .stroke(egui::Stroke::new(1.0, tokens.line)),
+                                        .stroke(crate::app::glass_card_stroke(&tokens)),
                                 )
                                 .on_hover_text("Filters");
                             crate::svg_assets::paint_icon_at(
@@ -3797,7 +3797,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         .color(tokens.ink),
                                                     )
                                                     .fill(tokens.panel_strong)
-                                                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                                                    .stroke(crate::app::glass_card_stroke(&tokens))
                                                     .min_size(egui::vec2(72.0, 32.0)),
                                                 )
                                                 .clicked()
@@ -3866,7 +3866,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     .color(tokens.ink),
                                                 )
                                                 .fill(tokens.panel_strong)
-                                                .stroke(egui::Stroke::new(1.0, tokens.line))
+                                                .stroke(crate::app::glass_card_stroke(&tokens))
                                                 .min_size(egui::vec2(66.0, 32.0)),
                                             )
                                             .clicked()
@@ -3995,7 +3995,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 if show_level {
                                                     egui::Frame::new()
                                                         .fill(tokens.panel_strong)
-                                                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                                                        .stroke(crate::app::glass_card_stroke(&tokens))
                                                         .corner_radius(egui::CornerRadius::same(4))
                                                         .inner_margin(egui::Margin::symmetric(8, 2))
                                                         .show(ui, |ui| {
@@ -4270,7 +4270,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             .add(
                                                 egui::Button::new("")
                                                     .fill(tokens.panel_strong)
-                                                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                                                    .stroke(crate::app::glass_card_stroke(&tokens))
                                                     .min_size(egui::vec2(menu_size, 38.0)),
                                             )
                                             .on_hover_text("More actions");

@@ -289,18 +289,11 @@ fn section_card<F: FnOnce(&mut egui::Ui)>(
     let resp = if danger {
         egui::Frame::new()
             .fill(tokens.panel)
-            .stroke(egui::Stroke::new(1.0, stroke_color))
+            .stroke(egui::Stroke::new(
+                if tokens.glass { 1.25 } else { 1.0 },
+                stroke_color,
+            ))
             .corner_radius(egui::CornerRadius::same(if tokens.glass { 10 } else { 8 }))
-            .shadow(if tokens.glass {
-                egui::Shadow {
-                    offset: [0, 6],
-                    blur: 18,
-                    spread: 0,
-                    color: egui::Color32::from_black_alpha(72),
-                }
-            } else {
-                egui::Shadow::NONE
-            })
             .inner_margin(egui::Margin::same(18))
             .show(ui, |ui| {
                 ui.label(
@@ -390,8 +383,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             .font(crate::app::semibold_font(12.5, tokens.name))
                             .color(tokens.ink),
                     )
-                    .fill(tokens.panel_strong)
-                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                    .fill(crate::app::glass_control_fill(&tokens, false, false))
+                    .stroke(crate::app::glass_control_stroke(&tokens, false, false))
                     .corner_radius(egui::CornerRadius::same(14))
                     .min_size(egui::vec2(0.0, 28.0)),
                 )
@@ -488,7 +481,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 }
                             }
                         });
-                        let op_pct = (app.data.prefs.glass_opacity.clamp(0.35, 0.90) * 100.0).round() as i32;
+                        let op_pct = (app.data.prefs.glass_opacity.clamp(0.25, 0.90) * 100.0).round() as i32;
                         label_row(
                             ui,
                             tokens,
@@ -496,12 +489,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             |ui| {
                                 let mut pct = op_pct as f32;
                                 let resp = ui.add(
-                                    egui::Slider::new(&mut pct, 35.0..=90.0)
+                                    egui::Slider::new(&mut pct, 25.0..=90.0)
                                         .step_by(1.0)
                                         .show_value(false),
                                 );
                                 if resp.changed() {
-                                    app.data.prefs.glass_opacity = (pct / 100.0).clamp(0.35, 0.90);
+                                    app.data.prefs.glass_opacity = (pct / 100.0).clamp(0.25, 0.90);
                                 }
                                 if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                                     app.save();
@@ -511,7 +504,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         muted_note(ui, tokens, app.t("settings.glassOpacityHint"));
                         #[cfg(not(target_os = "android"))]
                         {
-                            let win_pct = (app.data.prefs.glass_window_opacity.clamp(0.70, 1.0) * 100.0).round() as i32;
+                            let win_pct = (app.data.prefs.glass_window_opacity.clamp(0.20, 1.0) * 100.0).round() as i32;
                             label_row(
                                 ui,
                                 tokens,
@@ -519,13 +512,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 |ui| {
                                     let mut pct = win_pct as f32;
                                     let resp = ui.add(
-                                        egui::Slider::new(&mut pct, 70.0..=100.0)
+                                        egui::Slider::new(&mut pct, 20.0..=100.0)
                                             .step_by(1.0)
                                             .show_value(false),
                                     );
                                     if resp.changed() {
                                         app.data.prefs.glass_window_opacity =
-                                            (pct / 100.0).clamp(0.70, 1.0);
+                                            (pct / 100.0).clamp(0.20, 1.0);
                                     }
                                     if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                                         app.save();
@@ -1361,8 +1354,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             (app.t("vocab.statusKnown"), c_known),
                         ];
                         egui::Frame::new()
-                            .fill(tokens.bg)
-                            .stroke(egui::Stroke::new(1.0, tokens.line))
+                            .fill(crate::app::glass_input_fill(&tokens))
+                            .stroke(crate::app::glass_card_stroke(&tokens))
                             .corner_radius(egui::CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(12, 8))
                             .show(ui, |ui| {
@@ -2878,7 +2871,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ui.add_space(6.0);
                     egui::Frame::new()
                         .fill(tokens.panel_strong)
-                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                        .stroke(crate::app::glass_card_stroke(&tokens))
                         .corner_radius(egui::CornerRadius::same(6))
                         .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
@@ -3096,7 +3089,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .color(tokens.ink),
                         )
                         .fill(tokens.panel_strong)
-                        .stroke(egui::Stroke::new(1.0, tokens.line))
+                        .stroke(crate::app::glass_card_stroke(&tokens))
                         .min_size(egui::vec2(ui.available_width(), 44.0)),
                     )
                     .clicked()

@@ -315,7 +315,7 @@ fn delete_icon_button(
         egui::Button::new("")
             .min_size(egui::vec2(btn, btn))
             .fill(tokens.panel_strong)
-            .stroke(egui::Stroke::new(1.0, tokens.line)),
+            .stroke(crate::app::glass_card_stroke(tokens)),
     );
     let tint = if response.hovered() {
         tokens.red
@@ -1286,7 +1286,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 } else {
                                     tokens.panel_strong
                                 })
-                                .stroke(egui::Stroke::new(1.0, tokens.line))
+                                .stroke(crate::app::glass_card_stroke(&tokens))
                                 .corner_radius(egui::CornerRadius::same(8))
                                 .inner_margin(egui::Margin::same(10))
                                 .show(ui, |ui| {
@@ -1358,7 +1358,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             .inner_margin(egui::Margin::symmetric(6, 4))
                                     } else {
                                         egui::Frame::new()
-                                            .stroke(egui::Stroke::new(1.0, tokens.line))
+                                            .stroke(crate::app::glass_card_stroke(&tokens))
                                             .corner_radius(egui::CornerRadius::same(6))
                                             .inner_margin(egui::Margin::symmetric(6, 4))
                                     };

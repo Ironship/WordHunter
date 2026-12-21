@@ -732,8 +732,7 @@ fn load_window_icon() -> Option<Arc<egui::IconData>> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn probe_wgpu_available(power_preference: wgpu::PowerPreference) -> bool {
-    let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL);
+fn probe_backends(backends: wgpu::Backends, power_preference: wgpu::PowerPreference) -> bool {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends,
         flags: wgpu::InstanceFlags::from_build_config().with_env(),
@@ -752,6 +751,21 @@ fn probe_wgpu_available(power_preference: wgpu::PowerPreference) -> bool {
         apply_limit_buckets: false,
     }))
     .is_ok()
+}
+
+#[cfg(not(target_os = "android"))]
+fn select_wgpu_backends(power_preference: wgpu::PowerPreference) -> Option<wgpu::Backends> {
+    if let Some(env_b) = wgpu::Backends::from_env() {
+        return probe_backends(env_b, power_preference).then_some(env_b);
+    }
+    #[cfg(windows)]
+    {
+        if probe_backends(wgpu::Backends::DX12, power_preference) {
+            return Some(wgpu::Backends::DX12);
+        }
+    }
+    let fallback = wgpu::Backends::PRIMARY | wgpu::Backends::GL;
+    probe_backends(fallback, power_preference).then_some(fallback)
 }
 
 /// Acquire a desktop single-instance lock so two processes never race on the
@@ -782,13 +796,42 @@ impl Drop for SingleInstanceGuard {
 }
 
 #[cfg(windows)]
-pub(crate) fn apply_window_appearance(dark: bool, glass: bool, backdrop_id: u8, win_alpha: u8) {
+pub(crate) fn apply_window_appearance(dark: bool, glass: bool, backdrop_id: u8, _win_alpha: u8) {
     use std::ffi::c_void;
-    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
-        SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED,
+        SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED,
     };
+
+    #[repr(C)]
+    struct Margins {
+        left: i32,
+        right: i32,
+        top: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    struct DwmBlurBehind {
+        dw_flags: u32,
+        f_enable: i32,
+        h_rgn_blur: *mut c_void,
+        f_transition_on_maximized: i32,
+    }
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attribute: u32,
+        data: *mut c_void,
+        size_of_data: usize,
+    }
+
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmSetWindowAttribute(
@@ -797,6 +840,39 @@ pub(crate) fn apply_window_appearance(dark: bool, glass: bool, backdrop_id: u8, 
             pv_attribute: *const c_void,
             cb_attribute: u32,
         ) -> i32;
+        fn DwmExtendFrameIntoClientArea(hwnd: HWND, p_mar_inset: *const Margins) -> i32;
+        fn DwmEnableBlurBehindWindow(hwnd: HWND, p_blur_behind: *const DwmBlurBehind) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
+    unsafe fn set_accent_policy(hwnd: HWND, enable: bool) -> bool {
+        let user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
+        if user32.is_null() {
+            return false;
+        }
+        let proc = GetProcAddress(user32, b"SetWindowCompositionAttribute\0".as_ptr());
+        if proc.is_null() {
+            return false;
+        }
+        type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+        let set_wca: SetWcaFn = std::mem::transmute(proc);
+        // WCA_ACCENT_POLICY = 19, ACCENT_DISABLED = 0, ACCENT_ENABLE_ACRYLICBLURBEHIND = 4
+        let mut policy = AccentPolicy {
+            accent_state: if enable { 4 } else { 0 },
+            accent_flags: 0,
+            gradient_color: if enable { 0x3812_0B05 } else { 0 },
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attribute: 19,
+            data: (&mut policy as *mut AccentPolicy).cast(),
+            size_of_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        set_wca(hwnd, &mut data) != 0
     }
 
     struct Search {
@@ -834,46 +910,127 @@ pub(crate) fn apply_window_appearance(dark: bool, glass: bool, backdrop_id: u8, 
         const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
         const DWMWA_BORDER_COLOR: u32 = 34;
         const DWMWA_CAPTION_COLOR: u32 = 35;
+        const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
         const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+        const DWMSBT_NONE: i32 = 1;
+        const DWMSBT_TRANSIENTWINDOW: i32 = 3; // Windows 11 Acrylic
 
-        let dark_val: i32 = if dark { 1 } else { 0 };
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&dark_val as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
-        let (caption_color, border_color): (u32, u32) = if glass {
-            match backdrop_id {
-                1 => (0x001D_1005, 0x00F0_C94C), // Ocean: BGR dark navy + arctic cyan border
-                2 => (0x0017_080D, 0x00F7_5E84), // Dusk: BGR plum-indigo + amethyst border
-                _ => (0x0017_0C05, 0x00E9_AE3D), // Aurora: BGR deep slate + KDE Breeze cyan border
-            }
-        } else {
-            (DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT)
-        };
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CAPTION_COLOR,
-            (&caption_color as *const u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            (&border_color as *const u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-        );
-
+        // Always strip legacy WS_EX_LAYERED so text stays crisp and DWM Acrylic works.
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let layered_bit = WS_EX_LAYERED.0 as isize;
-        if glass && win_alpha < 254 {
-            if (ex & layered_bit) == 0 {
-                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | layered_bit);
-            }
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), win_alpha, LWA_ALPHA);
-        } else if (ex & layered_bit) != 0 {
+        if (ex & layered_bit) != 0 {
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !layered_bit);
+        }
+
+        if glass {
+            let dark_val: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark_val as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            if crate::app::os_glass_blur_supported() {
+                // Disable winit's legacy empty-region DwmEnableBlurBehindWindow so Win11 Acrylic applies cleanly.
+                let bb = DwmBlurBehind {
+                    dw_flags: 1, // DWM_BB_ENABLE
+                    f_enable: 0,
+                    h_rgn_blur: std::ptr::null_mut(),
+                    f_transition_on_maximized: 0,
+                };
+                let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+                let margins = Margins {
+                    left: -1,
+                    right: -1,
+                    top: -1,
+                    bottom: -1,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+                let backdrop: i32 = DWMSBT_TRANSIENTWINDOW;
+                let hr = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    (&backdrop as *const i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+                if hr < 0 && !set_accent_policy(hwnd, true) {
+                    crate::app::set_os_glass_blur_supported(false);
+                }
+            } else {
+                let backdrop: i32 = DWMSBT_NONE;
+                let hr = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    (&backdrop as *const i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+                if hr < 0 {
+                    let _ = set_accent_policy(hwnd, false);
+                }
+                let margins = Margins {
+                    left: 0,
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            }
+            let caption_color: u32 = DWMWA_COLOR_DEFAULT;
+            let border_color: u32 = match backdrop_id {
+                1 => 0x00F0_C94C, // Ocean: BGR arctic cyan border
+                2 => 0x00F7_5E84, // Dusk: BGR amethyst border
+                _ => 0x00E9_AE3D, // Aurora: BGR KDE Breeze cyan border
+            };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                (&caption_color as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&border_color as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        } else {
+            let dark_val: i32 = if dark { 1 } else { 0 };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark_val as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let backdrop: i32 = DWMSBT_NONE;
+            let hr = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&backdrop as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            if hr < 0 {
+                set_accent_policy(hwnd, false);
+            }
+            let margins = Margins {
+                left: 0,
+                right: 0,
+                top: 0,
+                bottom: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            let default_col: u32 = DWMWA_COLOR_DEFAULT;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                (&default_col as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&default_col as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
         }
     }
 }
@@ -951,10 +1108,37 @@ pub fn run_desktop() -> eframe::Result {
         store::flush_global_writer();
         std::process::exit(0);
     });
+    #[cfg(not(target_os = "android"))]
+    let (renderer, power_preference, wgpu_backends) = {
+        let local_meta = store::load_local_meta();
+        let requested = std::env::var("WORDHUNTER_NATIVE_RENDERER")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(local_meta.graphics_renderer);
+        let pref = wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
+        let (r, backends) = match requested.trim().to_ascii_lowercase().as_str() {
+            "glow" | "gl" | "opengl" => (eframe::Renderer::Glow, wgpu::Backends::empty()),
+            _ => {
+                if let Some(b) = select_wgpu_backends(pref) {
+                    (eframe::Renderer::Wgpu, b)
+                } else {
+                    eprintln!("wgpu adapter unavailable; falling back to OpenGL (Glow)");
+                    (eframe::Renderer::Glow, wgpu::Backends::empty())
+                }
+            }
+        };
+        (r, pref, backends)
+    };
+    #[cfg(target_os = "android")]
+    let renderer = eframe::Renderer::Glow;
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1240.0, 820.0])
         .with_min_inner_size([380.0, 520.0])
         .with_title("Word Hunter");
+    #[cfg(not(target_os = "android"))]
+    if renderer == eframe::Renderer::Wgpu {
+        viewport = viewport.with_transparent(true);
+    }
     #[cfg(not(target_os = "android"))]
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
@@ -963,29 +1147,6 @@ pub fn run_desktop() -> eframe::Result {
     if let Some((x, y)) = preferred_monitor::position(1240.0, 820.0) {
         viewport = viewport.with_position(egui::pos2(x, y));
     }
-    #[cfg(not(target_os = "android"))]
-    let (renderer, power_preference) = {
-        let local_meta = store::load_local_meta();
-        let requested = std::env::var("WORDHUNTER_NATIVE_RENDERER")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or(local_meta.graphics_renderer);
-        let pref = wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
-        let r = match requested.trim().to_ascii_lowercase().as_str() {
-            "glow" | "gl" | "opengl" => eframe::Renderer::Glow,
-            _ => {
-                if probe_wgpu_available(pref) {
-                    eframe::Renderer::Wgpu
-                } else {
-                    eprintln!("wgpu adapter unavailable; falling back to OpenGL (Glow)");
-                    eframe::Renderer::Glow
-                }
-            }
-        };
-        (r, pref)
-    };
-    #[cfg(target_os = "android")]
-    let renderer = eframe::Renderer::Glow;
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         viewport,
@@ -997,8 +1158,13 @@ pub fn run_desktop() -> eframe::Result {
         options.wgpu_options.wgpu_setup
     {
         setup.power_preference = power_preference;
-        setup.instance_descriptor.backends =
-            wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL);
+        setup.instance_descriptor.backends = wgpu_backends;
+        #[cfg(windows)]
+        {
+            setup.instance_descriptor.backend_options.dx12.presentation_system =
+                wgpu::Dx12SwapchainKind::from_env()
+                    .unwrap_or(wgpu::Dx12SwapchainKind::DxgiFromVisual);
+        }
     }
     eframe::run_native(
         "com.wordhunter.native",
@@ -1007,10 +1173,16 @@ pub fn run_desktop() -> eframe::Result {
             #[cfg(not(target_os = "android"))]
             if let Some(rs) = cc.wgpu_render_state.as_ref() {
                 let info = rs.adapter.get_info();
+                #[cfg(windows)]
+                app::set_os_glass_blur_supported(info.backend == wgpu::Backend::Dx12);
+                #[cfg(not(windows))]
+                app::set_os_glass_blur_supported(true);
                 profiler::set_gpu_info(format!(
                     "Wgpu/{:?} | {} | {:?} | {} ({})",
                     info.backend, info.name, info.device_type, info.driver, info.driver_info
                 ));
+            } else {
+                app::set_os_glass_blur_supported(false);
             }
             if profiler::gpu_info_empty() {
                 if let Some(gl) = cc.gl.as_ref() {

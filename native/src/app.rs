@@ -242,20 +242,185 @@ pub(crate) fn glass_elevated_fill(tokens: &ThemeTokens, min_alpha: u8) -> egui::
     egui::Color32::from_rgba_unmultiplied(r, g, b, a.max(min_alpha))
 }
 
+/// Smooth card border stroke: `1.25px` in KDE Glass so `epaint` keeps `inner_rad > 0`
+/// along both straight edges and rounded corners at 100% DPI (1.0× scale).
+pub(crate) fn glass_card_stroke(tokens: &ThemeTokens) -> egui::Stroke {
+    egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line)
+}
+
+/// Frosted translucent fill for buttons, pills, and toolbar icon circles in KDE Glass.
+/// Leaves non-Glass themes unchanged.
+pub(crate) fn glass_control_fill(
+    tokens: &ThemeTokens,
+    hovered: bool,
+    active: bool,
+) -> egui::Color32 {
+    if !tokens.glass {
+        if active {
+            return tokens.accent;
+        }
+        if hovered {
+            return tokens.accent.gamma_multiply(0.30);
+        }
+        return tokens.panel_strong;
+    }
+    let [ar, ag, ab, _] = tokens.accent.to_srgba_unmultiplied();
+    if active {
+        egui::Color32::from_rgba_unmultiplied(ar, ag, ab, 92)
+    } else if hovered {
+        egui::Color32::from_rgba_unmultiplied(ar, ag, ab, 58)
+    } else {
+        match GLASS_BACKDROP_ID.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => egui::Color32::from_rgba_unmultiplied(170, 228, 255, 30),
+            2 => egui::Color32::from_rgba_unmultiplied(210, 192, 255, 30),
+            _ => egui::Color32::from_rgba_unmultiplied(182, 224, 255, 28),
+        }
+    }
+}
+
+/// Frosted rim stroke for buttons, pills, and interactive controls in KDE Glass.
+pub(crate) fn glass_control_stroke(
+    tokens: &ThemeTokens,
+    hovered: bool,
+    active: bool,
+) -> egui::Stroke {
+    if !tokens.glass {
+        return egui::Stroke::new(
+            1.0,
+            if active || hovered {
+                tokens.accent
+            } else {
+                tokens.line
+            },
+        );
+    }
+    let [ar, ag, ab, _] = tokens.accent.to_srgba_unmultiplied();
+    let color = if active {
+        egui::Color32::from_rgba_unmultiplied(ar, ag, ab, 215)
+    } else if hovered {
+        egui::Color32::from_rgba_unmultiplied(ar, ag, ab, 170)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(190, 230, 255, 50)
+    };
+    egui::Stroke::new(1.25, color)
+}
+
+/// Recessed translucent dark well for text inputs in KDE Glass.
+pub(crate) fn glass_input_fill(tokens: &ThemeTokens) -> egui::Color32 {
+    if tokens.glass {
+        egui::Color32::from_rgba_unmultiplied(5, 13, 25, 122)
+    } else {
+        tokens.bg
+    }
+}
+
+/// Nested translucent frosted surface (e.g., context quote card inside the Word Panel).
+pub(crate) fn glass_subpanel_fill(tokens: &ThemeTokens) -> egui::Color32 {
+    if tokens.glass {
+        egui::Color32::from_rgba_unmultiplied(178, 222, 252, 20)
+    } else {
+        tokens.panel_strong
+    }
+}
+
+/// Subtle translucent keycap fill in KDE Glass.
+pub(crate) fn glass_keycap_fill(tokens: &ThemeTokens) -> egui::Color32 {
+    if tokens.glass {
+        egui::Color32::from_rgba_unmultiplied(205, 234, 255, 24)
+    } else {
+        tokens.panel_strong
+    }
+}
+
+/// Paints an attached edge toggle tab (`<` / `>`) with rounded outer corners and
+/// a stroke along ONLY the 3 exposed sides (never along the attached edge), so
+/// translucent Glass edge tabs never show a double-painted vertical seam.
+pub(crate) fn paint_edge_tab(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    radius: f32,
+    open_right: bool,
+    fill: egui::Color32,
+    stroke: egui::Stroke,
+) {
+    let r = radius
+        .min(rect.width() * 0.9)
+        .min(rect.height() * 0.45)
+        .max(0.0);
+    let r_u8 = r.round().clamp(0.0, 255.0) as u8;
+    let cr = if open_right {
+        egui::CornerRadius {
+            nw: r_u8,
+            sw: r_u8,
+            ne: 0,
+            se: 0,
+        }
+    } else {
+        egui::CornerRadius {
+            nw: 0,
+            sw: 0,
+            ne: r_u8,
+            se: r_u8,
+        }
+    };
+    painter.rect_filled(rect, cr, fill);
+    if stroke.width <= 0.0 || stroke.color == egui::Color32::TRANSPARENT {
+        return;
+    }
+    let inset = stroke.width * 0.5;
+    let top = rect.top() + inset;
+    let bot = rect.bottom() - inset;
+    let left = rect.left() + inset;
+    let right = rect.right() - inset;
+    let arc_r = (r - inset).max(0.0);
+    let segs = 6usize;
+    let mut pts = Vec::with_capacity(2 + (segs + 1) * 2);
+    if open_right {
+        // Attached on the right: stroke top -> top-left arc -> left -> bottom-left arc -> bottom.
+        pts.push(egui::pos2(rect.right(), top));
+        let cx_l = left + arc_r;
+        let cy_t = top + arc_r;
+        for i in 0..=segs {
+            let ang = -std::f32::consts::FRAC_PI_2
+                - (i as f32 / segs as f32) * std::f32::consts::FRAC_PI_2;
+            pts.push(egui::pos2(cx_l + ang.cos() * arc_r, cy_t + ang.sin() * arc_r));
+        }
+        let cy_b = bot - arc_r;
+        for i in 0..=segs {
+            let ang = -std::f32::consts::PI
+                - (i as f32 / segs as f32) * std::f32::consts::FRAC_PI_2;
+            pts.push(egui::pos2(cx_l + ang.cos() * arc_r, cy_b + ang.sin() * arc_r));
+        }
+        pts.push(egui::pos2(rect.right(), bot));
+    } else {
+        // Attached on the left: stroke top -> top-right arc -> right -> bottom-right arc -> bottom.
+        pts.push(egui::pos2(rect.left(), top));
+        let cx_r = right - arc_r;
+        let cy_t = top + arc_r;
+        for i in 0..=segs {
+            let ang = -std::f32::consts::FRAC_PI_2
+                + (i as f32 / segs as f32) * std::f32::consts::FRAC_PI_2;
+            pts.push(egui::pos2(cx_r + ang.cos() * arc_r, cy_t + ang.sin() * arc_r));
+        }
+        let cy_b = bot - arc_r;
+        for i in 0..=segs {
+            let ang = (i as f32 / segs as f32) * std::f32::consts::FRAC_PI_2;
+            pts.push(egui::pos2(cx_r + ang.cos() * arc_r, cy_b + ang.sin() * arc_r));
+        }
+        pts.push(egui::pos2(rect.left(), bot));
+    }
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
 /// Shared card frame: keeps opaque themes unchanged and gives KDE Glass cards
-/// rounded corners, soft KWin drop shadow, and frosted translucent fills.
+/// rounded corners, smooth anti-aliased 1.25px rims, and frosted translucent fills
+/// (no outer drop shadow so ScrollAreas / tight column clips never slice shadows).
 pub(crate) fn card_frame(tokens: &ThemeTokens, radius: u8, margin: egui::Margin) -> egui::Frame {
     if tokens.glass {
         egui::Frame::new()
             .fill(tokens.panel)
-            .stroke(egui::Stroke::new(1.0, tokens.line))
+            .stroke(glass_card_stroke(tokens))
             .corner_radius(egui::CornerRadius::same(radius.max(10)))
-            .shadow(egui::Shadow {
-                offset: [0, 6],
-                blur: 18,
-                spread: 0,
-                color: egui::Color32::from_black_alpha(72),
-            })
             .inner_margin(margin)
     } else {
         egui::Frame::new()
@@ -266,40 +431,14 @@ pub(crate) fn card_frame(tokens: &ThemeTokens, radius: u8, margin: egui::Margin)
     }
 }
 
-/// Subtle top specular catchlight + frosted glass sheen for KDE Glass surfaces.
+/// No-op for KDE Glass: real OS Acrylic + smooth 1.25px AA rims provide crisp
+/// frosted depth without any unrounded mesh leak or hard horizontal cutoff band.
 pub(crate) fn paint_glass_sheen(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    radius: u8,
-    tokens: &ThemeTokens,
+    _painter: &egui::Painter,
+    _rect: egui::Rect,
+    _radius: u8,
+    _tokens: &ThemeTokens,
 ) {
-    if !tokens.glass || rect.width() < 24.0 || rect.height() < 12.0 {
-        return;
-    }
-    let r = (radius.max(10) as f32).min(rect.width() * 0.4).min(rect.height() * 0.4);
-    let sheen_h = 28.0_f32.min(rect.height() * 0.45);
-    let top_col = egui::Color32::from_rgba_unmultiplied(215, 240, 255, 20);
-    let bot_col = egui::Color32::TRANSPARENT;
-    let clipped = painter.with_clip_rect(rect.shrink(1.0));
-    let mut mesh = egui::Mesh::default();
-    let x0 = rect.left();
-    let x1 = rect.right();
-    let y0 = rect.top();
-    let y1 = y0 + sheen_h;
-    mesh.colored_vertex(egui::pos2(x0, y0), top_col);
-    mesh.colored_vertex(egui::pos2(x1, y0), top_col);
-    mesh.colored_vertex(egui::pos2(x1, y1), bot_col);
-    mesh.colored_vertex(egui::pos2(x0, y1), bot_col);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    clipped.add(mesh);
-    painter.line_segment(
-        [
-            egui::pos2(rect.left() + r, rect.top() + 0.9),
-            egui::pos2(rect.right() - r, rect.top() + 0.9),
-        ],
-        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(228, 246, 255, 72)),
-    );
 }
 
 fn add_radial_glow(
@@ -342,12 +481,46 @@ fn add_radial_glow(
     }
 }
 
+static OS_GLASS_BLUR_SUPPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_os_glass_blur_supported(supported: bool) {
+    OS_GLASS_BLUR_SUPPORTED.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn os_glass_blur_supported() -> bool {
+    OS_GLASS_BLUR_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// GPU multi-ring KDE Plasma aurora wallpaper rendered beneath translucent glass panels.
-fn paint_kde_glass_backdrop(ctx: &egui::Context, rect: egui::Rect, backdrop_id: u8) {
+/// On desktop with OS compositor blur (Windows DX12 Acrylic / macOS / Linux wgpu),
+/// renders a translucent tinted veil over the transparent clear buffer.
+/// On Android, Windows Glow/OpenGL, or non-DX12 backends without OS blur, renders
+/// the rich opaque KDE Aurora/Ocean/Dusk backdrop so sharp unblurred text never bleeds through.
+fn paint_kde_glass_backdrop(
+    ctx: &egui::Context,
+    rect: egui::Rect,
+    backdrop_id: u8,
+    window_opacity: f32,
+) {
     let painter = ctx.layer_painter(egui::LayerId::background());
     let w = rect.width().max(1.0);
     let h = rect.height().max(1.0);
     let diag = (w * w + h * h).sqrt();
+    let (base_a, orb_scale, wash_hi, wash_mid): (u8, f32, u8, u8) =
+        if cfg!(target_os = "android") || !os_glass_blur_supported() {
+            (255, 1.0, 16, 6)
+        } else {
+            let t = ((window_opacity.clamp(0.20, 1.0) - 0.20) / 0.80).clamp(0.0, 1.0);
+            let veil = 0.42 + t * 0.34;
+            ((veil * 255.0).round() as u8, 0.28 + t * 0.28, 10, 4)
+        };
+    let with_a = |hex: u32| {
+        let r = ((hex >> 16) & 0xFF) as u8;
+        let g = ((hex >> 8) & 0xFF) as u8;
+        let b = (hex & 0xFF) as u8;
+        egui::Color32::from_rgba_unmultiplied(r, g, b, base_a)
+    };
     let (c_tl, c_tr, c_br, c_bl, orbs): (
         egui::Color32,
         egui::Color32,
@@ -357,10 +530,10 @@ fn paint_kde_glass_backdrop(ctx: &egui::Context, rect: egui::Rect, backdrop_id: 
     ) = match backdrop_id {
         1 => (
             // Ocean
-            c(0x05111f),
-            c(0x061b2c),
-            c(0x041522),
-            c(0x07122a),
+            with_a(0x05111f),
+            with_a(0x061b2c),
+            with_a(0x041522),
+            with_a(0x07122a),
             [
                 (0.14, 0.16, 0.56, 0x29, 0x80, 0xb9, 126),
                 (0.86, 0.18, 0.52, 0x4c, 0xc9, 0xf0, 102),
@@ -370,10 +543,10 @@ fn paint_kde_glass_backdrop(ctx: &egui::Context, rect: egui::Rect, backdrop_id: 
         ),
         2 => (
             // Dusk
-            c(0x0e081a),
-            c(0x180a1f),
-            c(0x0b0d1f),
-            c(0x110722),
+            with_a(0x0e081a),
+            with_a(0x180a1f),
+            with_a(0x0b0d1f),
+            with_a(0x110722),
             [
                 (0.15, 0.16, 0.56, 0x84, 0x5e, 0xf7, 124),
                 (0.84, 0.18, 0.52, 0xe0, 0x6c, 0x9f, 100),
@@ -383,10 +556,10 @@ fn paint_kde_glass_backdrop(ctx: &egui::Context, rect: egui::Rect, backdrop_id: 
         ),
         _ => (
             // Aurora (default KDE Plasma Breeze)
-            c(0x050e1c),
-            c(0x061726),
-            c(0x0b0e21),
-            c(0x051226),
+            with_a(0x050e1c),
+            with_a(0x061726),
+            with_a(0x0b0e21),
+            with_a(0x051226),
             [
                 (0.14, 0.16, 0.56, 0x3d, 0xae, 0xe9, 124),
                 (0.84, 0.18, 0.52, 0x1c, 0xdc, 0x9a, 86),
@@ -406,6 +579,7 @@ fn paint_kde_glass_backdrop(ctx: &egui::Context, rect: egui::Rect, backdrop_id: 
 
     let mut glow = egui::Mesh::default();
     for (fx, fy, fr, r, g, b, a) in orbs {
+        let scaled_a = ((a as f32) * orb_scale).round().clamp(0.0, 255.0) as u8;
         add_radial_glow(
             &mut glow,
             egui::pos2(rect.left() + fx * w, rect.top() + fy * h),
@@ -413,17 +587,20 @@ fn paint_kde_glass_backdrop(ctx: &egui::Context, rect: egui::Rect, backdrop_id: 
             r,
             g,
             b,
-            a,
+            scaled_a,
         );
     }
     painter.add(glow);
 
     // Subtle diagonal frosted light wash.
     let mut wash = egui::Mesh::default();
-    let w_hi = egui::Color32::from_rgba_unmultiplied(220, 244, 255, 16);
+    let w_hi = egui::Color32::from_rgba_unmultiplied(220, 244, 255, wash_hi);
     let w_zero = egui::Color32::TRANSPARENT;
     wash.colored_vertex(rect.left_top(), w_hi);
-    wash.colored_vertex(rect.right_top(), egui::Color32::from_rgba_unmultiplied(220, 244, 255, 6));
+    wash.colored_vertex(
+        rect.right_top(),
+        egui::Color32::from_rgba_unmultiplied(220, 244, 255, wash_mid),
+    );
     wash.colored_vertex(rect.right_bottom(), w_zero);
     wash.colored_vertex(rect.left_bottom(), w_zero);
     wash.add_triangle(0, 1, 2);
@@ -562,17 +739,16 @@ pub fn tokens_for_with_system(theme: &str, system_dark: bool) -> ThemeTokens {
         "glass" => {
             let pct = GLASS_OPACITY_PCT
                 .load(std::sync::atomic::Ordering::Relaxed)
-                .clamp(35, 90);
+                .clamp(25, 90);
             let op = pct as f32 / 100.0;
             let bd = GLASS_BACKDROP_ID.load(std::sync::atomic::Ordering::Relaxed);
-            let panel_a = (op * 255.0).round().clamp(88.0, 232.0) as u8;
-            let strong_a = ((op + 0.08).min(0.92) * 255.0).round() as u8;
-            let sidebar_a = ((op - 0.08).max(0.30) * 255.0).round() as u8;
-            let (bg_rgb, p_rgb, ps_rgb, sb_rgb, accent, sb_active, line_rgb) = match bd {
+            let panel_a = (op * 245.0).round().clamp(62.0, 222.0) as u8;
+            let sidebar_a = ((op - 0.08).max(0.28) * 245.0).round().clamp(68.0, 210.0) as u8;
+            let (bg_rgb, p_rgb, ps_rgba, sb_rgb, accent, sb_active, line_rgb) = match bd {
                 1 => (
                     (5, 17, 31),
                     (10, 26, 44),
-                    (18, 45, 72),
+                    (168, 226, 255, 30),
                     (6, 18, 34),
                     c(0x4cc9f0),
                     egui::Color32::from_rgba_unmultiplied(76, 201, 240, 68),
@@ -581,7 +757,7 @@ pub fn tokens_for_with_system(theme: &str, system_dark: bool) -> ThemeTokens {
                 2 => (
                     (14, 8, 26),
                     (24, 17, 42),
-                    (39, 28, 66),
+                    (206, 188, 255, 30),
                     (16, 11, 30),
                     c(0x7cc4fa),
                     egui::Color32::from_rgba_unmultiplied(132, 94, 247, 74),
@@ -590,7 +766,7 @@ pub fn tokens_for_with_system(theme: &str, system_dark: bool) -> ThemeTokens {
                 _ => (
                     (5, 14, 28),
                     (13, 24, 41),
-                    (22, 40, 66),
+                    (176, 220, 252, 28),
                     (8, 16, 30),
                     c(0x3daee9),
                     egui::Color32::from_rgba_unmultiplied(61, 174, 233, 66),
@@ -601,11 +777,11 @@ pub fn tokens_for_with_system(theme: &str, system_dark: bool) -> ThemeTokens {
                 bg: egui::Color32::from_rgb(bg_rgb.0, bg_rgb.1, bg_rgb.2),
                 panel: egui::Color32::from_rgba_unmultiplied(p_rgb.0, p_rgb.1, p_rgb.2, panel_a),
                 panel_strong: egui::Color32::from_rgba_unmultiplied(
-                    ps_rgb.0, ps_rgb.1, ps_rgb.2, strong_a,
+                    ps_rgba.0, ps_rgba.1, ps_rgba.2, ps_rgba.3,
                 ),
                 ink: c(0xf1f7fd),
                 muted: c(0xa8c7de),
-                line: egui::Color32::from_rgba_unmultiplied(line_rgb.0, line_rgb.1, line_rgb.2, 58),
+                line: egui::Color32::from_rgba_unmultiplied(line_rgb.0, line_rgb.1, line_rgb.2, 44),
                 accent,
                 accent_ink: c(0x041524),
                 sidebar_bg: egui::Color32::from_rgba_unmultiplied(
@@ -614,15 +790,15 @@ pub fn tokens_for_with_system(theme: &str, system_dark: bool) -> ThemeTokens {
                 sidebar_active: sb_active,
                 sidebar_ink: c(0xf3f9ff),
                 green: c(0x4ee0a0),
-                green_soft: egui::Color32::from_rgba_unmultiplied(26, 124, 84, 96),
+                green_soft: egui::Color32::from_rgba_unmultiplied(26, 124, 84, 84),
                 amber: c(0xf5c163),
-                amber_soft: egui::Color32::from_rgba_unmultiplied(148, 98, 28, 102),
+                amber_soft: egui::Color32::from_rgba_unmultiplied(148, 98, 28, 88),
                 red: c(0xff7a85),
-                red_soft: egui::Color32::from_rgba_unmultiplied(154, 44, 60, 102),
+                red_soft: egui::Color32::from_rgba_unmultiplied(154, 44, 60, 88),
                 blue: c(0x58c7ff),
-                blue_soft: egui::Color32::from_rgba_unmultiplied(28, 120, 182, 102),
+                blue_soft: egui::Color32::from_rgba_unmultiplied(28, 120, 182, 88),
                 purple: c(0xc0aaff),
-                toast_bg: egui::Color32::from_rgba_unmultiplied(12, 25, 42, 224),
+                toast_bg: egui::Color32::from_rgba_unmultiplied(12, 24, 42, 204),
                 toast_ink: c(0xf3f9ff),
                 dark: true,
                 glass: true,
@@ -727,9 +903,9 @@ fn apply_theme(ctx: &egui::Context, theme: &str, touch_controls: bool) {
     visuals.panel_fill = t.panel;
     if t.glass {
         let [pr, pg, pb, _] = t.panel.to_srgba_unmultiplied();
-        visuals.window_fill = egui::Color32::from_rgba_unmultiplied(pr, pg, pb, 226);
+        visuals.window_fill = egui::Color32::from_rgba_unmultiplied(pr, pg, pb, 214);
         visuals.window_stroke =
-            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(185, 230, 255, 78));
+            egui::Stroke::new(1.25, egui::Color32::from_rgba_unmultiplied(185, 228, 255, 56));
         visuals.window_shadow = egui::Shadow {
             offset: [0, 10],
             blur: 26,
@@ -744,7 +920,7 @@ fn apply_theme(ctx: &egui::Context, theme: &str, touch_controls: bool) {
         };
         visuals.window_corner_radius = egui::CornerRadius::same(12);
         visuals.menu_corner_radius = egui::CornerRadius::same(10);
-        visuals.extreme_bg_color = egui::Color32::from_rgba_unmultiplied(7, 14, 26, 175);
+        visuals.extreme_bg_color = glass_input_fill(&t);
     } else {
         visuals.window_fill = t.panel;
         visuals.extreme_bg_color = t.bg;
@@ -754,7 +930,7 @@ fn apply_theme(ctx: &egui::Context, theme: &str, touch_controls: bool) {
     visuals.selection.bg_fill = t.accent.gamma_multiply(0.45);
     visuals.selection.stroke = egui::Stroke::new(2.0, t.accent);
 
-    let line_stroke = egui::Stroke::new(1.0, t.line);
+    let line_stroke = glass_card_stroke(&t);
     let widget =
         |fill: egui::Color32, weak: egui::Color32, fg: egui::Color32| egui::style::WidgetVisuals {
             bg_fill: fill,
@@ -765,23 +941,38 @@ fn apply_theme(ctx: &egui::Context, theme: &str, touch_controls: bool) {
             expansion: 0.0,
         };
     visuals.widgets.noninteractive = widget(t.panel, t.panel_strong, t.ink);
-    visuals.widgets.noninteractive.bg_stroke =
-        egui::Stroke::new(1.0, blend_color(t.panel, t.line, 0.65));
-    visuals.widgets.inactive = widget(t.panel_strong, t.panel, t.ink);
+    visuals.widgets.noninteractive.bg_stroke = if t.glass {
+        glass_card_stroke(&t)
+    } else {
+        egui::Stroke::new(1.0, blend_color(t.panel, t.line, 0.65))
+    };
     if t.glass {
         let [ar, ag, ab, _] = t.accent.to_srgba_unmultiplied();
-        visuals.widgets.hovered = widget(
-            egui::Color32::from_rgba_unmultiplied(ar, ag, ab, 68),
-            t.panel_strong,
+        visuals.widgets.inactive = widget(
+            glass_control_fill(&t, false, false),
+            glass_subpanel_fill(&t),
             t.ink,
         );
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.2, t.accent.gamma_multiply(0.85));
+        visuals.widgets.inactive.bg_stroke = glass_control_stroke(&t, false, false);
+        visuals.widgets.hovered = widget(
+            glass_control_fill(&t, true, false),
+            glass_control_fill(&t, true, false),
+            t.ink,
+        );
+        visuals.widgets.hovered.bg_stroke = glass_control_stroke(&t, true, false);
+        visuals.widgets.open = widget(
+            egui::Color32::from_rgba_unmultiplied(ar, ag, ab, 48),
+            glass_control_fill(&t, true, false),
+            t.ink,
+        );
+        visuals.widgets.open.bg_stroke = egui::Stroke::new(1.25, t.accent);
     } else {
+        visuals.widgets.inactive = widget(t.panel_strong, t.panel, t.ink);
         visuals.widgets.hovered = widget(t.accent.gamma_multiply(0.30), t.panel_strong, t.ink);
         visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.2, t.accent.gamma_multiply(0.65));
+        visuals.widgets.open = widget(t.panel_strong, t.panel_strong, t.ink);
     }
     visuals.widgets.active = widget(t.accent, t.accent, t.accent_ink);
-    visuals.widgets.open = widget(t.panel_strong, t.panel_strong, t.ink);
     visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
 
     let mut style = egui::Style::default();
@@ -2728,9 +2919,21 @@ impl WordHunterApp {
                     );
                     painter.rect_filled(
                         chip_rect,
-                        egui::CornerRadius::same(4),
-                        egui::Color32::from_white_alpha(26),
+                        egui::CornerRadius::same(if tokens.glass { 5 } else { 4 }),
+                        if tokens.glass {
+                            glass_keycap_fill(tokens)
+                        } else {
+                            egui::Color32::from_white_alpha(26)
+                        },
                     );
+                    if tokens.glass {
+                        painter.rect_stroke(
+                            chip_rect,
+                            egui::CornerRadius::same(5),
+                            glass_card_stroke(tokens),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     painter.text(
                         chip_rect.center(),
                         egui::Align2::CENTER_CENTER,
@@ -2809,12 +3012,19 @@ pub(crate) fn paint_search_slash_badge(ui: &egui::Ui, rect: egui::Rect, tokens: 
         egui::pos2(rect.right() - 14.0, rect.center().y),
         egui::vec2(17.0, 17.0),
     );
-    ui.painter()
-        .rect_filled(badge, egui::CornerRadius::same(4), tokens.bg);
+    ui.painter().rect_filled(
+        badge,
+        egui::CornerRadius::same(if tokens.glass { 5 } else { 4 }),
+        glass_keycap_fill(tokens),
+    );
     ui.painter().rect_stroke(
         badge,
-        egui::CornerRadius::same(4),
-        egui::Stroke::new(0.8, tokens.line),
+        egui::CornerRadius::same(if tokens.glass { 5 } else { 4 }),
+        if tokens.glass {
+            glass_card_stroke(tokens)
+        } else {
+            egui::Stroke::new(0.8, tokens.line)
+        },
         egui::StrokeKind::Inside,
     );
     ui.painter().text(
@@ -2832,6 +3042,14 @@ pub(crate) fn paint_flag(painter: &egui::Painter, rect: egui::Rect, code: &str) 
 }
 
 impl eframe::App for WordHunterApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        #[cfg(not(target_os = "android"))]
+        if self.data.prefs.theme == "glass" && os_glass_blur_supported() {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        tokens_for(&self.data.prefs.theme).bg.to_normalized_gamma_f32()
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.reader.scroll_save_due.take().is_some() {
             self.save_without_vocab_rev();
@@ -2865,7 +3083,7 @@ impl eframe::App for WordHunterApp {
             crate::set_app_fonts(&ctx, want_pixel);
             self.last_pixel_font = want_pixel;
         }
-        let glass_pct = (self.data.prefs.glass_opacity.clamp(0.35, 0.90) * 100.0).round() as u32;
+        let glass_pct = (self.data.prefs.glass_opacity.clamp(0.25, 0.90) * 100.0).round() as u32;
         let glass_bd_id = match crate::model::normalize_glass_backdrop(&self.data.prefs.glass_backdrop) {
             "ocean" => 1u8,
             "dusk" => 2u8,
@@ -2890,7 +3108,7 @@ impl eframe::App for WordHunterApp {
         #[cfg(windows)]
         {
             let win_alpha = if tokens.glass {
-                (self.data.prefs.glass_window_opacity.clamp(0.70, 1.0) * 255.0).round() as u8
+                (self.data.prefs.glass_window_opacity.clamp(0.20, 1.0) * 255.0).round() as u8
             } else {
                 255
             };
@@ -2901,7 +3119,12 @@ impl eframe::App for WordHunterApp {
             }
         }
         if tokens.glass {
-            paint_kde_glass_backdrop(&ctx, ctx.content_rect(), glass_bd_id);
+            paint_kde_glass_backdrop(
+                &ctx,
+                ctx.content_rect(),
+                glass_bd_id,
+                self.data.prefs.glass_window_opacity,
+            );
         }
         // Interface scale (production `uiScale`, percent): pinned to 100% on Android
         // so it never double-scales on top of OS density.
@@ -3041,7 +3264,7 @@ impl eframe::App for WordHunterApp {
                         paint_glass_sheen(ui.painter(), panel_rect, 0, &tokens);
                     }
                     let divider_color = if tokens.glass {
-                        egui::Color32::from_rgba_unmultiplied(190, 232, 255, 62)
+                        egui::Color32::from_rgba_unmultiplied(175, 218, 248, 30)
                     } else {
                         tokens.line.gamma_multiply(0.7)
                     };
@@ -3089,23 +3312,31 @@ impl eframe::App for WordHunterApp {
                     } else {
                         crate::anim::lerp(0.84, 1.0, ht)
                     };
-                    let fill = crate::anim::lerp_color(
-                        tokens.panel_strong,
-                        tokens.sidebar_active,
-                        ht * 0.45,
+                    let base_fill = if tokens.glass {
+                        egui::Color32::from_rgba_unmultiplied(20, 40, 64, 136)
+                    } else {
+                        tokens.panel_strong
+                    };
+                    let fill = crate::anim::lerp_color(base_fill, tokens.sidebar_active, ht * 0.45)
+                        .gamma_multiply(alpha);
+                    let stroke_c = crate::anim::lerp_color(
+                        if tokens.glass {
+                            glass_control_stroke(&tokens, false, false).color
+                        } else {
+                            tokens.line
+                        },
+                        tokens.accent,
+                        ht,
                     )
                     .gamma_multiply(alpha);
-                    let stroke_c =
-                        crate::anim::lerp_color(tokens.line, tokens.accent, ht).gamma_multiply(alpha);
-                    let cr = egui::CornerRadius {
-                        nw: 0,
-                        sw: 0,
-                        ne: 7,
-                        se: 7,
-                    };
-                    ui.painter().rect_filled(tab_rect, cr, fill);
-                    ui.painter()
-                        .rect_stroke(tab_rect, cr, egui::Stroke::new(1.0, stroke_c), egui::StrokeKind::Inside);
+                    paint_edge_tab(
+                        ui.painter(),
+                        tab_rect,
+                        7.0,
+                        false,
+                        fill,
+                        egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, stroke_c),
+                    );
                     let icon = if sidebar_target_open {
                         crate::svg_assets::UiIcon::ChevronLeft
                     } else {
@@ -3342,18 +3573,33 @@ impl eframe::App for WordHunterApp {
                             ui.scope_id().with(("topbar-circle-hover", icon as u8)),
                             resp.hovered(),
                         );
-                        let fill = crate::anim::lerp_color(
-                            tokens.panel_strong,
-                            tokens.sidebar_active,
-                            ht * 0.45,
-                        );
-                        let stroke = crate::anim::lerp_color(tokens.line, tokens.accent, ht);
+                        let fill = if tokens.glass {
+                            let [ar, ag, ab, _] = tokens.accent.to_srgba_unmultiplied();
+                            crate::anim::lerp_color(
+                                egui::Color32::from_rgba_unmultiplied(18, 38, 62, 118),
+                                egui::Color32::from_rgba_unmultiplied(ar, ag, ab, 72),
+                                ht,
+                            )
+                        } else {
+                            crate::anim::lerp_color(
+                                tokens.panel_strong,
+                                tokens.sidebar_active,
+                                ht * 0.45,
+                            )
+                        };
+                        let stroke = if tokens.glass {
+                            let idle = glass_control_stroke(&tokens, false, false).color;
+                            let hov = glass_control_stroke(&tokens, true, false).color;
+                            egui::Stroke::new(1.25, crate::anim::lerp_color(idle, hov, ht))
+                        } else {
+                            egui::Stroke::new(1.0, crate::anim::lerp_color(tokens.line, tokens.accent, ht))
+                        };
                         ui.painter()
                             .rect_filled(rect, egui::CornerRadius::same(16), fill);
                         ui.painter().rect_stroke(
                             rect,
                             egui::CornerRadius::same(16),
-                            egui::Stroke::new(1.0, stroke),
+                            stroke,
                             egui::StrokeKind::Inside,
                         );
                         crate::svg_assets::paint_icon_at(
@@ -3957,7 +4203,7 @@ impl eframe::App for WordHunterApp {
                         ui.multiply_opacity(alpha);
                         let toast_frame = egui::Frame::new()
                             .fill(tokens.toast_bg)
-                            .stroke(egui::Stroke::new(1.0, tokens.line))
+                            .stroke(glass_card_stroke(&tokens))
                             .corner_radius(egui::CornerRadius::same(if tokens.glass { 10 } else { 8 }))
                             .shadow(if tokens.glass {
                                 egui::Shadow {

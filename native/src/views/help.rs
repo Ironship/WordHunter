@@ -15,7 +15,7 @@ fn section<F: FnOnce(&mut egui::Ui)>(
 ) {
     egui::Frame::new()
         .fill(tokens.panel)
-        .stroke(egui::Stroke::new(1.0, tokens.line))
+        .stroke(crate::app::glass_card_stroke(tokens))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| {

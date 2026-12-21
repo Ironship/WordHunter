@@ -423,8 +423,11 @@ fn action_btn_with_icon_kbd(
             ),
             egui::pos2(resp.rect.right() - 8.0, resp.rect.center().y + 9.0),
         );
-        ui.painter()
-            .rect_filled(br, egui::CornerRadius::same(3), tokens.bg);
+        ui.painter().rect_filled(
+            br,
+            egui::CornerRadius::same(if tokens.glass { 4 } else { 3 }),
+            crate::app::glass_keycap_fill(tokens),
+        );
         ui.painter().rect_stroke(
             br,
             egui::CornerRadius::same(3),
@@ -1621,7 +1624,7 @@ fn show_column(
             .add(
                 egui::Button::new("")
                     .fill(tokens.panel_strong)
-                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                    .stroke(crate::app::glass_card_stroke(&tokens))
                     .min_size(egui::vec2(dir_tw + 44.0, 32.0)),
             )
             .on_hover_text(&reverse_tooltip);
@@ -1649,7 +1652,7 @@ fn show_column(
                 egui::Button::new("")
                     .min_size(egui::vec2(36.0, 32.0))
                     .fill(tokens.panel_strong)
-                    .stroke(egui::Stroke::new(1.0, tokens.line)),
+                    .stroke(crate::app::glass_card_stroke(&tokens)),
             )
             .on_hover_text("Shuffle");
         crate::svg_assets::paint_icon_at(
@@ -1670,7 +1673,7 @@ fn show_column(
                 } else {
                     tokens.panel_strong
                 })
-                .stroke(egui::Stroke::new(1.0, tokens.line))
+                .stroke(crate::app::glass_card_stroke(&tokens))
                 .min_size(egui::vec2(0.0, 32.0)),
         )
         .on_hover_text("Toggle swipe action when card answer is revealed")
@@ -2313,7 +2316,7 @@ fn show_column(
                                                         .min_size(egui::vec2(30.0, 30.0))
                                                         .corner_radius(egui::CornerRadius::same(15))
                                                         .fill(tokens.panel_strong)
-                                                        .stroke(egui::Stroke::new(1.0, tokens.line)),
+                                                        .stroke(crate::app::glass_card_stroke(&tokens)),
                                                 );
                                                 paint_speaker_icon(
                                                     ui.painter(),
@@ -2358,7 +2361,7 @@ fn show_column(
                                                         .min_size(egui::vec2(24.0, 24.0))
                                                         .corner_radius(egui::CornerRadius::same(12))
                                                         .fill(tokens.panel_strong)
-                                                        .stroke(egui::Stroke::new(1.0, tokens.line)),
+                                                        .stroke(crate::app::glass_card_stroke(&tokens)),
                                                 );
                                                 paint_speaker_icon(
                                                     ui.painter(),
@@ -2466,7 +2469,7 @@ fn show_column(
                                                         .min_size(egui::vec2(28.0, 28.0))
                                                         .corner_radius(egui::CornerRadius::same(14))
                                                         .fill(tokens.panel_strong)
-                                                        .stroke(egui::Stroke::new(1.0, tokens.line)),
+                                                        .stroke(crate::app::glass_card_stroke(&tokens)),
                                                 );
                                                 paint_speaker_icon(
                                                     ui.painter(),
@@ -2500,7 +2503,7 @@ fn show_column(
                                                             .min_size(egui::vec2(24.0, 24.0))
                                                             .corner_radius(egui::CornerRadius::same(12))
                                                             .fill(tokens.panel_strong)
-                                                            .stroke(egui::Stroke::new(1.0, tokens.line)),
+                                                            .stroke(crate::app::glass_card_stroke(&tokens)),
                                                     );
                                                     paint_speaker_icon(
                                                         ui.painter(),
@@ -2729,7 +2732,7 @@ fn show_column(
                             card_rect.translate(egui::vec2(6.0, 6.0)),
                             egui::CornerRadius::same(10),
                             tokens.panel,
-                            egui::Stroke::new(1.0, tokens.line),
+                            crate::app::glass_card_stroke(&tokens),
                             egui::StrokeKind::Inside,
                         ),
                     );

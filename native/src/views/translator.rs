@@ -318,7 +318,7 @@ fn show_panels_inner(
             let inner_w = (col_w - 38.0).max(160.0);
             egui::Frame::new()
                 .fill(tokens.panel)
-                .stroke(egui::Stroke::new(1.0, tokens.line))
+                .stroke(egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line))
                 .corner_radius(egui::CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(18))
                 .show(ui, |ui| {
@@ -913,7 +913,7 @@ fn show_panels_inner(
                         ui.add_space(6.0);
                         egui::Frame::new()
                             .fill(tokens.panel_strong)
-                            .stroke(egui::Stroke::new(1.0, tokens.line))
+                            .stroke(egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line))
                             .corner_radius(egui::CornerRadius::same(8))
                             .inner_margin(egui::Margin::same(12))
                             .show(ui, |ui| {
