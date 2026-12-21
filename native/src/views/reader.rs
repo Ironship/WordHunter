@@ -68,6 +68,11 @@ pub struct ReaderState {
     pub playback: Option<Playback>,
     /// Word ordinal currently highlighted by read-along playback.
     pub playback_ordinal: Option<usize>,
+    /// Last spoken word ordinal that the viewport scrolled/checked to follow.
+    pub playback_follow_ordinal: Option<usize>,
+    /// True when the spoken word's exact galley Y wasn't measured yet and should
+    /// be refined on the next frame once its paragraph is laid out.
+    pub playback_follow_refine: bool,
     /// Word-panel TextEdit to focus on the next panel render (set by the
     /// plain `e`/`n` keys and by Ctrl+Enter/F6 focusing the panel, then
     /// consumed by `show_word_panel` via `Response::request_focus`).
@@ -299,6 +304,8 @@ impl ReaderState {
         self.transient_range = None;
         self.panel_save_due = None;
         self.tts_android_active_effects = false;
+        self.playback_follow_ordinal = None;
+        self.playback_follow_refine = false;
         self.pocket_sheet_touch_start_scroll = None;
         self.pocket_sheet_touch_dragging_height = false;
         self.last_scrolled_sub_frac = 0.0;
@@ -382,6 +389,8 @@ impl Default for ReaderState {
             tts_receiver: None,
             playback: None,
             playback_ordinal: None,
+            playback_follow_ordinal: None,
+            playback_follow_refine: false,
             focus_field: None,
             ai_explain_pending: false,
             ai_auto_triggered_for: None,
@@ -3155,6 +3164,7 @@ struct OcrOverlayWord {
     status: Option<VocabStatus>,
     repetition: i64,
     selected: bool,
+    playback: bool,
     bookmark_color: Option<egui::Color32>,
 }
 
@@ -3266,12 +3276,11 @@ fn build_ocr_overlay(
         .map(|(i, word)| {
             let key = tokenizer::vocabulary_word_key(&word.text, lang);
             let entry = profile.and_then(|profile| profile.vocab.get(&key));
-            let bookmark_color = targets.get(i).and_then(|(_, cs)| {
+            let ordinal = targets.get(i).and_then(|(_, cs)| {
                 let global_char = page_char_start + *cs;
-                let ordinal =
-                    ordinal_for_char_offset(tokenized, paragraph_char_offsets, global_char)?;
-                bookmark_ordinals.get(&ordinal).map(|(c, _)| *c)
+                ordinal_for_char_offset(tokenized, paragraph_char_offsets, global_char)
             });
+            let bookmark_color = ordinal.and_then(|ord| bookmark_ordinals.get(&ord).map(|(c, _)| *c));
             OcrOverlayWord {
                 x: word.x,
                 y: word.y,
@@ -3280,6 +3289,9 @@ fn build_ocr_overlay(
                 status: entry.map(|entry| entry.status),
                 repetition: entry.map(|entry| entry.repetition).unwrap_or(0),
                 selected: app.selected_word_key.as_deref() == Some(key.as_str()),
+                playback: app.data.prefs.tts_word_highlight
+                    && app.reader.playback_ordinal.is_some()
+                    && ordinal == app.reader.playback_ordinal,
                 bookmark_color,
             }
         })
@@ -3561,7 +3573,8 @@ fn show_pdf_ocr_viewer(
     zoom_in_label: &str,
     zoom_reset_label: &str,
     show_text_label: &str,
-) -> (Option<egui::Rect>, Option<PdfToolbarAction>) {
+    playback_follow_changed: bool,
+) -> (Option<egui::Rect>, Option<PdfToolbarAction>, bool) {
     let stage_w = (ui.available_width() - 24.0).max(240.0);
     let zoom = (*pdf_zoom as f32).clamp(0.75, 3.0);
     let ppp = ui.ctx().pixels_per_point();
@@ -3617,6 +3630,7 @@ fn show_pdf_ocr_viewer(
     if let Some(off) = pending_scroll_offset.take() {
         scroll_area = scroll_area.vertical_scroll_offset(off.max(0.0));
     }
+    let mut playback_followed = false;
     let out = scroll_area.show(ui, |ui| {
         ui.add_space(10.0);
         if let Some(texture) = &texture {
@@ -3765,7 +3779,29 @@ fn show_pdf_ocr_viewer(
                                 } else {
                                     color
                                 };
-                                if word.selected {
+                                if word.playback {
+                                    let pb_rect = word_rect.expand2(egui::vec2(2.0, 1.5));
+                                    ui.painter().rect_filled(
+                                        pb_rect,
+                                        egui::CornerRadius::same(3),
+                                        tokens.amber.gamma_multiply(0.28),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        pb_rect,
+                                        egui::CornerRadius::same(3),
+                                        egui::Stroke::new(2.0, tokens.amber),
+                                        egui::StrokeKind::Outside,
+                                    );
+                                    if playback_follow_changed
+                                        && !ui.clip_rect().contains_rect(word_rect)
+                                    {
+                                        ui.scroll_to_rect(
+                                            word_rect.expand(36.0),
+                                            Some(egui::Align::Center),
+                                        );
+                                    }
+                                    playback_followed = true;
+                                } else if word.selected {
                                     ui.painter().rect_filled(
                                         word_rect.expand2(egui::vec2(1.5, 1.0)),
                                         egui::CornerRadius::same(3),
@@ -3943,7 +3979,7 @@ fn show_pdf_ocr_viewer(
                     });
                 });
         });
-    (Some(viewport_rect), action)
+    (Some(viewport_rect), action, playback_followed)
 }
 
 /// Reset the OCR correction dialog state (save / cancel / window ×);
@@ -4594,13 +4630,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         app.reader.page_wpp = words_per_page;
     }
     app.reader.page = app.reader.page.clamp(1, total_pages);
-    let current_page = app.reader.page;
-    let start_word = if continuous_mode {
+    let mut current_page = app.reader.page;
+    let mut start_word = if continuous_mode {
         0
     } else {
         (current_page - 1) * wpp_usize
     };
-    let page_start_token = if continuous_mode || start_word == 0 {
+    let mut page_start_token = if continuous_mode || start_word == 0 {
         0
     } else {
         word_token_global
@@ -4608,7 +4644,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             .copied()
             .unwrap_or(total_tokens)
     };
-    let page_end_token = if continuous_mode {
+    let mut page_end_token = if continuous_mode {
         total_tokens
     } else {
         word_token_global
@@ -5127,7 +5163,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
             }
         } else if keys.shift_space {
-            toggle_read_aloud(app, &tokenized, &paragraphs, &eff_lang);
+            let fallback = read_aloud_fallback_ordinal(
+                app,
+                &text_id,
+                continuous_mode,
+                wpp_usize,
+                word_positions.len(),
+                &tokenized,
+                &paragraph_char_offsets,
+            );
+            toggle_read_aloud(app, &tokenized, &paragraphs, &eff_lang, fallback);
         } else if keys.space {
             if let Some(current) = resolve_current_ordinal(app, &word_positions, &tokenized) {
                 let (p_idx, t_idx) = word_positions[current];
@@ -6274,7 +6319,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 if busy { theme_tokens.red } else { fg },
                             );
                             if tts_r.clicked() {
-                                toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
+                                let fallback = read_aloud_fallback_ordinal(
+                                    app,
+                                    &text_id,
+                                    continuous_mode,
+                                    wpp_usize,
+                                    word_positions.len(),
+                                    &tokenized,
+                                    &paragraph_char_offsets,
+                                );
+                                toggle_read_aloud(app, &tokenized, &paragraphs, &lang, fallback);
                             }
                             // 4. Previous word chevron
                             let prev_r = bar_slot(ui, "Previous word");
@@ -6677,8 +6731,75 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
 
     // Advance TTS synthesis playback / read-along highlighting before
-    // painting the document, so this frame shows the current position.
+    // building overlays or laying out the document, so page flips apply
+    // immediately on this same frame.
+    let page_before_tts = app.reader.page;
     pump_tts(app, ui.ctx());
+    app.reader.page = app.reader.page.clamp(1, total_pages);
+    current_page = app.reader.page;
+    start_word = if continuous_mode {
+        0
+    } else {
+        (current_page - 1) * wpp_usize
+    };
+    page_start_token = if continuous_mode || start_word == 0 {
+        0
+    } else {
+        word_token_global
+            .get(start_word)
+            .copied()
+            .unwrap_or(total_tokens)
+    };
+    page_end_token = if continuous_mode {
+        total_tokens
+    } else {
+        word_token_global
+            .get(start_word + wpp_usize)
+            .copied()
+            .unwrap_or(total_tokens)
+    };
+    if let Some(pb_ord) = app.reader.playback_ordinal {
+        if let Some(&(pb_p, pb_t)) = word_positions.get(pb_ord) {
+            let word_char_off = paragraph_char_offsets[pb_p] + tokenized[pb_p][pb_t].char_start;
+            if is_pdf_source {
+                let pdf_total = pdf_total_pages(&content);
+                let cur_pdf = match &app.reader.pdf_page_override {
+                    Some((id, p)) if id == &text_id => (*p).clamp(1, pdf_total),
+                    _ => page_of_position(&content, app.reader.position_chars).clamp(1, pdf_total),
+                };
+                let needed_pdf = page_of_position(&content, word_char_off).clamp(1, pdf_total);
+                if needed_pdf != cur_pdf {
+                    app.reader.pdf_page_override = Some((text_id.clone(), needed_pdf));
+                    app.reader.position_chars = word_char_off;
+                    app.data.update_text_position(&text_id, word_char_off);
+                    app.reader.pending_scroll_offset = Some(0.0);
+                    app.reader.playback_follow_refine = true;
+                    app.reader.scroll_save_due =
+                        Some(Instant::now() + std::time::Duration::from_millis(600));
+                    ui.ctx().request_repaint();
+                }
+            } else if !continuous_mode && app.reader.page != page_before_tts {
+                app.reader.page_text_id = Some(text_id.clone());
+                app.reader.page_wpp = words_per_page;
+                app.reader.position_chars = word_char_off;
+                app.data.update_text_position(&text_id, word_char_off);
+                app.ui_state.reader_scrolls.insert(
+                    text_id.clone(),
+                    crate::store::ReaderScrollAnchor {
+                        char_offset: word_char_off,
+                        word_ordinal: Some(pb_ord),
+                        para_idx: pb_p,
+                        sub_para_fraction: 0.0,
+                        page: app.reader.page,
+                    },
+                );
+                app.reader.scroll_save_due =
+                    Some(Instant::now() + std::time::Duration::from_millis(600));
+                app.reader.playback_follow_refine = true;
+                ui.ctx().request_repaint();
+            }
+        }
+    }
 
     // Document body, inside a card frame (production .reader-text panel
     // with the toolbar card above it). The click result is returned from
@@ -7222,7 +7343,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         )
                                         .clicked()
                                         {
-                                            toggle_read_aloud(app, &tokenized, &paragraphs, &lang);
+                                            let fallback = read_aloud_fallback_ordinal(
+                                                app,
+                                                &text_id,
+                                                continuous_mode,
+                                                wpp_usize,
+                                                word_positions.len(),
+                                                &tokenized,
+                                                &paragraph_char_offsets,
+                                            );
+                                            toggle_read_aloud(
+                                                app,
+                                                &tokenized,
+                                                &paragraphs,
+                                                &lang,
+                                                fallback,
+                                            );
                                         }
                                         let action_gap = if single_row_toolbar { 6.0 } else { 4.0 };
                                         ui.add_space(action_gap);
@@ -7909,7 +8045,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         let pdf_scroll_h =
                                             (doc_inner_bottom - ui.cursor().min.y - pdf_footer_h)
                                                 .max(120.0);
-                                        let (img_rect, tb_action) = show_pdf_ocr_viewer(
+                                        let playback_follow_changed =
+                                            app.reader.playback_ordinal.is_some()
+                                                && app.reader.playback_ordinal
+                                                    != app.reader.playback_follow_ordinal;
+                                        let (img_rect, tb_action, playback_followed) =
+                                            show_pdf_ocr_viewer(
                                             ui,
                                             &text_id,
                                             &source_path,
@@ -7938,7 +8079,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             &zoom_in_label,
                                             &zoom_reset_label,
                                             &show_text_label,
+                                            playback_follow_changed,
                                         );
+                                        if playback_followed && playback_follow_changed {
+                                            app.reader.playback_follow_ordinal =
+                                                app.reader.playback_ordinal;
+                                            app.reader.playback_follow_refine = false;
+                                        }
                                         pdf_image_rect = img_rect;
                                         match tb_action {
                                             Some(PdfToolbarAction::CorrectPage) => {
@@ -8093,14 +8240,31 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 };
                                 let para_gap = font_size * 0.35 + 8.0;
                                 let mut style_reset_anchor: Option<(usize, f32)> = None;
+                                let mut page_flipped_this_frame = false;
                                 let need_layout_reset = app
                                     .reader
                                     .para_layout_cache
                                     .as_ref()
                                     .is_none_or(|c| c.layout_key != layout_key);
                                 if need_layout_reset {
-                                    if app.reader.scroll_restored_for.as_deref()
-                                        == Some(text_id.as_str())
+                                    let prev_layout = app
+                                        .reader
+                                        .para_layout_cache
+                                        .as_ref()
+                                        .map(|c| &c.layout_key);
+                                    let same_page_style_reset = prev_layout.is_some_and(|prev| {
+                                        prev.text_id == layout_key.text_id
+                                            && prev.continuous_mode == layout_key.continuous_mode
+                                            && prev.page == layout_key.page
+                                            && prev.pdf_segment_range == layout_key.pdf_segment_range
+                                    });
+                                    page_flipped_this_frame = prev_layout.is_some_and(|prev| {
+                                        prev.text_id == layout_key.text_id
+                                            && !same_page_style_reset
+                                    });
+                                    if same_page_style_reset
+                                        && app.reader.scroll_restored_for.as_deref()
+                                            == Some(text_id.as_str())
                                     {
                                         if let Some((saved_tid, p_idx)) =
                                             app.reader.last_scrolled_para.as_ref()
@@ -8110,6 +8274,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     Some((*p_idx, app.reader.last_scrolled_sub_frac));
                                             }
                                         }
+                                    }
+                                    if page_flipped_this_frame {
+                                        app.reader.scroll_restore_lock_frames = 2;
                                     }
                                     let mut slots: Vec<(usize, usize, usize)> = Vec::new();
                                     let mut para_to_slot: std::collections::HashMap<usize, usize> =
@@ -8337,12 +8504,101 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         }
                                     }
                                 }
+                                let scroll_top_screen_y = ui.cursor().min.y;
+                                let sheet_overlap = if compact_reader {
+                                    app.reader.pocket_sheet_rect.map_or(0.0, |sr| {
+                                        ((scroll_top_screen_y + max_scroll_h) - sr.min.y).max(0.0)
+                                    })
+                                } else {
+                                    0.0
+                                };
+                                let visible_h = (max_scroll_h - sheet_overlap).max(96.0);
+
+                                if jump_scroll_y.is_none() {
+                                    if let Some(ord) = app.reader.playback_ordinal {
+                                        let pointer_down =
+                                            ui.ctx().input(|i| i.pointer.any_down());
+                                        let pb_changed =
+                                            Some(ord) != app.reader.playback_follow_ordinal;
+                                        if (pb_changed
+                                            || app.reader.playback_follow_refine
+                                            || page_flipped_this_frame)
+                                            && (!pointer_down || page_flipped_this_frame)
+                                        {
+                                            let target = word_positions.get(ord).copied().and_then(
+                                                |(p_idx, t_idx)| {
+                                                    let cache =
+                                                        app.reader.para_layout_cache.as_ref()?;
+                                                    let &slot = cache.para_to_slot.get(&p_idx)?;
+                                                    let (_, s_lo, s_hi) = cache.slots[slot];
+                                                    let slot_top = cache.y_offsets[slot];
+                                                    let slot_h = cache.heights[slot].max(1.0);
+                                                    if cache.measured[slot] {
+                                                        if let Some((_, entry)) =
+                                                            cache.lru.get(&slot)
+                                                        {
+                                                            if let Some((rel_top, rel_bot)) =
+                                                                word_y_range_in_cached_entry(
+                                                                    entry,
+                                                                    &tokenized[p_idx],
+                                                                    ord,
+                                                                )
+                                                            {
+                                                                return Some((
+                                                                    slot_top + rel_top,
+                                                                    slot_top + rel_bot,
+                                                                    true,
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                    let span = s_hi.saturating_sub(s_lo).max(1);
+                                                    let frac = (t_idx.saturating_sub(s_lo) as f32
+                                                        / span as f32)
+                                                        .clamp(0.0, 1.0);
+                                                    let est_line_h =
+                                                        (font_size * line_height_factor).max(18.0);
+                                                    let est_top = slot_top + slot_h * frac;
+                                                    Some((est_top, est_top + est_line_h, false))
+                                                },
+                                            );
+                                            if let Some((word_top, word_bot, exact)) = target {
+                                                let cur_y = ui.ctx().data(|d| {
+                                                    d.get_temp::<f32>(egui::Id::unique(
+                                                        "reader-scroll-y",
+                                                    ))
+                                                    .unwrap_or(0.0)
+                                                });
+                                                let top_margin = (font_size * line_height_factor)
+                                                    .max(20.0)
+                                                    .min(visible_h * 0.22);
+                                                let bot_margin =
+                                                    (font_size * line_height_factor * 1.5)
+                                                        .max(32.0)
+                                                        .min(visible_h * 0.30);
+                                                if page_flipped_this_frame
+                                                    || word_top < cur_y + top_margin
+                                                    || word_bot > cur_y + visible_h - bot_margin
+                                                {
+                                                    jump_scroll_y = Some(
+                                                        (word_top - visible_h * 0.28).max(0.0),
+                                                    );
+                                                    app.reader.scroll_restore_lock_frames = 2;
+                                                    ui.ctx().request_repaint();
+                                                }
+                                                app.reader.playback_follow_ordinal = Some(ord);
+                                                app.reader.playback_follow_refine = !exact;
+                                                if !exact {
+                                                    ui.ctx().request_repaint();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 if jump_scroll_y.is_none() {
                                     if let Some(target_p) = nav_scroll_para {
                                         if let Some(cache) = app.reader.para_layout_cache.as_ref() {
                                             if let Some(&slot) = cache.para_to_slot.get(&target_p) {
-                                                let vp_h =
-                                                    app.reader.last_viewport_height.max(200.0);
                                                 let cur_y = ui.ctx().data(|d| {
                                                     d.get_temp::<f32>(egui::Id::unique(
                                                         "reader-scroll-y",
@@ -8352,15 +8608,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 let slot_top = cache.y_offsets[slot];
                                                 let slot_bot = slot_top + cache.heights[slot];
                                                 if slot_top < cur_y + 36.0
-                                                    || slot_bot > cur_y + vp_h - 48.0
+                                                    || slot_bot > cur_y + visible_h - 48.0
                                                 {
                                                     jump_scroll_y =
-                                                        Some((slot_top - vp_h * 0.35).max(0.0));
+                                                        Some((slot_top - visible_h * 0.35).max(0.0));
                                                 }
                                                 nav_scroll_para = None;
                                             }
                                         }
                                     }
+                                }
+                                if jump_scroll_y.is_none() && page_flipped_this_frame {
+                                    jump_scroll_y = Some(0.0);
                                 }
                                 let pending_delta = app.reader.pending_scroll_delta;
                                 app.reader.pending_scroll_delta = 0.0;
@@ -11357,6 +11616,7 @@ fn apply_reader_page(
         app.reader.last_scrolled_sub_frac = 0.0;
         let _ = app.store.save_ui_state(&app.ui_state);
     }
+    app.reader.pending_scroll_offset = Some(0.0);
     app.save();
 }
 
@@ -11407,6 +11667,8 @@ fn stop_tts(app: &mut WordHunterApp) {
     app.reader.tts_receiver = None;
     app.reader.playback = None;
     app.reader.playback_ordinal = None;
+    app.reader.playback_follow_ordinal = None;
+    app.reader.playback_follow_refine = false;
     #[cfg(target_os = "android")]
     if app.reader.tts_android_active_effects {
         app.reader.tts_android_active_effects = false;
@@ -11559,19 +11821,106 @@ fn build_read_aloud_queue(
     queue
 }
 
+fn sync_page_for_playback_ordinal(app: &mut WordHunterApp, ordinal: usize) {
+    if app.data.prefs.reader_continuous_scroll || app.data.prefs.words_per_page >= 999_999 {
+        return;
+    }
+    let wpp = crate::model::effective_words_per_page(app.data.prefs.words_per_page).max(1) as usize;
+    let needed_page = ordinal / wpp + 1;
+    if needed_page != app.reader.page {
+        app.reader.page = needed_page;
+        app.reader.playback_follow_refine = true;
+    }
+}
+
+fn word_y_range_in_cached_entry(
+    entry: &CachedParaEntry,
+    tokens: &[TokenInfo],
+    target_ord: usize,
+) -> Option<(f32, f32)> {
+    let mut seg_y = 0.0_f32;
+    for seg in &entry.segments {
+        match seg {
+            CachedParaSegment::Image { .. } => {
+                seg_y += 180.0;
+            }
+            CachedParaSegment::Text {
+                lo,
+                hi,
+                seg_start_char,
+                galley,
+                size,
+                ..
+            } => {
+                if let Some(tok) = tokens
+                    .get(*lo..*hi)
+                    .and_then(|slice| slice.iter().find(|t| t.ordinal == Some(target_ord)))
+                {
+                    let mut ci = *seg_start_char;
+                    for (idx, placed) in galley.rows.iter().enumerate() {
+                        let row_chars =
+                            placed.row.glyphs.len() + usize::from(placed.ends_with_newline);
+                        let is_last = idx + 1 == galley.rows.len();
+                        if tok.plain_char_start < ci + row_chars || is_last {
+                            let top = seg_y + placed.pos.y;
+                            return Some((top, top + placed.size.y));
+                        }
+                        ci += row_chars;
+                    }
+                }
+                seg_y += size.y;
+            }
+        }
+    }
+    None
+}
+
+fn read_aloud_fallback_ordinal(
+    app: &WordHunterApp,
+    text_id: &str,
+    continuous_mode: bool,
+    wpp_usize: usize,
+    word_count: usize,
+    tokenized: &[Vec<TokenInfo>],
+    paragraph_char_offsets: &[usize],
+) -> usize {
+    if word_count == 0 {
+        return 0;
+    }
+    let ord = if continuous_mode {
+        app.reader
+            .last_scrolled_para
+            .as_ref()
+            .filter(|(id, _)| id == text_id)
+            .and_then(|(_, p_idx)| {
+                tokenized
+                    .get(*p_idx)
+                    .and_then(|para| para.iter().find_map(|t| t.ordinal))
+            })
+            .or_else(|| {
+                ordinal_for_char_offset(tokenized, paragraph_char_offsets, app.reader.position_chars)
+            })
+            .unwrap_or(0)
+    } else {
+        app.reader.page.saturating_sub(1) * wpp_usize
+    };
+    ord.min(word_count - 1)
+}
+
 /// Toolbar "Read aloud" / Shift+Space toggle: stop when busy, otherwise
-/// queue the text from the current word's paragraph onward.
+/// queue the text from the current word's (or page's) sentence onward.
 fn toggle_read_aloud(
     app: &mut WordHunterApp,
     tokenized: &[Vec<TokenInfo>],
     paragraphs: &[&str],
     lang: &str,
+    fallback_ordinal: usize,
 ) {
     if tts_busy(app) {
         stop_tts(app);
         return;
     }
-    let target_ord = app.reader.nav_ordinal;
+    let target_ord = app.reader.nav_ordinal.or(Some(fallback_ordinal));
     let start_para = target_ord
         .and_then(|ordinal| {
             tokenized
@@ -11595,6 +11944,8 @@ fn toggle_read_aloud(
         return;
     }
     app.reader.tts_queue = queue;
+    app.reader.playback_follow_ordinal = None;
+    app.reader.playback_follow_refine = true;
     #[cfg(target_os = "android")]
     if !app.reader.tts_android_active_effects {
         app.reader.tts_android_active_effects = true;
@@ -11627,7 +11978,8 @@ fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
                 match app.reader.tts_player.play(mp3) {
                     Ok(duration) => {
                         app.reader.playback_ordinal = Some(job.token_range.0);
-                        app.reader.nav_scroll_para = Some(job.para_idx);
+                        app.reader.playback_follow_refine = true;
+                        sync_page_for_playback_ordinal(app, job.token_range.0);
                         app.reader.playback = Some(Playback {
                             started: Instant::now(),
                             duration,
@@ -11735,19 +12087,12 @@ fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
         Some(None) => {
             app.reader.playback = None;
             app.reader.playback_ordinal = None;
+            app.reader.playback_follow_ordinal = None;
+            app.reader.playback_follow_refine = false;
         }
         Some(Some(current)) => {
             app.reader.playback_ordinal = Some(current);
-            if !(app.data.prefs.reader_continuous_scroll
-                || app.data.prefs.words_per_page >= 999_999)
-            {
-                let wpp = crate::model::effective_words_per_page(app.data.prefs.words_per_page)
-                    .max(1) as usize;
-                let needed_page = current / wpp + 1;
-                if needed_page != app.reader.page {
-                    app.reader.page = needed_page;
-                }
-            }
+            sync_page_for_playback_ordinal(app, current);
         }
         None => {}
     }
@@ -11780,7 +12125,8 @@ fn pump_tts(app: &mut WordHunterApp, ctx: &egui::Context) {
                 match crate::tts::speak_android(&job.text, &job.lang, &app.data.prefs.tts_rate) {
                     Ok(()) => {
                         app.reader.playback_ordinal = Some(job.token_range.0);
-                        app.reader.nav_scroll_para = Some(job.para_idx);
+                        app.reader.playback_follow_refine = true;
+                        sync_page_for_playback_ordinal(app, job.token_range.0);
                         app.reader.playback = Some(Playback {
                             started: Instant::now(),
                             duration: 0.0,
