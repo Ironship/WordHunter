@@ -15,7 +15,8 @@
     "test:shared": "npm run build:frontend && node --experimental-vm-modules --test frontend-tests/shared/*.test.js",
     "test:desktop": "npm run build:frontend && node --experimental-vm-modules --test frontend-tests/desktop/*.test.js",
     "test:android": "npm run build:frontend && node --experimental-vm-modules --test frontend-tests/android/*.test.js",
-    "test:e2e": "npm run build:frontend && node --experimental-vm-modules --test frontend-tests/e2e/*.test.js"
+    "test:e2e": "npm run build:frontend && node --experimental-vm-modules --test frontend-tests/e2e/*.test.js",
+    "bench": "node scripts/benchmark.mjs"
   },
   "devDependencies": {
     "esbuild": "0.28.1",

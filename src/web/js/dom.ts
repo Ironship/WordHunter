@@ -7,6 +7,7 @@ function byId<T extends HTMLElement = HTMLElement>(id: string): T | null {
 
 export function cacheElements() {
   els.pageTitle = byId("page-title");
+  els.pageEyebrow = byId("page-eyebrow");
   els.overallCount = byId("overall-count");
   els.pillKnown = byId("pill-known");
   els.pillLearning = byId("pill-learning");
@@ -93,6 +94,7 @@ export function cacheElements() {
   lazySettingsEl("prefFontSizeLabel", "pref-font-size-label");
   lazySettingsEl("prefHighlight", "pref-highlight");
   lazySettingsEl("prefHideKnown", "pref-hide-known");
+  lazySettingsEl("prefHighlightNewTokens", "pref-highlight-new");
   lazySettingsEl("prefInTextReview", "pref-in-text-review");
   lazySettingsEl("prefAutoLearn", "pref-auto-learn");
   lazySettingsEl("prefAutoTranslate", "pref-auto-translate");

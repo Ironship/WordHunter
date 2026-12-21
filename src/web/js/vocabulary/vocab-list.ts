@@ -6,7 +6,7 @@ import { els } from "../dom.js";
 import { escapeHtml, escapeAttribute, statusLabel, isWordHunterWowReadyForKnown } from "../utils.js";
 import { icon } from "../icons.js";
 import { normalizeSearchVariants, normalizeVocabularyWord } from "../tokenizer_v2.js";
-import { t } from "../i18n.js";
+import { t, getLocale } from "../i18n.js";
 import { getTextVocabularyIndex, getVocabularyTextOptions, entryAppearsInText } from "../text-vocab.js";
 import type { VocabularyTextOption } from "../text-vocab.js";
 import { getAllBooks } from "../books.js";
@@ -52,7 +52,9 @@ let cachedVocabTextSelect: { signature: string; options: VocabularyTextOption[];
 function vocabTextSelectSignature(): string {
   const books = getAllBooks().map((book) => `${book.id}:${book.title}`).join("\u0001");
   const customs = (state.customTexts || []).map((text) => `${text.id || ""}:${text.title || ""}`).join("\u0001");
-  return `${books}\u0002${customs}`;
+  // Locale is part of the signature: the "All texts" option label is
+  // translated, so a locale switch must rebuild the cached <select> markup.
+  return `${getLocale()}\u0001${books}\u0002${customs}`;
 }
 
 function getVocabTextSelect(): { options: VocabularyTextOption[]; html: string } {

@@ -89,6 +89,11 @@ export interface SpeakTextOptions {
   startTokenIndex?: number;
 }
 
+export interface SpeakWordOptions {
+  /** Automatic (focus/flashcard) speech must not toast on missing voices or 502s. */
+  silent?: boolean;
+}
+
 type AndroidSpeakBridge = WhAndroidBridge & {
   speak: (text: string, language: string, rate: number, requestId: string) => boolean;
   isTtsReady?: () => boolean;
@@ -226,7 +231,8 @@ export function isSpeaking(): boolean {
   return speaking;
 }
 
-export async function speakWord(word: string): Promise<void> {
+export async function speakWord(word: string, options: SpeakWordOptions = {}): Promise<void> {
+  const silent = options.silent === true;
   stopSpeaking();
   const sessionId = ttsSessionId;
   if (!androidTtsBroken && getAndroidTtsBridge()) {
@@ -234,7 +240,7 @@ export async function speakWord(word: string): Promise<void> {
     if (sessionId !== ttsSessionId) return;
     if (ready && speakSentenceAndroid(word, () => endAndroidTtsSession())) return;
     androidTtsBroken = true;
-    speakWordLocal(word);
+    speakWordLocal(word, silent);
     return;
   }
   if (state.preferences.useEdgeTts === true && !window.WordHunterAndroid) {
@@ -262,26 +268,33 @@ export async function speakWord(word: string): Promise<void> {
         };
         audio.onended = cleanup;
         audio.onerror = () => {
-          if (cleanup() && sessionId === ttsSessionId) speakWordLocal(word);
+          if (cleanup() && sessionId === ttsSessionId) speakWordLocal(word, silent);
         };
         return audio.play().catch((error: unknown) => {
-          if (cleanup() && sessionId === ttsSessionId && errorName(error) !== "AbortError") speakWordLocal(word);
+          if (cleanup() && sessionId === ttsSessionId && errorName(error) !== "AbortError") speakWordLocal(word, silent);
         });
       })
       .catch((error: unknown) => {
         if (currentEdgeTtsRequest === request) currentEdgeTtsRequest = null;
-        if (sessionId === ttsSessionId && errorName(error) !== "AbortError") speakWordLocal(word);
+        if (sessionId === ttsSessionId && errorName(error) !== "AbortError") {
+          if (silent) console.warn("Automatic TTS unavailable:", error);
+          speakWordLocal(word, silent);
+        }
       });
   } else {
-    speakWordLocal(word);
+    speakWordLocal(word, silent);
   }
 }
 
-function speakWordLocal(word: string): void {
+function showTtsMissingToast(error = false): void {
+  void import("./toast.js").then((m) => {
+    void import("./i18n.js").then((i) => m.showToast(i.t("toast.ttsMissing"), error ? "error" : undefined));
+  });
+}
+
+function speakWordLocal(word: string, silent = false): void {
   if (!window.speechSynthesis) {
-    void import("./toast.js").then((m) => {
-      void import("./i18n.js").then((i) => m.showToast(i.t("toast.ttsMissing"), "error"));
-    });
+    if (!silent) showTtsMissingToast(true);
     return;
   }
   window.speechSynthesis.cancel();
@@ -291,12 +304,8 @@ function speakWordLocal(word: string): void {
   const voices = window.speechSynthesis.getVoices();
   if (voices.length > 0) {
     const hasVoice = voices.some(v => v.lang.toLowerCase().startsWith(ttsLang.split('-')[0].toLowerCase()));
-    if (!hasVoice) {
-      import("./toast.js").then(m => {
-        import("./i18n.js").then(i => {
-          m.showToast(i.t("toast.ttsMissing"));
-        });
-      });
+    if (!hasVoice && !silent) {
+      showTtsMissingToast();
     }
   }
 
@@ -305,11 +314,7 @@ function speakWordLocal(word: string): void {
   utterance.rate = getTtsRate(state.preferences.ttsRate || "normal");
   utterance.onerror = (event) => {
     console.warn("TTS utterance failed", event.error);
-    import("./toast.js").then(m => {
-      import("./i18n.js").then(i => {
-        m.showToast(i.t("toast.ttsMissing"), "error");
-      });
-    });
+    if (!silent) showTtsMissingToast(true);
   };
   window.speechSynthesis.speak(utterance);
 }

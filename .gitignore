@@ -1,6 +1,8 @@
 # Rust/Tauri build files
 .flatpak-builder/
 src-tauri/target/
+native/target/
+native/wordhunter-native-data/
 src-tauri/ocr-runner/target/
 src-tauri/ocr-runtime/.cache/
 src-tauri/ocr-runtime/bin/*

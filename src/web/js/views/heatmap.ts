@@ -147,5 +147,11 @@ export function renderContributionHeatmap(target: HTMLElement, options: Contribu
       target.scrollLeft = latestHeatmapScrollLeft(target.scrollWidth, target.clientWidth);
       delete alignmentHost.dataset.alignHeatmapLatest;
     });
+  } else if (target.scrollWidth > target.clientWidth) {
+    // B3: on narrow desktop panels the year heatmap overflows; start at the
+    // latest weeks (right edge) instead of clipping them off-screen.
+    requestAnimationFrame(() => {
+      target.scrollLeft = latestHeatmapScrollLeft(target.scrollWidth, target.clientWidth);
+    });
   }
 }

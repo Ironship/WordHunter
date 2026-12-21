@@ -1,6 +1,6 @@
 pkgbase = wordhunter-bin
 	pkgdesc = Local-first reader and vocabulary trainer (binary AppImage release)
-	pkgver = 1.1.2
+	pkgver = 1.1.6
 	pkgrel = 1
 	url = https://ironship.github.io/WordHunter-site/
 	arch = x86_64
@@ -13,11 +13,11 @@ pkgbase = wordhunter-bin
 	depends = libglvnd
 	depends = mesa
 	depends = xdg-utils
-	provides = wordhunter=1.1.2
+	provides = wordhunter=1.1.6
 	conflicts = wordhunter
-	noextract = WordHunter-1.1.2-x86_64.AppImage
+	noextract = WordHunter-1.1.6-x86_64.AppImage
 	options = !strip
-	source_x86_64 = WordHunter-1.1.2-x86_64.AppImage::https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.2/WordHunter-1.1.2-x86_64.AppImage
-	sha256sums_x86_64 = 1db89b59c834e13247c03364ecc9db78db7758f7a4471844e4d05a7757228ea4
+	source_x86_64 = WordHunter-1.1.6-x86_64.AppImage::https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.6/WordHunter-1.1.6-x86_64.AppImage
+	sha256sums_x86_64 = d08cebe9403f3e2a2f54001084dc09e235ee50779c17032a3c62fefba6ea2be3
 
 pkgname = wordhunter-bin

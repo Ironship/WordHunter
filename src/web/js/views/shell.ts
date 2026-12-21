@@ -30,6 +30,23 @@ export function renderShell(): void {
   const activeView = els.views.find((view) => view.id === `${state.currentView}-view`);
   const titleKey = activeView?.dataset.titleKey;
   els.pageTitle.textContent = titleKey ? t(titleKey) : t("app.title");
+  // Context eyebrow follows the active view (was a static "Reading" label on
+  // every page, including Settings, Graphs and Flashcards).
+  if (els.pageEyebrow) {
+    const sectionKeys: Record<string, string> = {
+      library: "topbar.sectionLibrary",
+      reader: "topbar.sectionReader",
+      translator: "topbar.sectionTranslator",
+      discover: "topbar.sectionDiscover",
+      vocabulary: "topbar.sectionVocabulary",
+      flashcards: "topbar.sectionFlashcards",
+      graphs: "topbar.sectionGraphs",
+      export: "topbar.sectionExport",
+      settings: "topbar.sectionSettings",
+      help: "topbar.sectionHelp"
+    };
+    els.pageEyebrow.textContent = t(sectionKeys[state.currentView] || "app.section");
+  }
 
   const totals = countByStatus();
   els.overallCount.textContent = t("topbar.total", { n: totals.total });

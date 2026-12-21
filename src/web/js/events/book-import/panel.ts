@@ -38,6 +38,7 @@ export function renderImportPanel(): HTMLElement {
           <input id="import-file" type="file" accept=".txt,.md,.markdown,.srt,.vtt,.ass,.ssa,.epub,.mobi,.azw,.azw3,.pdf,text/plain,text/markdown,text/vtt,application/epub+zip,application/x-mobipocket-ebook,application/pdf">
         </label>
         <p class="muted-copy" id="import-file-hint" data-i18n-html="import.desktopOcrUnavailableFileHint"></p>
+        <p class="ocr-coverage-note" data-ocr-coverage hidden></p>
         <label>
           <span data-i18n="import.title">Title</span>
           <input id="import-title" type="text" data-i18n-attr="placeholder=import.titlePlaceholder" required>

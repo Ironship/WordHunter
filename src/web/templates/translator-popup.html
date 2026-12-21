@@ -6,6 +6,8 @@
     <title>{{title}}</title>
     <script type="module" src="/translator-popup.js"></script>
     <link rel="stylesheet" href="/theme.css">
+    <link rel="stylesheet" href="/pixel-theme.css">
+    <link rel="stylesheet" href="/fixes.css">
     <style>
         :root {
             --popup-accent: #297a5b;
@@ -34,6 +36,11 @@
         }
         :root[data-color-theme="alternative-familiar"][data-theme="dark"] {
             --popup-accent-hover: #ffb49a;
+        }
+        :root[data-color-theme="pixel"] {
+            --popup-accent: var(--control-accent);
+            --popup-accent-hover: #ffe08a;
+            --popup-muted: var(--muted);
         }
         * { box-sizing: border-box; }
         html, body { height: 100%; margin: 0; padding: 0; background: var(--bg); overflow: hidden; }

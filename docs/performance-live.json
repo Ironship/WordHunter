@@ -1,0 +1,34 @@
+{
+  "machine": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "processor": "AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD",
+    "python": "3.12.10",
+    "build": "debug (unoptimized) cargo build"
+  },
+  "runs": [
+    {
+      "launchToPortMs": 2632.1,
+      "appReadyMs": 233.6,
+      "themeSwitchMs": 63.7,
+      "saveRoundTripMs": 98.3
+    },
+    {
+      "launchToPortMs": 2520.6,
+      "appReadyMs": 241.4,
+      "themeSwitchMs": 64.8,
+      "saveRoundTripMs": 63.9
+    },
+    {
+      "launchToPortMs": 2509.7,
+      "appReadyMs": 239.8,
+      "themeSwitchMs": 65.9,
+      "saveRoundTripMs": 56.6
+    }
+  ],
+  "summary": {
+    "launchToPortMs": 2520.6,
+    "appReadyMs": 239.8,
+    "themeSwitchMs": 64.8,
+    "saveRoundTripMs": 63.9
+  }
+}

@@ -1,0 +1,171 @@
+{
+  "generatedAt": "2026-12-14T22:50:14.217Z",
+  "node": "v26.7.0",
+  "results": [
+    {
+      "label": "normalizeState 1000 vocab records",
+      "iterations": 15,
+      "medianMs": 2.577,
+      "minMs": 2.097
+    },
+    {
+      "label": "projectDueBuckets 1000 records",
+      "iterations": 40,
+      "medianMs": 0.449,
+      "minMs": 0.441
+    },
+    {
+      "label": "buildEaseFactorBins 1000 records",
+      "iterations": 40,
+      "medianMs": 0.04,
+      "minMs": 0.04
+    },
+    {
+      "label": "countReviewsByWeekday 1000 records",
+      "iterations": 40,
+      "medianMs": 0.166,
+      "minMs": 0.165
+    },
+    {
+      "label": "collectFsrsPoints 1000 records",
+      "iterations": 40,
+      "medianMs": 0.012,
+      "minMs": 0.011
+    },
+    {
+      "label": "buildKnownWordSeries 1000 records",
+      "iterations": 20,
+      "medianMs": 0.168,
+      "minMs": 0.147
+    },
+    {
+      "label": "buildAddedOverTimeBins 1000 records",
+      "iterations": 20,
+      "medianMs": 1.306,
+      "minMs": 1.186
+    },
+    {
+      "label": "normalizeState 5000 vocab records",
+      "iterations": 15,
+      "medianMs": 12.541,
+      "minMs": 11.46
+    },
+    {
+      "label": "projectDueBuckets 5000 records",
+      "iterations": 40,
+      "medianMs": 2.02,
+      "minMs": 2.013
+    },
+    {
+      "label": "buildEaseFactorBins 5000 records",
+      "iterations": 40,
+      "medianMs": 0.22,
+      "minMs": 0.214
+    },
+    {
+      "label": "countReviewsByWeekday 5000 records",
+      "iterations": 40,
+      "medianMs": 0.79,
+      "minMs": 0.781
+    },
+    {
+      "label": "collectFsrsPoints 5000 records",
+      "iterations": 40,
+      "medianMs": 0.087,
+      "minMs": 0.05
+    },
+    {
+      "label": "buildKnownWordSeries 5000 records",
+      "iterations": 20,
+      "medianMs": 0.824,
+      "minMs": 0.811
+    },
+    {
+      "label": "buildAddedOverTimeBins 5000 records",
+      "iterations": 20,
+      "medianMs": 3.24,
+      "minMs": 3.112
+    },
+    {
+      "label": "theme cycle 6 themes x1000",
+      "iterations": 200,
+      "medianMs": 0.056,
+      "minMs": 0.052
+    },
+    {
+      "label": "i18n lookup en 100k",
+      "iterations": 10,
+      "medianMs": 10.005,
+      "minMs": 9.659
+    },
+    {
+      "label": "i18n load/parse en.json",
+      "iterations": 10,
+      "medianMs": 0.376,
+      "minMs": 0.367
+    },
+    {
+      "label": "i18n load/parse pl.json",
+      "iterations": 10,
+      "medianMs": 0.448,
+      "minMs": 0.412
+    },
+    {
+      "label": "i18n load/parse de.json",
+      "iterations": 10,
+      "medianMs": 0.436,
+      "minMs": 0.434
+    },
+    {
+      "label": "i18n load/parse es.json",
+      "iterations": 10,
+      "medianMs": 0.437,
+      "minMs": 0.431
+    },
+    {
+      "label": "i18n load/parse fr.json",
+      "iterations": 10,
+      "medianMs": 0.451,
+      "minMs": 0.438
+    },
+    {
+      "label": "i18n load/parse it.json",
+      "iterations": 10,
+      "medianMs": 0.458,
+      "minMs": 0.416
+    },
+    {
+      "label": "i18n load/parse ja.json",
+      "iterations": 10,
+      "medianMs": 0.415,
+      "minMs": 0.392
+    },
+    {
+      "label": "i18n load/parse zh.json",
+      "iterations": 10,
+      "medianMs": 0.381,
+      "minMs": 0.378
+    },
+    {
+      "label": "i18n load/parse ru.json",
+      "iterations": 10,
+      "medianMs": 0.488,
+      "minMs": 0.472
+    },
+    {
+      "label": "i18n load/parse uk.json",
+      "iterations": 10,
+      "medianMs": 0.483,
+      "minMs": 0.479
+    }
+  ],
+  "sizes": {
+    "boot.js": 4747,
+    "js/app.bundle.js": 823789,
+    "theme.css": 6440,
+    "styles.css": 118538,
+    "platforms/android-pocket.css": 35926,
+    "pixel-theme.css": 18311,
+    "fixes.css": 7592
+  }
+}

@@ -1,6 +1,6 @@
 name: word-hunter
 base: core24
-version: '1.1.2'
+version: '1.1.6'
 summary: Local-first reader and vocabulary trainer
 description: |
   Read real texts, save vocabulary with its original context, and review it
@@ -57,9 +57,9 @@ apps:
 parts:
   word-hunter:
     plugin: dump
-    source: https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.2/word-hunter_1.1.2_amd64.deb
+    source: https://github.com/Ironship/WordHunter/releases/download/WordHunter1.1.6/word-hunter_1.1.6_amd64.deb
     source-type: deb
-    source-checksum: sha256/a5115cc6aaff0406323bb336900c68a5d554c21b7d3c525e2f7cccee630a4c0a
+    source-checksum: sha256/4d506878e412b5b87246f4358a699db6f296763b844a52bb3e43513836b7485a
     stage-packages:
       - dbus-daemon
       - dbus-session-bus-common

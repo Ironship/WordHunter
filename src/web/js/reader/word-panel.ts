@@ -184,6 +184,9 @@ function renderInTextReview(entry: WordPanelEntry, word: string, hasSmartSuggest
       </div>
     `;
   }
+  const gradeLegend = [1, 2, 3, 4, 5].map((grade) => `
+    <li><strong>${grade}</strong> ${escapeHtml(t(`sm2.grade${grade}`).replace(/^\d+\s*[—–-]\s*/, ""))}</li>
+  `).join("");
   const grades = [1, 2, 3, 4, 5].map((grade) => `
     <button class="status-button sm2-grade sm2-grade-${grade}" type="button" data-in-text-grade="${grade}" aria-label="${escapeAttribute(t(`sm2.grade${grade}`))}" title="${escapeAttribute(t(`sm2.grade${grade}`))}">${grade}<span class="shortcut-badge">${grade}</span></button>
   `).join("");
@@ -193,7 +196,7 @@ function renderInTextReview(entry: WordPanelEntry, word: string, hasSmartSuggest
       ${entry.translation ? "" : renderTranslationEditor(entry, word)}
       ${inTextReviewCompleted
         ? `<p class="muted-copy">${escapeHtml(t("sm2.inTextRecorded"))}</p>`
-        : `<p class="muted-copy sm2-prompt">${escapeHtml(t("sm2.inTextRating"))}</p><div class="sm2-grades">${grades}</div>`}
+        : `<p class="muted-copy sm2-prompt">${escapeHtml(t("sm2.inTextRating"))}</p><div class="sm2-grades">${grades}</div><ul class="sm2-grade-legend in-text">${gradeLegend}</ul>`}
     </div>
   `;
 }

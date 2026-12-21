@@ -2,6 +2,14 @@
 // Kept in its own module so events/settings.ts stays focused on behaviour;
 // all localizable strings use data-i18n attributes applied at runtime by i18n.
 export const SETTINGS_VIEW_HTML = `
+        <nav class="settings-section-nav" aria-label="Settings sections" data-i18n-attr="aria-label=settings.sectionNav">
+          <a href="#appearance-heading" data-i18n="settings.appearanceEyebrow">Appearance</a>
+          <a href="#reader-prefs-heading" data-i18n="settings.readerEyebrow">Reader</a>
+          <a href="#flashcard-prefs-heading" data-i18n="settings.flashcardEyebrow">Flashcards</a>
+          <a href="#translator-prefs-heading" data-i18n="settings.translatorEyebrow">Translator &amp; Dictionary</a>
+          <a href="#ai-prefs-heading" data-i18n="settings.aiEyebrow">AI explanations</a>
+          <a href="#data-heading" data-i18n="settings.dataEyebrow">Local data</a>
+        </nav>
         <div class="settings-grid">
           <section class="panel" aria-labelledby="appearance-heading">
             <div class="panel-header stacked">
@@ -18,6 +26,7 @@ export const SETTINGS_VIEW_HTML = `
                 <select id="pref-theme" data-pref="theme">
                   <option value="familiar" data-i18n="settings.themeFamiliar">Familiar (cool blue)</option>
                   <option value="alternative-familiar" data-i18n="settings.themeAlternativeFamiliar">Alternative familiar (aubergine and orange)</option>
+                  <option value="pixel" data-i18n="settings.themePixel">Pixel Art (retro adventure)</option>
                   <option value="classic-auto" data-i18n="settings.themeClassicAuto">Word Hunter Classic (system)</option>
                   <option value="classic-light" data-i18n="settings.themeClassicLight">Word Hunter Classic (light)</option>
                   <option value="classic-dark" data-i18n="settings.themeClassicDark">Word Hunter Classic (dark)</option>
@@ -35,7 +44,7 @@ export const SETTINGS_VIEW_HTML = `
                     <option value="fr" data-i18n="languages.fr">French</option>
                     <option value="it" data-i18n="languages.it">Italian</option>
                     <option value="uk" data-i18n="languages.uk">Українська</option>
-                    <option value="ru" data-i18n="languages.ru">Muscovite State</option>
+                    <option value="ru" data-i18n="languages.ru">Russian</option>
                     <option value="ja" data-i18n="languages.ja">Japanese</option>
                     <option value="zh" data-i18n="languages.zh">Chinese (Simplified)</option>
                   </select>
@@ -53,7 +62,7 @@ export const SETTINGS_VIEW_HTML = `
                     <option value="fr" data-i18n="languages.fr">French</option>
                     <option value="pl" data-i18n="languages.pl">Polish</option>
                     <option value="uk" data-i18n="languages.uk">Українська</option>
-                    <option value="ru" data-i18n="languages.ru">Muscovite State</option>
+                    <option value="ru" data-i18n="languages.ru">Russian</option>
                     <option value="ja" data-i18n="languages.ja">Japanese</option>
                     <option value="zh" data-i18n="languages.zh">Chinese (Simplified)</option>
                     <option value="la" data-i18n="languages.la">Latin</option>
@@ -255,6 +264,13 @@ export const SETTINGS_VIEW_HTML = `
               </label>
               <label class="setting-row toggle-row">
                 <span>
+                  <span data-i18n="settings.highlightNewTokens">Highlight new words</span>
+                  <small data-i18n="settings.highlightNewTokensHint">New words stay unmarked by default so the text stays calm. Turn this on to underline them in the reader.</small>
+                </span>
+                <input id="pref-highlight-new" type="checkbox" data-pref="highlightNewTokens">
+              </label>
+              <label class="setting-row toggle-row">
+                <span>
                   <span data-i18n="settings.autoLearn">Auto-mark as “Learning”</span>
                   <small data-i18n="settings.autoLearnHint">First click on an unknown word immediately saves it as Learning instead of leaving it New.</small>
                 </span>
@@ -451,6 +467,11 @@ export const SETTINGS_VIEW_HTML = `
                 <span data-i18n="settings.dictionaryUrl">Dictionary URL (use {{word}})</span>
                 <input id="pref-dictionary-url" type="text" data-pref="dictionaryUrl" data-i18n-attr="placeholder=settings.dictionaryUrlPlaceholder" placeholder="https://en.wiktionary.org/wiki/{{word}}" class="input">
               </label>
+              <p class="settings-subheading" data-i18n="settings.privacyHeading">Privacy and network</p>
+              <div class="privacy-disclosure">
+                <p data-i18n-html="settings.privacyDisclosure"></p>
+                <button type="button" class="secondary-button m-t-05" data-privacy-action="offline" data-i18n="settings.privacyOfflinePreset">Apply offline privacy preset</button>
+              </div>
             </div>
           </section>
 

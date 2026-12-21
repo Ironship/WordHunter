@@ -8,7 +8,7 @@ import { effectiveLearningLanguage } from "../translator-preferences.js";
 import {
   C, text, muted, blue, green, red, amber, panelBg, grid, labelMuted,
   DAYS, canvas, daysBetween, showTooltip, hideTooltip, drawBarChart, drawChartBar, colorWithAlpha,
-  buildEaseFactorBins, countReviewsByWeekday, projectDueBuckets, collectFsrsPoints
+  buildEaseFactorBins, buildAxisTicks, countReviewsByWeekday, projectDueBuckets, collectFsrsPoints
 } from "./helpers.js";
 import { countMatureYoung } from "./helpers.js";
 import type { ChartBin, ChartOptions, VocabEntry } from "./helpers.js";
@@ -38,6 +38,65 @@ const CEFR_THRESHOLDS: Record<string, number[]> = {
 
 const CEFR_LEVELS = ["A1", "A2", "B1", "B2", "C1", "C2"];
 const MS_PER_DAY = 86400000;
+
+/** Canvas charts get an accessible label plus a collapsible data table. */
+function setChartTable(
+  id: string,
+  title: string,
+  headers: readonly string[],
+  rows: ReadonlyArray<readonly (string | number)[]>
+): void {
+  const canv = document.getElementById(id);
+  if (!canv) return;
+  canv.setAttribute?.("role", "img");
+  canv.setAttribute?.("aria-label", title);
+  if (typeof document.createElement !== "function") return;
+  const cell = canv.parentElement;
+  if (!cell) return;
+  let details = cell.querySelector?.<HTMLDetailsElement>("details.chart-data-table");
+  if (!details) {
+    details = document.createElement("details");
+    details.className = "chart-data-table";
+    cell.appendChild(details);
+  }
+  const esc = (value: string | number) => String(value).replace(/[&<>"']/g, (ch) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch] || ch
+  ));
+  details.innerHTML = `<summary>${esc(t("graphs.dataTableSummary"))}</summary>`
+    + `<table><caption>${esc(title)}</caption><thead><tr>${headers.map((h) => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>`
+    + `<tbody>${rows.map((row) => `<tr>${row.map((cellValue) => `<td>${esc(cellValue)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+}
+
+function drawChartMessage(ctx: CanvasRenderingContext2D, title: string, message: string): void {
+  const W = (ctx as unknown as { w: number }).w;
+  const H = (ctx as unknown as { h: number }).h;
+  ctx.fillStyle = panelBg;
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = text;
+  ctx.font = "600 12px Inter, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  ctx.fillText(title, W / 2, 10);
+  ctx.fillStyle = labelMuted;
+  ctx.font = "12px Inter, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const words = message.split(/\s+/);
+  const lines: string[] = [];
+  let line = "";
+  for (const word of words) {
+    const candidate = line ? `${line} ${word}` : word;
+    if (ctx.measureText(candidate).width > W - 40 && line) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = candidate;
+    }
+  }
+  if (line) lines.push(line);
+  const startY = H / 2 - ((lines.length - 1) * 9);
+  lines.forEach((textLine, index) => ctx.fillText(textLine, W / 2, startY + index * 18));
+}
 
 function getCefrThresholds(lang: string): number[] {
   return CEFR_THRESHOLDS[lang] || CEFR_THRESHOLDS.en;
@@ -249,6 +308,7 @@ export function renderDueForecast(_chartEntries?: readonly VocabEntry[], options
     ctx.fillStyle = text; ctx.font = "600 12px Inter, sans-serif"; ctx.fillText(rangeTitle(t("graphs.dueForecast"), true), W / 2, 10);
     ctx.fillStyle = labelMuted; ctx.font = "11px Inter, sans-serif";
     ctx.fillText(t("graphs.totalReviews", { n: total, overdue }), W / 2, 24);
+    setChartTable("graph-due", rangeTitle(t("graphs.dueForecast"), true), [t("graphs.range"), t("graphs.cards")], bins.map((bin) => [bin.label, bin.val]));
     return;
   }
   const { buckets, overdue, total } = projectDueBuckets(
@@ -257,6 +317,7 @@ export function renderDueForecast(_chartEntries?: readonly VocabEntry[], options
     DAYS
   );
   const maxVal = Math.max(1, overdue, ...buckets);
+  const axis = buildAxisTicks(maxVal, 4);
   const totalSlots = DAYS + (overdue > 0 ? 1 : 0);
   const barW = Math.max(2, pw / totalSlots - 3);
 
@@ -271,21 +332,21 @@ export function renderDueForecast(_chartEntries?: readonly VocabEntry[], options
   const hotAreas: Array<{ x: number; y: number; w: number; h: number; label: string }> = [];
   let bx = pad.left + 1;
   if (overdue > 0) {
-    const oh = (overdue / maxVal) * ph;
+    const oh = (overdue / axis.max) * ph;
     drawChartBar(ctx, bx, pad.top + ph - oh, barW, oh, red, 2);
     hotAreas.push({ x: bx, y: pad.top + ph - oh, w: barW, h: oh, label: overdue + ' ' + t("graphs.cards") });
     bx += barW + 3;
   }
   const dayStart = bx;
   for (let d = 0; d < DAYS; d++) {
-    const h = (buckets[d] / maxVal) * ph;
+    const h = (buckets[d] / axis.max) * ph;
     const x = bx + d * (barW + 3);
     const y = pad.top + ph - h;
     drawChartBar(ctx, x, y, barW, h, d === 0 ? green : blue, 2);
     hotAreas.push({ x, y, w: barW, h, label: buckets[d] + ' ' + t("graphs.cards") });
   }
   ctx.fillStyle = labelMuted; ctx.font = "11px Inter, sans-serif"; ctx.textAlign = "right"; ctx.textBaseline = "middle";
-  for (let i = 0; i <= 4; i++) ctx.fillText(String(Math.round((i / 4) * maxVal)), pad.left - 6, pad.top + ph - (i / 4) * ph);
+  for (let i = 0; i <= 4; i++) ctx.fillText(String(axis.ticks[i]), pad.left - 6, pad.top + ph - (i / 4) * ph);
   ctx.textAlign = "center"; ctx.textBaseline = "top";
   for (let d = 0; d < DAYS; d += 5) {
     const x = dayStart + d * (barW + 3) + barW / 2;
@@ -295,6 +356,15 @@ export function renderDueForecast(_chartEntries?: readonly VocabEntry[], options
   ctx.fillText(t("graphs.dueForecast"), W / 2, 10);
   ctx.fillStyle = labelMuted; ctx.font = "11px Inter, sans-serif";
   ctx.fillText(t("graphs.totalReviews", { n: total, overdue }), W / 2, 24);
+  setChartTable(
+    "graph-due",
+    t("graphs.dueForecast"),
+    [t("graphs.range"), t("graphs.cards")],
+    [
+      ...(overdue > 0 ? [[t("graphs.overdue"), overdue] as const] : []),
+      ...buckets.map((count, day) => [day === 0 ? t("graphs.today") : `+${day}`, count] as const)
+    ]
+  );
 
   const canv = document.getElementById("graph-due") as HTMLCanvasElement | null;
   if (canv) {
@@ -357,6 +427,7 @@ export function renderStatusDonut(_chartEntries?: readonly VocabEntry[], _option
   ctx.textBaseline = "top";
   ctx.fillStyle = text; ctx.font = "600 12px Inter, sans-serif"; ctx.textAlign = "center";
   ctx.fillText(t("graphs.statusDistribution"), W / 2, 6);
+  setChartTable("graph-status", t("graphs.statusDistribution"), [t("vocab.status"), t("graphs.cards")], slices.map((slice) => [slice.label, slice.val]));
 
   const canv = document.getElementById("graph-status") as HTMLCanvasElement | null;
   if (canv) {
@@ -398,17 +469,27 @@ export function renderIntervalHistogram(_chartEntries?: readonly VocabEntry[], _
   drawBarChart(ctx, bins, maxVal, blue, pad);
   ctx.textAlign = "center"; ctx.textBaseline = "top";
   ctx.fillStyle = text; ctx.font = "600 12px Inter, sans-serif"; ctx.fillText(t("graphs.intervals"), ctx.w / 2, 10);
+  setChartTable("graph-intervals", t("graphs.intervals"), [t("graphs.range"), t("graphs.cards")], bins.map((bin) => [bin.label, bin.val]));
 }
 
 export function renderEaseFactors(_chartEntries?: readonly VocabEntry[], _options?: ChartOptions): void {
   const ctx = canvas("graph-ease");
   if (!ctx) return;
+  const entries = _chartEntries || stateVocabEntries();
   const bins = buildEaseFactorBins(
-    _chartEntries || stateVocabEntries(),
+    entries,
     t("graphs.binEaseLabels").split("|"),
     t("graphs.leeches"),
     [red, blue, blue, blue, blue, green]
   );
+  // Ease factor is an SM-2 metric; under the default FSRS scheduler the old
+  // chart drew an empty plot with no explanation (D7).
+  const totalBinned = bins.reduce((sum, bin) => sum + bin.val, 0);
+  setChartTable("graph-ease", t("graphs.easeDistribution"), [t("graphs.range"), t("graphs.cards")], bins.map((bin) => [bin.label, bin.val]));
+  if (totalBinned === 0) {
+    drawChartMessage(ctx, t("graphs.easeDistribution"), t("graphs.noEaseData"));
+    return;
+  }
   const maxVal = Math.max(1, ...bins.map(b => b.val));
   const pad = { top: 48, right: 14, left: 44, bottom: 38 };
   drawBarChart(ctx, bins, maxVal, blue, pad);
@@ -432,6 +513,7 @@ export function renderRepetitions(_chartEntries?: readonly VocabEntry[], _option
   drawBarChart(ctx, bins, maxVal, green, pad);
   ctx.textAlign = "center"; ctx.textBaseline = "top";
   ctx.fillStyle = text; ctx.font = "600 12px Inter, sans-serif"; ctx.fillText(t("graphs.repetitions"), ctx.w / 2, 10);
+  setChartTable("graph-reps", t("graphs.repetitions"), [t("graphs.range"), t("graphs.cards")], bins.map((bin) => [bin.label, bin.val]));
 }
 
 export function renderAddedOverTime(_chartEntries?: readonly VocabEntry[], options: ChartOptions = {}): void {
@@ -443,7 +525,9 @@ export function renderAddedOverTime(_chartEntries?: readonly VocabEntry[], optio
   drawBarChart(ctx, bins, maxVal, amber, pad);
   ctx.textAlign = "center"; ctx.textBaseline = "top";
   ctx.fillStyle = text; ctx.font = "600 12px Inter, sans-serif";
-  ctx.fillText(rangeTitle(t("graphs.addedOverTime"), options.allTime ?? false), ctx.w / 2, 10);
+  const addedTitle = rangeTitle(t("graphs.addedOverTime"), options.allTime ?? false);
+  ctx.fillText(addedTitle, ctx.w / 2, 10);
+  setChartTable("graph-added", addedTitle, [t("graphs.range"), t("graphs.cards")], bins.map((bin) => [bin.label, bin.val]));
 }
 
 export function renderDayOfWeek(_chartEntries?: readonly VocabEntry[], _options?: ChartOptions): void {
@@ -454,6 +538,7 @@ export function renderDayOfWeek(_chartEntries?: readonly VocabEntry[], _options?
   const dayNames = DAY_KEYS.map((key) => t(`graphs.${key}`));
   const { counts, total } = countReviewsByWeekday(_chartEntries || stateVocabEntries());
   const maxVal = Math.max(1, ...counts);
+  const axis = buildAxisTicks(maxVal, 4);
   const pad = { top: 48, right: 28, bottom: 54, left: 50 };
   const pw = W - pad.left - pad.right;
   const ph = H - pad.top - pad.bottom;
@@ -466,8 +551,10 @@ export function renderDayOfWeek(_chartEntries?: readonly VocabEntry[], _options?
     ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(W - pad.right, y); ctx.stroke();
   }
   ctx.strokeRect(pad.left, pad.top, pw, ph);
+  ctx.fillStyle = labelMuted; ctx.font = "10px Inter, sans-serif"; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  for (let i = 0; i <= 4; i++) ctx.fillText(String(axis.ticks[i]), pad.left - 6, pad.top + ph - (i / 4) * ph);
   for (let i = 0; i < 7; i++) {
-    const h = (counts[i] / maxVal) * ph;
+    const h = (counts[i] / axis.max) * ph;
     const x = pad.left + i * (pw / 7) + 3;
     drawChartBar(ctx, x, pad.top + ph - h, barW, h, i === 0 ? green : blue);
     if (counts[i] > 0) {
@@ -481,6 +568,7 @@ export function renderDayOfWeek(_chartEntries?: readonly VocabEntry[], _options?
   ctx.fillStyle = text; ctx.font = "600 12px Inter, sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "top";
   ctx.fillText(t("graphs.dayOfWeek"), W / 2, 10);
   ctx.textBaseline = "middle";
+  setChartTable("graph-dayofweek", t("graphs.dayOfWeek"), [t("graphs.dayOfWeek"), t("graphs.cards")], dayNames.map((day, index) => [day, counts[index]]));
 }
 
 export function renderFsrsScatter(_chartEntries?: readonly VocabEntry[], _options?: ChartOptions): void {
@@ -492,11 +580,14 @@ export function renderFsrsScatter(_chartEntries?: readonly VocabEntry[], _option
   const { points, maxS } = collectFsrsPoints(_chartEntries || stateVocabEntries());
   const maxD = 10;
   if (!points.length) {
-    ctx.fillStyle = text; ctx.font = "13px Inter, sans-serif"; ctx.textAlign = "center";
-    ctx.fillText(t("graphs.noFsrsData"), W / 2, H / 2);
+    drawChartMessage(ctx, t("graphs.fsrsTitle"), t("graphs.noFsrsData"));
+    setChartTable("graph-fsrs", t("graphs.fsrsTitle"), [t("graphs.stability"), t("graphs.difficulty")], []);
     return;
   }
   const maxSPlot = Math.max(maxS, 1);
+  const sAxis = buildAxisTicks(maxSPlot, 4);
+  const fmtS = (v: number) => Number.isInteger(v) ? String(v) : v.toFixed(1);
+  const fmtD = (v: number) => Number.isInteger(v) ? String(v) : v.toFixed(1);
   ctx.fillStyle = panelBg; ctx.fillRect(0, 0, W, H);
   ctx.strokeStyle = grid; ctx.lineWidth = 0.5;
   for (let i = 0; i <= 4; i++) {
@@ -505,11 +596,10 @@ export function renderFsrsScatter(_chartEntries?: readonly VocabEntry[], _option
     const x = pad.left + (i / 4) * pw;
     ctx.beginPath(); ctx.moveTo(x, pad.top); ctx.lineTo(x, pad.top + ph); ctx.stroke();
   }
-  const fmt = (v: number) => maxSPlot < 10 ? v.toFixed(1) : Math.round(v).toString();
   ctx.fillStyle = labelMuted; ctx.font = "11px Inter, sans-serif"; ctx.textAlign = "right"; ctx.textBaseline = "middle";
-  for (let i = 0; i <= 4; i++) { ctx.fillText(fmt((i / 4) * maxSPlot), pad.left - 6, pad.top + ph - (i / 4) * ph); }
+  for (let i = 0; i <= 4; i++) ctx.fillText(fmtS(sAxis.ticks[i]), pad.left - 6, pad.top + ph - (i / 4) * ph);
   ctx.textAlign = "center"; ctx.textBaseline = "top";
-  for (let i = 0; i <= 4; i++) ctx.fillText(Math.round((i / 4) * maxD).toString(), pad.left + (i / 4) * pw, H - pad.bottom + 16);
+  for (let i = 0; i <= 4; i++) ctx.fillText(fmtD((i / 4) * maxD), pad.left + (i / 4) * pw, H - pad.bottom + 16);
   ctx.textAlign = "center"; ctx.textBaseline = "top";
   ctx.fillStyle = labelMuted; ctx.font = "10px Inter, sans-serif";
   ctx.fillText(t("graphs.difficulty"), pad.left + pw / 2, H - pad.bottom + 32);
@@ -519,12 +609,13 @@ export function renderFsrsScatter(_chartEntries?: readonly VocabEntry[], _option
   ctx.restore();
   for (const p of points) {
     const x = pad.left + (p.d / maxD) * pw;
-    const y = pad.top + ph - (p.s / maxSPlot) * ph;
+    const y = pad.top + ph - (p.s / sAxis.max) * ph;
     ctx.fillStyle = blue; ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = panelBg; ctx.beginPath(); ctx.arc(x, y, 3, 0, Math.PI * 2); ctx.fill();
   }
   ctx.fillStyle = text; ctx.font = "600 12px Inter, sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "top";
   ctx.fillText(t("graphs.fsrsTitle"), W / 2, 10);
+  setChartTable("graph-fsrs", t("graphs.fsrsTitle"), [t("graphs.stability"), t("graphs.difficulty")], points.slice(0, 200).map((p) => [p.s, p.d]));
 }
 
 export function renderMatureVsYoung(_chartEntries?: readonly VocabEntry[], _options?: ChartOptions): void {
@@ -564,6 +655,10 @@ export function renderMatureVsYoung(_chartEntries?: readonly VocabEntry[], _opti
   ctx.textBaseline = "top";
   ctx.fillStyle = text; ctx.font = "600 12px Inter, sans-serif"; ctx.textAlign = "center";
   ctx.fillText(t("graphs.matureVsYoung"), W / 2, 4);
+  setChartTable("graph-mature", t("graphs.matureVsYoung"), [t("vocab.status"), t("graphs.cards")], [
+    [t("graphs.young"), young],
+    [t("graphs.mature"), mature]
+  ]);
 }
 
 export function renderVocabProgress(_chartEntries?: readonly VocabEntry[], _options?: ChartOptions): void {
@@ -610,7 +705,7 @@ export function renderVocabProgress(_chartEntries?: readonly VocabEntry[], _opti
   ctx.textBaseline = "middle";
   for (let i = 0; i < thresholds.length; i++) {
     const y = yFor(thresholds[i]);
-    if (y < pad.top + 4 || y > pad.top + ph - 4) continue;
+    if (y < pad.top - 0.5 || y > pad.top + ph + 0.5) continue;
     ctx.setLineDash([5, 4]);
     ctx.globalAlpha = 0.55;
     ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(W - pad.right, y); ctx.stroke();
@@ -685,7 +780,7 @@ export function renderVocabProgress(_chartEntries?: readonly VocabEntry[], _opti
   ctx.font = "600 9px Inter, sans-serif";
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
-  ctx.fillText(`CEFR: ${currentLevel}`, lx, labelY + 4);
+  ctx.fillText(`CEFR (est.): ${currentLevel}`, lx, labelY + 4);
 
   const potentialLevel = getCurrentLevel(knownLearningCount, thresholds);
   if (knownLearningCount > knownCount) {
@@ -724,7 +819,16 @@ export function renderVocabProgress(_chartEntries?: readonly VocabEntry[], _opti
   ctx.fillText(t("graphs.vocabProgress"), W / 2, 10);
   ctx.fillStyle = labelMuted;
   ctx.font = "11px Inter, sans-serif";
-  ctx.fillText(t("graphs.currentLevel", { level: currentLevel, lang: languageName(lang) }), W / 2, 24);
+  ctx.fillText(t("graphs.currentLevelEstimate", { level: currentLevel, lang: languageName(lang) }), W / 2, 24);
+  setChartTable(
+    "graph-vocab-progress",
+    t("graphs.vocabProgress"),
+    [t("graphs.range"), t("graphs.knownWords")],
+    series.slice(-120).map((point) => [
+      formatVocabProgressDate(point.t, Math.max(MS_PER_DAY, endTime - startTime)),
+      point.val
+    ])
+  );
 
   // Tooltip
   const canv = document.getElementById("graph-vocab-progress") as HTMLCanvasElement | null;

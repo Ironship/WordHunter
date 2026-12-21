@@ -1,0 +1,3103 @@
+//! Settings view: appearance, languages, reader, learning prefs, data path,
+//! and a two-step reset of the experiment data. Changes autosave immediately
+//! (like the web build), except free-text fields which have explicit Save
+//! buttons so we don't write the file on every keystroke.
+//!
+//! Cards mirror the production settings panels (`settings-view-template.ts`:
+//! `.panel` sections with stacked eyebrow/heading headers and a
+//! `settings-body` of label-left/control-right `setting-row`s).
+
+use crate::app::{
+    locale_display_name, paint_flag, tokens_for, ThemeTokens, WordHunterApp, LEARNING_LANGUAGES,
+    SUPPORTED_LOCALES,
+};
+use crate::model::VocabStatus;
+use eframe::egui;
+use std::sync::{mpsc, Mutex, OnceLock};
+
+#[derive(Default)]
+struct AiModelsDiscoveryState {
+    for_endpoint: String,
+    models: Vec<String>,
+    loading: bool,
+    error: Option<String>,
+    rx: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
+}
+
+fn ai_models_state() -> &'static Mutex<AiModelsDiscoveryState> {
+    static STATE: OnceLock<Mutex<AiModelsDiscoveryState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(AiModelsDiscoveryState::default()))
+}
+
+fn ai_models_url(endpoint: &str) -> String {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if let Some(base) = trimmed.strip_suffix("/chat/completions") {
+        return format!("{base}/models");
+    }
+    if let Some(base) = trimmed.strip_suffix("/responses") {
+        return format!("{base}/models");
+    }
+    if let Some(base) = trimmed.strip_suffix("/completions") {
+        return format!("{base}/models");
+    }
+    if trimmed.ends_with("/models") {
+        return trimmed.to_string();
+    }
+    if trimmed.ends_with("/v1") {
+        return format!("{trimmed}/models");
+    }
+    format!("{trimmed}/v1/models")
+}
+
+fn ai_host(url: &str) -> Option<String> {
+    let (_, rest) = url.trim().split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = if let Some(inner) = host_port.strip_prefix('[') {
+        inner.split(']').next()?
+    } else {
+        host_port.split(':').next()?
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+fn fetch_ai_models(endpoint: &str, api_key: &str) -> Result<Vec<String>, String> {
+    let url = ai_models_url(endpoint);
+    if !crate::app::is_safe_ai_endpoint(&url) {
+        return Err("Rejected unsafe AI endpoint URL (use https:// or localhost).".to_string());
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirects(0)
+        .build();
+    let mut req = agent.get(&url);
+    if !api_key.trim().is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", api_key.trim()));
+    }
+    let resp = req
+        .call()
+        .map_err(|e| format!("Failed to fetch models from {url}: {e}"))?;
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(resp.into_reader(), 2 * 1024 * 1024 + 1),
+        &mut raw,
+    )
+    .map_err(|e| format!("Invalid response body: {e}"))?;
+    if raw.len() > 2 * 1024 * 1024 {
+        return Err("Models response exceeded 2 MiB limit.".to_string());
+    }
+    let json: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("Invalid JSON response: {e}"))?;
+    let mut ids: Vec<String> = json
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("id").and_then(|id| id.as_str()))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s.len() <= 300)
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() {
+        return Err("AI endpoint returned no models.".to_string());
+    }
+    Ok(ids)
+}
+
+/// Armed flag for the two-step "reset experiment data" confirmation.
+fn reset_armed() -> &'static Mutex<bool> {
+    static ARMED: OnceLock<Mutex<bool>> = OnceLock::new();
+    ARMED.get_or_init(|| Mutex::new(false))
+}
+
+/// Draft for the learning-language text field (`None` = not yet initialized
+/// from prefs this run, so it picks up external changes like a reset).
+fn learning_lang_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+/// Draft for the dictionary URL text field (saved explicitly, not per keystroke).
+fn dictionary_url_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+/// Drafts for the AI explanation endpoint/model/API-key fields (saved
+/// explicitly via one Save button, like the dictionary URL).
+fn ai_endpoint_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+fn ai_model_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+fn ai_api_key_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+/// Drafts for the translator fields (DeepL key, LM Studio endpoint/model),
+/// saved explicitly via one Save button, like the AI fields above.
+fn deepl_api_key_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+fn lmstudio_endpoint_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+fn lmstudio_model_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+fn ai_model_filter_draft() -> &'static Mutex<String> {
+    static DRAFT: OnceLock<Mutex<String>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn custom_src_lang_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+fn custom_tgt_lang_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+fn read_ai_models_cache(
+    cache: &Option<serde_yaml_ng::Value>,
+    endpoint: &str,
+) -> Vec<String> {
+    let Some(serde_yaml_ng::Value::Mapping(map)) = cache else {
+        return Vec::new();
+    };
+    let cached_ep = map
+        .get(serde_yaml_ng::Value::from("endpoint"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if cached_ep != endpoint.trim() {
+        return Vec::new();
+    }
+    map.get(serde_yaml_ng::Value::from("models"))
+        .and_then(|v| v.as_sequence())
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn write_ai_models_cache(endpoint: &str, models: &[String]) -> serde_yaml_ng::Value {
+    let mut map = serde_yaml_ng::Mapping::new();
+    map.insert(
+        serde_yaml_ng::Value::from("endpoint"),
+        serde_yaml_ng::Value::from(endpoint.trim().to_string()),
+    );
+    let seq: serde_yaml_ng::Sequence = models
+        .iter()
+        .map(|m| serde_yaml_ng::Value::from(m.clone()))
+        .collect();
+    map.insert(
+        serde_yaml_ng::Value::from("models"),
+        serde_yaml_ng::Value::Sequence(seq),
+    );
+    serde_yaml_ng::Value::Mapping(map)
+}
+
+fn tr(app: &WordHunterApp, key: &str, fallback: &str) -> String {
+    let s = app.t(key);
+    if s == key {
+        fallback.to_string()
+    } else {
+        s
+    }
+}
+
+/// Armed flag for the two-step "import production data" confirmation.
+fn import_armed() -> &'static Mutex<bool> {
+    static ARMED: OnceLock<Mutex<bool>> = OnceLock::new();
+    ARMED.get_or_init(|| Mutex::new(false))
+}
+
+/// Draft for the production data directory text field; initialized once from
+/// `default_production_dir()` so edits survive redraws.
+fn production_dir_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+/// Default production (Tauri app) data directory for this OS. The app folder
+/// name mirrors `APP_NAME` in src-tauri (`WordHunter`): Windows uses
+/// %APPDATA%, macOS ~/Library/Application Support, Linux $XDG_DATA_HOME or
+/// ~/.local/share. A production install with a custom data folder shows up
+/// as a different path — the field is editable for that case.
+fn default_production_dir() -> std::path::PathBuf {
+    crate::store::default_production_dir()
+}
+
+pub(crate) fn clear_all_drafts() {
+    *learning_lang_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *dictionary_url_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *ai_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *ai_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *deepl_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *lmstudio_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *lmstudio_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    ai_model_filter_draft().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *custom_src_lang_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *custom_tgt_lang_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn is_valid_profile_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 16
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// One production-style settings card: panel fill, hairline border (red-tinted
+/// for the danger zone), radius 8, 18px inner margin, 16px strong heading.
+fn section_card<F: FnOnce(&mut egui::Ui)>(
+    ui: &mut egui::Ui,
+    tokens: ThemeTokens,
+    heading: &str,
+    danger: bool,
+    add: F,
+) {
+    let stroke_color = if danger {
+        tokens.red.gamma_multiply(0.6)
+    } else {
+        tokens.line
+    };
+    let title_color = if danger { tokens.red } else { tokens.ink };
+    let resp = if danger {
+        egui::Frame::new()
+            .fill(tokens.panel)
+            .stroke(egui::Stroke::new(
+                if tokens.glass { 1.25 } else { 1.0 },
+                stroke_color,
+            ))
+            .corner_radius(egui::CornerRadius::same(if tokens.glass { 10 } else { 8 }))
+            .inner_margin(egui::Margin::same(18))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(heading.to_string())
+                        .strong()
+                        .font(crate::app::heading_font(16.0, tokens.name))
+                        .size(16.0)
+                        .color(title_color),
+                );
+                ui.add_space(10.0);
+                add(ui);
+            })
+    } else {
+        crate::app::card_frame(&tokens, 8, egui::Margin::same(18)).show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(heading.to_string())
+                    .strong()
+                    .font(crate::app::heading_font(16.0, tokens.name))
+                    .size(16.0)
+                    .color(title_color),
+            );
+            ui.add_space(10.0);
+            add(ui);
+        })
+    };
+    crate::app::paint_glass_sheen(ui.painter(), resp.response.rect, 10, &tokens);
+    ui.add_space(12.0);
+}
+
+/// Production `setting-row`: label on the left, control right-aligned.
+/// Below 560px the control stacks under the label instead of overflowing
+/// past the card's right edge (wide fields such as the 320px text edits
+/// would otherwise paint over the label/outside the card).
+fn label_row<F: FnOnce(&mut egui::Ui)>(
+    ui: &mut egui::Ui,
+    tokens: ThemeTokens,
+    label: &str,
+    control: F,
+) {
+    if ui.available_width() < 560.0 {
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new(label.to_string())
+                    .size(14.5)
+                    .color(tokens.ink),
+            );
+            control(ui);
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(label.to_string())
+                    .size(14.5)
+                    .color(tokens.ink),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
+        });
+    }
+    ui.add_space(6.0);
+}
+
+fn muted_note(ui: &mut egui::Ui, tokens: ThemeTokens, text: String) {
+    ui.label(egui::RichText::new(text).small().color(tokens.muted));
+}
+
+pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
+    // Page title/eyebrow come from the app shell header.
+    let tokens = tokens_for(&app.data.prefs.theme);
+    static SCROLL_TO_SECTION: OnceLock<Mutex<Option<&'static str>>> = OnceLock::new();
+    let jump_slot = SCROLL_TO_SECTION.get_or_init(|| Mutex::new(None));
+    let active_jump: Option<&'static str>;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        for (id, key) in [
+            ("appearance", "settings.appearanceEyebrow"),
+            ("reader", "settings.readerEyebrow"),
+            ("learning", "settings.groupLearningDisplay"),
+            ("ai", "settings.aiEyebrow"),
+            ("translator", "settings.translatorEyebrow"),
+            ("data", "settings.dataEyebrow"),
+        ] {
+            let label = app.t(key);
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(label)
+                            .font(crate::app::semibold_font(12.5, tokens.name))
+                            .color(tokens.ink),
+                    )
+                    .fill(crate::app::glass_control_fill(&tokens, false, false))
+                    .stroke(crate::app::glass_control_stroke(&tokens, false, false))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .min_size(egui::vec2(0.0, 28.0)),
+                )
+                .clicked()
+            {
+                *jump_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+            }
+        }
+    });
+    ui.add_space(6.0);
+    active_jump = jump_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    egui::ScrollArea::vertical()
+        .id_salt("settings-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let avail_w = ui.available_width();
+            let col_w = avail_w.min(1040.0);
+            let pad = ((avail_w - col_w) / 2.0).max(0.0);
+            ui.horizontal(|ui| {
+                if pad > 0.0 {
+                    ui.add_space(pad);
+                }
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+            let maybe_scroll = |ui: &mut egui::Ui, target: &str| {
+                if active_jump == Some(target) {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
+            };
+            // --- Appearance: theme + interface language ---------------------------
+            maybe_scroll(ui, "appearance");
+            section_card(
+                ui,
+                tokens,
+                &app.t("settings.appearanceHeading"),
+                false,
+                |ui| {
+                    // Theme.
+                    label_row(ui, tokens, &app.t("settings.theme"), |ui| {
+                        let current = app.data.prefs.theme.clone();
+                        let current_label = crate::app::theme_display_name(app, &current);
+                        let mut chosen: Option<String> = None;
+                        egui::ComboBox::from_id_salt("settings-theme")
+                            .selected_text(current_label)
+                            .show_ui(ui, |ui| {
+                                for name in crate::app::theme_names() {
+                                    let label = crate::app::theme_display_name(app, name);
+                                    if ui.selectable_label(current == name, label).clicked() {
+                                        chosen = Some(name.to_string());
+                                    }
+                                }
+                            });
+                        if let Some(name) = chosen {
+                            if name != app.data.prefs.theme {
+                                app.data.prefs.theme = name;
+                                app.last_applied_theme = None;
+                                app.save();
+                            }
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.themeHint"));
+                    if app.data.prefs.theme == "glass" {
+                        ui.add_space(6.0);
+                        label_row(ui, tokens, &app.t("settings.glassBackdrop"), |ui| {
+                            let cur = crate::model::normalize_glass_backdrop(
+                                &app.data.prefs.glass_backdrop,
+                            );
+                            let opts = [
+                                ("aurora", app.t("settings.glassBackdropAurora")),
+                                ("ocean", app.t("settings.glassBackdropOcean")),
+                                ("dusk", app.t("settings.glassBackdropDusk")),
+                            ];
+                            let selected_lbl = opts
+                                .iter()
+                                .find(|(code, _)| *code == cur)
+                                .map(|(_, l)| l.as_str())
+                                .unwrap_or(opts[0].1.as_str());
+                            let mut next: Option<&'static str> = None;
+                            egui::ComboBox::from_id_salt("settings-glass-backdrop")
+                                .selected_text(selected_lbl)
+                                .width(240.0)
+                                .show_ui(ui, |ui| {
+                                    for (code, label) in &opts {
+                                        if ui.selectable_label(cur == *code, label).clicked() {
+                                            next = Some(*code);
+                                        }
+                                    }
+                                });
+                            if let Some(code) = next {
+                                if code != app.data.prefs.glass_backdrop {
+                                    app.data.prefs.glass_backdrop = code.to_string();
+                                    app.last_applied_theme = None;
+                                    app.save();
+                                }
+                            }
+                        });
+                        let op_pct = (app.data.prefs.glass_opacity.clamp(0.25, 0.90) * 100.0).round() as i32;
+                        label_row(
+                            ui,
+                            tokens,
+                            &app.t("settings.glassOpacity").replace("{n}", &op_pct.to_string()),
+                            |ui| {
+                                let mut pct = op_pct as f32;
+                                let resp = ui.add(
+                                    egui::Slider::new(&mut pct, 25.0..=90.0)
+                                        .step_by(1.0)
+                                        .show_value(false),
+                                );
+                                if resp.changed() {
+                                    app.data.prefs.glass_opacity = (pct / 100.0).clamp(0.25, 0.90);
+                                }
+                                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                                    app.save();
+                                }
+                            },
+                        );
+                        muted_note(ui, tokens, app.t("settings.glassOpacityHint"));
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let win_pct = (app.data.prefs.glass_window_opacity.clamp(0.20, 1.0) * 100.0).round() as i32;
+                            label_row(
+                                ui,
+                                tokens,
+                                &app.t("settings.glassWindowOpacity").replace("{n}", &win_pct.to_string()),
+                                |ui| {
+                                    let mut pct = win_pct as f32;
+                                    let resp = ui.add(
+                                        egui::Slider::new(&mut pct, 20.0..=100.0)
+                                            .step_by(1.0)
+                                            .show_value(false),
+                                    );
+                                    if resp.changed() {
+                                        app.data.prefs.glass_window_opacity =
+                                            (pct / 100.0).clamp(0.20, 1.0);
+                                    }
+                                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                                        app.save();
+                                    }
+                                },
+                            );
+                            muted_note(ui, tokens, app.t("settings.glassWindowOpacityHint"));
+                        }
+                        ui.add_space(4.0);
+                    }
+
+                    // Interface scale (desktop only; pinned to 100% on Android).
+                    #[cfg(not(target_os = "android"))]
+                    label_row(
+                        ui,
+                        tokens,
+                        &app.t("settings.uiScale").replace(
+                            "{n}",
+                            &format!("{}", app.data.prefs.ui_scale.round() as i32),
+                        ),
+                        |ui| {
+                            let mut scale = app.data.prefs.ui_scale;
+                            let response = ui.add(
+                                egui::Slider::new(&mut scale, 80.0..=150.0)
+                                    .step_by(5.0)
+                                    .show_value(false),
+                            );
+                            if response.drag_stopped() || (response.changed() && !response.dragged())
+                            {
+                                app.data.prefs.ui_scale = scale;
+                                app.save();
+                            } else if response.dragged() {
+                                // Keep slider responsive without changing ctx zoom mid-drag.
+                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("settings-ui-scale-draft"), scale));
+                            }
+                        },
+                    );
+
+                    // Interface language (all production locales).
+                    label_row(ui, tokens, &app.t("settings.interfaceLanguageTitle"), |ui| {
+                        let current = app.data.prefs.locale.clone();
+                        let mut chosen: Option<String> = None;
+                        let (flag_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(22.0, 15.0), egui::Sense::hover());
+                        paint_flag(ui.painter(), flag_rect, &current);
+                        egui::ComboBox::from_id_salt("settings-locale")
+                            .selected_text(locale_display_name(&current).to_string())
+                            .show_ui(ui, |ui| {
+                                for code in SUPPORTED_LOCALES {
+                                    let label = locale_display_name(code);
+                                    if ui.selectable_label(current == *code, label).clicked() {
+                                        chosen = Some(code.to_string());
+                                    }
+                                }
+                            });
+                        if let Some(code) = chosen {
+                            if code != app.data.prefs.locale {
+                                app.data.prefs.locale = code;
+                                app.reload_locale();
+                                app.save();
+                            }
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.localeFallbackHint"));
+                    // Book-card statistics (production `pref-card-stats`
+                    // + `pref-card-stats-mode`, dimmed when stats are off).
+                    label_row(ui, tokens, &app.t("settings.cardStats"), |ui| {
+                        let mut enabled = app.data.prefs.show_card_stats;
+                        if ui.checkbox(&mut enabled, "").changed() {
+                            app.data.prefs.show_card_stats = enabled;
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.cardStatsHint"));
+                    label_row(ui, tokens, &app.t("settings.cardStatsMode"), |ui| {
+                        let current = app.data.prefs.card_stats_mode.clone();
+                        let mut chosen: Option<String> = None;
+                        let show_enabled = app.data.prefs.show_card_stats;
+                        ui.add_enabled_ui(show_enabled, |ui| {
+                            egui::ComboBox::from_id_salt("settings-card-stats-mode")
+                                .selected_text(match current.as_str() {
+                                    "counts" => app.t("settings.cardStatsModeCounts"),
+                                    "both" => app.t("settings.cardStatsModeBoth"),
+                                    _ => app.t("settings.cardStatsModePercentages"),
+                                })
+                                .show_ui(ui, |ui| {
+                                    for (code, key) in [
+                                        ("percentages", "settings.cardStatsModePercentages"),
+                                        ("counts", "settings.cardStatsModeCounts"),
+                                        ("both", "settings.cardStatsModeBoth"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(current == code, app.t(key))
+                                            .clicked()
+                                        {
+                                            chosen = Some(code.to_string());
+                                        }
+                                    }
+                                });
+                        });
+                        if let Some(code) = chosen {
+                            if code != app.data.prefs.card_stats_mode {
+                                app.data.prefs.card_stats_mode = code;
+                                app.save();
+                            }
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.cardStatsModeHint"));
+                    // Book covers toggle (production `pref-covers`).
+                    label_row(ui, tokens, &app.t("settings.covers"), |ui| {
+                        let mut enabled = app.data.prefs.show_covers;
+                        if ui.checkbox(&mut enabled, "").changed() {
+                            app.data.prefs.show_covers = enabled;
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.coversHint"));
+                    // Graphics renderer (GPU acceleration via wgpu DX12/Vulkan/Metal/GLES or Glow).
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        ui.add_space(6.0);
+                        let gpu = crate::profiler::gpu_info();
+                        label_row(ui, tokens, &app.t("settings.graphicsRenderer"), |ui| {
+                            let current = app.store.graphics_renderer();
+                            let auto_lbl = app.t("settings.graphicsRendererAuto");
+                            let glow_lbl = app.t("settings.graphicsRendererGlow");
+                            let label = match current.as_str() {
+                                "glow" => glow_lbl.as_str(),
+                                _ => auto_lbl.as_str(),
+                            };
+                            let mut chosen: Option<&str> = None;
+                            egui::ComboBox::from_id_salt("settings-graphics-renderer")
+                                .selected_text(label)
+                                .show_ui(ui, |ui| {
+                                    for (code, text) in [
+                                        ("auto", auto_lbl.as_str()),
+                                        ("glow", glow_lbl.as_str()),
+                                    ] {
+                                        if ui.selectable_label(current == code, text).clicked() {
+                                            chosen = Some(code);
+                                        }
+                                    }
+                                });
+                            if let Some(code) = chosen {
+                                if code != current {
+                                    match app.store.set_graphics_renderer(code) {
+                                        Ok(()) => app.set_status(app.t("settings.graphicsRendererSaved")),
+                                        Err(e) => app.set_status(
+                                            app.t("settings.graphicsRendererSaveFailed")
+                                                .replace("{error}", &e),
+                                        ),
+                                    }
+                                }
+                            }
+                        });
+                        if !gpu.trim().is_empty() {
+                            muted_note(
+                                ui,
+                                tokens,
+                                app.t("settings.graphicsRendererActive").replace("{gpu}", &gpu),
+                            );
+                        }
+                        muted_note(ui, tokens, app.t("settings.graphicsRendererHint"));
+                    }
+                },
+            );
+
+            // --- Learning language --------------------------------------------------
+            section_card(ui, tokens, &app.t("settings.learningLanguageHeading"), false, |ui| {
+                // Production parity: named dropdown of the 13 learning languages
+                // (plus any extra imported profile codes) with the current
+                // profile's flag, mirroring the production settings select.
+                // Selecting a language creates its profile if needed.
+                label_row(ui, tokens, &app.t("settings.learningLanguageTitle"), |ui| {
+                    let current = app.data.prefs.learning_language.clone();
+                    let mut chosen: Option<String> = None;
+                    let (flag_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(22.0, 15.0), egui::Sense::hover());
+                    paint_flag(ui.painter(), flag_rect, &current);
+                    egui::ComboBox::from_id_salt("settings-learning-language")
+                        .selected_text(locale_display_name(&current).to_string())
+                        .show_ui(ui, |ui| {
+                            let mut codes: Vec<&str> = LEARNING_LANGUAGES.to_vec();
+                            for code in app.data.profiles.keys() {
+                                if !codes.contains(&code.as_str()) {
+                                    codes.push(code.as_str());
+                                }
+                            }
+                            for code in codes {
+                                let label = locale_display_name(code);
+                                if ui.selectable_label(current == code, label).clicked() {
+                                    chosen = Some(code.to_string());
+                                }
+                            }
+                        });
+                    if let Some(code) = chosen {
+                        if code != app.data.prefs.learning_language {
+                            app.switch_learning_language(&code);
+                            clear_all_drafts();
+                        }
+                    }
+                });
+                if app.data.prefs.learning_language == "other" {
+                    let mut src_typed = String::new();
+                    let mut tgt_typed = String::new();
+                    label_row(
+                        ui,
+                        tokens,
+                        &tr(
+                            app,
+                            "settings.translationSourceLanguage",
+                            "Translation source language",
+                        ),
+                        |ui| {
+                            let mut draft = custom_src_lang_draft()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let buf = draft.get_or_insert_with(|| {
+                                app.data.prefs.translation_source_language.clone()
+                            });
+                            ui.add(
+                                egui::TextEdit::singleline(buf)
+                                    .desired_width(140.0)
+                                    .hint_text(tr(
+                                        app,
+                                        "settings.translationSourceLanguagePlaceholder",
+                                        "e.g. nl",
+                                    )),
+                            );
+                            src_typed = buf.clone();
+                        },
+                    );
+                    label_row(
+                        ui,
+                        tokens,
+                        &tr(
+                            app,
+                            "settings.translationTargetLanguage",
+                            "Translation target language",
+                        ),
+                        |ui| {
+                            let mut draft = custom_tgt_lang_draft()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let buf = draft.get_or_insert_with(|| {
+                                app.data.prefs.translation_target_language.clone()
+                            });
+                            ui.add(
+                                egui::TextEdit::singleline(buf)
+                                    .desired_width(140.0)
+                                    .hint_text(tr(
+                                        app,
+                                        "settings.translationTargetLanguagePlaceholder",
+                                        "e.g. en",
+                                    )),
+                            );
+                            tgt_typed = buf.clone();
+                        },
+                    );
+                    if ui.button(app.t("editBook.save")).clicked() {
+                        let s = src_typed.trim().to_string();
+                        let t = tgt_typed.trim().to_string();
+                        if (!s.is_empty() && !is_valid_profile_code(&s.to_lowercase()))
+                            || (!t.is_empty() && !is_valid_profile_code(&t.to_lowercase()))
+                        {
+                            app.set_status(tr(
+                                app,
+                                "settings.translationLanguageInvalid",
+                                "Enter a valid ISO language code, for example nl or pt-BR.",
+                            ));
+                        } else {
+                            app.data.prefs.translation_source_language = s;
+                            app.data.prefs.translation_target_language = t;
+                            app.save();
+                            app.set_status(app.t("settings.translationLangPairSaved"));
+                        }
+                    }
+                    muted_note(
+                        ui,
+                        tokens,
+                        tr(
+                            app,
+                            "settings.translationLanguageHint",
+                            "Enter a language code such as nl, pt-BR, or eo. The pair is shared by every translation engine in this profile.",
+                        ),
+                    );
+                }
+                ui.add_space(4.0);
+                // Horizontal wrapper: a bare right-to-left with_layout in this
+                // vertical (justified) card stretches to the remaining height and
+                // vertically centers the row mid-card.
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut draft = learning_lang_draft()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let buf =
+                            draft.get_or_insert_with(|| app.data.prefs.learning_language.clone());
+                        ui.add(egui::TextEdit::singleline(buf).desired_width(160.0));
+                        let typed = buf.clone();
+                        drop(draft);
+                        if ui.button(app.t("settings.addSwitchProfile")).clicked() {
+                            let code = typed.trim().to_lowercase();
+                            if !is_valid_profile_code(&code) {
+                                app.set_status(app.t("settings.profileCodeInvalid"));
+                            } else {
+                                app.switch_learning_language(&code);
+                                clear_all_drafts();
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                let codes: Vec<String> = app.data.profiles.keys().cloned().collect();
+                if codes.is_empty() {
+                    muted_note(ui, tokens, app.t("settings.noProfilesYet"));
+                } else {
+                    muted_note(
+                        ui,
+                        tokens,
+                        app.t("settings.profilesList").replace("{list}", &codes.join(", ")),
+                    );
+                }
+            });
+
+            // --- Reader -------------------------------------------------------------
+            maybe_scroll(ui, "reader");
+            section_card(ui, tokens, &app.t("settings.groupReader"), false, |ui| {
+                // Reader font family (all 5 bundled fonts).
+                label_row(ui, tokens, &tr(app, "settings.font", "Reader font"), |ui| {
+                    let current = app.data.prefs.reader_font_family.clone();
+                    let font_label = |code: &str| match code {
+                        "sans" => tr(app, "settings.fontSans", "Sans-serif (Segoe UI)"),
+                        "mono" => tr(app, "settings.fontMono", "Monospace (mono)"),
+                        "atkinson" => tr(app, "settings.fontAtkinson", "Atkinson Hyperlegible"),
+                        "dyslexia" => tr(app, "settings.fontDyslexic", "OpenDyslexic (dyslexia-friendly)"),
+                        "serif" => tr(app, "settings.fontSerif", "Serif (Georgia)"),
+                        other => other.to_string(),
+                    };
+                    let mut chosen: Option<String> = None;
+                    egui::ComboBox::from_id_salt("settings-reader-font-family")
+                        .selected_text(font_label(&current))
+                        .show_ui(ui, |ui| {
+                            for code in ["serif", "sans", "mono", "atkinson", "dyslexia"] {
+                                if ui.selectable_label(current == code, font_label(code)).clicked() {
+                                    chosen = Some(code.to_string());
+                                }
+                            }
+                        });
+                    if let Some(code) = chosen {
+                        if code != app.data.prefs.reader_font_family {
+                            app.data.prefs.reader_font_family = code;
+                            app.save();
+                        }
+                    }
+                });
+                let font_size_label = app
+                    .t("settings.fontSize")
+                    .replace("{n}", &format!("{:.0}", app.data.prefs.reader_font_size));
+                label_row(ui, tokens, &font_size_label, |ui| {
+                    let size_label = format!("{:.0}px", app.data.prefs.reader_font_size);
+                    let resp = ui.add(
+                        egui::Slider::new(&mut app.data.prefs.reader_font_size, 12.0..=32.0)
+                            .text(size_label),
+                    );
+                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                        app.save();
+                    }
+                });
+                label_row(
+                    ui,
+                    tokens,
+                    &app.t("settings.continuousScroll"),
+                    |ui| {
+                        let mut enabled = app.data.prefs.reader_continuous_scroll;
+                        if ui.checkbox(&mut enabled, "").changed() {
+                            app.data.prefs.reader_continuous_scroll = enabled;
+                            app.save();
+                        }
+                    },
+                );
+                muted_note(ui, tokens, app.t("settings.continuousScrollHint"));
+                // In-text review while reading (production `inTextReview`,
+                // default on; the reader toolbar checkbox and plain 'r' toggle
+                // the same pref).
+                label_row(ui, tokens, &app.t("settings.inTextReview"), |ui| {
+                    let mut enabled = app.data.prefs.in_text_review;
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        app.data.prefs.in_text_review = enabled;
+                        app.save();
+                    }
+                });
+                muted_note(ui, tokens, app.t("settings.inTextReviewHint"));
+                // Reader line height (production `readerLineHeight`).
+                label_row(ui, tokens, &app.t("settings.lineHeight"), |ui| {
+                    let current = app.data.prefs.reader_line_height.clone();
+                    let selected_label = match current.as_str() {
+                        "compact" => app.t("settings.lineCompact"),
+                        "loose" => app.t("settings.lineLoose"),
+                        _ => app.t("settings.lineNormal"),
+                    };
+                    let mut chosen: Option<String> = None;
+                    egui::ComboBox::from_id_salt("settings-reader-line-height")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (code, key) in [
+                                ("compact", "settings.lineCompact"),
+                                ("normal", "settings.lineNormal"),
+                                ("loose", "settings.lineLoose"),
+                            ] {
+                                if ui.selectable_label(current == code, app.t(key)).clicked() {
+                                    chosen = Some(code.to_string());
+                                }
+                            }
+                        });
+                    if let Some(code) = chosen {
+                        if code != app.data.prefs.reader_line_height {
+                            app.data.prefs.reader_line_height = code;
+                            app.save();
+                        }
+                    }
+                });
+                // Reader text alignment (production `readerTextAlign`).
+                label_row(ui, tokens, &app.t("settings.textAlign"), |ui| {
+                    let current = app.data.prefs.reader_text_align.clone();
+                    let selected_label = match current.as_str() {
+                        "justify" => app.t("settings.alignJustify"),
+                        _ => app.t("settings.alignLeft"),
+                    };
+                    let mut chosen: Option<String> = None;
+                    egui::ComboBox::from_id_salt("settings-reader-text-align")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (code, key) in [
+                                ("left", "settings.alignLeft"),
+                                ("justify", "settings.alignJustify"),
+                            ] {
+                                if ui.selectable_label(current == code, app.t(key)).clicked() {
+                                    chosen = Some(code.to_string());
+                                }
+                            }
+                        });
+                    if let Some(code) = chosen {
+                        if code != app.data.prefs.reader_text_align {
+                            app.data.prefs.reader_text_align = code;
+                            app.save();
+                        }
+                    }
+                });
+                // Reader content max width (production `readerMaxWidth`).
+                label_row(ui, tokens, &app.t("settings.maxWidth"), |ui| {
+                    let current = app.data.prefs.reader_max_width.clone();
+                    let selected_label = match current.as_str() {
+                        "narrow" => app.t("settings.widthNarrow"),
+                        "medium" => app.t("settings.widthMedium"),
+                        "full" => app.t("settings.widthFull"),
+                        _ => app.t("settings.widthWide"),
+                    };
+                    let mut chosen: Option<String> = None;
+                    egui::ComboBox::from_id_salt("settings-reader-max-width")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (code, key) in [
+                                ("narrow", "settings.widthNarrow"),
+                                ("medium", "settings.widthMedium"),
+                                ("wide", "settings.widthWide"),
+                                ("full", "settings.widthFull"),
+                            ] {
+                                if ui.selectable_label(current == code, app.t(key)).clicked() {
+                                    chosen = Some(code.to_string());
+                                }
+                            }
+                        });
+                    if let Some(code) = chosen {
+                        if code != app.data.prefs.reader_max_width {
+                            app.data.prefs.reader_max_width = code;
+                            app.save();
+                        }
+                    }
+                });
+                // Words per page (production `wordsPerPage`; the
+                // 999999 option is "All"). Stored now; word
+                // pagination rendering is a separate reader feature.
+                label_row(ui, tokens, &app.t("settings.wordsPerPage"), |ui| {
+                    let current = app.data.prefs.words_per_page;
+                    let selected_label = if current >= 999999 {
+                        app.t("settings.wordsAll")
+                    } else {
+                        current.to_string()
+                    };
+                    let mut chosen: Option<i64> = None;
+                    egui::ComboBox::from_id_salt("settings-words-per-page")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for value in [500i64, 1000, 2000, 5000, 999999] {
+                                let label = if value >= 999999 {
+                                    app.t("settings.wordsAll")
+                                } else {
+                                    value.to_string()
+                                };
+                                if ui.selectable_label(current == value, label).clicked() {
+                                    chosen = Some(value);
+                                }
+                            }
+                        });
+                    if let Some(value) = chosen {
+                        if value != app.data.prefs.words_per_page {
+                            app.data.prefs.words_per_page = value;
+                            app.save();
+                        }
+                    }
+                });
+                // Reader focus mode (production `readerFocusMode`).
+                label_row(ui, tokens, &app.t("settings.readerFocusMode"), |ui| {
+                    let mut enabled = app.data.prefs.reader_focus_mode;
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        app.data.prefs.reader_focus_mode = enabled;
+                        app.save();
+                    }
+                });
+                muted_note(ui, tokens, app.t("settings.readerFocusModeHint"));
+                // Word panel visibility (production
+                // `readerWordPanelVisible`): syncs the reader session
+                // toggle (the toolbar checkbox writes the same pref).
+                label_row(
+                    ui,
+                    tokens,
+                    &app.t("settings.readerWordPanelVisible"),
+                    |ui| {
+                        let mut visible = app.data.prefs.reader_word_panel_visible;
+                        if ui.checkbox(&mut visible, "").changed() {
+                            app.data.prefs.reader_word_panel_visible = visible;
+                            app.reader.show_word_panel = visible;
+                            app.save();
+                        }
+                    },
+                );
+                muted_note(ui, tokens, app.t("settings.readerWordPanelVisibleHint"));
+                // Larger touch targets (production `touchControls`).
+                label_row(ui, tokens, &app.t("settings.touchControls"), |ui| {
+                    let mut enabled = app.data.prefs.touch_controls;
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        app.data.prefs.touch_controls = enabled;
+                        app.save();
+                    }
+                });
+                muted_note(ui, tokens, app.t("settings.touchControlsHint"));
+                // Smooth KDE-style UI transitions (persisted in native-ui-state.json).
+                label_row(ui, tokens, &app.t("settings.smoothAnimations"), |ui| {
+                    let mut enabled = app.ui_state.animations_enabled();
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        app.ui_state.smooth_animations = Some(enabled);
+                        crate::anim::set_enabled(enabled);
+                        app.store.save_ui_state(&app.ui_state);
+                    }
+                });
+                muted_note(ui, tokens, app.t("settings.smoothAnimationsHint"));
+                // Panel widths (production `readerSidebarWidth` /
+                // `librarySidebarWidth`; production adjusts these by
+                // dragging splitters — native exposes sliders).
+                label_row(ui, tokens, &app.t("reader.resizeWordPanel"), |ui| {
+                    let width_label = format!("{}px", app.data.prefs.reader_sidebar_width);
+                    let resp = ui.add(
+                        egui::Slider::new(&mut app.data.prefs.reader_sidebar_width, 340..=720)
+                            .text(width_label),
+                    );
+                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                        app.save();
+                    }
+                });
+                label_row(ui, tokens, &app.t("library.resizeImportPanel"), |ui| {
+                    let width_label = format!("{}px", app.data.prefs.library_sidebar_width);
+                    let resp = ui.add(
+                        egui::Slider::new(&mut app.data.prefs.library_sidebar_width, 280..=600)
+                            .text(width_label),
+                    );
+                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                        app.save();
+                    }
+                });
+
+                // Flashcard chart selector (production `reviewGraphType`).
+                label_row(
+                    ui,
+                    tokens,
+                    &tr(app, "settings.reviewGraphType", "Flashcard chart"),
+                    |ui| {
+                        let current = app.data.prefs.review_graph_type.clone();
+                        let chart_label = |code: &str| match code {
+                            "dueForecast" => tr(app, "settings.reviewGraphDue", "Due forecast (21 days)"),
+                            "intervals" => tr(app, "settings.reviewGraphIntervals", "Intervals"),
+                            "easeDistribution" => tr(app, "settings.reviewGraphEase", "Ease (EF)"),
+                            "repetitions" => tr(app, "settings.reviewGraphReps", "Repetitions"),
+                            _ => tr(app, "settings.reviewGraphHeatmap", "Heatmap"),
+                        };
+                        let mut chosen: Option<String> = None;
+                        egui::ComboBox::from_id_salt("settings-review-graph-type")
+                            .selected_text(chart_label(&current))
+                            .show_ui(ui, |ui| {
+                                for code in [
+                                    "heatmap",
+                                    "dueForecast",
+                                    "intervals",
+                                    "easeDistribution",
+                                    "repetitions",
+                                ] {
+                                    if ui
+                                        .selectable_label(current == code, chart_label(code))
+                                        .clicked()
+                                    {
+                                        chosen = Some(code.to_string());
+                                    }
+                                }
+                            });
+                        if let Some(code) = chosen {
+                            if code != app.data.prefs.review_graph_type {
+                                app.data.prefs.review_graph_type = code;
+                                app.save();
+                            }
+                        }
+                    },
+                );
+
+                // Selected-word panel items (production
+                // `selectedWordPanelItems`): collapsible list with
+                // per-item visibility checkboxes + Up/Down reorder buttons.
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(
+                    egui::RichText::new(app.t("settings.wordPanelItemsHeading"))
+                        .strong()
+                        .color(tokens.ink),
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    muted_note(ui, tokens, app.t("settings.wordPanelItemsHint"));
+                    let mut items = crate::model::normalize_word_panel_items(
+                        &app.data.prefs.selected_word_panel_items,
+                    );
+                    let mut changed = false;
+                    for index in 0..items.len() {
+                        let id = items[index].id.clone();
+                        let label = app.t(&format!("settings.wordPanelItems.{id}"));
+                        ui.horizontal(|ui| {
+                            let mut visible = items[index].visible;
+                            let show_label = app
+                                .t("settings.wordPanelItemVisible")
+                                .replace("{item}", &label);
+                            if ui.checkbox(&mut visible, show_label).changed() {
+                                items[index].visible = visible;
+                                changed = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    index > 0,
+                                    egui::Button::new(app.t("settings.wordPanelMoveUp")),
+                                )
+                                .on_hover_text(
+                                    app.t("settings.wordPanelMoveUpAria")
+                                        .replace("{item}", &label),
+                                )
+                                .clicked()
+                            {
+                                items.swap(index, index - 1);
+                                changed = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    index + 1 < items.len(),
+                                    egui::Button::new(app.t("settings.wordPanelMoveDown")),
+                                )
+                                .on_hover_text(
+                                    app.t("settings.wordPanelMoveDownAria")
+                                        .replace("{item}", &label),
+                                )
+                                .clicked()
+                            {
+                                items.swap(index, index + 1);
+                                changed = true;
+                            }
+                        });
+                    }
+                    if changed {
+                        app.data.prefs.selected_word_panel_items = items;
+                        app.save();
+                    }
+                });
+            });
+
+            // --- Learning -----------------------------------------------------------
+            maybe_scroll(ui, "learning");
+            section_card(
+                ui,
+                tokens,
+                &app.t("settings.groupLearningDisplay"),
+                false,
+                |ui| {
+                    label_row(ui, tokens, &app.t("settings.srsAlgorithm"), |ui| {
+                        let current = app.data.prefs.srs_algorithm.clone();
+                        let sm2_lbl = app.t("settings.srsAlgorithmSm2");
+                        let fsrs_lbl = app.t("settings.srsAlgorithmFsrs");
+                        let mut chosen: Option<String> = None;
+                        egui::ComboBox::from_id_salt("settings-srs")
+                            .selected_text(match current.as_str() {
+                                "fsrs" => fsrs_lbl.as_str(),
+                                _ => sm2_lbl.as_str(),
+                            })
+                            .show_ui(ui, |ui| {
+                                for (code, label) in
+                                    [("sm2", sm2_lbl.as_str()), ("fsrs", fsrs_lbl.as_str())]
+                                {
+                                    if ui.selectable_label(current == code, label).clicked() {
+                                        chosen = Some(code.to_string());
+                                    }
+                                }
+                            });
+                        if let Some(code) = chosen {
+                            if code != app.data.prefs.srs_algorithm {
+                                app.data.prefs.srs_algorithm = code;
+                                app.save();
+                            }
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.srsAlgorithmHint"));
+
+                    label_row(ui, tokens, &app.t("settings.autoAddLearningOnly"), |ui| {
+                        let r = ui.checkbox(&mut app.data.prefs.auto_add_learning_only, "");
+                        if r.changed() {
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.autoAddLearningOnlyHint"));
+                    label_row(
+                        ui,
+                        tokens,
+                        &app.t("settings.hideKnownIgnored"),
+                        |ui| {
+                            let r = ui.checkbox(&mut app.data.prefs.hide_known_ignored, "");
+                            if r.changed() {
+                                app.save();
+                            }
+                        },
+                    );
+                    muted_note(ui, tokens, app.t("settings.hideKnownIgnoredHint"));
+                    label_row(ui, tokens, &app.t("settings.highlightNewTokens"), |ui| {
+                        let r = ui.checkbox(&mut app.data.prefs.highlight_new, "");
+                        if r.changed() {
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.highlightNewTokensHint"));
+                    label_row(ui, tokens, &app.t("settings.highlight"), |ui| {
+                        let r = ui.checkbox(&mut app.data.prefs.highlight_tokens, "");
+                        if r.changed() {
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.highlightHint"));
+                    label_row(ui, tokens, &app.t("settings.underlineStyle"), |ui| {
+                        let current = crate::model::normalize_reader_underline_style(
+                            &app.data.prefs.reader_underline_style,
+                        );
+                        let opts = [
+                            ("pill", app.t("settings.underlineStylePill")),
+                            ("thin", app.t("settings.underlineStyleThin")),
+                            ("thick", app.t("settings.underlineStyleThick")),
+                            ("dashed", app.t("settings.underlineStyleDashed")),
+                            ("wavy", app.t("settings.underlineStyleWavy")),
+                            ("highlight", app.t("settings.underlineStyleHighlight")),
+                        ];
+                        let selected_lbl = opts
+                            .iter()
+                            .find(|(code, _)| *code == current)
+                            .map(|(_, lbl)| lbl.as_str())
+                            .unwrap_or(opts[0].1.as_str());
+                        let mut next: Option<&'static str> = None;
+                        egui::ComboBox::from_id_salt("settings-underline-style")
+                            .selected_text(selected_lbl)
+                            .width(220.0)
+                            .show_ui(ui, |ui| {
+                                for (val, label) in &opts {
+                                    if ui.selectable_label(current == *val, label).clicked() {
+                                        next = Some(*val);
+                                    }
+                                }
+                            });
+                        if let Some(val) = next {
+                            if val != app.data.prefs.reader_underline_style {
+                                app.data.prefs.reader_underline_style = val.to_string();
+                                app.save();
+                            }
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.underlineStyleHint"));
+                    // Live visual preview of the selected underline style with current status colors.
+                    {
+                        let style = crate::model::normalize_reader_underline_style(
+                            &app.data.prefs.reader_underline_style,
+                        );
+                        let preview_size = 16.0_f32;
+                        let preview_family = match app.data.prefs.reader_font_family.as_str() {
+                            "dyslexia" => egui::FontFamily::Name("reader-dyslexia".into()),
+                            "sans" => egui::FontFamily::Proportional,
+                            "mono" => egui::FontFamily::Monospace,
+                            "atkinson" => egui::FontFamily::Name("reader-atkinson".into()),
+                            _ => egui::FontFamily::Name("reader-serif".into()),
+                        };
+                        let c_new = crate::app::parse_hex_color(
+                            &app.data.prefs.color_new,
+                            egui::Color32::from_rgb(0xff, 0x6b, 0x6b),
+                        );
+                        let c_learning_default = crate::app::parse_hex_color(
+                            &app.data.prefs.color_learning,
+                            egui::Color32::from_rgb(0xff, 0xb8, 0x4d),
+                        );
+                        let c_learning = if app.data.prefs.dynamic_learning_colors {
+                            let palette = crate::model::normalize_learning_colors(
+                                &app.data.prefs.learning_colors,
+                            );
+                            palette
+                                .first()
+                                .map(|hex| crate::app::parse_hex_color(hex, c_learning_default))
+                                .unwrap_or(c_learning_default)
+                        } else {
+                            c_learning_default
+                        };
+                        let c_known = crate::app::parse_hex_color(
+                            &app.data.prefs.color_known,
+                            egui::Color32::from_rgb(0x8c, 0xe9, 0x9a),
+                        );
+                        let samples = [
+                            (app.t("vocab.statusNew"), c_new),
+                            (app.t("vocab.statusLearning"), c_learning),
+                            (app.t("vocab.statusKnown"), c_known),
+                        ];
+                        egui::Frame::new()
+                            .fill(crate::app::glass_input_fill(&tokens))
+                            .stroke(crate::app::glass_card_stroke(&tokens))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 18.0;
+                                    for (word, col) in samples {
+                                        let font_id =
+                                            egui::FontId::new(preview_size, preview_family.clone());
+                                        let galley = ui.fonts_mut(|f| {
+                                            f.layout_no_wrap(word, font_id, tokens.ink)
+                                        });
+                                        let gsize = galley.size();
+                                        let alloc_h = gsize.y.max(preview_size * 1.45);
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(gsize.x + 6.0, alloc_h),
+                                            egui::Sense::hover(),
+                                        );
+                                        let galley_pos = egui::pos2(rect.min.x + 3.0, rect.min.y + 1.0);
+                                        let (bl_rel, ascent) = galley
+                                            .rows
+                                            .first()
+                                            .and_then(|r| {
+                                                r.row.glyphs.first().map(|g| {
+                                                    (r.pos.y + g.pos.y, g.font_ascent)
+                                                })
+                                            })
+                                            .unwrap_or((preview_size * 0.95, preview_size * 0.8));
+                                        let x0 = galley_pos.x;
+                                        let x1 = galley_pos.x + gsize.x;
+                                        let baseline_y = galley_pos.y + bl_rel;
+                                        let row_top = rect.min.y;
+                                        let row_bottom = rect.max.y;
+                                        let painter = ui.painter();
+                                        crate::views::reader::paint_underline_decoration(
+                                            painter,
+                                            style,
+                                            x0,
+                                            x1,
+                                            baseline_y,
+                                            ascent,
+                                            row_top,
+                                            row_bottom,
+                                            preview_size,
+                                            col,
+                                            true,
+                                        );
+                                        painter.add(egui::epaint::TextShape::new(
+                                            galley_pos,
+                                            galley,
+                                            tokens.ink,
+                                        ));
+                                        crate::views::reader::paint_underline_decoration(
+                                            painter,
+                                            style,
+                                            x0,
+                                            x1,
+                                            baseline_y,
+                                            ascent,
+                                            row_top,
+                                            row_bottom,
+                                            preview_size,
+                                            col,
+                                            false,
+                                        );
+                                    }
+                                });
+                            });
+                    }
+                    // PDF OCR word box outline thickness (discussion #59 pt 1).
+                    label_row(ui, tokens, &app.t("settings.pdfWordOutline"), |ui| {
+                        let current = app.data.prefs.pdf_highlight_thickness.as_str();
+                        let thin_lbl = app.t("settings.pdfWordOutlineThin");
+                        let med_lbl = app.t("settings.pdfWordOutlineMedium");
+                        let thick_lbl = app.t("settings.pdfWordOutlineThick");
+                        let selected = match current {
+                            "thin" => thin_lbl.as_str(),
+                            "thick" => thick_lbl.as_str(),
+                            _ => med_lbl.as_str(),
+                        };
+                        let mut next: Option<&'static str> = None;
+                        egui::ComboBox::from_id_salt("settings-pdf-highlight-thickness")
+                            .selected_text(selected)
+                            .width(160.0)
+                            .show_ui(ui, |ui| {
+                                for (val, label) in [
+                                    ("thin", thin_lbl.as_str()),
+                                    ("medium", med_lbl.as_str()),
+                                    ("thick", thick_lbl.as_str()),
+                                ] {
+                                    if ui.selectable_label(current == val, label).clicked() {
+                                        next = Some(val);
+                                    }
+                                }
+                            });
+                        if let Some(val) = next {
+                            if val != app.data.prefs.pdf_highlight_thickness {
+                                app.data.prefs.pdf_highlight_thickness = val.to_string();
+                                app.save();
+                            }
+                        }
+                    });
+                    // Status token colors (production `colorNew` etc.).
+                    label_row(ui, tokens, &app.t("settings.statusColors"), |ui| {
+                        let mut edits: [(egui::Color32, &'static str, &'static str); 4] = [
+                            (
+                                crate::app::parse_hex_color(
+                                    &app.data.prefs.color_new,
+                                    egui::Color32::from_rgb(0xff, 0x6b, 0x6b),
+                                ),
+                                "vocab.statusNew",
+                                "new",
+                            ),
+                            (
+                                crate::app::parse_hex_color(
+                                    &app.data.prefs.color_learning,
+                                    egui::Color32::from_rgb(0xff, 0xb8, 0x4d),
+                                ),
+                                "vocab.statusLearning",
+                                "learning",
+                            ),
+                            (
+                                crate::app::parse_hex_color(
+                                    &app.data.prefs.color_known,
+                                    egui::Color32::from_rgb(0x8c, 0xe9, 0x9a),
+                                ),
+                                "vocab.statusKnown",
+                                "known",
+                            ),
+                            (
+                                crate::app::parse_hex_color(
+                                    &app.data.prefs.color_ignored,
+                                    egui::Color32::from_rgb(0xce, 0xd4, 0xda),
+                                ),
+                                "vocab.statusIgnored",
+                                "ignored",
+                            ),
+                        ];
+                        ui.horizontal_wrapped(|ui| {
+                            for (color, key, field) in edits.iter_mut() {
+                                let mut rgb = [color.r(), color.g(), color.b()];
+                                if egui::color_picker::color_edit_button_srgb(ui, &mut rgb)
+                                    .on_hover_text(app.t(key))
+                                    .changed()
+                                {
+                                    *color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                    match *field {
+                                        "new" => {
+                                            app.data.prefs.color_new =
+                                                crate::app::color_to_hex(*color)
+                                        }
+                                        "learning" => {
+                                            app.data.prefs.color_learning =
+                                                crate::app::color_to_hex(*color)
+                                        }
+                                        "known" => {
+                                            app.data.prefs.color_known =
+                                                crate::app::color_to_hex(*color)
+                                        }
+                                        _ => {
+                                            app.data.prefs.color_ignored =
+                                                crate::app::color_to_hex(*color)
+                                        }
+                                    }
+                                    app.save();
+                                }
+                            }
+                        });
+                    });
+                    // Dynamic learning colors by SRS level (production
+                    // `dynamicLearningColors` + `learningColors`).
+                    label_row(ui, tokens, &app.t("settings.dynamicLearningColors"), |ui| {
+                        let r = ui.checkbox(&mut app.data.prefs.dynamic_learning_colors, "");
+                        if r.changed() {
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.dynamicLearningColorsHint"));
+                    if app.data.prefs.dynamic_learning_colors {
+                        let palette = crate::model::normalize_learning_colors(
+                            &app.data.prefs.learning_colors,
+                        );
+                        label_row(ui, tokens, &app.t("settings.learningColorPalette"), |ui| {
+                            let mut colors: Vec<egui::Color32> = palette
+                                .iter()
+                                .enumerate()
+                                .map(|(i, hex)| {
+                                    crate::app::parse_hex_color(
+                                        hex,
+                                        crate::app::parse_hex_color(
+                                            crate::model::DEFAULT_LEARNING_COLORS[i],
+                                            egui::Color32::from_rgb(0xff, 0xb8, 0x4d),
+                                        ),
+                                    )
+                                })
+                                .collect();
+                            ui.horizontal_wrapped(|ui| {
+                                for i in 0..colors.len() {
+                                    let level_label = app
+                                        .t("settings.learningColorLevel")
+                                        .replace("{n}", &(i + 1).to_string());
+                                    let current = colors[i];
+                                    let mut rgb = [current.r(), current.g(), current.b()];
+                                    if egui::color_picker::color_edit_button_srgb(ui, &mut rgb)
+                                        .on_hover_text(level_label)
+                                        .changed()
+                                    {
+                                        colors[i] = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                        app.data.prefs.learning_colors =
+                                            crate::model::normalize_learning_colors(
+                                                &colors
+                                                    .iter()
+                                                    .map(|c| crate::app::color_to_hex(*c))
+                                                    .collect::<Vec<_>>(),
+                                            );
+                                        app.save();
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    label_row(ui, tokens, &app.t("settings.autoLearn"), |ui| {
+                        let r = ui.checkbox(&mut app.data.prefs.auto_learn_on_click, "");
+                        if r.changed() {
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.autoLearnHint"));
+                    label_row(ui, tokens, &app.t("settings.wordAlgorithm"), |ui| {
+                        let current = app.data.prefs.word_detection_algorithm.clone();
+                        let modern_lbl = app.t("settings.wordAlgorithmModern");
+                        let classic_lbl = app.t("settings.wordAlgorithmClassic");
+                        let mut chosen: Option<String> = None;
+                        egui::ComboBox::from_id_salt("settings-word-detection")
+                            .selected_text(match current.as_str() {
+                                "classic" => classic_lbl.as_str(),
+                                "modern" => modern_lbl.as_str(),
+                                other => other,
+                            })
+                            .show_ui(ui, |ui| {
+                                for (code, label) in [
+                                    ("modern", modern_lbl.as_str()),
+                                    ("classic", classic_lbl.as_str()),
+                                ] {
+                                    if ui.selectable_label(current == code, label).clicked() {
+                                        chosen = Some(code.to_string());
+                                    }
+                                }
+                            });
+                        if let Some(code) = chosen {
+                            if code != app.data.prefs.word_detection_algorithm {
+                                app.data.prefs.word_detection_algorithm = code.clone();
+                                crate::views::reader::remap_reader_bookmarks_for_algorithm(
+                                    &mut app.data,
+                                    &code,
+                                );
+                                app.save();
+                            }
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.wordAlgorithmHint"));
+                    label_row(ui, tokens, &app.t("settings.statusSounds"), |ui| {
+                        let r = ui.checkbox(&mut app.data.prefs.status_sounds_enabled, "");
+                        if r.changed() {
+                            app.save();
+                            // Production preview: enabling the toggle plays the
+                            // "new" motif once (preference-controls.ts).
+                            if app.data.prefs.status_sounds_enabled {
+                                crate::tts::play_status_sound(VocabStatus::New);
+                            }
+                        }
+                    });
+                    #[cfg(not(target_os = "android"))]
+                    label_row(
+                        ui,
+                        tokens,
+                        &app.t("settings.statusSoundVolume").replace(
+                            "{n}",
+                            &format!(
+                                "{}",
+                                (app.data.prefs.status_sound_volume * 100.0).round() as i32
+                            ),
+                        ),
+                        |ui| {
+                            let enabled = app.data.prefs.status_sounds_enabled;
+                            let mut volume = app.data.prefs.status_sound_volume;
+                            let response = ui.add_enabled(
+                                enabled,
+                                egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false),
+                            );
+                            if response.changed() {
+                                // Production slider steps by 5% and previews the
+                                // "new" motif only when the 5% step actually changes.
+                                let stepped = (volume * 20.0).round() / 20.0;
+                                let changed_step =
+                                    (stepped - app.data.prefs.status_sound_volume).abs() > 0.001;
+                                app.data.prefs.status_sound_volume = stepped;
+                                crate::tts::set_status_sound_volume(stepped);
+                                if changed_step && enabled && stepped > 0.0 {
+                                    crate::tts::play_status_sound(VocabStatus::Known);
+                                }
+                            }
+                            if response.drag_stopped() || (response.changed() && !response.dragged())
+                            {
+                                app.save();
+                            }
+                        },
+                    );
+                    muted_note(ui, tokens, app.t("settings.statusSoundsHint"));
+                    label_row(ui, tokens, &app.t("settings.ttsWordHighlight"), |ui| {
+                        let r = ui.checkbox(&mut app.data.prefs.tts_word_highlight, "");
+                        if r.changed() {
+                            app.data.prefs.tts_word_highlight_default_version = 1;
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.ttsWordHighlightHint"));
+                    // TTS speech rate (production `ttsRate`).
+                    label_row(ui, tokens, &app.t("settings.ttsRate"), |ui| {
+                        let current = app.data.prefs.tts_rate.clone();
+                        let slow_lbl = app.t("settings.rateSlow");
+                        let normal_lbl = app.t("settings.rateNormal");
+                        let fast_lbl = app.t("settings.rateFast");
+                        let mut chosen: Option<String> = None;
+                        egui::ComboBox::from_id_salt("settings-tts-rate")
+                            .selected_text(match current.as_str() {
+                                "slow" => slow_lbl.as_str(),
+                                "fast" => fast_lbl.as_str(),
+                                _ => normal_lbl.as_str(),
+                            })
+                            .show_ui(ui, |ui| {
+                                for (code, label) in [
+                                    ("slow", slow_lbl.as_str()),
+                                    ("normal", normal_lbl.as_str()),
+                                    ("fast", fast_lbl.as_str()),
+                                ] {
+                                    if ui.selectable_label(current == code, label).clicked() {
+                                        chosen = Some(code.to_string());
+                                    }
+                                }
+                            });
+                        if let Some(code) = chosen {
+                            if code != app.data.prefs.tts_rate {
+                                app.data.prefs.tts_rate = code;
+                                app.save();
+                            }
+                        }
+                    });
+                    // Modern 4-tier TTS Engine selector (desktop; Android uses system TTS).
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        label_row(ui, tokens, &app.t("settings.ttsEngine"), |ui| {
+                            let current = app.data.prefs.tts_engine.clone();
+                            let edge_lbl = app.t("settings.ttsEngineEdge");
+                            let sys_lbl = app.t("settings.ttsEngineSystem");
+                            let piper_lbl = app.t("settings.ttsEnginePiper");
+                            let oai_lbl = app.t("settings.ttsEngineOpenAiCompat");
+                            let label = match current.as_str() {
+                                "system" => sys_lbl.as_str(),
+                                "piper" => piper_lbl.as_str(),
+                                "openai_compat" => oai_lbl.as_str(),
+                                _ => edge_lbl.as_str(),
+                            };
+                            let mut chosen: Option<&str> = None;
+                            egui::ComboBox::from_id_salt("settings-tts-engine")
+                                .selected_text(label)
+                                .show_ui(ui, |ui| {
+                                    for (code, text) in [
+                                        ("edge", edge_lbl.as_str()),
+                                        ("system", sys_lbl.as_str()),
+                                        ("piper", piper_lbl.as_str()),
+                                        ("openai_compat", oai_lbl.as_str()),
+                                    ] {
+                                        if ui.selectable_label(current == code, text).clicked() {
+                                            chosen = Some(code);
+                                        }
+                                    }
+                                });
+                            if let Some(code) = chosen {
+                                app.data.prefs.tts_engine = code.to_string();
+                                app.data.prefs.use_edge_tts = code == "edge";
+                                app.save();
+                            }
+                        });
+                        let active_eng = app.data.prefs.tts_engine.clone();
+                        if active_eng == "edge" || active_eng.is_empty() {
+                            let active_lang = app.current_lang();
+                            let prefix = active_lang
+                                .split(['-', '_'])
+                                .next()
+                                .unwrap_or("en")
+                                .to_ascii_lowercase();
+                            let default_voice = crate::tts::voice_for(&prefix);
+                            let edge_voice_lbl = app
+                                .t("settings.ttsEdgeVoice")
+                                .replace("{lang}", &prefix);
+                            label_row(ui, tokens, &edge_voice_lbl, |ui| {
+                                static EDGE_VOICE_DRAFT: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+                                let slot = EDGE_VOICE_DRAFT.get_or_init(|| Mutex::new(None));
+                                let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.as_ref().is_none_or(|(p, _)| p != &prefix) {
+                                    *g = Some((
+                                        prefix.clone(),
+                                        app.data
+                                            .prefs
+                                            .tts_voice_overrides
+                                            .get(&prefix)
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                    ));
+                                }
+                                let buf = &mut g.as_mut().unwrap().1;
+                                let w = ui.available_width().min(240.0).max(120.0);
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(buf)
+                                        .hint_text(default_voice)
+                                        .desired_width(w),
+                                );
+                                let commit = r.lost_focus();
+                                let val = buf.trim().to_string();
+                                drop(g);
+                                if commit {
+                                    let prev = app
+                                        .data
+                                        .prefs
+                                        .tts_voice_overrides
+                                        .get(&prefix)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    if val != prev {
+                                        if val.is_empty() {
+                                            app.data.prefs.tts_voice_overrides.remove(&prefix);
+                                        } else {
+                                            app.data
+                                                .prefs
+                                                .tts_voice_overrides
+                                                .insert(prefix.clone(), val);
+                                        }
+                                        app.save();
+                                    }
+                                }
+                            });
+                        } else if active_eng == "piper" {
+                            label_row(ui, tokens, &app.t("settings.ttsPiperBinary"), |ui| {
+                                let w = ui.available_width().min(240.0).max(120.0);
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut app.data.prefs.tts_piper_path)
+                                        .hint_text("piper.exe")
+                                        .desired_width(w),
+                                );
+                                if r.lost_focus() {
+                                    app.save();
+                                }
+                            });
+                            label_row(ui, tokens, &app.t("settings.ttsPiperModel"), |ui| {
+                                let w = ui.available_width().min(240.0).max(120.0);
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut app.data.prefs.tts_piper_model_path,
+                                    )
+                                    .hint_text("en_US-lessac-medium.onnx")
+                                    .desired_width(w),
+                                );
+                                if r.lost_focus() {
+                                    app.save();
+                                }
+                            });
+                        } else if active_eng == "openai_compat" {
+                            label_row(ui, tokens, &app.t("settings.ttsEndpoint"), |ui| {
+                                let w = ui.available_width().min(240.0).max(120.0);
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut app.data.prefs.tts_custom_endpoint,
+                                    )
+                                    .hint_text("http://127.0.0.1:8880")
+                                    .desired_width(w),
+                                );
+                                if r.lost_focus() {
+                                    app.save();
+                                }
+                            });
+                            label_row(ui, tokens, &app.t("settings.ttsModelVoice"), |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    let avail = ui.available_width();
+                                    let rm = ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut app.data.prefs.tts_custom_model,
+                                        )
+                                        .hint_text("kokoro")
+                                        .desired_width(avail.min(110.0).max(80.0)),
+                                    );
+                                    if rm.lost_focus() {
+                                        app.save();
+                                    }
+                                    let rv = ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut app.data.prefs.tts_custom_voice,
+                                        )
+                                        .hint_text("af_heart")
+                                        .desired_width(avail.min(120.0).max(80.0)),
+                                    );
+                                    if rv.lost_focus() {
+                                        app.save();
+                                    }
+                                });
+                            });
+                            label_row(ui, tokens, &app.t("settings.ttsApiKeyOptional"), |ui| {
+                                let w = ui.available_width().min(240.0).max(120.0);
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut app.data.prefs.tts_custom_api_key,
+                                    )
+                                    .password(true)
+                                    .desired_width(w),
+                                );
+                                if r.lost_focus() {
+                                    app.save();
+                                }
+                            });
+                        }
+                        if ui.small_button(app.t("settings.ttsTestVoice")).clicked() {
+                            let cfg = crate::tts::TtsConfig::from_prefs(&app.data.prefs);
+                            let sample_lang = app.current_lang();
+                            let sample = match sample_lang.split(['-', '_']).next().unwrap_or("en") {
+                                "de" => "Guten Tag! Diese Stimme funktioniert wunderbar.",
+                                "pl" => "Dzień dobry! Ten głos działa znakomicie.",
+                                "fr" => "Bonjour ! Cette voix fonctionne très bien.",
+                                "es" => "¡Hola! Esta voz funciona muy bien.",
+                                "it" => "Buongiorno! Questa voce funziona molto bene.",
+                                _ => "Hello! This voice is ready for Word Hunter.",
+                            };
+                            crate::tts::speak_word_with_config(
+                                sample.to_string(),
+                                sample_lang,
+                                cfg,
+                            );
+                        }
+                    }
+                    // Auto-read focused word (production
+                    // `autoTtsOnWordFocus`).
+                    label_row(ui, tokens, &app.t("settings.autoTtsOnWordFocus"), |ui| {
+                        let r = ui.checkbox(&mut app.data.prefs.auto_tts_on_word_focus, "");
+                        if r.changed() {
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.autoTtsOnWordFocusHint"));
+                    // Auto-read flashcards (production
+                    // `autoTtsOnFlashcardOpen`).
+                    label_row(
+                        ui,
+                        tokens,
+                        &app.t("settings.autoTtsOnFlashcardOpen"),
+                        |ui| {
+                            let r = ui.checkbox(&mut app.data.prefs.auto_tts_on_flashcard_open, "");
+                            if r.changed() {
+                                app.save();
+                            }
+                        },
+                    );
+                    muted_note(ui, tokens, app.t("settings.autoTtsOnFlashcardOpenHint"));
+                    label_row(ui, tokens, &app.t("settings.removalBehavior"), |ui| {
+                        let current = app.data.prefs.removal_behavior.clone();
+                        let mut chosen: Option<String> = None;
+                        egui::ComboBox::from_id_salt("settings-removal-behavior")
+                            .selected_text(match current.as_str() {
+                                "delete" => app.t("settings.removalBehaviorDelete"),
+                                _ => app.t("settings.removalBehaviorIgnored"),
+                            })
+                            .show_ui(ui, |ui| {
+                                for (code, key) in [
+                                    ("ignored", "settings.removalBehaviorIgnored"),
+                                    ("delete", "settings.removalBehaviorDelete"),
+                                ] {
+                                    if ui.selectable_label(current == code, app.t(key)).clicked() {
+                                        chosen = Some(code.to_string());
+                                    }
+                                }
+                            });
+                        if let Some(code) = chosen {
+                            if code != app.data.prefs.removal_behavior {
+                                app.data.prefs.removal_behavior = code;
+                                app.save();
+                            }
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.removalBehaviorHint"));
+                },
+            );
+
+            // --- Anki export ----------------------------------------------------------
+            section_card(ui, tokens, &app.t("settings.ankiTitle"), false, |ui| {
+                muted_note(ui, tokens, app.t("settings.ankiExportStatusesHint"));
+                ui.add_space(4.0);
+                // Enforce >= 1 selected status (classic parity).
+                let mut selected: Vec<String> = Vec::new();
+                let mut changed = false;
+                let checked_count = VocabStatus::all()
+                    .iter()
+                    .filter(|st| {
+                        app.data
+                            .prefs
+                            .anki_export_statuses
+                            .iter()
+                            .any(|s| s == st.as_str())
+                    })
+                    .count();
+                ui.horizontal_wrapped(|ui| {
+                    for status in VocabStatus::all() {
+                        let code = status.as_str();
+                        let label = match status {
+                            VocabStatus::New => tr(app, "vocab.statusNew", "New"),
+                            VocabStatus::Learning => tr(app, "vocab.statusLearning", "Learning"),
+                            VocabStatus::Known => tr(app, "vocab.statusKnown", "Known"),
+                            VocabStatus::Ignored => tr(app, "vocab.statusIgnored", "Ignored"),
+                        };
+                        let was_checked = app
+                            .data
+                            .prefs
+                            .anki_export_statuses
+                            .iter()
+                            .any(|s| s == code);
+                        let mut checked = was_checked;
+                        let enabled = !was_checked || checked_count > 1;
+                        if ui
+                            .add_enabled(enabled, egui::Checkbox::new(&mut checked, label))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if checked {
+                            selected.push(code.to_string());
+                        }
+                    }
+                });
+                if changed && !selected.is_empty() {
+                    app.data.prefs.anki_export_statuses = selected;
+                    app.save();
+                }
+            });
+
+            // --- Dictionary URL -------------------------------------------------------
+            section_card(ui, tokens, &app.t("settings.wordPanelItems.dictionary"), false, |ui| {
+                label_row(ui, tokens, &app.t("settings.dictionaryUrl"), |ui| {
+                    let mut draft = dictionary_url_draft()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let buf = draft.get_or_insert_with(|| app.data.prefs.dictionary_url.clone());
+                    let field_w = ui.available_width().min(320.0);
+                    ui.add(
+                        egui::TextEdit::singleline(buf)
+                            .desired_width(field_w)
+                            .hint_text(app.t("settings.dictionaryUrlPlaceholder")),
+                    );
+                    let typed = buf.clone();
+                    drop(draft);
+                    if ui.button(app.t("editBook.save")).clicked() {
+                        app.data.prefs.dictionary_url = typed.clone();
+                        app.data.profile_mut().dictionary_url = typed;
+                        app.save();
+                        app.set_status(app.t("settings.dictionaryUrlSaved"));
+                    }
+                });
+                // Open-dictionary mode (production `dictionaryMode`).
+                label_row(ui, tokens, &app.t("settings.dictionaryMode"), |ui| {
+                    let current = app.data.prefs.dictionary_mode.clone();
+                    let selected_label = match current.as_str() {
+                        "external" => app.t("settings.dictModeExternal"),
+                        _ => app.t("settings.dictModeInternal"),
+                    };
+                    let mut chosen: Option<String> = None;
+                    egui::ComboBox::from_id_salt("settings-dictionary-mode")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (code, key) in [
+                                ("internal", "settings.dictModeInternal"),
+                                ("external", "settings.dictModeExternal"),
+                            ] {
+                                if ui.selectable_label(current == code, app.t(key)).clicked() {
+                                    chosen = Some(code.to_string());
+                                }
+                            }
+                        });
+                    if let Some(code) = chosen {
+                        if code != app.data.prefs.dictionary_mode {
+                            app.data.prefs.dictionary_mode = code.clone();
+                            app.data.profile_mut().dictionary_mode = code;
+                            app.save();
+                        }
+                    }
+                });
+                muted_note(ui, tokens, app.t("settings.dictionaryNativeNote"));
+                // YouGlish open mode (production `youglishMode`).
+                label_row(ui, tokens, &tr(app, "settings.youglishMode", "YouGlish mode"), |ui| {
+                    let cur = app.data.prefs.youglish_mode.clone();
+                    let ext_lbl = app.t("settings.dictModeExternal");
+                    let int_lbl = app.t("settings.dictModeInternal");
+                    let label = if cur == "internal" {
+                        int_lbl.as_str()
+                    } else {
+                        ext_lbl.as_str()
+                    };
+                    let mut next: Option<String> = None;
+                    egui::ComboBox::from_id_salt("settings-youglish-mode")
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(cur == "external", ext_lbl.as_str()).clicked() {
+                                next = Some("external".to_string());
+                            }
+                            if ui.selectable_label(cur == "internal", int_lbl.as_str()).clicked() {
+                                next = Some("internal".to_string());
+                            }
+                        });
+                    if let Some(v) = next {
+                        if v != cur {
+                            app.data.prefs.youglish_mode = v;
+                            app.save();
+                        }
+                    }
+                });
+                // Flashcards swipe gesture mode.
+                label_row(ui, tokens, &app.t("settings.flashcardSwipeGesture"), |ui| {
+                    let cur = app.data.prefs.flashcard_swipe_mode.clone();
+                    let grade_lbl = app.t("settings.flashcardSwipeGrade");
+                    let nav_lbl = app.t("settings.flashcardSwipeNavigate");
+                    let label = if cur == "navigate_only" {
+                        nav_lbl.as_str()
+                    } else {
+                        grade_lbl.as_str()
+                    };
+                    let mut next: Option<String> = None;
+                    egui::ComboBox::from_id_salt("settings-flashcard-swipe")
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(cur != "navigate_only", grade_lbl.as_str()).clicked() {
+                                next = Some("grade_when_revealed".to_string());
+                            }
+                            if ui.selectable_label(cur == "navigate_only", nav_lbl.as_str()).clicked() {
+                                next = Some("navigate_only".to_string());
+                            }
+                        });
+                    if let Some(v) = next {
+                        if v != cur {
+                            app.data.prefs.flashcard_swipe_mode = v;
+                            app.save();
+                        }
+                    }
+                });
+            });
+
+            // --- AI explanations --------------------------------------------------------
+            maybe_scroll(ui, "ai");
+            section_card(ui, tokens, &app.t("settings.aiEyebrow"), false, |ui| {
+                let mut endpoint_typed = String::new();
+                let mut model_typed = String::new();
+                let mut key_typed = String::new();
+                // Enable toggle (production `aiExplanationsEnabled`):
+                // turning it off hides the rows below but preserves
+                // endpoint/model/key dormant for later re-enabling.
+                label_row(ui, tokens, &app.t("settings.aiExplanations"), |ui| {
+                    let mut enabled = app.data.prefs.ai_explanations_enabled;
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        app.data.prefs.ai_explanations_enabled = enabled;
+                        app.data.prefs.ai_explanations_enabled_migrated = true;
+                        let mut items = crate::model::normalize_word_panel_items(
+                            &app.data.prefs.selected_word_panel_items,
+                        );
+                        for item in &mut items {
+                            if item.id == "ai" {
+                                item.visible = enabled;
+                            }
+                        }
+                        app.data.prefs.selected_word_panel_items = items;
+                        app.save();
+                    }
+                });
+                if app.data.prefs.ai_explanations_enabled {
+                    label_row(ui, tokens, &app.t("settings.aiEndpoint"), |ui| {
+                        let mut draft = ai_endpoint_draft()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let buf = draft.get_or_insert_with(|| app.data.prefs.ai_endpoint.clone());
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                let field_w = (ui.available_width() - 72.0).clamp(160.0, 320.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(buf)
+                                        .desired_width(field_w)
+                                        .hint_text("https://api.openai.com/v1/chat/completions"),
+                                );
+                                if ui
+                                    .button("Ollama")
+                                    .on_hover_text(app.t("settings.aiOllamaTooltip"))
+                                    .clicked()
+                                {
+                                    *buf = "http://localhost:11434/v1/chat/completions".to_string();
+                                }
+                            });
+                            ui.label(
+                                egui::RichText::new(app.t("settings.aiOllamaHint"))
+                                .small()
+                                .color(tokens.muted),
+                            );
+                        });
+                        endpoint_typed = buf.clone();
+                        drop(draft);
+                    });
+                    label_row(ui, tokens, &app.t("settings.aiModel"), |ui| {
+                        // Poll in-flight AI model discovery worker and persist cache.
+                        let mut fetched_cache: Option<(String, Vec<String>)> = None;
+                        let (loading, models_for_cur, err_msg) = {
+                            let mut st =
+                                ai_models_state().lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(rx) = st.rx.take() {
+                                match rx.try_recv() {
+                                    Ok(Ok(list)) => {
+                                        st.loading = false;
+                                        st.error = None;
+                                        fetched_cache = Some((st.for_endpoint.clone(), list.clone()));
+                                        st.models = list;
+                                    }
+                                    Ok(Err(e)) => {
+                                        st.loading = false;
+                                        st.error = Some(e);
+                                    }
+                                    Err(mpsc::TryRecvError::Empty) => {
+                                        st.rx = Some(rx);
+                                        ui.ctx().request_repaint_after_secs(0.2);
+                                    }
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        st.loading = false;
+                                    }
+                                }
+                            }
+                            let matching = st.for_endpoint == endpoint_typed.trim();
+                            let models = if matching && !st.models.is_empty() {
+                                st.models.clone()
+                            } else {
+                                read_ai_models_cache(
+                                    &app.data.prefs.ai_explanation_models_cache,
+                                    endpoint_typed.trim(),
+                                )
+                            };
+                            (
+                                st.loading,
+                                models,
+                                if matching { st.error.clone() } else { None },
+                            )
+                        };
+                        if let Some((ep, list)) = fetched_cache {
+                            app.data.prefs.ai_explanation_models_cache =
+                                Some(write_ai_models_cache(&ep, &list));
+                            app.save_without_vocab_rev();
+                        }
+                        let mut draft = ai_model_draft().lock().unwrap_or_else(|e| e.into_inner());
+                        let buf = draft.get_or_insert_with(|| app.data.prefs.ai_model.clone());
+                        ui.add(
+                            egui::TextEdit::singleline(buf)
+                                .desired_width(ui.available_width().min(220.0).max(120.0))
+                                .hint_text(app.t("settings.aiModelPlaceholder")),
+                        );
+                        model_typed = buf.clone();
+                        let fetch_label = if loading {
+                            app.t("settings.aiModelsLoading")
+                        } else {
+                            app.t("settings.aiModelsRefresh")
+                        };
+                        let can_fetch = !loading && !endpoint_typed.trim().is_empty();
+                        if ui
+                            .add_enabled(can_fetch, egui::Button::new(fetch_label))
+                            .clicked()
+                        {
+                            let ep = endpoint_typed.trim().to_string();
+                            let draft_key = ai_api_key_draft()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let same_host = ai_host(&ep)
+                                .zip(ai_host(&app.data.prefs.ai_endpoint))
+                                .is_some_and(|(a, b)| a == b);
+                            let key = match draft_key {
+                                Some(typed) if typed != app.data.prefs.ai_api_key => typed,
+                                _ if same_host => app.data.prefs.ai_api_key.clone(),
+                                _ => String::new(),
+                            };
+                            if !crate::app::is_safe_ai_endpoint(&ai_models_url(&ep)) {
+                                app.set_status(app.t("settings.aiUnsafeEndpoint"));
+                            } else {
+                                let (tx, rx) = mpsc::channel();
+                                {
+                                    let mut st =
+                                        ai_models_state().lock().unwrap_or_else(|e| e.into_inner());
+                                    st.for_endpoint = ep.clone();
+                                    st.loading = true;
+                                    st.error = None;
+                                    st.models.clear();
+                                    st.rx = Some(rx);
+                                }
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(fetch_ai_models(&ep, &key));
+                                });
+                                ui.ctx().request_repaint_after_secs(0.2);
+                            }
+                        }
+                        if !models_for_cur.is_empty() {
+                            let mut filter = ai_model_filter_draft()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut *filter)
+                                    .desired_width(140.0)
+                                    .hint_text(tr(
+                                        app,
+                                        "settings.aiModelsSearch",
+                                        "Search models by phrase",
+                                    )),
+                            );
+                            let q = filter.trim().to_lowercase();
+                            drop(filter);
+                            let filtered: Vec<&String> = models_for_cur
+                                .iter()
+                                .filter(|m| q.is_empty() || m.to_lowercase().contains(&q))
+                                .collect();
+                            let mut picked: Option<String> = None;
+                            egui::ComboBox::from_id_salt("settings-ai-model-picked")
+                                .selected_text(app.t("settings.aiPickModel"))
+                                .show_ui(ui, |ui| {
+                                    if filtered.is_empty() {
+                                        ui.label(tr(
+                                            app,
+                                            "settings.aiModelsNoResults",
+                                            "No models match this search.",
+                                        ));
+                                    } else {
+                                        for m in filtered {
+                                            if ui.selectable_label(*buf == *m, m).clicked() {
+                                                picked = Some(m.clone());
+                                            }
+                                        }
+                                    }
+                                });
+                            if let Some(m) = picked {
+                                *buf = m.clone();
+                                model_typed = m.clone();
+                                app.data.prefs.ai_endpoint = endpoint_typed.clone();
+                                app.data.prefs.ai_model = m;
+                                if let Some(k) = ai_api_key_draft()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone()
+                                {
+                                    app.data.prefs.ai_api_key = k;
+                                }
+                                app.save();
+                            }
+                        }
+                        drop(draft);
+                        if let Some(err) = err_msg {
+                            ui.label(egui::RichText::new(err).small().color(tokens.red));
+                        }
+                    });
+                    label_row(ui, tokens, &app.t("settings.aiApiKey"), |ui| {
+                        let mut draft =
+                            ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner());
+                        let buf = draft.get_or_insert_with(|| app.data.prefs.ai_api_key.clone());
+                        let field_w = ui.available_width().min(320.0);
+                        ui.add(
+                            egui::TextEdit::singleline(buf)
+                                .desired_width(field_w)
+                                .password(true)
+                                .hint_text(app.t("settings.aiApiKeyPlaceholder")),
+                        );
+                        key_typed = buf.clone();
+                        drop(draft);
+                    });
+                    if ui.button(app.t("editBook.save")).clicked() {
+                        app.data.prefs.ai_endpoint = endpoint_typed;
+                        app.data.prefs.ai_model = model_typed;
+                        app.data.prefs.ai_api_key = key_typed;
+                        app.save();
+                        app.set_status(app.t("settings.aiSaved"));
+                    }
+                    // Auto-trigger AI explanations for words without one
+                    // (production `aiExplanationAutoTrigger`, default off).
+                    label_row(ui, tokens, &app.t("settings.aiAutoTrigger"), |ui| {
+                        let mut enabled = app.data.prefs.ai_explanation_auto_trigger;
+                        if ui.checkbox(&mut enabled, "").changed() {
+                            app.data.prefs.ai_explanation_auto_trigger = enabled;
+                            app.save();
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.aiAutoTriggerHint"));
+                    label_row(ui, tokens, &app.t("settings.aiEffort"), |ui| {
+                        let current = app.data.prefs.ai_explanation_effort.clone();
+                        let effort_label = |code: &str| match code {
+                            "minimal" => app.t("settings.aiEffortMinimal"),
+                            "low" => app.t("settings.aiEffortLow"),
+                            "medium" => app.t("settings.aiEffortMedium"),
+                            "high" => app.t("settings.aiEffortHigh"),
+                            "max" => app.t("settings.aiEffortMax"),
+                            _ => app.t("settings.aiEffortAuto"),
+                        };
+                        let mut chosen: Option<String> = None;
+                        egui::ComboBox::from_id_salt("settings-ai-effort")
+                            .selected_text(effort_label(&current))
+                            .show_ui(ui, |ui| {
+                                for code in ["", "minimal", "low", "medium", "high", "max"] {
+                                    if ui.selectable_label(current == code, effort_label(code)).clicked() {
+                                        chosen = Some(code.to_string());
+                                    }
+                                }
+                            });
+                        if let Some(code) = chosen {
+                            if code != app.data.prefs.ai_explanation_effort {
+                                app.data.prefs.ai_explanation_effort = code;
+                                app.save();
+                            }
+                        }
+                    });
+                    muted_note(ui, tokens, app.t("settings.aiEffortHint"));
+                    ui.add_space(4.0);
+                    muted_note(ui, tokens, app.t("settings.aiExplanationsHint"));
+                }
+            });
+
+            // --- Translator -----------------------------------------------------------
+            maybe_scroll(ui, "translator");
+            section_card(ui, tokens, &app.t("settings.translatorEyebrow"), false, |ui| {
+                // Provider: immediate-save ComboBox, like theme/SRS above.
+                label_row(ui, tokens, &app.t("settings.translationProvider"), |ui| {
+                    let current = app.data.prefs.translation_provider.clone();
+                    let google_lbl = app.t("settings.translationProviderGoogle");
+                    let deepl_lbl = app.t("settings.translationProviderDeepL");
+                    let lm_lbl = app.t("settings.translationProviderLmStudio");
+                    let off_lbl = app.t("settings.translationProviderOffline");
+                    let selected_label = match current.as_str() {
+                        "deepl" => deepl_lbl.as_str(),
+                        "lmstudio" => lm_lbl.as_str(),
+                        "offline" => off_lbl.as_str(),
+                        "google" => google_lbl.as_str(),
+                        other => other,
+                    };
+                    let mut chosen: Option<String> = None;
+                    egui::ComboBox::from_id_salt("settings-translation-provider")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            let providers: Vec<(&str, &str)> = if cfg!(target_os = "android") {
+                                vec![
+                                    ("google", google_lbl.as_str()),
+                                    ("deepl", deepl_lbl.as_str()),
+                                    ("lmstudio", lm_lbl.as_str()),
+                                ]
+                            } else {
+                                vec![
+                                    ("google", google_lbl.as_str()),
+                                    ("deepl", deepl_lbl.as_str()),
+                                    ("lmstudio", lm_lbl.as_str()),
+                                    ("offline", off_lbl.as_str()),
+                                ]
+                            };
+                            for (code, label) in providers {
+                                if ui.selectable_label(current == code, label).clicked() {
+                                    chosen = Some(code.to_string());
+                                }
+                            }
+                        });
+                    if let Some(code) = chosen {
+                        if code != app.data.prefs.translation_provider {
+                            app.data.prefs.translation_provider = code;
+                            app.save();
+                        }
+                    }
+                });
+                label_row(ui, tokens, &app.t("settings.autoTranslate"), |ui| {
+                    let r = ui.checkbox(&mut app.data.prefs.auto_translate_words, "");
+                    if r.changed() {
+                        app.save();
+                    }
+                });
+                muted_note(ui, tokens, app.t("settings.autoTranslateHint"));
+                // Offline translator (production `offlineTranslator`):
+                // no native Argos engine exists, so the toggle is
+                // preserved for round-trip fidelity; turning it off
+                // also clears argosAsDict (production coupling).
+                label_row(ui, tokens, &app.t("settings.offlineTranslator"), |ui| {
+                    let mut enabled = app.data.prefs.offline_translator;
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        app.data.prefs.offline_translator = enabled;
+                        if !enabled {
+                            app.data.prefs.argos_as_dict = false;
+                        }
+                        app.save();
+                    }
+                });
+                muted_note(ui, tokens, app.t("settings.offlineTranslatorHint"));
+                // Dictionary button opens translator (production
+                // `argosAsDict`; enabled only with the offline
+                // provider + offline translator on, like production
+                // settings sync).
+                label_row(ui, tokens, &app.t("settings.argosAsDict"), |ui| {
+                    let enabled = app.data.prefs.offline_translator
+                        && app.data.prefs.translation_provider == "offline";
+                    let mut value = app.data.prefs.argos_as_dict;
+                    if ui
+                        .add_enabled(enabled, egui::Checkbox::new(&mut value, ""))
+                        .changed()
+                    {
+                        app.data.prefs.argos_as_dict = value;
+                        app.save();
+                    }
+                });
+                muted_note(ui, tokens, app.t("settings.argosAsDictHint"));
+                #[cfg(not(target_os = "android"))]
+                {
+                    static PACK_DL_RX: OnceLock<Mutex<Option<std::sync::mpsc::Receiver<Result<String, String>>>>> =
+                        OnceLock::new();
+                    static PACK_FROM: OnceLock<Mutex<String>> = OnceLock::new();
+                    static PACK_TO: OnceLock<Mutex<String>> = OnceLock::new();
+                    let dl_slot = PACK_DL_RX.get_or_init(|| Mutex::new(None));
+                    let from_slot = PACK_FROM.get_or_init(|| Mutex::new("en".to_string()));
+                    let to_slot = PACK_TO.get_or_init(|| Mutex::new("de".to_string()));
+                    let mut dl_done: Option<(bool, String)> = None;
+                    let mut dl_busy = false;
+                    {
+                        let mut g = dl_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(rx) = g.as_ref() {
+                            match rx.try_recv() {
+                                Ok(Ok(msg)) => {
+                                    *g = None;
+                                    dl_done = Some((true, msg));
+                                }
+                                Ok(Err(msg)) => {
+                                    *g = None;
+                                    dl_done = Some((false, msg));
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => *g = None,
+                                Err(std::sync::mpsc::TryRecvError::Empty) => dl_busy = true,
+                            }
+                        }
+                    }
+                    if let Some((ok, msg)) = dl_done {
+                        if ok {
+                            app.data.prefs.offline_translator = true;
+                            app.save();
+                        }
+                        app.set_status(msg);
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(app.t("settings.offlinePacksHeading"))
+                            .small()
+                            .strong()
+                            .color(tokens.ink),
+                    );
+                    let packs = crate::offline_translator::installed_packs();
+                    if packs.is_empty() {
+                        muted_note(ui, tokens, app.t("settings.offlinePacksEmpty"));
+                    } else {
+                        let mut del_pair: Option<(String, String)> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for pack in &packs {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{}→{} ({})",
+                                            pack.from, pack.to, pack.tokenizer
+                                        ))
+                                        .small()
+                                        .color(tokens.ink),
+                                    );
+                                    if ui.small_button(app.t("vocab.btnDelete")).clicked() {
+                                        del_pair = Some((pack.from.clone(), pack.to.clone()));
+                                    }
+                                });
+                            }
+                        });
+                        if let Some((f, t)) = del_pair {
+                            match crate::offline_translator::delete_pack(&f, &t) {
+                                Ok(()) => app.set_status(
+                                    app.t("settings.offlinePackDeleted")
+                                        .replace("{from}", &f)
+                                        .replace("{to}", &t),
+                                ),
+                                Err(e) => app.set_status(
+                                    app.t("settings.offlinePackDeleteFailed")
+                                        .replace("{error}", &e),
+                                ),
+                            }
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        let mut f = from_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        ui.add(
+                            egui::TextEdit::singleline(&mut *f)
+                                .desired_width(48.0)
+                                .hint_text(app.t("settings.offlinePackFrom")),
+                        );
+                        let from_code = f.trim().to_ascii_lowercase();
+                        drop(f);
+                        ui.label("→");
+                        let mut t = to_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        ui.add(
+                            egui::TextEdit::singleline(&mut *t)
+                                .desired_width(48.0)
+                                .hint_text(app.t("settings.offlinePackTo")),
+                        );
+                        let to_code = t.trim().to_ascii_lowercase();
+                        drop(t);
+                        if dl_busy {
+                            ui.spinner();
+                            ui.label(app.t("settings.offlinePackDownloading"));
+                            ui.ctx().request_repaint_after_secs(0.2);
+                        } else if ui.small_button(app.t("settings.offlinePackDownload")).clicked()
+                            && !from_code.is_empty()
+                            && !to_code.is_empty()
+                        {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            *dl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                            let fc = from_code.clone();
+                            let tc = to_code.clone();
+                            let msg_installed = app.t("settings.offlinePackInstalled");
+                            let msg_exists = app.t("settings.offlinePackAlreadyInstalled");
+                            let msg_fail = app.t("settings.offlinePackInstallFailed");
+                            std::thread::spawn(move || {
+                                let res = match crate::offline_translator::install_pair(&fc, &tc) {
+                                    Ok(true) => Ok(msg_installed
+                                        .replace("{from}", &fc)
+                                        .replace("{to}", &tc)),
+                                    Ok(false) => Ok(msg_exists
+                                        .replace("{from}", &fc)
+                                        .replace("{to}", &tc)),
+                                    Err(e) => Err(msg_fail.replace("{error}", &e)),
+                                };
+                                let _ = tx.send(res);
+                            });
+                        }
+                    });
+                }
+                // Show provider-specific fields only for the active provider.
+                let is_deepl = app.data.prefs.translation_provider == "deepl";
+                let is_lmstudio = app.data.prefs.translation_provider == "lmstudio";
+                let mut deepl_key_typed = String::new();
+                let mut lm_endpoint_typed = String::new();
+                let mut lm_model_typed = String::new();
+                if is_deepl {
+                    label_row(ui, tokens, &app.t("settings.deeplApiKey"), |ui| {
+                        let mut draft = deepl_api_key_draft()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let buf = draft.get_or_insert_with(|| app.data.prefs.deepl_api_key.clone());
+                        ui.add(
+                            egui::TextEdit::singleline(buf)
+                                .desired_width(ui.available_width().min(320.0).max(120.0))
+                                .password(true)
+                                .hint_text(app.t("settings.deeplApiKeyPlaceholder")),
+                        );
+                        deepl_key_typed = buf.clone();
+                        drop(draft);
+                    });
+                }
+                if is_lmstudio {
+                    label_row(ui, tokens, &app.t("settings.lmStudioEndpoint"), |ui| {
+                        let mut draft = lmstudio_endpoint_draft()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let buf =
+                            draft.get_or_insert_with(|| app.data.prefs.lmstudio_endpoint.clone());
+                        ui.add(
+                            egui::TextEdit::singleline(buf)
+                                .desired_width(ui.available_width().min(320.0).max(120.0))
+                                .hint_text("http://127.0.0.1:1234/v1/chat/completions"),
+                        );
+                        lm_endpoint_typed = buf.clone();
+                        drop(draft);
+                    });
+                    label_row(
+                        ui,
+                        tokens,
+                        &tr(app, "settings.lmStudioModel", "LM Studio model"),
+                        |ui| {
+                            let mut draft = lmstudio_model_draft()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let buf = draft
+                                .get_or_insert_with(|| app.data.prefs.lmstudio_model.clone());
+                            ui.add(
+                                egui::TextEdit::singleline(buf)
+                                    .desired_width(ui.available_width().min(260.0).max(120.0))
+                                    .hint_text(tr(
+                                        app,
+                                        "settings.lmStudioModelPlaceholder",
+                                        "local-model",
+                                    )),
+                            );
+                            lm_model_typed = buf.clone();
+                            drop(draft);
+                        },
+                    );
+                }
+                if (is_deepl || is_lmstudio) && ui.button(app.t("editBook.save")).clicked() {
+                    if is_deepl {
+                        app.data.prefs.deepl_api_key = deepl_key_typed;
+                    }
+                    if is_lmstudio {
+                        app.data.prefs.lmstudio_endpoint = lm_endpoint_typed;
+                        app.data.prefs.lmstudio_model = lm_model_typed;
+                    }
+                    app.save();
+                    app.set_status(app.t("settings.translatorSaved"));
+                }
+                ui.add_space(4.0);
+                muted_note(ui, tokens, app.t("settings.autoTranslateHint"));
+            });
+
+            // --- Privacy and network --------------------------------------------------
+            section_card(
+                ui,
+                tokens,
+                &tr(app, "settings.privacyHeading", "Privacy and network"),
+                false,
+                |ui| {
+                    let disclosure = app
+                        .t("settings.privacyDisclosure")
+                        .replace("<strong>", "")
+                        .replace("</strong>", "");
+                    muted_note(ui, tokens, disclosure);
+                    ui.add_space(6.0);
+                    if ui
+                        .button(tr(
+                            app,
+                            "settings.privacyOfflinePreset",
+                            "Apply offline privacy preset",
+                        ))
+                        .clicked()
+                    {
+                        app.data.prefs.auto_translate_words = false;
+                        app.data.prefs.offline_only = true;
+                        app.data.prefs.use_edge_tts = false;
+                        app.data.prefs.tts_engine = "system".to_string();
+                        app.data.prefs.auto_tts_on_word_focus = false;
+                        app.data.prefs.auto_tts_on_flashcard_open = false;
+                        app.data.prefs.ai_explanation_auto_trigger = false;
+                        app.data.prefs.disable_update_check = true;
+                        app.data.prefs.privacy_choice_made = true;
+                        app.save();
+                        app.set_status(tr(
+                            app,
+                            "toast.privacyOfflineApplied",
+                            "Offline privacy preset applied: online translation, Edge TTS, automatic speech and update checks are off.",
+                        ));
+                    }
+                },
+            );
+
+            // --- Data -----------------------------------------------------------------
+            maybe_scroll(ui, "data");
+            section_card(ui, tokens, &app.t("settings.dataEyebrow"), false, |ui| {
+                let current = app.current_lang();
+                let path = app.store.path().display().to_string();
+                let words_count = app.data.profile().map(|p| p.vocab.len()).unwrap_or(0);
+                let texts_count = app.data.texts.len();
+                muted_note(
+                    ui,
+                    tokens,
+                    format!(
+                        "{}: {}",
+                        app.t("settings.learningLanguageTitle"),
+                        locale_display_name(&current)
+                    ),
+                );
+                muted_note(
+                    ui,
+                    tokens,
+                    app.t("settings.dataFolderPath").replace("{path}", &path),
+                );
+                #[cfg(not(target_os = "android"))]
+                muted_note(
+                    ui,
+                    tokens,
+                    app.t("settings.ocrEngine")
+                        .replace("{status}", &crate::import_formats::detected_ocr_status()),
+                );
+                muted_note(
+                    ui,
+                    tokens,
+                    tr(
+                        app,
+                        "settings.storageSummary",
+                        "Status: {words} words, {texts} custom texts.",
+                    )
+                    .replace("{words}", &words_count.to_string())
+                    .replace("{texts}", &texts_count.to_string()),
+                );
+                #[cfg(not(target_os = "android"))]
+                {
+                    ui.add_space(6.0);
+                    static RELOCATE_PENDING: OnceLock<Mutex<Option<std::path::PathBuf>>> = OnceLock::new();
+                    static RELOCATE_RX: OnceLock<
+                        Mutex<Option<(std::path::PathBuf, bool, std::sync::mpsc::Receiver<Result<crate::store::Store, String>>)>>,
+                    > = OnceLock::new();
+                    let pending_slot = RELOCATE_PENDING.get_or_init(|| Mutex::new(None));
+                    let rx_slot = RELOCATE_RX.get_or_init(|| Mutex::new(None));
+                    let mut relocate_done: Option<(bool, std::path::PathBuf, Result<crate::store::Store, String>)> = None;
+                    let mut relocate_busy = false;
+                    {
+                        let mut g = rx_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((target, copy_flag, rx)) = g.as_ref() {
+                            match rx.try_recv() {
+                                Ok(res) => {
+                                    relocate_done = Some((*copy_flag, target.clone(), res));
+                                    *g = None;
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    *g = None;
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                    relocate_busy = true;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((copy_flag, target_dir, res)) = relocate_done {
+                        match res {
+                            Ok(new_store) => {
+                                app.store = new_store;
+                                clear_all_drafts();
+                                app.reload_from_disk();
+                                let path_str = target_dir.display().to_string();
+                                app.set_status(if copy_flag {
+                                    app.t("settings.relocatedTo").replace("{path}", &path_str)
+                                } else {
+                                    app.t("settings.switchedDataFolder")
+                                        .replace("{path}", &path_str)
+                                });
+                            }
+                            Err(e) => app.set_status(format!(
+                                "{} {e}",
+                                tr(
+                                    app,
+                                    "settings.dataFolderChangeFailed",
+                                    "Could not change data folder."
+                                )
+                            )),
+                        }
+                    }
+                    let pending_dir = pending_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if relocate_busy {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(app.t("settings.relocatingData"));
+                        });
+                        ui.ctx().request_repaint_after_secs(0.15);
+                    } else if let Some(target_dir) = pending_dir {
+                        egui::Frame::new()
+                            .fill(tokens.panel_strong)
+                            .stroke(egui::Stroke::new(1.0, tokens.accent))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    app.t("settings.relocateConfirm")
+                                        .replace("{path}", &target_dir.display().to_string()),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button(app.t("settings.relocateCopySwitch")).clicked() {
+                                        *pending_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                        let mut worker_store = app.store.clone_for_relocate();
+                                        let target_bg = target_dir.clone();
+                                        let (tx, rx) = std::sync::mpsc::channel();
+                                        *rx_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some((target_dir.clone(), true, rx));
+                                        std::thread::spawn(move || {
+                                            let res = worker_store
+                                                .relocate(&target_bg, true)
+                                                .map(|()| worker_store);
+                                            let _ = tx.send(res);
+                                        });
+                                    }
+                                    if ui.button(app.t("settings.relocateSwitchOnly")).clicked() {
+                                        *pending_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                        let mut worker_store = app.store.clone_for_relocate();
+                                        let target_bg = target_dir.clone();
+                                        let (tx, rx) = std::sync::mpsc::channel();
+                                        *rx_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some((target_dir.clone(), false, rx));
+                                        std::thread::spawn(move || {
+                                            let res = worker_store
+                                                .relocate(&target_bg, false)
+                                                .map(|()| worker_store);
+                                            let _ = tx.send(res);
+                                        });
+                                    }
+                                    if ui.button(app.t("dialog.cancel")).clicked() {
+                                        *pending_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                    }
+                                });
+                            });
+                    } else if ui
+                        .button(tr(
+                            app,
+                            "settings.chooseDataFolder",
+                            "Choose local data folder",
+                        ))
+                        .clicked()
+                    {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            *pending_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+                        }
+                    }
+                }
+                // Recovery & Sync diagnostics readout.
+                {
+                    let diag = crate::store::store_diagnostics();
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(tokens.panel_strong)
+                        .stroke(crate::app::glass_card_stroke(&tokens))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(app.t("settings.recoveryDiagnosticsHeading"))
+                                    .small()
+                                    .strong()
+                                    .color(tokens.ink),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    app.t("settings.recoveryDiagnosticsSummary")
+                                        .replace("{skipped}", &diag.skipped_records.to_string())
+                                        .replace("{conflicts}", &diag.sync_conflicts.to_string()),
+                                )
+                                .small()
+                                .color(tokens.muted),
+                            );
+                            if let Some(err) = diag.last_error {
+                                ui.label(egui::RichText::new(err).small().color(tokens.red));
+                            }
+                        });
+                }
+                #[cfg(target_os = "android")]
+                {
+                    ui.add_space(4.0);
+                    muted_note(
+                        ui,
+                        tokens,
+                        tr(
+                            app,
+                            "settings.androidDataFolderFixed",
+                            "On Android, local data stays in the protected app folder. Use Export to move it to another device.",
+                        ),
+                    );
+                }
+                ui.add_space(6.0);
+                // App updates (production Local data panel): manual check and
+                // the automatic-check opt-out. No dedicated en.json toggle key
+                // exists, so the toggle label is a literal like its neighbours.
+                label_row(ui, tokens, &app.t("update.checkTitle"), |ui| {
+                    if ui
+                        .add_enabled(
+                            !app.is_update_check_pending(),
+                            egui::Button::new(app.t("update.checkButton")),
+                        )
+                        .clicked()
+                    {
+                        app.start_update_check(true);
+                    }
+                });
+                muted_note(ui, tokens, app.t("update.checkHint"));
+                label_row(ui, tokens, &app.t("settings.disableUpdateChecks"), |ui| {
+                    let r = ui.checkbox(&mut app.data.prefs.disable_update_check, "");
+                    if r.changed() {
+                        app.save();
+                    }
+                });
+                let hidden_count = app
+                    .data
+                    .profile()
+                    .map(|p| p.hidden_built_in_books.len())
+                    .unwrap_or(0);
+                if hidden_count > 0 {
+                    ui.add_space(6.0);
+                    label_row(ui, tokens, &app.t("settings.starterBooksLabel"), |ui| {
+                        if ui
+                            .button(
+                                app.t("settings.restoreStarterBooks")
+                                    .replace("{count}", &hidden_count.to_string()),
+                            )
+                            .clicked()
+                        {
+                            app.data.profile_mut().hidden_built_in_books.clear();
+                            app.save();
+                            app.set_status(
+                                app.t("settings.restoredStarterBooks")
+                                    .replace("{count}", &hidden_count.to_string()),
+                            );
+                        }
+                    });
+                }
+            });
+
+            // --- Production data import (desktop only) -------------------------------
+            #[cfg(not(target_os = "android"))]
+            section_card(ui, tokens, &app.t("settings.productionDataHeading"), false, |ui| {
+                let mut path_str = String::new();
+                label_row(ui, tokens, &app.t("settings.productionDataDir"), |ui| {
+                    let mut draft = production_dir_draft()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let buf =
+                        draft.get_or_insert_with(|| default_production_dir().display().to_string());
+                    let field_w = ui.available_width().min(320.0);
+                    ui.add(
+                        egui::TextEdit::singleline(buf)
+                            .desired_width(field_w)
+                            .hint_text(app.t("settings.productionDataDir")),
+                    );
+                    path_str = buf.clone();
+                    drop(draft);
+                });
+                muted_note(ui, tokens, app.t("settings.productionDataHint"));
+                ui.add_space(6.0);
+                let mut do_import = false;
+                {
+                    let mut armed = import_armed().lock().unwrap_or_else(|e| e.into_inner());
+                    if *armed {
+                        ui.label(app.t("settings.productionImportWarn"));
+                        do_import = ui.button(app.t("settings.productionImportConfirm")).clicked();
+                        if ui.button(app.t("dialog.cancel")).clicked() {
+                            *armed = false;
+                        }
+                        if do_import {
+                            *armed = false;
+                        }
+                    } else if ui.button(app.t("settings.productionImportButton")).clicked() {
+                        *armed = true;
+                    }
+                }
+                if do_import {
+                    let dir = std::path::Path::new(&path_str);
+                    match crate::store::import_production(dir) {
+                        Ok((data, report)) => {
+                            let src_dir = crate::store::live_data_dir_from_records_dir(dir);
+                            if let Some(dst_dir) = app.store.path().parent() {
+                                if src_dir != dst_dir {
+                                    crate::store::sync_book_images_dir(&src_dir, dst_dir);
+                                }
+                            }
+                            app.data = data;
+                            app.notify_data_replaced();
+                            app.save();
+                            clear_all_drafts();
+                            app.set_status(
+                                app.t("settings.productionImportDone")
+                                    .replace("{texts}", &report.texts.to_string())
+                                    .replace("{words}", &report.vocab_words.to_string())
+                                    .replace("{profiles}", &report.profiles.to_string()),
+                            );
+                        }
+                        Err(e) => {
+                            app.set_status(
+                                app.t("settings.productionImportFailed").replace("{error}", &e),
+                            );
+                        }
+                    }
+                }
+            });
+
+            // --- Restore settings (non-destructive) -----------------------------------
+            section_card(
+                ui,
+                tokens,
+                &tr(app, "settings.resetTitle", "Restore settings"),
+                true,
+                |ui| {
+                    muted_note(
+                        ui,
+                        tokens,
+                        tr(
+                            app,
+                            "settings.resetHint",
+                            "Resets theme, reader, dictionary, TTS, and other preferences to defaults. It does not delete words or texts.",
+                        ),
+                    );
+                    ui.add_space(6.0);
+                    let mut armed = reset_armed().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut do_reset = false;
+                    if *armed {
+                        ui.label(tr(
+                            app,
+                            "settings.confirmResetMessage",
+                            "This resets the theme, fonts, dictionary address and API keys to their defaults. This cannot be undone.",
+                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            do_reset = ui
+                                .button(tr(app, "settings.resetPrefs", "Reset Preferences"))
+                                .clicked();
+                            if ui.button(tr(app, "library.moveCancel", "Cancel")).clicked() {
+                                *armed = false;
+                            }
+                        });
+                    } else if ui
+                        .button(tr(app, "settings.resetPrefs", "Reset Preferences"))
+                        .clicked()
+                    {
+                        *armed = true;
+                    }
+                    if do_reset {
+                        *armed = false;
+                        drop(armed);
+                        app.data.prefs.reset_to_defaults_preserving_user_state();
+                        app.last_applied_theme = None;
+                        app.reload_locale();
+                        app.save();
+                        app.set_status(tr(
+                            app,
+                            "toast.prefsReset",
+                            "Settings restored to defaults.",
+                        ));
+                        clear_all_drafts();
+                    }
+                },
+            );
+            #[cfg(target_os = "android")]
+            {
+                ui.add_space(6.0);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(app.t("settings.openHelpGuide"))
+                                .strong()
+                                .color(tokens.ink),
+                        )
+                        .fill(tokens.panel_strong)
+                        .stroke(crate::app::glass_card_stroke(&tokens))
+                        .min_size(egui::vec2(ui.available_width(), 44.0)),
+                    )
+                    .clicked()
+                {
+                    app.goto(crate::app::View::Help);
+                }
+            }
+                });
+            });
+        });
+}

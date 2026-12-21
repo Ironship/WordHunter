@@ -58,6 +58,7 @@ export function bindLanguageSettings() {
       switchLearningLanguage(control.value);
       applyPreferences();
       syncSettingsControls();
+      applyPlatformUi();
       render();
       showToast(t("toast.learningLanguageChanged"));
     });

@@ -46,7 +46,7 @@ export function renderLanguageOnboardingDialog(): HTMLDialogElement {
             <option value="fr" data-i18n="languages.fr">French</option>
             <option value="it" data-i18n="languages.it">Italian</option>
             <option value="uk" data-i18n="languages.uk">Українська</option>
-            <option value="ru" data-i18n="languages.ru">Muscovite State</option>
+            <option value="ru" data-i18n="languages.ru">Russian</option>
             <option value="ja" data-i18n="languages.ja">Japanese</option>
             <option value="zh" data-i18n="languages.zh">Chinese (Simplified)</option>
           </select>
@@ -64,7 +64,7 @@ export function renderLanguageOnboardingDialog(): HTMLDialogElement {
             <option value="fr" data-i18n="languages.fr">French</option>
             <option value="pl" data-i18n="languages.pl">Polish</option>
             <option value="uk" data-i18n="languages.uk">Українська</option>
-            <option value="ru" data-i18n="languages.ru">Muscovite State</option>
+            <option value="ru" data-i18n="languages.ru">Russian</option>
             <option value="ja" data-i18n="languages.ja">Japanese</option>
             <option value="zh" data-i18n="languages.zh">Chinese (Simplified)</option>
             <option value="la" data-i18n="languages.la">Latin</option>
@@ -104,6 +104,7 @@ export function renderLanguageOnboardingDialog(): HTMLDialogElement {
       switchLearningLanguage(learningSelect.value);
       applyPreferences();
       syncSettingsControls();
+      applyPlatformUi();
       render();
       showToast(t("toast.learningLanguageChanged"));
     });

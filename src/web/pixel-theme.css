@@ -1,0 +1,631 @@
+/* Optional Pixel Art theme for Word Hunter.
+   Loaded after theme.css, styles.css and platforms/android-pocket.css so it
+   only layers retro presentation on top of :root[data-color-theme="pixel"].
+   Colour tokens keep the same names as the other themes, so charts, popups
+   and platform styles recolour automatically. */
+
+@font-face {
+  font-family: "Pixelify Sans";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("fonts/pixelify-sans-cyrillic-wght-normal.woff2") format("woff2");
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
+@font-face {
+  font-family: "Pixelify Sans";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("fonts/pixelify-sans-latin-ext-wght-normal.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "Pixelify Sans";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("fonts/pixelify-sans-latin-wght-normal.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root[data-color-theme="pixel"] {
+  --pixel-font: "Pixelify Sans", "Inter", system-ui, sans-serif;
+  --pixel-shadow: #030a11;
+  --pixel-shadow-soft: rgba(3, 10, 17, 0.72);
+  --pixel-glow: rgba(255, 209, 102, 0.2);
+  --bg: #071622;
+  --panel: #0d2233;
+  --panel-strong: #14304a;
+  --ink: #fbf3dc;
+  --ink-inversed: #071622;
+  --muted: #a9c2d4;
+  --line: #2d5675;
+  --green: #61e294;
+  --green-soft: #113b31;
+  --blue: #6ad7ff;
+  --blue-soft: #10334f;
+  --amber: #ffd166;
+  --amber-soft: #3d2d12;
+  --red: #ff7b7b;
+  --red-soft: #43202b;
+  --purple: #c6a8ff;
+  --purple-soft: #2c2147;
+  --accent: #4dd0e1;
+  --accent-ink: #6ad7ff;
+  --sidebar-bg: #050f19;
+  --sidebar-ink: #fbf3dc;
+  --sidebar-muted: #9cb9cd;
+  --sidebar-brand-bg: #0f2a40;
+  --sidebar-nav-ink: #e8f3ff;
+  --sidebar-nav-icon: #6ad7ff;
+  --sidebar-nav-active: #173a58;
+  --sidebar-active-accent: #ffd166;
+  --sidebar-focus: rgba(255, 209, 102, 0.65);
+  --toast-bg: #081a2a;
+  --toast-ink: #fbf3dc;
+  --focus-ring: #ffd166;
+  --control-accent: #ffd166;
+  --control-accent-soft: #3d2d12;
+  --control-accent-ink: #071622;
+  --red-ink: #071622;
+  --desktop-bg: #071622;
+  --desktop-panel: #0d2233;
+  --shadow: 4px 4px 0 var(--pixel-shadow-soft);
+  --radius: 0px;
+  --radius-control: 0px;
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14' shape-rendering='crispEdges'%3E%3Cpath fill='%23ffd166' d='M2 4h2v2h2v2h2V6h2V4h2v2h-2v2h-2v2H6V8H4V6H2z'/%3E%3C/svg%3E");
+  color-scheme: dark;
+}
+
+:root[data-color-theme="pixel"] body {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(circle at 14% 22%, rgba(251, 243, 220, 0.2) 0 1px, transparent 2px),
+    radial-gradient(circle at 78% 12%, rgba(106, 215, 255, 0.22) 0 1px, transparent 2px),
+    radial-gradient(circle at 62% 74%, rgba(255, 209, 102, 0.16) 0 1px, transparent 2px),
+    linear-gradient(rgba(45, 86, 117, 0.14) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(45, 86, 117, 0.14) 1px, transparent 1px);
+  background-size: 180px 180px, 220px 220px, 260px 260px, 32px 32px, 32px 32px;
+}
+
+:root[data-color-theme="pixel"] body,
+:root[data-color-theme="pixel"] button,
+:root[data-color-theme="pixel"] input,
+:root[data-color-theme="pixel"] select,
+:root[data-color-theme="pixel"] textarea,
+:root[data-color-theme="pixel"] .topbar h1,
+:root[data-color-theme="pixel"] .panel h2,
+:root[data-color-theme="pixel"] .panel h3,
+:root[data-color-theme="pixel"] .eyebrow,
+:root[data-color-theme="pixel"] .nav-item,
+:root[data-color-theme="pixel"] .metric-pill,
+:root[data-color-theme="pixel"] .status-chip,
+:root[data-color-theme="pixel"] .shortcut-badge,
+:root[data-color-theme="pixel"] .card-stat-label {
+  font-family: var(--pixel-font);
+}
+
+:root[data-color-theme="pixel"] ::selection {
+  background: var(--amber);
+  color: var(--pixel-shadow);
+}
+
+:root[data-color-theme="pixel"] *::-webkit-scrollbar-thumb {
+  background: var(--line);
+  border: 2px solid var(--bg);
+  border-radius: 0;
+}
+
+:root[data-color-theme="pixel"] *::-webkit-scrollbar-thumb:hover {
+  background: var(--control-accent);
+}
+
+/* Sidebar: arcade cabinet panel with a glowing pixel-node brand mark. */
+:root[data-color-theme="pixel"] .sidebar {
+  background-color: var(--sidebar-bg);
+  background-image:
+    linear-gradient(180deg, rgba(77, 208, 225, 0.12), transparent 26%),
+    repeating-linear-gradient(0deg, transparent 0 7px, rgba(106, 215, 255, 0.035) 7px 8px);
+  border-right: 3px solid #173a58;
+  box-shadow: inset -4px 0 0 var(--pixel-shadow);
+}
+
+:root[data-color-theme="pixel"] .brand strong {
+  font-family: var(--pixel-font);
+  font-size: 1.34rem;
+  letter-spacing: 0.04em;
+  color: var(--amber);
+  text-shadow: 2px 2px 0 #6b4310, 0 0 12px var(--pixel-glow);
+}
+
+:root[data-color-theme="pixel"] .brand strong::before {
+  content: "";
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 0.5rem;
+  vertical-align: 0.15rem;
+  background: var(--amber);
+  box-shadow: 4px 0 0 #ff9f43, 8px 0 0 var(--blue), 8px 4px 0 var(--blue), 4px 4px 0 #ff9f43, 0 4px 0 var(--amber), 4px -4px 0 var(--ink);
+  image-rendering: pixelated;
+}
+
+:root[data-color-theme="pixel"] .nav-item {
+  grid-template-columns: 26px minmax(0, 1fr) auto;
+  gap: 0.45rem;
+  padding-inline: 0.6rem;
+  border: 2px solid transparent;
+  border-radius: 0;
+  letter-spacing: 0;
+}
+
+:root[data-color-theme="pixel"] .nav-item > span:not(.nav-icon):not(.shortcut-badge) {
+  font-size: 0.86rem;
+  line-height: 1.15;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:root[data-color-theme="pixel"] .language-setting-row {
+  background: #0b2236;
+  border: 2px solid var(--line);
+  border-left: 4px solid var(--control-accent);
+  border-radius: 0;
+}
+
+:root[data-color-theme="pixel"] .graphs-stats-row .graph-stat-box {
+  min-width: 104px;
+}
+
+:root[data-color-theme="pixel"] .nav-item:hover {
+  background: var(--sidebar-brand-bg);
+  border-color: #28557a;
+}
+
+:root[data-color-theme="pixel"] .nav-item.active:not(.nav-item-locked) {
+  background: linear-gradient(90deg, var(--sidebar-nav-active), var(--sidebar-brand-bg));
+  border-color: var(--sidebar-active-accent);
+  box-shadow: inset 4px 0 0 var(--sidebar-active-accent), 2px 2px 0 var(--pixel-shadow);
+}
+
+:root[data-color-theme="pixel"] .nav-item.active > .nav-icon {
+  color: var(--amber);
+}
+
+:root[data-color-theme="pixel"] .shortcut-badge {
+  background: #0a1c2c;
+  border: 1px solid #32607f;
+  border-radius: 0;
+  color: var(--blue);
+}
+
+:root[data-color-theme="pixel"] .sidebar-footer {
+  border-top: 2px dashed #1e425f;
+}
+
+/* Top bar and pills. */
+:root[data-color-theme="pixel"] .topbar {
+  padding-bottom: 0.85rem;
+  border-bottom: 2px solid var(--line);
+}
+
+:root[data-color-theme="pixel"] .topbar h1 {
+  color: var(--ink);
+  letter-spacing: 0.04em;
+  text-shadow: 2px 2px 0 var(--pixel-shadow), 0 0 14px rgba(106, 215, 255, 0.22);
+}
+
+:root[data-color-theme="pixel"] .eyebrow {
+  color: var(--amber);
+  letter-spacing: 0.16em;
+  font-weight: 700;
+}
+
+:root[data-color-theme="pixel"] .metric-pill {
+  background: #081a2a;
+  border: 2px solid var(--line);
+  border-radius: 0;
+  box-shadow: 2px 2px 0 var(--pixel-shadow);
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+:root[data-color-theme="pixel"] .metric-pill.metric-known { border-color: var(--green); color: var(--green); }
+:root[data-color-theme="pixel"] .metric-pill.metric-learning { border-color: var(--blue); color: var(--blue); }
+:root[data-color-theme="pixel"] .metric-pill.metric-new { border-color: var(--amber); color: var(--amber); }
+
+/* Panels and cards: chunky outline with hard pixel drop shadow. */
+:root[data-color-theme="pixel"] .panel {
+  background: var(--panel);
+  border: 2px solid var(--line);
+  border-radius: 0;
+  box-shadow: 5px 5px 0 var(--pixel-shadow-soft);
+}
+
+:root[data-color-theme="pixel"] .panel-header {
+  border-bottom: 2px dashed color-mix(in srgb, var(--line) 78%, transparent);
+  padding-bottom: 0.7rem;
+}
+
+:root[data-color-theme="pixel"] .book-card {
+  background: var(--panel);
+  border: 2px solid var(--line);
+  border-radius: 0;
+  box-shadow: 4px 4px 0 var(--pixel-shadow-soft);
+}
+
+:root[data-color-theme="pixel"] .book-card:hover {
+  border-color: var(--control-accent);
+  box-shadow: 6px 6px 0 var(--pixel-shadow-soft);
+}
+
+:root[data-color-theme="pixel"] .book-cover {
+  border: 2px solid #356589;
+  border-radius: 0;
+  image-rendering: pixelated;
+}
+
+:root[data-color-theme="pixel"] .card-stat-grid {
+  background: #091b2b;
+  border: 2px solid var(--line);
+  border-radius: 0;
+}
+
+:root[data-color-theme="pixel"] .card-stat + .card-stat {
+  border-left: 1px dashed var(--line);
+}
+
+:root[data-color-theme="pixel"] .graph-cell {
+  border-bottom: 2px dashed color-mix(in srgb, var(--line) 70%, transparent);
+}
+
+:root[data-color-theme="pixel"] .graph-cell canvas {
+  image-rendering: pixelated;
+  filter: drop-shadow(3px 3px 0 rgba(3, 10, 17, 0.55));
+}
+
+:root[data-color-theme="pixel"] .graph-stat-box + .graph-stat-box {
+  border-left: 2px dashed var(--line);
+}
+
+:root[data-color-theme="pixel"] .graph-stat-value {
+  color: var(--amber);
+  text-shadow: 2px 2px 0 var(--pixel-shadow);
+}
+
+/* Buttons: square arcade keys with pressable hard shadows. */
+:root[data-color-theme="pixel"] .primary-button,
+:root[data-color-theme="pixel"] .secondary-button,
+:root[data-color-theme="pixel"] .ghost-button,
+:root[data-color-theme="pixel"] .danger-button,
+:root[data-color-theme="pixel"] .file-button,
+:root[data-color-theme="pixel"] .toolbar-buttons button,
+:root[data-color-theme="pixel"] .row-actions button,
+:root[data-color-theme="pixel"] .status-button,
+:root[data-color-theme="pixel"] .icon-button,
+:root[data-color-theme="pixel"] button.icon-button {
+  border-width: 2px;
+  border-radius: 0;
+  box-shadow: 2px 2px 0 var(--pixel-shadow);
+  font-family: var(--pixel-font);
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+:root[data-color-theme="pixel"] .primary-button {
+  background: var(--control-accent);
+  border-color: #ffe7a3;
+  color: var(--control-accent-ink);
+  text-transform: uppercase;
+  font-weight: 700;
+  text-shadow: none;
+}
+
+:root[data-color-theme="pixel"] .primary-button:hover {
+  background: #ffe08a;
+  border-color: #fff3cf;
+  box-shadow: 3px 3px 0 var(--pixel-shadow);
+}
+
+:root[data-color-theme="pixel"] .secondary-button,
+:root[data-color-theme="pixel"] .file-button,
+:root[data-color-theme="pixel"] .toolbar-buttons button,
+:root[data-color-theme="pixel"] .row-actions button,
+:root[data-color-theme="pixel"] .status-button,
+:root[data-color-theme="pixel"] .icon-button {
+  background: var(--panel-strong);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+:root[data-color-theme="pixel"] .secondary-button:hover,
+:root[data-color-theme="pixel"] .file-button:hover,
+:root[data-color-theme="pixel"] .toolbar-buttons button:hover,
+:root[data-color-theme="pixel"] .row-actions button:hover,
+:root[data-color-theme="pixel"] .status-button:hover,
+:root[data-color-theme="pixel"] .icon-button:hover {
+  background: #1b4060;
+  border-color: var(--control-accent);
+  box-shadow: 3px 3px 0 var(--pixel-shadow);
+}
+
+:root[data-color-theme="pixel"] .ghost-button {
+  background: #0a1d2e;
+  border-color: var(--line);
+  color: var(--blue);
+}
+
+:root[data-color-theme="pixel"] .danger-button {
+  background: var(--red-soft);
+  border-color: var(--red);
+  color: var(--red);
+}
+
+:root[data-color-theme="pixel"] .danger-button:hover {
+  background: var(--red);
+  color: var(--pixel-shadow);
+}
+
+:root[data-color-theme="pixel"] .primary-button:hover,
+:root[data-color-theme="pixel"] .secondary-button:hover,
+:root[data-color-theme="pixel"] .ghost-button:hover,
+:root[data-color-theme="pixel"] .file-button:hover,
+:root[data-color-theme="pixel"] .toolbar-buttons button:hover,
+:root[data-color-theme="pixel"] .row-actions button:hover,
+:root[data-color-theme="pixel"] .status-button:hover,
+:root[data-color-theme="pixel"] .icon-button:hover {
+  transform: translate(-1px, -1px);
+}
+
+:root[data-color-theme="pixel"] button:not(:disabled):active,
+:root[data-color-theme="pixel"] .file-button:active {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 var(--pixel-shadow);
+}
+
+/* Form controls. */
+:root[data-color-theme="pixel"] input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
+:root[data-color-theme="pixel"] select,
+:root[data-color-theme="pixel"] textarea {
+  background-color: #081a2a;
+  border: 2px solid var(--line);
+  border-radius: 0;
+  color: var(--ink);
+  box-shadow: inset 2px 2px 0 rgba(0, 0, 0, 0.35);
+}
+
+:root[data-color-theme="pixel"] input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):focus,
+:root[data-color-theme="pixel"] select:focus,
+:root[data-color-theme="pixel"] textarea:focus {
+  border-color: var(--control-accent);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+  box-shadow: inset 2px 2px 0 rgba(0, 0, 0, 0.35), 0 0 0 3px var(--pixel-glow);
+}
+
+:root[data-color-theme="pixel"] input[type="checkbox"],
+:root[data-color-theme="pixel"] input[type="radio"] {
+  accent-color: var(--control-accent);
+}
+
+:root[data-color-theme="pixel"] input[type="checkbox"] {
+  border-radius: 0;
+  border: 2px solid var(--line);
+  background: #081a2a;
+  box-shadow: 2px 2px 0 var(--pixel-shadow);
+}
+
+:root[data-color-theme="pixel"] input[type="checkbox"]:checked {
+  background: var(--control-accent);
+  border-color: #ffe7a3;
+  color: var(--control-accent-ink);
+}
+
+/* Settings switches: square track with a clearly visible square knob that
+   moves to the right when on (off = dark track + cyan knob, on = gold track
+   + dark knob). The generic checkbox sizing fix in fixes.css keeps the
+   original 44x24 switch dimensions intact. */
+:root[data-color-theme="pixel"] .setting-row input[type="checkbox"] {
+  width: 44px;
+  height: 24px;
+  min-width: 44px;
+  border-radius: 0;
+  background: #081a2a;
+  border: 2px solid var(--line);
+  box-shadow: inset 0 0 0 1px #030a11;
+  appearance: none;
+  position: relative;
+}
+
+:root[data-color-theme="pixel"] .setting-row input[type="checkbox"]::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 0;
+  background: var(--blue);
+  box-shadow: inset 0 0 0 2px #10334f;
+  transition: none;
+}
+
+:root[data-color-theme="pixel"] .setting-row input[type="checkbox"]:checked {
+  background: var(--control-accent);
+  border-color: #ffe7a3;
+}
+
+:root[data-color-theme="pixel"] .setting-row input[type="checkbox"]:checked::after {
+  left: 23px;
+  background: #fbf3dc;
+  box-shadow: inset 0 0 0 2px #6b4310;
+}
+
+:root[data-color-theme="pixel"] input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+:root[data-color-theme="pixel"] input[type="range"] {
+  accent-color: var(--control-accent);
+}
+
+:root[data-color-theme="pixel"] input[type="range"]::-webkit-slider-thumb {
+  border-radius: 0;
+  box-shadow: 2px 2px 0 var(--pixel-shadow);
+}
+
+:root[data-color-theme="pixel"] input[type="range"]::-moz-range-thumb {
+  border-radius: 0;
+  box-shadow: 2px 2px 0 var(--pixel-shadow);
+}
+
+:root[data-color-theme="pixel"] code,
+:root[data-color-theme="pixel"] kbd {
+  background: #081a2a;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  color: var(--blue);
+}
+
+:root[data-color-theme="pixel"] kbd {
+  border-bottom-width: 3px;
+  font-family: var(--pixel-font);
+}
+
+/* Settings, tables, chips, help and dialogs. */
+:root[data-color-theme="pixel"] .setting-row {
+  border-bottom: 1px dashed color-mix(in srgb, var(--line) 62%, transparent);
+}
+
+:root[data-color-theme="pixel"] .settings-body details {
+  background: #091b2b;
+  border: 2px solid var(--line);
+  border-radius: 0;
+}
+
+:root[data-color-theme="pixel"] .vocab-table th {
+  background: var(--panel-strong);
+  border-bottom: 2px solid var(--line);
+  color: var(--amber);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+:root[data-color-theme="pixel"] .vocab-table td {
+  border-bottom: 1px dashed var(--line);
+}
+
+:root[data-color-theme="pixel"] .vocab-table td:last-child,
+:root[data-color-theme="pixel"] .vocab-table th:last-child {
+  background: #0b1f30;
+  border-left: 2px solid var(--line);
+}
+
+:root[data-color-theme="pixel"] .status-chip,
+:root[data-color-theme="pixel"] .chip {
+  border-radius: 0;
+  border-width: 2px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+:root[data-color-theme="pixel"] .review-card,
+:root[data-color-theme="pixel"] .flashcard,
+:root[data-color-theme="pixel"] .review-chart-fullwidth,
+:root[data-color-theme="pixel"] .empty-row,
+:root[data-color-theme="pixel"] .help-panel,
+:root[data-color-theme="pixel"] .help-card {
+  border-radius: 0;
+}
+
+:root[data-color-theme="pixel"] .flashcard-wrap::before,
+:root[data-color-theme="pixel"] .flashcard-wrap::after {
+  border: 2px solid var(--line);
+  border-radius: 0;
+  background: #0a1e30;
+  transform: translate(10px, 10px);
+  rotate: 0deg;
+  opacity: 1;
+}
+
+:root[data-color-theme="pixel"] .flashcard-wrap::before {
+  background: #081828;
+  transform: translate(5px, 5px);
+}
+
+:root[data-color-theme="pixel"] dialog {
+  background: var(--panel);
+  border: 3px solid var(--control-accent);
+  border-radius: 0;
+  color: var(--ink);
+  box-shadow: 8px 8px 0 var(--pixel-shadow);
+}
+
+:root[data-color-theme="pixel"] dialog::backdrop {
+  background:
+    repeating-linear-gradient(45deg, rgba(3, 10, 17, 0.72) 0 6px, rgba(3, 10, 17, 0.62) 6px 12px);
+}
+
+:root[data-color-theme="pixel"] .toast {
+  border: 2px solid var(--control-accent);
+  border-radius: 0;
+  box-shadow: 4px 4px 0 var(--pixel-shadow);
+  font-family: var(--pixel-font);
+}
+
+:root[data-color-theme="pixel"] .book-card-menu {
+  background: var(--panel);
+  border: 2px solid var(--line);
+  border-radius: 0;
+  box-shadow: 4px 4px 0 var(--pixel-shadow);
+}
+
+:root[data-color-theme="pixel"] .reader-source-link,
+:root[data-color-theme="pixel"] a {
+  text-underline-offset: 3px;
+}
+
+:root[data-color-theme="pixel"] .word-token:hover,
+:root[data-color-theme="pixel"] .word-token.selected {
+  outline-width: 2px;
+  outline-style: solid;
+  box-shadow: 2px 2px 0 var(--pixel-shadow);
+}
+
+/* Reader body keeps the user's chosen reading font; only the surrounding
+   chrome switches to the pixel face. Keep reading white-space and sizing. */
+:root[data-color-theme="pixel"] .reader-text {
+  --pixel-reader-tint: rgba(251, 243, 220, 0.96);
+  color: var(--ink);
+}
+
+:root[data-color-theme="pixel"] .reader-panel {
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.015) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.015) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+:root[data-color-theme="pixel"] .pocket-mode .topbar,
+:root[data-color-theme="pixel"] .pocket-mode .panel {
+  box-shadow: 3px 3px 0 var(--pixel-shadow-soft);
+}
+
+@media (max-width: 720px) {
+  :root[data-color-theme="pixel"] .panel {
+    box-shadow: 3px 3px 0 var(--pixel-shadow-soft);
+  }
+
+  :root[data-color-theme="pixel"] .primary-button,
+  :root[data-color-theme="pixel"] .secondary-button,
+  :root[data-color-theme="pixel"] .ghost-button,
+  :root[data-color-theme="pixel"] .danger-button,
+  :root[data-color-theme="pixel"] .file-button {
+    box-shadow: 1px 1px 0 var(--pixel-shadow);
+  }
+}

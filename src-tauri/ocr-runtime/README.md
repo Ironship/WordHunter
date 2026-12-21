@@ -13,7 +13,11 @@ The build script prepares this automatically for `portable`, `installer`, and
 It downloads PaddleOCR ONNX models, downloads `pdfium.dll`, builds the native
 Rust runner, and copies the executable and DLLs into this runtime folder.
 The bundled defaults are the small PP-OCRv5 ONNX models used by
-`paddle-ocr-rs`, which read Chinese, English and Japanese. Other models can be
+`paddle-ocr-rs`: the Chinese/English/Japanese recognizer plus the multilingual
+`latin`, `eslav` (East Slavic) and `el` (Greek) mobile recognizers with their
+dictionaries (RapidAI/RapidOCR v3.6.0, ModelScope, SHA256-pinned in the
+prepare scripts). Together they cover every learning language shipped with
+Word Hunter. Other models (for example `arabic`, `korean` or `th`) can be
 dropped into `models\` without changing the app. The runner picks the
 recognizer and its dictionary together, for the learning language it is given
 (`--lang`), in this order:

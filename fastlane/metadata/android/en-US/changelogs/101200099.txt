@@ -1,0 +1,3 @@
+Word Hunter 1.2.0
+
+Word Hunter 1.2.0 moves Pocket to the standalone native Rust app with KDE Glass as the default theme, touch swipes on flashcards, a smooth draggable word sheet, continuous reading, selectable underline styles, and lower memory use. Note: installs side-by-side with 1.1.x Pocket — export a ZIP backup from 1.1.x and import it into 1.2.0.

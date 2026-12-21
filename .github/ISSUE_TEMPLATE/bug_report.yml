@@ -1,0 +1,62 @@
+name: Bug report
+description: Report a reproducible problem in Word Hunter
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please remove personal data (words, book text, API keys) from logs and screenshots.
+        For security vulnerabilities use the private advisory link in SECURITY.md instead of a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: Word Hunter version
+      placeholder: "1.1.6 or 1.2.0-beta.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Windows (installer)
+        - Windows (portable)
+        - macOS Apple Silicon
+        - Linux Flatpak
+        - Linux AppImage
+        - Linux DEB
+        - Android Pocket
+        - Built from source
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the actual result and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. See ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Screenshots, logs or recovery status
+      description: Attach screenshots or console/backend errors if available. Remove personal data first.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and releases for this problem.
+          required: true
+        - label: I removed personal vocabulary, book text and API keys from this report.
+          required: true

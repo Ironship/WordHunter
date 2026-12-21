@@ -1,0 +1,330 @@
+name: Native Release
+
+on:
+  push:
+    tags:
+      - 'WordHunter[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing draft release tag to receive native release artifacts
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release-preflight:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      release_tag: ${{ steps.check.outputs.release_tag }}
+      is_prerelease: ${{ steps.check.outputs.is_prerelease }}
+    steps:
+      - name: Validate draft release target
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="${INPUT_TAG:-$REF_NAME}"
+          IS_TAG_PRE="false"
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            IS_TAG_PRE="true"
+          fi
+          echo "Checking draft release $RELEASE_TAG (expected prerelease=$IS_TAG_PRE) against $EXPECTED_SHA..."
+          META="$(gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" --json isDraft,isPrerelease,targetCommitish)"
+          echo "$META"
+          IS_DRAFT="$(echo "$META" | jq -r '.isDraft')"
+          IS_PRE="$(echo "$META" | jq -r '.isPrerelease')"
+          TARGET_SHA="$(echo "$META" | jq -r '.targetCommitish')"
+          if [[ "$IS_DRAFT" != "true" ]]; then
+            echo "Release $RELEASE_TAG must be a draft before native CI uploads assets." >&2
+            exit 1
+          fi
+          if [[ "$IS_PRE" != "$IS_TAG_PRE" ]]; then
+            echo "Release $RELEASE_TAG has isPrerelease=$IS_PRE, expected $IS_TAG_PRE." >&2
+            exit 1
+          fi
+          if [[ "$TARGET_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "Release $RELEASE_TAG targets $TARGET_SHA, expected $EXPECTED_SHA." >&2
+            exit 1
+          fi
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_TAG_PRE" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: release-preflight
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+      - name: Ensure NSIS and CMake are installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+          if (-not (Get-Command cmake.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files\CMake\bin\cmake.exe")) {
+            choco install cmake -y --no-progress
+          }
+      - name: Build and package Windows installer and portable ZIP
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File native/scripts/package-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-windows
+          if-no-files-found: error
+          path: |
+            outputs/Word.Hunter.Setup.exe
+            outputs/Word.Hunter.portable.zip
+
+  macos:
+    needs: release-preflight
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+      - name: Ensure CMake is installed
+        run: command -v cmake || brew install cmake
+      - name: Build and package macOS DMG
+        run: bash native/scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-macos
+          if-no-files-found: error
+          path: outputs/WordHunter-*-aarch64.dmg
+
+  linux:
+    needs: release-preflight
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Install Linux build and smoke-test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake pkg-config libgtk-3-dev libasound2-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxi-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl-dev \
+            libfontconfig1-dev libdbus-1-dev desktop-file-utils curl \
+            file xvfb dbus-x11 libgl1-mesa-dri
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+      - name: Build and package Linux deb and AppImage
+        run: bash native/scripts/package-linux.sh
+      - name: Smoke-test deb package
+        run: |
+          set -euo pipefail
+          DEB_FILE="$(ls outputs/word-hunter_*_amd64.deb | head -n1)"
+          sudo apt-get install -y "./$DEB_FILE"
+          ldd /usr/bin/wordhunter-native | tee /tmp/deb-ldd.txt
+          if grep -q "not found" /tmp/deb-ldd.txt; then
+            echo "Unresolved libraries in installed deb binary!" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/wh-deb-smoke"
+          set +e
+          timeout 10s xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 WORDHUNTER_NATIVE_RENDERER=glow WORDHUNTER_NATIVE_DATA="$RUNNER_TEMP/wh-deb-smoke/state.yaml" /usr/bin/wordhunter-native > "$RUNNER_TEMP/deb-smoke.log" 2>&1
+          RC=$?
+          set -e
+          cat "$RUNNER_TEMP/deb-smoke.log" || true
+          if [[ "$RC" -ne 124 ]]; then
+            echo "Expected deb smoke run to stay alive until timeout (124), got $RC" >&2
+            exit 1
+          fi
+          sudo apt-get remove -y word-hunter
+      - name: Smoke-test AppImage
+        run: |
+          set -euo pipefail
+          APPIMAGE_FILE="$(ls outputs/WordHunter-*-x86_64.AppImage | head -n1)"
+          mkdir -p "$RUNNER_TEMP/wh-appimage-smoke"
+          set +e
+          APPIMAGE_EXTRACT_AND_RUN=1 timeout 10s xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 WORDHUNTER_NATIVE_RENDERER=glow WORDHUNTER_NATIVE_DATA="$RUNNER_TEMP/wh-appimage-smoke/state.yaml" "./$APPIMAGE_FILE" > "$RUNNER_TEMP/appimage-smoke.log" 2>&1
+          RC=$?
+          set -e
+          cat "$RUNNER_TEMP/appimage-smoke.log" || true
+          if [[ "$RC" -ne 124 ]]; then
+            echo "Expected AppImage smoke run to stay alive until timeout (124), got $RC" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-linux
+          if-no-files-found: error
+          path: |
+            outputs/word-hunter_*_amd64.deb
+            outputs/WordHunter-*-x86_64.AppImage
+
+  android:
+    needs: release-preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@40fd30fb8d7440372e1316f5d1809ec01dcd3699
+        with:
+          packages: platform-tools
+      - name: Install Android SDK and NDK packages
+        run: |
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.0.12077973"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+      - name: Install cargo-apk
+        run: cargo install cargo-apk --version 0.10.0 --locked
+      - name: Restore Android release signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.WH_ANDROID_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.WH_ANDROID_KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.WH_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.WH_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for val in "$KEYSTORE_BASE64" "$KEY_ALIAS" "$KEYSTORE_PASSWORD" "$KEY_PASSWORD"; do
+            if [[ -z "$val" ]]; then
+              echo "Android signing secrets are incomplete." >&2
+              exit 1
+            fi
+          done
+          KEYSTORE="$RUNNER_TEMP/wordhunter-release.p12"
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+          PEM="$RUNNER_TEMP/wordhunter-release.pem"
+          DER="$RUNNER_TEMP/wordhunter-release.der"
+          if ! openssl pkcs12 -in "$KEYSTORE" -passin "pass:$KEYSTORE_PASSWORD" -nokeys -clcerts -out "$PEM" 2>/dev/null; then
+            openssl pkcs12 -legacy -in "$KEYSTORE" -passin "pass:$KEYSTORE_PASSWORD" -nokeys -clcerts -out "$PEM"
+          fi
+          openssl x509 -in "$PEM" -outform DER -out "$DER"
+          CERT_SHA="$(sha256sum "$DER" | awk '{print tolower($1)}')"
+          rm -f "$PEM" "$DER"
+          {
+            echo "WH_ANDROID_KEYSTORE=$KEYSTORE"
+            echo "WH_ANDROID_KEY_ALIAS=$KEY_ALIAS"
+            echo "WH_ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "WH_ANDROID_KEY_PASSWORD=$KEY_PASSWORD"
+            echo "WH_ANDROID_EXPECTED_CERT_SHA256=$CERT_SHA"
+          } >> "$GITHUB_ENV"
+      - name: Build, inject dex, align, and sign Android APK
+        run: bash native/scripts/package-android.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-android
+          if-no-files-found: error
+          path: outputs/Word.Hunter.Pocket.release.apk
+
+  publish-release:
+    needs: [release-preflight, windows, macos, linux, android]
+    if: ${{ !cancelled() && needs.release-preflight.result == 'success' && contains(needs.*.result, 'success') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download built release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify artifacts and generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          ls -lh release-assets
+          EXPECTED_COUNT=0
+          check_glob() {
+            local pattern="$1"
+            local matches
+            shopt -s nullglob
+            matches=(release-assets/$pattern)
+            shopt -u nullglob
+            if [[ "${#matches[@]}" -eq 0 ]]; then
+              echo "Missing expected asset matching $pattern" >&2
+              exit 1
+            fi
+            for f in "${matches[@]}"; do
+              if [[ ! -s "$f" ]]; then
+                echo "Asset is empty: $f" >&2
+                exit 1
+              fi
+              EXPECTED_COUNT=$((EXPECTED_COUNT + 1))
+            done
+          }
+          if [[ "${{ needs.windows.result }}" == "success" ]]; then
+            check_glob "Word.Hunter.Setup.exe"
+            check_glob "Word.Hunter.portable.zip"
+          fi
+          if [[ "${{ needs.macos.result }}" == "success" ]]; then
+            check_glob "WordHunter-*-aarch64.dmg"
+          fi
+          if [[ "${{ needs.linux.result }}" == "success" ]]; then
+            check_glob "word-hunter_*_amd64.deb"
+            check_glob "WordHunter-*-x86_64.AppImage"
+          fi
+          if [[ "${{ needs.android.result }}" == "success" ]]; then
+            check_glob "Word.Hunter.Pocket.release.apk"
+          fi
+          if [[ "$EXPECTED_COUNT" -eq 0 ]]; then
+            echo "No platform assets succeeded to upload." >&2
+            exit 1
+          fi
+          SUMS_TMP="$RUNNER_TEMP/SHA256SUMS.txt"
+          (cd release-assets && LC_ALL=C sha256sum * | sort -k2) > "$SUMS_TMP"
+          mv "$SUMS_TMP" release-assets/SHA256SUMS.txt
+          cat release-assets/SHA256SUMS.txt
+      - name: Upload assets to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-preflight.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" release-assets/* --repo "${{ github.repository }}" --clobber
+      - name: Publish release when all 4 platforms succeed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-preflight.outputs.release_tag }}
+          IS_PRE: ${{ needs.release-preflight.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ needs.windows.result }}" == "success" \
+             && "${{ needs.macos.result }}" == "success" \
+             && "${{ needs.linux.result }}" == "success" \
+             && "${{ needs.android.result }}" == "success" ]]; then
+            if [[ "$IS_PRE" == "true" ]]; then
+              gh release edit "$RELEASE_TAG" --repo "${{ github.repository }}" --draft=false --prerelease
+              echo "Published prerelease $RELEASE_TAG."
+            else
+              gh release edit "$RELEASE_TAG" --repo "${{ github.repository }}" --draft=false --prerelease=false --latest
+              echo "Published stable release $RELEASE_TAG as Latest."
+            fi
+          else
+            echo "::warning::Not all platforms succeeded (windows=${{ needs.windows.result }}, macos=${{ needs.macos.result }}, linux=${{ needs.linux.result }}, android=${{ needs.android.result }}). Keeping $RELEASE_TAG as draft."
+          fi

@@ -54,6 +54,27 @@ export function openAndroidUrl(url: string): boolean {
   }
 }
 
+// D2: scanned PDFs/images use PaddleOCR; the bundled models cover every
+// learning language (zh/en/ja + latin/eslav/el families), so warn only for
+// languages outside the bundled families.
+function updateOcrCoverageNote(): void {
+  if (typeof document.querySelector !== "function") return;
+  const note = document.querySelector<HTMLElement>("[data-ocr-coverage]");
+  if (!note) return;
+  if (isAndroidPlatform() || !isImageOcrAvailable()) {
+    note.hidden = true;
+    return;
+  }
+  const sidebarSelect = document.getElementById("pref-learning-language-sidebar") as HTMLSelectElement | null;
+  const language = String(sidebarSelect?.value || "en").split("-")[0];
+  const covered = ["en", "de", "es", "fr", "it", "pl", "uk", "ru", "ja", "zh", "la", "grc"].includes(language);
+  note.hidden = false;
+  note.dataset.coverage = covered ? "covered" : "warning";
+  note.textContent = t(covered ? "import.ocrCoverageCovered" : "import.ocrCoverageWarning", {
+    lang: t(`languages.${language}`)
+  });
+}
+
 export function applyPlatformUi(): void {
   if (!isAndroidPlatform()) detectPlatform();
 
@@ -68,6 +89,7 @@ export function applyPlatformUi(): void {
     if (importHint) {
       importHint.innerHTML = t(imageOcrAvailable ? "import.fileHint" : "import.desktopOcrUnavailableFileHint");
     }
+    updateOcrCoverageNote();
     return;
   }
 
@@ -100,6 +122,7 @@ export function applyPlatformUi(): void {
     option.disabled = true;
     option.hidden = true;
   });
+  updateOcrCoverageNote();
 }
 
 export function refreshPocketWordPanelSheet(): void {

@@ -119,6 +119,7 @@ export function themeLabel(theme: unknown): string {
   const labels: Record<ThemeName, string> = {
     familiar: "toast.themeFamiliar",
     "alternative-familiar": "toast.themeAlternativeFamiliar",
+    pixel: "toast.themePixel",
     "classic-auto": "toast.themeClassicAuto",
     "classic-light": "toast.themeClassicLight",
     "classic-dark": "toast.themeClassicDark"
@@ -183,6 +184,7 @@ export function applyPreferences(): Promise<void> {
   document.documentElement.style.setProperty("--learning-lvl-5-bg", learningColors[4]);
   document.documentElement.classList.toggle("no-token-highlight", prefs.highlightTokens === false);
   document.documentElement.classList.toggle("no-highlight-known-ignored", prefs.hideKnownIgnored === true);
+  document.documentElement.classList.toggle("show-new-token-highlight", prefs.highlightNewTokens === true);
   document.documentElement.classList.toggle("no-card-stats", prefs.showCardStats === false);
   document.documentElement.classList.toggle("no-covers", prefs.showCovers === false);
   document.documentElement.classList.toggle("reader-focus-mode", prefs.readerFocusMode === true && !isAndroidPlatform());
@@ -193,7 +195,7 @@ export function applyPreferences(): Promise<void> {
   const uiScalePromise = applyUiScale(uiScale);
 
   if (els.themeToggle) {
-    const next = nextTheme(theme);
+    const next = nextTheme(theme, true);
     els.themeToggle.innerHTML = themeIcon(next);
     els.themeToggle.dataset.nextTheme = next;
     els.themeToggle.title = `${t("topbar.themeToggle")}: ${themeLabel(next)}`;
@@ -299,6 +301,7 @@ export function syncSettingsControls() {
   if (prefHighlight) prefHighlight.checked = prefs.highlightTokens !== false;
   if (els.readerHighlightToggle) els.readerHighlightToggle.setAttribute("aria-pressed", String(prefs.highlightTokens !== false));
   if (els.prefHideKnown) els.prefHideKnown.checked = prefs.hideKnownIgnored === true;
+  if (els.prefHighlightNewTokens) els.prefHighlightNewTokens.checked = prefs.highlightNewTokens === true;
   if (byId<HTMLInputElement>("pref-in-text-review")) byId<HTMLInputElement>("pref-in-text-review").checked = prefs.inTextReview === true;
   if (byId<HTMLInputElement>("pref-dynamic-learning-colors")) byId<HTMLInputElement>("pref-dynamic-learning-colors").checked = prefs.dynamicLearningColors === true;
   if (learningColorInputs().length) {

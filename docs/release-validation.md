@@ -255,3 +255,22 @@ macOS Gatekeeper approval for the ad-hoc signature, Android device behavior,
 Google Play
 signing/acceptance, and interactive Flatpak/AppImage/DEB desktop integration
 remain platform or store tests and require release hardware/accounts.
+
+## Public CI trace and release gate
+
+Releases before 1.2.0 were sometimes tagged while the validation workflow had
+not run on the release commit. For every tagged release:
+
+1. Push the release branch and wait for `validate.yml` to finish green on the
+   exact commit that will be tagged (push to `feat/**`, `release/**` or `main`
+   triggers it; a manual dispatch also works).
+2. Confirm the commit has a successful check run (`gh api repos/Ironship/WordHunter/commits/<sha>/check-runs`).
+3. Only then create the tag and draft release, and run `artifact-validation.yml`
+   for the full package matrix.
+4. Run `node scripts/release.mjs pin-stores <version>` after a stable release is
+   published so README download links and store recipes move together. Beta and
+   RC prereleases do not move the store recipes.
+
+Related documents: `docs/releases/1.2.0-rc.1.md`, `docs/performance.md`,
+`docs/support-matrix.md`, `docs/architecture.md`, `CONTRIBUTING.md`,
+`SECURITY.md`.

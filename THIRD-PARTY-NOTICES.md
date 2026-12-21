@@ -1,7 +1,7 @@
 # Word Hunter Third-Party Notices
 
 This document describes the principal third-party technologies used or
-distributed by Word Hunter 1.1.6. Word Hunter itself is licensed under
+distributed by Word Hunter 1.2.0. Word Hunter itself is licensed under
 AGPL-3.0-or-later; the complete license is distributed as `LICENSE`.
 
 The exact Rust dependency license texts generated from the locked dependency
@@ -13,7 +13,7 @@ graphs are distributed as:
 The corresponding source for this release, including build instructions and
 lockfiles, is available at:
 
-https://github.com/Ironship/WordHunter/tree/WordHunter1.1.6
+https://github.com/Ironship/WordHunter/tree/WordHunter1.2.0
 
 ## Application Platform
 
@@ -29,6 +29,7 @@ https://github.com/Ironship/WordHunter/tree/WordHunter1.1.6
 | Inter | Bundled interface font (fonts/inter-*.woff2, variable, latin/latin-ext/cyrillic subsets) | SIL Open Font License 1.1; copyright Rasmus Andersson | https://github.com/rsms/inter |
 | Atkinson Hyperlegible | Bundled reader font (fonts/atkinson-hyperlegible-*.woff2) | SIL Open Font License 1.1; copyright Braille Institute of America | https://www.brailleinstitute.org/freefont/ and https://github.com/googlefonts/atkinson-hyperlegible |
 | OpenDyslexic | Bundled reader font for dyslexia support (fonts/opendyslexic-*.woff2) | SIL Open Font License 1.1 with font-specific reserved names; copyright OpenDyslexic contributors | https://opendyslexic.org/ and https://github.com/antijingoist/opendyslexic |
+| Pixelify Sans | Bundled optional Pixel Art theme font (fonts/pixelify-sans-*.woff2, variable, latin/latin-ext/cyrillic subsets) | SIL Open Font License 1.1; copyright The Pixelify Sans Project Authors | https://github.com/google/fonts/tree/main/ofl/pixelifysans |
 
 ## Translation, PDF, and OCR
 
@@ -40,6 +41,7 @@ https://github.com/Ironship/WordHunter/tree/WordHunter1.1.6
 | paddle-ocr-rs | 0.6.1, https://github.com/mg-chao/paddle-ocr-rs | Apache-2.0 |
 | PaddleOCR | Model architecture and upstream project, https://github.com/PaddlePaddle/PaddleOCR | Apache-2.0 |
 | PP-OCR ONNX model files | Pinned archive `Paddle.OCR.V5.zip` from the paddle-ocr-rs release page | Distributed with attribution to paddle-ocr-rs and PaddleOCR. The exact archive checksum is recorded in the build scripts and Flatpak manifest. |
+| PP-OCRv5 recognizer models (latin/eslav/el) | RapidAI/RapidOCR v3.6.0 on ModelScope (SHA256-pinned in the prepare scripts) | Apache-2.0; upstream model project https://github.com/RapidAI/RapidOCR |
 | ONNX Runtime | 1.22.0 | MIT; upstream third-party notices: https://github.com/microsoft/onnxruntime/blob/v1.22.0/ThirdPartyNotices.txt |
 | Dawn WebGPU runtime | bundled with ONNX Runtime 1.22.0 WebGPU | BSD-3-Clause; https://dawn.googlesource.com/dawn/+/refs/heads/main/LICENSE |
 | PDFium | Chromium build 7920 from pdfium-binaries | BSD-3-Clause for PDFium plus licenses of its bundled third-party components; source notice: https://pdfium.googlesource.com/pdfium/+/refs/heads/main/LICENSE |
