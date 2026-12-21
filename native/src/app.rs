@@ -1042,6 +1042,8 @@ pub struct WordHunterApp {
     onboarding_lang_draft: String,
     /// Non-empty when `store.load()` failed; blocks destructive saves until user acts.
     pub load_error: Option<String>,
+    /// True when classic Tauri Word Hunter was detected running on the same data folder.
+    legacy_tauri_warning: bool,
     /// Bumped whenever profile switches, data reloads/imports, or resets occur.
     pub reset_epoch: u64,
     /// Whether pixel font is currently installed (`install_system_fonts` starts false).
@@ -1679,17 +1681,7 @@ impl WordHunterApp {
         let (data, load_error) = match store.load() {
             Ok(d) => (d, None),
             Err(e) => {
-                eprintln!("failed to load native store: {e}");
-                #[cfg(not(target_os = "android"))]
-                {
-                    let _ = rfd::MessageDialog::new()
-                        .set_level(rfd::MessageLevel::Warning)
-                        .set_title("Word Hunter — Store Load Warning")
-                        .set_description(format!(
-                            "Could not load local data (starting in read-only recovery mode):\n\n{e}"
-                        ))
-                        .show();
-                }
+                crate::log_startup_error(&format!("failed to load native store: {e}"));
                 (crate::model::seed_data(), Some(e))
             }
         };
@@ -1710,7 +1702,9 @@ impl WordHunterApp {
         let restored_view = View::from_name(&ui_state.active_view).unwrap_or(View::Library);
         let initial_vocab_keys = snapshot_vocab_keys(&data);
         let mut reader = ReaderState::default();
-        if ui_state.pdf_zoom >= 0.75 && ui_state.pdf_zoom <= 3.0 {
+        if ui_state.pdf_zoom >= crate::views::reader::PDF_ZOOM_MIN
+            && ui_state.pdf_zoom <= crate::views::reader::PDF_ZOOM_MAX
+        {
             reader.pdf_zoom = ui_state.pdf_zoom;
         }
         if matches!(ui_state.pdf_view_mode.as_str(), "overlay" | "text") {
@@ -1737,6 +1731,8 @@ impl WordHunterApp {
             onboarding_locale_draft,
             onboarding_lang_draft,
             load_error,
+            legacy_tauri_warning: crate::LEGACY_TAURI_DETECTED
+                .load(std::sync::atomic::Ordering::Relaxed),
             reset_epoch: 1,
             last_pixel_font: false,
             last_ui_scale: 0.0,
@@ -4048,6 +4044,33 @@ impl eframe::App for WordHunterApp {
                     } else if unlock {
                         self.load_error = None;
                         self.set_status("Unlocked saving for current session.");
+                    }
+                }
+
+                // Warn when classic Tauri Word Hunter is also running on the shared data folder.
+                if self.legacy_tauri_warning {
+                    let mut dismiss = false;
+                    egui::Frame::new()
+                        .fill(tokens.panel_strong)
+                        .stroke(egui::Stroke::new(1.5, tokens.amber))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Classic Word Hunter (Tauri) is also running on the shared data folder. Close one copy before editing to avoid save conflicts.",
+                                    )
+                                    .color(tokens.amber),
+                                );
+                                if ui.button("Dismiss").clicked() {
+                                    dismiss = true;
+                                }
+                            });
+                        });
+                    ui.add_space(8.0);
+                    if dismiss {
+                        self.legacy_tauri_warning = false;
                     }
                 }
 

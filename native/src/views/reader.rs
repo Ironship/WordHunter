@@ -144,8 +144,8 @@ pub struct ReaderState {
     pub page: usize,
     pub page_text_id: Option<String>,
     pub page_wpp: i64,
-    /// PDF page-image zoom (production `readerPdfZoom`, session-only
-    /// here: 0.75..=3, step 0.15; not exported as a pref).
+    /// PDF page-image zoom (production `readerPdfZoom`, persisted in
+    /// `ui-state.json`: 0.25..=3.0, step 0.15; not exported as a pref).
     pub pdf_zoom: f64,
     /// PDF view mode: "overlay" (page image + page segment only) or
     /// "text" (clean text only, no page image); production
@@ -3364,10 +3364,14 @@ fn resolve_overlay_word_click(
     false
 }
 
-/// Production PDF zoom step/clamp (pdf-ocr-renderer.ts: step 0.15,
-/// range 0.75..=3); rounded to 0.05 steps to avoid float drift.
+/// Native PDF zoom bounds/step (allows zooming out to 25% per issue #300;
+/// rounded to 0.05 steps to avoid float drift).
+pub const PDF_ZOOM_MIN: f64 = 0.25;
+pub const PDF_ZOOM_MAX: f64 = 3.0;
+pub const PDF_ZOOM_STEP: f64 = 0.15;
+
 fn adjust_pdf_zoom(current: f64, delta: f64) -> f64 {
-    (((current + delta) * 20.0).round() / 20.0).clamp(0.75, 3.0)
+    (((current + delta) * 20.0).round() / 20.0).clamp(PDF_ZOOM_MIN, PDF_ZOOM_MAX)
 }
 
 /// Char range `[start, end)` of the 1-based PDF page segment in
@@ -3576,7 +3580,7 @@ fn show_pdf_ocr_viewer(
     playback_follow_changed: bool,
 ) -> (Option<egui::Rect>, Option<PdfToolbarAction>, bool) {
     let stage_w = (ui.available_width() - 24.0).max(240.0);
-    let zoom = (*pdf_zoom as f32).clamp(0.75, 3.0);
+    let zoom = (*pdf_zoom as f32).clamp(PDF_ZOOM_MIN as f32, PDF_ZOOM_MAX as f32);
     let ppp = ui.ctx().pixels_per_point();
     let stored_tex = stored_image_name
         .filter(|s| !s.trim().is_empty())
@@ -3636,7 +3640,7 @@ fn show_pdf_ocr_viewer(
         if let Some(texture) = &texture {
             let size = texture.resolution_vec2();
             if size.x > 0.0 && size.y > 0.0 {
-                let page_w = (stage_w * zoom).max(240.0);
+                let page_w = (stage_w * zoom).max(120.0);
                 let page_h = page_w * (size.y / size.x);
                 let left_pad = ((stage_w - page_w) * 0.5).max(0.0);
                 let sized = egui::load::SizedTexture::new(texture.id(), size);
@@ -3660,27 +3664,6 @@ fn show_pdf_ocr_viewer(
                                 .corner_radius(egui::CornerRadius::same(5))
                                 .sense(egui::Sense::click()),
                         );
-                        if image_response.hovered() {
-                            let wheel = ui.ctx().input(|i| {
-                                if i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.mac_cmd {
-                                    i.smooth_scroll_delta.y
-                                } else {
-                                    0.0
-                                }
-                            });
-                            if wheel > 0.0 {
-                                *pdf_zoom = adjust_pdf_zoom(*pdf_zoom, 0.15);
-                            } else if wheel < 0.0 {
-                                *pdf_zoom = adjust_pdf_zoom(*pdf_zoom, -0.15);
-                            }
-                        }
-                        if let Some(mt) = ui.ctx().input(|i| i.multi_touch()) {
-                            if image_response.rect.expand(48.0).contains(mt.center_pos)
-                                && (mt.zoom_delta - 1.0).abs() > 0.002
-                            {
-                                *pdf_zoom = (*pdf_zoom * f64::from(mt.zoom_delta)).clamp(0.75, 3.0);
-                            }
-                        }
                         if let Some(overlay) = overlay {
                             let rect = image_response.rect;
                             let page_w_src = if overlay.page_width > 0.0 {
@@ -3755,7 +3738,7 @@ fn show_pdf_ocr_viewer(
                                         _ => 1.0_f32,
                                     };
                                     let mark_h =
-                                        (word_rect.height() * 0.095 * thickness_mul).clamp(1.5, 4.0);
+                                        (word_rect.height() * 0.095 * thickness_mul).clamp(1.0, 4.0);
                                     let mark_bottom =
                                         word_rect.bottom() - (word_rect.height() * 0.03).min(1.5);
                                     let ul_rect = egui::Rect::from_min_max(
@@ -3866,6 +3849,31 @@ fn show_pdf_ocr_viewer(
         ui.add_space(16.0);
     });
     let viewport_rect = out.inner_rect;
+    if !reader_modal_open {
+        let zoom_factor = ui.ctx().input(|i| {
+            if let Some(mt) = i.multi_touch() {
+                if viewport_rect.expand(48.0).contains(mt.center_pos)
+                    && (mt.zoom_delta - 1.0).abs() > 0.002
+                {
+                    return Some(mt.zoom_delta);
+                }
+            }
+            let hovered = i
+                .pointer
+                .hover_pos()
+                .is_some_and(|p| viewport_rect.contains(p));
+            if hovered {
+                let zd = i.zoom_delta();
+                if (zd - 1.0).abs() > 0.002 {
+                    return Some(zd);
+                }
+            }
+            None
+        });
+        if let Some(zd) = zoom_factor {
+            *pdf_zoom = (*pdf_zoom * f64::from(zd)).clamp(PDF_ZOOM_MIN, PDF_ZOOM_MAX);
+        }
+    }
     let toolbar_w = 5.0 * 34.0 + 54.0 + 5.0 * 5.0 + 6.0;
     let mut action: Option<PdfToolbarAction> = None;
     let tb_order = if reader_modal_open {
@@ -3934,7 +3942,7 @@ fn show_pdf_ocr_viewer(
                             ui,
                             crate::svg_assets::UiIcon::Minus,
                             zoom_out_label,
-                            *pdf_zoom > 0.751,
+                            *pdf_zoom > PDF_ZOOM_MIN + 0.001,
                             tokens,
                         )
                         .clicked()
@@ -3969,7 +3977,7 @@ fn show_pdf_ocr_viewer(
                             ui,
                             crate::svg_assets::UiIcon::Plus,
                             zoom_in_label,
-                            *pdf_zoom < 2.999,
+                            *pdf_zoom < PDF_ZOOM_MAX - 0.001,
                             tokens,
                         )
                         .clicked()
@@ -4752,6 +4760,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             ctrl_g_pressed,
             ctrl_zoom_in,
             ctrl_zoom_out,
+            ctrl_zoom_reset,
         ) = ui.ctx().input(|i| {
             let m = &i.modifiers;
             let exact_ctrl = m.ctrl && !m.alt && !m.shift && !m.mac_cmd;
@@ -4771,6 +4780,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 ctrl_no_alt
                     && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
                 ctrl_no_alt && i.key_pressed(egui::Key::Minus),
+                ctrl_no_alt && !m.shift && i.key_pressed(egui::Key::Num0),
             )
         });
         if ctrl_b_pressed {
@@ -4779,15 +4789,33 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         if ctrl_g_pressed {
             app.reader.page_input_focus_pending = true;
         }
+        let pdf_overlay_active = is_pdf_source && app.reader.pdf_view_mode != "text";
         if ctrl_zoom_in {
-            app.data.prefs.reader_font_size =
-                (app.data.prefs.reader_font_size + 1.0).clamp(14.0, 28.0);
-            app.save_without_vocab_rev();
+            if pdf_overlay_active {
+                app.reader.pdf_zoom = adjust_pdf_zoom(app.reader.pdf_zoom, PDF_ZOOM_STEP);
+                app.ui_state.pdf_zoom = app.reader.pdf_zoom;
+                app.store.save_ui_state(&app.ui_state);
+            } else {
+                app.data.prefs.reader_font_size =
+                    (app.data.prefs.reader_font_size + 1.0).clamp(14.0, 28.0);
+                app.save_without_vocab_rev();
+            }
         }
         if ctrl_zoom_out {
-            app.data.prefs.reader_font_size =
-                (app.data.prefs.reader_font_size - 1.0).clamp(14.0, 28.0);
-            app.save_without_vocab_rev();
+            if pdf_overlay_active {
+                app.reader.pdf_zoom = adjust_pdf_zoom(app.reader.pdf_zoom, -PDF_ZOOM_STEP);
+                app.ui_state.pdf_zoom = app.reader.pdf_zoom;
+                app.store.save_ui_state(&app.ui_state);
+            } else {
+                app.data.prefs.reader_font_size =
+                    (app.data.prefs.reader_font_size - 1.0).clamp(14.0, 28.0);
+                app.save_without_vocab_rev();
+            }
+        }
+        if ctrl_zoom_reset && pdf_overlay_active {
+            app.reader.pdf_zoom = 1.0;
+            app.ui_state.pdf_zoom = app.reader.pdf_zoom;
+            app.store.save_ui_state(&app.ui_state);
         }
         if escape_pressed {
             if app.reader.bookmarks_modal_open {
@@ -8116,15 +8144,25 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 app.reader.pending_scroll_offset = Some(0.0);
                                             }
                                             Some(PdfToolbarAction::ZoomOut) => {
-                                                app.reader.pdf_zoom =
-                                                    adjust_pdf_zoom(app.reader.pdf_zoom, -0.15);
+                                                app.reader.pdf_zoom = adjust_pdf_zoom(
+                                                    app.reader.pdf_zoom,
+                                                    -PDF_ZOOM_STEP,
+                                                );
+                                                app.ui_state.pdf_zoom = app.reader.pdf_zoom;
+                                                app.store.save_ui_state(&app.ui_state);
                                             }
                                             Some(PdfToolbarAction::ZoomReset) => {
                                                 app.reader.pdf_zoom = 1.0;
+                                                app.ui_state.pdf_zoom = app.reader.pdf_zoom;
+                                                app.store.save_ui_state(&app.ui_state);
                                             }
                                             Some(PdfToolbarAction::ZoomIn) => {
-                                                app.reader.pdf_zoom =
-                                                    adjust_pdf_zoom(app.reader.pdf_zoom, 0.15);
+                                                app.reader.pdf_zoom = adjust_pdf_zoom(
+                                                    app.reader.pdf_zoom,
+                                                    PDF_ZOOM_STEP,
+                                                );
+                                                app.ui_state.pdf_zoom = app.reader.pdf_zoom;
+                                                app.store.save_ui_state(&app.ui_state);
                                             }
                                             None => {}
                                         }

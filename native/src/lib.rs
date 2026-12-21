@@ -775,6 +775,8 @@ fn select_wgpu_backends(power_preference: wgpu::PowerPreference) -> Option<wgpu:
 struct SingleInstanceGuard {
     #[cfg(windows)]
     _handle: usize,
+    #[cfg(windows)]
+    pid_path: Option<std::path::PathBuf>,
     #[cfg(unix)]
     path: std::path::PathBuf,
 }
@@ -783,16 +785,91 @@ struct SingleInstanceGuard {
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         #[cfg(windows)]
-        unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
-                self._handle as *mut core::ffi::c_void,
-            ));
+        {
+            if self._handle != 0 {
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(
+                        windows::Win32::Foundation::HANDLE(self._handle as *mut core::ffi::c_void),
+                    );
+                }
+            }
+            if let Some(pid_path) = self.pid_path.take() {
+                let _ = std::fs::remove_file(pid_path);
+            }
         }
         #[cfg(unix)]
         {
-            let _ = std::fs::remove_file(&self.path);
+            if !self.path.as_os_str().is_empty() {
+                let _ = std::fs::remove_file(&self.path);
+            }
         }
     }
+}
+
+pub(crate) static LEGACY_TAURI_DETECTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(target_os = "android"))]
+fn is_headless_isolated() -> bool {
+    std::env::var("WORDHUNTER_NATIVE_DATA")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+#[cfg(not(target_os = "android"))]
+fn startup_log_path() -> std::path::PathBuf {
+    store::default_production_dir().join("native-startup.log")
+}
+
+pub(crate) fn log_startup_error(msg: &str) {
+    eprintln!("{msg}");
+    #[cfg(not(target_os = "android"))]
+    {
+        use std::io::Write as _;
+        let path = startup_log_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(file, "[{secs} pid={}] {msg}", std::process::id());
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn show_startup_error(title: &str, message: &str) {
+    if is_headless_isolated() {
+        return;
+    }
+    let _ = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(title)
+        .set_description(message)
+        .show();
+}
+
+#[cfg(not(target_os = "android"))]
+fn install_startup_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log_startup_error(&format!("panic: {info}"));
+        default_hook(info);
+    }));
+}
+
+#[cfg(not(target_os = "android"))]
+enum SingleInstanceOutcome {
+    Acquired(SingleInstanceGuard),
+    AlreadyRunning,
+    Failed(String),
 }
 
 #[cfg(windows)]
@@ -1212,42 +1289,173 @@ pub(crate) fn apply_window_appearance(dark: bool, glass: bool, backdrop_id: u8, 
     true
 }
 
+#[cfg(windows)]
+fn focus_existing_native_window(expected_pid: Option<u32>) -> bool {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    struct Search {
+        expected_pid: Option<u32>,
+        self_pid: u32,
+        hwnd: HWND,
+    }
+
+    unsafe fn is_native_exe_pid(pid: u32) -> bool {
+        let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc_handle);
+        if !ok {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+        path.ends_with("\\wordhunter-native.exe")
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let search = &mut *(lparam.0 as *mut Search);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return windows::core::BOOL(1);
+        }
+        let mut wp = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut wp));
+        if wp == 0 || wp == search.self_pid {
+            return windows::core::BOOL(1);
+        }
+        let pid_matches = search.expected_pid.is_some_and(|p| p == wp);
+        if !pid_matches && !is_native_exe_pid(wp) {
+            return windows::core::BOOL(1);
+        }
+        if !IsIconic(hwnd).as_bool() {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err()
+                || (rect.right - rect.left) <= 120
+                || (rect.bottom - rect.top) <= 120
+            {
+                return windows::core::BOOL(1);
+            }
+        }
+        search.hwnd = hwnd;
+        windows::core::BOOL(0)
+    }
+
+    let mut search = Search {
+        expected_pid,
+        self_pid: std::process::id(),
+        hwnd: HWND::default(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut search as *mut Search as isize));
+        if !search.hwnd.0.is_null() {
+            if IsIconic(search.hwnd).as_bool() {
+                let _ = ShowWindow(search.hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(search.hwnd);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_legacy_tauri_running() -> bool {
+    unsafe {
+        use windows::core::w;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        if let Ok(h) = OpenMutexW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(SYNCHRONIZE),
+            false,
+            w!("com.wordhunter.app-sim"),
+        ) {
+            let _ = CloseHandle(h);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[cfg(not(target_os = "android"))]
-fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+fn acquire_single_instance() -> SingleInstanceOutcome {
     // Allow explicit isolated multi-instance smoke tests via WORDHUNTER_NATIVE_DATA.
-    if std::env::var("WORDHUNTER_NATIVE_DATA")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
-    {
+    if is_headless_isolated() {
         #[cfg(windows)]
-        return Some(SingleInstanceGuard { _handle: 0 });
+        return SingleInstanceOutcome::Acquired(SingleInstanceGuard {
+            _handle: 0,
+            pid_path: None,
+        });
         #[cfg(unix)]
-        return Some(SingleInstanceGuard {
+        return SingleInstanceOutcome::Acquired(SingleInstanceGuard {
             path: std::path::PathBuf::new(),
         });
     }
     #[cfg(windows)]
     unsafe {
         use windows::core::w;
-        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
         use windows::Win32::System::Threading::CreateMutexW;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+
+        let pid_path = std::env::temp_dir().join("wordhunter-native.pid");
+        let handle = match CreateMutexW(None, false, w!("Local\\WordHunterNativeSingleInstance")) {
+            Ok(h) => h,
+            Err(e) => {
+                return SingleInstanceOutcome::Failed(format!(
+                    "Could not create single-instance mutex: {e}"
+                ));
+            }
         };
-        let handle = CreateMutexW(None, false, w!("Local\\WordHunterNativeSingleInstance")).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            let hwnd = FindWindowW(None, w!("Word Hunter"));
-            if let Ok(h) = hwnd {
-                if !h.0.is_null() {
-                    let _ = ShowWindow(h, SW_RESTORE);
-                    let _ = SetForegroundWindow(h);
+            let _ = CloseHandle(handle);
+            let self_pid = std::process::id();
+            let expected_pid = std::fs::read_to_string(&pid_path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|&p| p != 0 && p != self_pid);
+            let mut focused = false;
+            for attempt in 0..6 {
+                if focus_existing_native_window(expected_pid) {
+                    focused = true;
+                    break;
+                }
+                if attempt < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
                 }
             }
-            let _ = windows::Win32::Foundation::CloseHandle(handle);
-            return None;
+            if !focused {
+                let detail = match expected_pid {
+                    Some(pid) => format!(
+                        "Another Word Hunter Native process (wordhunter-native.exe, PID {pid}) is already running in the background without a visible window yet.\n\nWait a moment for it to finish loading, or end it in Task Manager -> Details and try again."
+                    ),
+                    None => "Another Word Hunter Native process (wordhunter-native.exe) is already running in the background without a visible window yet.\n\nWait a moment for it to finish loading, or end it in Task Manager -> Details and try again.".to_string(),
+                };
+                log_startup_error(&format!("single-instance conflict: {detail}"));
+                show_startup_error("Word Hunter is already running", &detail);
+            }
+            return SingleInstanceOutcome::AlreadyRunning;
         }
-        Some(SingleInstanceGuard {
+        let _ = std::fs::write(&pid_path, format!("{}", std::process::id()));
+        SingleInstanceOutcome::Acquired(SingleInstanceGuard {
             _handle: handle.0 as usize,
+            pid_path: Some(pid_path),
         })
     }
     #[cfg(unix)]
@@ -1261,62 +1469,28 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
         if let Ok(pid_str) = std::fs::read_to_string(&lock_path) {
             if let Ok(pid) = pid_str.trim().parse::<u32>() {
                 if std::path::Path::new(&format!("/proc/{pid}")).exists() {
-                    return None;
+                    return SingleInstanceOutcome::AlreadyRunning;
                 }
             }
         }
         let _ = std::fs::write(&lock_path, format!("{}", std::process::id()));
-        Some(SingleInstanceGuard { path: lock_path })
+        SingleInstanceOutcome::Acquired(SingleInstanceGuard { path: lock_path })
     }
 }
 
-/// Desktop entry point (called by the thin binary in `main.rs`).
-pub fn run_desktop() -> eframe::Result {
-    #[cfg(not(target_os = "android"))]
-    let _single_instance = match acquire_single_instance() {
-        Some(g) => g,
-        None => {
-            eprintln!("Word Hunter Native is already running.");
-            return Ok(());
-        }
-    };
-    #[cfg(not(target_os = "android"))]
-    let _ = ctrlc::set_handler(|| {
-        store::flush_global_writer();
-        std::process::exit(0);
-    });
-    #[cfg(not(target_os = "android"))]
-    let (renderer, power_preference, wgpu_backends) = {
-        let local_meta = store::load_local_meta();
-        let requested = std::env::var("WORDHUNTER_NATIVE_RENDERER")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or(local_meta.graphics_renderer);
-        let pref = wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
-        let (r, backends) = match requested.trim().to_ascii_lowercase().as_str() {
-            "glow" | "gl" | "opengl" => (eframe::Renderer::Glow, wgpu::Backends::empty()),
-            _ => {
-                if let Some(b) = select_wgpu_backends(pref) {
-                    (eframe::Renderer::Wgpu, b)
-                } else {
-                    eprintln!("wgpu adapter unavailable; falling back to OpenGL (Glow)");
-                    (eframe::Renderer::Glow, wgpu::Backends::empty())
-                }
-            }
-        };
-        (r, pref, backends)
-    };
-    #[cfg(target_os = "android")]
-    let renderer = eframe::Renderer::Glow;
+#[cfg(not(target_os = "android"))]
+fn build_native_options(
+    renderer: eframe::Renderer,
+    power_preference: wgpu::PowerPreference,
+    wgpu_backends: wgpu::Backends,
+) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1240.0, 820.0])
         .with_min_inner_size([380.0, 520.0])
         .with_title("Word Hunter");
-    #[cfg(not(target_os = "android"))]
     if renderer == eframe::Renderer::Wgpu {
         viewport = viewport.with_transparent(true);
     }
-    #[cfg(not(target_os = "android"))]
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -1324,13 +1498,12 @@ pub fn run_desktop() -> eframe::Result {
     if let Some((x, y)) = preferred_monitor::position(1240.0, 820.0) {
         viewport = viewport.with_position(egui::pos2(x, y));
     }
-    #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         viewport,
         renderer,
+        run_and_return: true,
         ..Default::default()
     };
-    #[cfg(not(target_os = "android"))]
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) =
         options.wgpu_options.wgpu_setup
     {
@@ -1343,11 +1516,15 @@ pub fn run_desktop() -> eframe::Result {
                     .unwrap_or(wgpu::Dx12SwapchainKind::DxgiFromVisual);
         }
     }
+    options
+}
+
+#[cfg(not(target_os = "android"))]
+fn launch_eframe(options: eframe::NativeOptions) -> eframe::Result {
     eframe::run_native(
         "com.wordhunter.native",
         options,
         Box::new(|cc| {
-            #[cfg(not(target_os = "android"))]
             if let Some(rs) = cc.wgpu_render_state.as_ref() {
                 let info = rs.adapter.get_info();
                 #[cfg(windows)]
@@ -1376,6 +1553,101 @@ pub fn run_desktop() -> eframe::Result {
             Ok(Box::new(app::WordHunterApp::new()))
         }),
     )
+}
+
+/// Desktop entry point (called by the thin binary in `main.rs`).
+pub fn run_desktop() -> eframe::Result {
+    #[cfg(not(target_os = "android"))]
+    install_startup_panic_hook();
+    #[cfg(not(target_os = "android"))]
+    let _single_instance = match acquire_single_instance() {
+        SingleInstanceOutcome::Acquired(g) => g,
+        SingleInstanceOutcome::AlreadyRunning => {
+            log_startup_error("Word Hunter Native is already running.");
+            return Ok(());
+        }
+        SingleInstanceOutcome::Failed(err) => {
+            log_startup_error(&err);
+            show_startup_error("Word Hunter could not start", &err);
+            return Ok(());
+        }
+    };
+    #[cfg(windows)]
+    if !is_headless_isolated() && is_legacy_tauri_running() {
+        LEGACY_TAURI_DETECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        log_startup_error(
+            "Detected running classic Tauri Word Hunter (com.wordhunter.app-sim) sharing the same data folder.",
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = ctrlc::set_handler(|| {
+        store::flush_global_writer();
+        std::process::exit(0);
+    });
+    #[cfg(not(target_os = "android"))]
+    {
+        let local_meta = store::load_local_meta();
+        let requested = std::env::var("WORDHUNTER_NATIVE_RENDERER")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(local_meta.graphics_renderer);
+        let power_preference =
+            wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
+        let (renderer, wgpu_backends) = match requested.trim().to_ascii_lowercase().as_str() {
+            "glow" | "gl" | "opengl" => (eframe::Renderer::Glow, wgpu::Backends::empty()),
+            _ => {
+                if let Some(b) = select_wgpu_backends(power_preference) {
+                    (eframe::Renderer::Wgpu, b)
+                } else {
+                    log_startup_error("wgpu adapter unavailable; falling back to OpenGL (Glow)");
+                    (eframe::Renderer::Glow, wgpu::Backends::empty())
+                }
+            }
+        };
+        let mut result = launch_eframe(build_native_options(
+            renderer,
+            power_preference,
+            wgpu_backends,
+        ));
+        if let Err(ref wgpu_err) = result {
+            if renderer == eframe::Renderer::Wgpu {
+                log_startup_error(&format!(
+                    "wgpu startup failed ({wgpu_err}); retrying with OpenGL (Glow)"
+                ));
+                result = launch_eframe(build_native_options(
+                    eframe::Renderer::Glow,
+                    power_preference,
+                    wgpu::Backends::empty(),
+                ));
+            }
+        }
+        if let Err(ref err) = result {
+            log_startup_error(&format!("startup failed: {err}"));
+            show_startup_error(
+                "Word Hunter could not start",
+                &format!(
+                    "Word Hunter could not start:\n\n{err}\n\nDiagnostic log:\n{}",
+                    startup_log_path().display()
+                ),
+            );
+        }
+        result
+    }
+    #[cfg(target_os = "android")]
+    {
+        let options = eframe::NativeOptions {
+            renderer: eframe::Renderer::Glow,
+            ..Default::default()
+        };
+        eframe::run_native(
+            "com.wordhunter.native",
+            options,
+            Box::new(|cc| {
+                install_system_fonts(&cc.egui_ctx);
+                Ok(Box::new(app::WordHunterApp::new()))
+            }),
+        )
+    }
 }
 
 /// Android entry point, called by `android-activity` (via winit's
