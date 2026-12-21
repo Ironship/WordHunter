@@ -37,6 +37,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.2.1" date="2026-12-21">
+      <description>
+        <ul>
+          <li>Allow zooming PDF OCR pages out to 25% with persistent zoom and fixed Ctrl+wheel / keyboard zoom.</li>
+          <li>Automatically turn pages and scroll to follow spoken TTS words during playback.</li>
+          <li>Harden Windows startup with automatic Wgpu-to-Glow fallback, startup logging, and safer single-instance detection.</li>
+          <li>Simplify CI, release, and packaging GitHub Actions workflows.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.2.0" date="2026-12-21">
       <description>
         <ul>

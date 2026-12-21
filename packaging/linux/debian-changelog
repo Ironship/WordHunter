@@ -1,3 +1,12 @@
+word-hunter (1.2.1) unstable; urgency=medium
+
+  * Allow zooming PDF OCR pages out to 25% with persistent zoom and fixed Ctrl+wheel / keyboard zoom.
+  * Automatically turn pages and scroll to follow spoken TTS words during playback.
+  * Harden Windows startup with automatic Wgpu-to-Glow fallback, startup logging, and safer single-instance detection.
+  * Simplify CI, release, and packaging GitHub Actions workflows.
+
+ -- Word Hunter maintainers <maintainers@wordhunter.app>  Mon, 21 Dec 2026 12:00:00 +0000
+
 word-hunter (1.2.0) unstable; urgency=medium
 
   * Switch Word Hunter to the standalone native Rust/egui client with GPU acceleration and OpenGL fallback.

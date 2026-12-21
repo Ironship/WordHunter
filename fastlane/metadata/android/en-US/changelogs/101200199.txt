@@ -1,0 +1,3 @@
+Word Hunter 1.2.1
+
+Patch release with PDF OCR zoom down to 25%, automatic TTS page/viewport follow during playback, Windows startup hardening with Wgpu-to-Glow fallback and diagnostic logging, and simplified release automation.
