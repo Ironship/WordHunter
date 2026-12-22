@@ -70,13 +70,16 @@ fn fetch_ai_models(endpoint: &str, api_key: &str) -> Result<Vec<String>, String>
         .timeout(std::time::Duration::from_secs(15))
         .redirects(0)
         .build();
-    let mut req = agent.get(&url);
+    let mut req = agent
+        .get(&url)
+        .set("User-Agent", concat!("WordHunter/", env!("CARGO_PKG_VERSION")))
+        .set("Accept", "application/json");
     if !api_key.trim().is_empty() {
         req = req.set("Authorization", &format!("Bearer {}", api_key.trim()));
     }
     let resp = req
         .call()
-        .map_err(|e| format!("Failed to fetch models from {url}: {e}"))?;
+        .map_err(|e| format!("Failed to fetch models from {url}: {}", crate::app::format_ureq_ai_error(e, 200)))?;
     let mut raw = Vec::new();
     std::io::Read::read_to_end(
         &mut std::io::Read::take(resp.into_reader(), 2 * 1024 * 1024 + 1),
@@ -88,17 +91,40 @@ fn fetch_ai_models(endpoint: &str, api_key: &str) -> Result<Vec<String>, String>
     }
     let json: serde_json::Value =
         serde_json::from_slice(&raw).map_err(|e| format!("Invalid JSON response: {e}"))?;
-    let mut ids: Vec<String> = json
-        .get("data")
-        .and_then(|d| d.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.get("id").and_then(|id| id.as_str()))
+    let is_chat_completions = crate::app::normalize_ai_chat_endpoint(endpoint)
+        .ends_with("/chat/completions");
+    let mut all_ids: Vec<String> = Vec::new();
+    let mut chat_ids: Vec<String> = Vec::new();
+    if let Some(arr) = json.get("data").and_then(|d| d.as_array()) {
+        for item in arr {
+            let Some(id) = item
+                .get("id")
+                .and_then(|id| id.as_str())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty() && s.len() <= 300)
-                .collect()
-        })
-        .unwrap_or_default();
+            else {
+                continue;
+            };
+            let excluded_by_type = item
+                .get("type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| !t.eq_ignore_ascii_case("chat"));
+            let excluded_by_api = is_chat_completions
+                && item
+                    .get("recommended_api")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|api| !api.eq_ignore_ascii_case("chat-completions"));
+            if !excluded_by_type && !excluded_by_api {
+                chat_ids.push(id.clone());
+            }
+            all_ids.push(id);
+        }
+    }
+    let mut ids = if chat_ids.is_empty() {
+        all_ids
+    } else {
+        chat_ids
+    };
     ids.sort();
     ids.dedup();
     if ids.is_empty() {
@@ -296,6 +322,7 @@ fn section_card<F: FnOnce(&mut egui::Ui)>(
             .corner_radius(egui::CornerRadius::same(if tokens.glass { 10 } else { 8 }))
             .inner_margin(egui::Margin::same(18))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(
                     egui::RichText::new(heading.to_string())
                         .strong()
@@ -308,6 +335,7 @@ fn section_card<F: FnOnce(&mut egui::Ui)>(
             })
     } else {
         crate::app::card_frame(&tokens, 8, egui::Margin::same(18)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(
                 egui::RichText::new(heading.to_string())
                     .strong()
@@ -355,8 +383,27 @@ fn label_row<F: FnOnce(&mut egui::Ui)>(
     ui.add_space(6.0);
 }
 
+fn stacked_row<F: FnOnce(&mut egui::Ui)>(
+    ui: &mut egui::Ui,
+    tokens: ThemeTokens,
+    label: &str,
+    control: F,
+) {
+    ui.vertical(|ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            egui::RichText::new(label.to_string())
+                .size(14.5)
+                .color(tokens.ink),
+        );
+        ui.add_space(4.0);
+        control(ui);
+    });
+    ui.add_space(8.0);
+}
+
 fn muted_note(ui: &mut egui::Ui, tokens: ThemeTokens, text: String) {
-    ui.label(egui::RichText::new(text).small().color(tokens.muted));
+    ui.add(egui::Label::new(egui::RichText::new(text).small().color(tokens.muted)).wrap());
 }
 
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
@@ -2132,37 +2179,32 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
                 if app.data.prefs.ai_explanations_enabled {
-                    label_row(ui, tokens, &app.t("settings.aiEndpoint"), |ui| {
+                    stacked_row(ui, tokens, &app.t("settings.aiEndpoint"), |ui| {
                         let mut draft = ai_endpoint_draft()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         let buf = draft.get_or_insert_with(|| app.data.prefs.ai_endpoint.clone());
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                let field_w = (ui.available_width() - 72.0).clamp(160.0, 320.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(buf)
-                                        .desired_width(field_w)
-                                        .hint_text("https://api.openai.com/v1/chat/completions"),
-                                );
-                                if ui
-                                    .button("Ollama")
-                                    .on_hover_text(app.t("settings.aiOllamaTooltip"))
-                                    .clicked()
-                                {
-                                    *buf = "http://localhost:11434/v1/chat/completions".to_string();
-                                }
-                            });
-                            ui.label(
-                                egui::RichText::new(app.t("settings.aiOllamaHint"))
-                                .small()
-                                .color(tokens.muted),
+                        ui.horizontal(|ui| {
+                            let field_w = (ui.available_width() - 88.0).clamp(160.0, 560.0);
+                            ui.add(
+                                egui::TextEdit::singleline(buf)
+                                    .desired_width(field_w)
+                                    .hint_text("https://api.openai.com/v1/chat/completions"),
                             );
+                            if ui
+                                .button("Ollama")
+                                .on_hover_text(app.t("settings.aiOllamaTooltip"))
+                                .clicked()
+                            {
+                                *buf = "http://localhost:11434/v1/chat/completions".to_string();
+                            }
                         });
                         endpoint_typed = buf.clone();
                         drop(draft);
+                        ui.add_space(3.0);
+                        muted_note(ui, tokens, app.t("settings.aiOllamaHint"));
                     });
-                    label_row(ui, tokens, &app.t("settings.aiModel"), |ui| {
+                    stacked_row(ui, tokens, &app.t("settings.aiModel"), |ui| {
                         // Poll in-flight AI model discovery worker and persist cache.
                         let mut fetched_cache: Option<(String, Vec<String>)> = None;
                         let (loading, models_for_cur, err_msg) = {
@@ -2211,116 +2253,130 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                         let mut draft = ai_model_draft().lock().unwrap_or_else(|e| e.into_inner());
                         let buf = draft.get_or_insert_with(|| app.data.prefs.ai_model.clone());
-                        ui.add(
-                            egui::TextEdit::singleline(buf)
-                                .desired_width(ui.available_width().min(220.0).max(120.0))
-                                .hint_text(app.t("settings.aiModelPlaceholder")),
-                        );
-                        model_typed = buf.clone();
-                        let fetch_label = if loading {
-                            app.t("settings.aiModelsLoading")
-                        } else {
-                            app.t("settings.aiModelsRefresh")
-                        };
-                        let can_fetch = !loading && !endpoint_typed.trim().is_empty();
-                        if ui
-                            .add_enabled(can_fetch, egui::Button::new(fetch_label))
-                            .clicked()
-                        {
-                            let ep = endpoint_typed.trim().to_string();
-                            let draft_key = ai_api_key_draft()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clone();
-                            let same_host = ai_host(&ep)
-                                .zip(ai_host(&app.data.prefs.ai_endpoint))
-                                .is_some_and(|(a, b)| a == b);
-                            let key = match draft_key {
-                                Some(typed) if typed != app.data.prefs.ai_api_key => typed,
-                                _ if same_host => app.data.prefs.ai_api_key.clone(),
-                                _ => String::new(),
-                            };
-                            if !crate::app::is_safe_ai_endpoint(&ai_models_url(&ep)) {
-                                app.set_status(app.t("settings.aiUnsafeEndpoint"));
-                            } else {
-                                let (tx, rx) = mpsc::channel();
-                                {
-                                    let mut st =
-                                        ai_models_state().lock().unwrap_or_else(|e| e.into_inner());
-                                    st.for_endpoint = ep.clone();
-                                    st.loading = true;
-                                    st.error = None;
-                                    st.models.clear();
-                                    st.rx = Some(rx);
-                                }
-                                std::thread::spawn(move || {
-                                    let _ = tx.send(fetch_ai_models(&ep, &key));
-                                });
-                                ui.ctx().request_repaint_after_secs(0.2);
-                            }
-                        }
-                        if !models_for_cur.is_empty() {
-                            let mut filter = ai_model_filter_draft()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
+                        ui.horizontal(|ui| {
+                            let field_w = (ui.available_width() - 164.0).clamp(160.0, 440.0);
                             ui.add(
-                                egui::TextEdit::singleline(&mut *filter)
-                                    .desired_width(140.0)
-                                    .hint_text(tr(
-                                        app,
-                                        "settings.aiModelsSearch",
-                                        "Search models by phrase",
-                                    )),
+                                egui::TextEdit::singleline(buf)
+                                    .desired_width(field_w)
+                                    .hint_text(app.t("settings.aiModelPlaceholder")),
                             );
-                            let q = filter.trim().to_lowercase();
-                            drop(filter);
-                            let filtered: Vec<&String> = models_for_cur
-                                .iter()
-                                .filter(|m| q.is_empty() || m.to_lowercase().contains(&q))
-                                .collect();
-                            let mut picked: Option<String> = None;
-                            egui::ComboBox::from_id_salt("settings-ai-model-picked")
-                                .selected_text(app.t("settings.aiPickModel"))
-                                .show_ui(ui, |ui| {
-                                    if filtered.is_empty() {
-                                        ui.label(tr(
-                                            app,
-                                            "settings.aiModelsNoResults",
-                                            "No models match this search.",
-                                        ));
-                                    } else {
-                                        for m in filtered {
-                                            if ui.selectable_label(*buf == *m, m).clicked() {
-                                                picked = Some(m.clone());
-                                            }
-                                        }
-                                    }
-                                });
-                            if let Some(m) = picked {
-                                *buf = m.clone();
-                                model_typed = m.clone();
-                                app.data.prefs.ai_endpoint = endpoint_typed.clone();
-                                app.data.prefs.ai_model = m;
-                                if let Some(k) = ai_api_key_draft()
+                            model_typed = buf.clone();
+                            let fetch_label = if loading {
+                                app.t("settings.aiModelsLoading")
+                            } else {
+                                app.t("settings.aiModelsRefresh")
+                            };
+                            let can_fetch = !loading && !endpoint_typed.trim().is_empty();
+                            if ui
+                                .add_enabled(can_fetch, egui::Button::new(fetch_label))
+                                .clicked()
+                            {
+                                let ep = endpoint_typed.trim().to_string();
+                                let draft_key = ai_api_key_draft()
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .clone()
-                                {
-                                    app.data.prefs.ai_api_key = k;
+                                    .clone();
+                                let same_host = ai_host(&ep)
+                                    .zip(ai_host(&app.data.prefs.ai_endpoint))
+                                    .is_some_and(|(a, b)| a == b);
+                                let key = match draft_key {
+                                    Some(typed) if typed != app.data.prefs.ai_api_key => typed,
+                                    _ if same_host => app.data.prefs.ai_api_key.clone(),
+                                    _ => String::new(),
+                                };
+                                if !crate::app::is_safe_ai_endpoint(&ai_models_url(&ep)) {
+                                    app.set_status(app.t("settings.aiUnsafeEndpoint"));
+                                } else {
+                                    let (tx, rx) = mpsc::channel();
+                                    {
+                                        let mut st = ai_models_state()
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        st.for_endpoint = ep.clone();
+                                        st.loading = true;
+                                        st.error = None;
+                                        st.models.clear();
+                                        st.rx = Some(rx);
+                                    }
+                                    std::thread::spawn(move || {
+                                        let _ = tx.send(fetch_ai_models(&ep, &key));
+                                    });
+                                    ui.ctx().request_repaint_after_secs(0.2);
                                 }
-                                app.save();
                             }
+                        });
+                        if !models_for_cur.is_empty() {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let mut filter = ai_model_filter_draft()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut *filter)
+                                        .desired_width(220.0_f32.min(ui.available_width()))
+                                        .hint_text(tr(
+                                            app,
+                                            "settings.aiModelsSearch",
+                                            "Search models by phrase",
+                                        )),
+                                );
+                                let q = filter.trim().to_lowercase();
+                                drop(filter);
+                                let filtered: Vec<&String> = models_for_cur
+                                    .iter()
+                                    .filter(|m| q.is_empty() || m.to_lowercase().contains(&q))
+                                    .collect();
+                                let mut picked: Option<String> = None;
+                                egui::ComboBox::from_id_salt("settings-ai-model-picked")
+                                    .width(260.0_f32.min(ui.available_width()))
+                                    .selected_text(app.t("settings.aiPickModel"))
+                                    .show_ui(ui, |ui| {
+                                        if filtered.is_empty() {
+                                            ui.label(tr(
+                                                app,
+                                                "settings.aiModelsNoResults",
+                                                "No models match this search.",
+                                            ));
+                                        } else {
+                                            for m in filtered {
+                                                if ui.selectable_label(*buf == *m, m).clicked() {
+                                                    picked = Some(m.clone());
+                                                }
+                                            }
+                                        }
+                                    });
+                                if let Some(m) = picked {
+                                    *buf = m.clone();
+                                    model_typed = m.clone();
+                                    app.data.prefs.ai_endpoint = endpoint_typed.clone();
+                                    app.data.prefs.ai_model = m;
+                                    if let Some(k) = ai_api_key_draft()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone()
+                                    {
+                                        app.data.prefs.ai_api_key = k;
+                                    }
+                                    app.save();
+                                }
+                            });
                         }
                         drop(draft);
                         if let Some(err) = err_msg {
-                            ui.label(egui::RichText::new(err).small().color(tokens.red));
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(err).small().color(tokens.red),
+                                )
+                                .wrap(),
+                            );
                         }
                     });
-                    label_row(ui, tokens, &app.t("settings.aiApiKey"), |ui| {
+                    stacked_row(ui, tokens, &app.t("settings.aiApiKey"), |ui| {
                         let mut draft =
                             ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner());
                         let buf = draft.get_or_insert_with(|| app.data.prefs.ai_api_key.clone());
-                        let field_w = ui.available_width().min(320.0);
+                        let field_w = ui.available_width().clamp(160.0, 520.0);
                         ui.add(
                             egui::TextEdit::singleline(buf)
                                 .desired_width(field_w)
@@ -2337,6 +2393,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         app.save();
                         app.set_status(app.t("settings.aiSaved"));
                     }
+                    ui.add_space(8.0);
                     // Auto-trigger AI explanations for words without one
                     // (production `aiExplanationAutoTrigger`, default off).
                     label_row(ui, tokens, &app.t("settings.aiAutoTrigger"), |ui| {

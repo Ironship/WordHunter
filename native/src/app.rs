@@ -1504,6 +1504,47 @@ pub(crate) fn ai_explain_worker(
     ai_explain_worker_with_image(endpoint, model, api_key, effort, system, user, None, tx);
 }
 
+pub(crate) fn extract_ai_error_detail(raw: &str, max_chars: usize) -> String {
+    let extracted = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .or_else(|| value.get("error").and_then(|v| v.as_str()))
+                .or_else(|| value.get("message").and_then(|v| v.as_str()))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| raw.trim().to_string());
+    let collapsed = extracted
+        .replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+pub(crate) fn format_ureq_ai_error(err: ureq::Error, max_chars: usize) -> String {
+    match err {
+        ureq::Error::Status(code, response) => {
+            let body = response.into_string().unwrap_or_default();
+            let detail = extract_ai_error_detail(&body, max_chars);
+            if detail.is_empty() {
+                format!("HTTP {code}")
+            } else {
+                format!("HTTP {code}: {detail}")
+            }
+        }
+        ureq::Error::Transport(t) => format!("AI endpoint unreachable: {t}"),
+    }
+}
+
 pub(crate) fn ai_explain_worker_with_image(
     endpoint: &str,
     model: &str,
@@ -1525,7 +1566,11 @@ pub(crate) fn ai_explain_worker_with_image(
             .timeout(std::time::Duration::from_secs(180))
             .redirects(0)
             .build();
-        let make_body = |with_img: bool| -> String {
+        let make_body = |with_img: bool,
+                         include_temperature: bool,
+                         use_max_completion_tokens: bool,
+                         include_effort: bool|
+         -> String {
             let user_content = if with_img {
                 if let Some(url) = image_data_url {
                     serde_json::json!([
@@ -1544,12 +1589,18 @@ pub(crate) fn ai_explain_worker_with_image(
                     {"role": "system", "content": system},
                     {"role": "user", "content": user_content},
                 ],
-                "temperature": 0.2,
-                "max_tokens": 1500,
                 "stream": true,
             });
+            if include_temperature {
+                body["temperature"] = serde_json::json!(0.2);
+            }
+            if use_max_completion_tokens {
+                body["max_completion_tokens"] = serde_json::json!(1500);
+            } else {
+                body["max_tokens"] = serde_json::json!(1500);
+            }
             let effort = effort.trim();
-            if ["minimal", "low", "medium", "high", "max"].contains(&effort) {
+            if include_effort && ["minimal", "low", "medium", "high", "max"].contains(&effort) {
                 body["reasoning_effort"] = serde_json::json!(effort);
             }
             body.to_string()
@@ -1557,6 +1608,7 @@ pub(crate) fn ai_explain_worker_with_image(
         let send = |payload: String| {
             let mut request = agent
                 .post(&normalized)
+                .set("User-Agent", concat!("WordHunter/", env!("CARGO_PKG_VERSION")))
                 .set("Content-Type", "application/json");
             let trimmed_key = api_key.trim();
             if !trimmed_key.is_empty() {
@@ -1564,15 +1616,38 @@ pub(crate) fn ai_explain_worker_with_image(
             }
             request.send_string(&payload)
         };
-        let response = match send(make_body(image_data_url.is_some())) {
-            Ok(resp) => resp,
+        let initial_resp = match send(make_body(image_data_url.is_some(), true, false, true)) {
+            Ok(resp) => Ok(resp),
             Err(ureq::Error::Status(code, _))
                 if image_data_url.is_some() && matches!(code, 400 | 415 | 422) =>
             {
                 // Transparent fallback to text-only when the server rejects multimodal parts.
-                send(make_body(false)).map_err(|e| e.to_string())?
+                send(make_body(false, true, false, true))
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => Err(e),
+        };
+        let response = match initial_resp {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(code2, resp2)) if matches!(code2, 400 | 422) => {
+                let body_text = resp2.into_string().unwrap_or_default();
+                let lower = body_text.to_ascii_lowercase();
+                let drop_temp = lower.contains("temperature");
+                let swap_max = lower.contains("max_completion_tokens")
+                    || (lower.contains("max_tokens") && lower.contains("unsupported"));
+                let drop_effort = !effort.trim().is_empty() && lower.contains("reasoning_effort");
+                if drop_temp || swap_max || drop_effort {
+                    send(make_body(false, !drop_temp, swap_max, !drop_effort))
+                        .map_err(|e| format_ureq_ai_error(e, 240))?
+                } else {
+                    let detail = extract_ai_error_detail(&body_text, 240);
+                    return Err(if detail.is_empty() {
+                        format!("HTTP {code2}")
+                    } else {
+                        format!("HTTP {code2}: {detail}")
+                    });
+                }
+            }
+            Err(e) => return Err(format_ureq_ai_error(e, 240)),
         };
         let content_type = response.content_type().to_string();
         if content_type.contains("text/event-stream") {
@@ -1592,6 +1667,14 @@ pub(crate) fn ai_explain_worker_with_image(
                     continue;
                 }
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(data) {
+                    if value.get("error").is_some() {
+                        let detail = extract_ai_error_detail(data, 240);
+                        return Err(if detail.is_empty() {
+                            "AI endpoint returned an error".to_string()
+                        } else {
+                            detail
+                        });
+                    }
                     if let Some(delta) = value
                         .pointer("/choices/0/delta/content")
                         .and_then(|c| c.as_str())
@@ -1607,6 +1690,9 @@ pub(crate) fn ai_explain_worker_with_image(
                     }
                 }
             }
+            if full.trim().is_empty() {
+                return Err("AI endpoint returned no explanation".to_string());
+            }
             return Ok(full);
         }
         let mut text = String::new();
@@ -1616,11 +1702,20 @@ pub(crate) fn ai_explain_worker_with_image(
             .read_to_string(&mut text)
             .map_err(|e| e.to_string())?;
         let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        if value.get("error").is_some() {
+            let detail = extract_ai_error_detail(&text, 240);
+            return Err(if detail.is_empty() {
+                "AI endpoint returned an error".to_string()
+            } else {
+                detail
+            });
+        }
         value
             .pointer("/choices/0/message/content")
             .and_then(|content| content.as_str())
+            .filter(|content| !content.trim().is_empty())
             .map(|content| content.to_string())
-            .ok_or_else(|| "AI response had no choices[0].message.content".to_string())
+            .ok_or_else(|| "AI endpoint returned no explanation".to_string())
     };
     match run() {
         Ok(text) => {
