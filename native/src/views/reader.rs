@@ -1628,6 +1628,26 @@ fn translate_lmstudio(
 /// are filled here. DeepL without a key is not queued (production's
 /// `canUseTranslationProvider` gate) — the manual button still surfaces
 /// the "set a key" error.
+fn ai_explanation_cache_key(
+    prefs: &crate::model::Prefs,
+    lang: &str,
+    key: &str,
+    reply_lang: &str,
+    context: &str,
+) -> String {
+    let ep = prefs.ai_endpoint.trim();
+    let model = if prefs.ai_model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        prefs.ai_model.trim()
+    };
+    let effort = prefs.ai_explanation_effort.trim();
+    format!(
+        "{ep}|{model}|{effort}|{lang}|{key}|{reply_lang}|{}",
+        context.trim()
+    )
+}
+
 pub(crate) fn effective_translation_target(prefs: &crate::model::Prefs) -> String {
     let raw = if !prefs.translation_target_language.trim().is_empty() {
         prefs.translation_target_language.trim()
@@ -5650,7 +5670,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             .and_then(|p| p.vocab.get(k))
                             .map(|e| e.primary_context().trim().to_string())
                             .unwrap_or_default();
-                        let cache_key = format!("{l}|{k}|{reply_lang}|{ctx_text}");
+                        let cache_key =
+                            ai_explanation_cache_key(&app.data.prefs, l, k, &reply_lang, &ctx_text);
                         if app.ui_state.ai_explanation_cache.len() >= 300 {
                             if let Some(oldest) =
                                 app.ui_state.ai_explanation_cache.keys().next().cloned()
@@ -5687,7 +5708,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
             Err(mpsc::TryRecvError::Empty) => {
                 app.reader.ai_receiver = Some(rx);
-                ui.ctx().request_repaint();
+                ui.ctx().request_repaint_after_secs(0.08);
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 app.reader.ai_loading = false;
@@ -14042,7 +14063,8 @@ fn show_word_panel(
             app.set_status(msg);
         } else if !app.reader.ai_loading {
             let reply_lang = effective_translation_target(&app.data.prefs);
-            let cache_key = format!("{lang}|{key}|{reply_lang}|{}", context.trim());
+            let cache_key =
+                ai_explanation_cache_key(&app.data.prefs, lang, &key, &reply_lang, &context);
             if let Some(cached) = app.ui_state.ai_explanation_cache.get(&cache_key).cloned() {
                 app.reader.ai_text = Some(cached);
                 app.reader.ai_for_key = Some(key.clone());

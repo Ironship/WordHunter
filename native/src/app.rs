@@ -1545,6 +1545,45 @@ pub(crate) fn format_ureq_ai_error(err: ureq::Error, max_chars: usize) -> String
     }
 }
 
+fn extract_ai_text_field(value: &serde_json::Value) -> String {
+    if let Some(s) = value.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = value.as_array() {
+        let mut out = String::new();
+        for item in arr {
+            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                out.push_str(t);
+            }
+        }
+        return out;
+    }
+    String::new()
+}
+
+fn strip_think_blocks(text: &str) -> String {
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let Some(rel_open) = lower[pos..].find(OPEN) else {
+            out.push_str(&text[pos..]);
+            break;
+        };
+        let open_idx = pos + rel_open;
+        out.push_str(&text[pos..open_idx]);
+        let after_open = open_idx + OPEN.len();
+        if let Some(rel_close) = lower[after_open..].find(CLOSE) {
+            pos = after_open + rel_close + CLOSE.len();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 pub(crate) fn ai_explain_worker_with_image(
     endpoint: &str,
     model: &str,
@@ -1556,7 +1595,18 @@ pub(crate) fn ai_explain_worker_with_image(
     tx: &std::sync::mpsc::Sender<Result<AiStreamMsg, String>>,
 ) {
     use std::io::{BufRead as _, Read as _};
-    const MAX_AI_BYTES: usize = 256 * 1024;
+    const MAX_AI_OUTPUT_BYTES: usize = 256 * 1024;
+    const MAX_AI_STREAM_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_AI_JSON_BYTES: u64 = 4 * 1024 * 1024;
+    let empty_explanation_err = |saw_reasoning: bool, finish_reason: Option<&str>| -> String {
+        if saw_reasoning && finish_reason == Some("length") {
+            "Model ran out of tokens while reasoning before answering — try lowering Reasoning effort (e.g. Low or Minimal).".to_string()
+        } else if saw_reasoning {
+            "Model returned reasoning only without a final explanation — try lowering Reasoning effort (e.g. Low or Minimal).".to_string()
+        } else {
+            "AI endpoint returned no explanation".to_string()
+        }
+    };
     let run = || -> Result<String, String> {
         let normalized = normalize_ai_chat_endpoint(endpoint);
         if !is_safe_ai_endpoint(&normalized) {
@@ -1595,9 +1645,9 @@ pub(crate) fn ai_explain_worker_with_image(
                 body["temperature"] = serde_json::json!(0.2);
             }
             if use_max_completion_tokens {
-                body["max_completion_tokens"] = serde_json::json!(1500);
+                body["max_completion_tokens"] = serde_json::json!(4096);
             } else {
-                body["max_tokens"] = serde_json::json!(1500);
+                body["max_tokens"] = serde_json::json!(4096);
             }
             let effort = effort.trim();
             if include_effort && ["minimal", "low", "medium", "high", "max"].contains(&effort) {
@@ -1649,10 +1699,12 @@ pub(crate) fn ai_explain_worker_with_image(
             }
             Err(e) => return Err(format_ureq_ai_error(e, 240)),
         };
-        let content_type = response.content_type().to_string();
+        let content_type = response.content_type().to_ascii_lowercase();
         if content_type.contains("text/event-stream") {
-            let reader = std::io::BufReader::new(response.into_reader().take(MAX_AI_BYTES as u64));
+            let reader = std::io::BufReader::new(response.into_reader().take(MAX_AI_STREAM_BYTES));
             let mut full = String::new();
+            let mut saw_reasoning = false;
+            let mut finish_reason: Option<String> = None;
             let mut last_emit = std::time::Instant::now();
             for line in reader.lines() {
                 let line = line.map_err(|e| e.to_string())?;
@@ -1675,30 +1727,61 @@ pub(crate) fn ai_explain_worker_with_image(
                             detail
                         });
                     }
-                    if let Some(delta) = value
-                        .pointer("/choices/0/delta/content")
-                        .and_then(|c| c.as_str())
+                    if value
+                        .pointer("/choices/0/delta/reasoning_content")
+                        .or_else(|| value.pointer("/choices/0/delta/reasoning"))
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty())
                     {
-                        if full.len() + delta.len() > MAX_AI_BYTES {
+                        saw_reasoning = true;
+                    }
+                    if let Some(fr) = value
+                        .pointer("/choices/0/finish_reason")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        finish_reason = Some(fr.to_string());
+                    }
+                    let delta = value
+                        .pointer("/choices/0/delta/content")
+                        .map(extract_ai_text_field)
+                        .or_else(|| {
+                            value
+                                .pointer("/choices/0/delta")
+                                .is_none()
+                                .then(|| {
+                                    value
+                                        .pointer("/choices/0/message/content")
+                                        .map(extract_ai_text_field)
+                                })
+                                .flatten()
+                        })
+                        .unwrap_or_default();
+                    if !delta.is_empty() {
+                        if full.len() + delta.len() > MAX_AI_OUTPUT_BYTES {
                             break;
                         }
-                        full.push_str(delta);
+                        full.push_str(&delta);
                         if last_emit.elapsed().as_millis() >= 60 {
-                            last_emit = std::time::Instant::now();
-                            let _ = tx.send(Ok(AiStreamMsg::Partial(full.clone())));
+                            let visible = strip_think_blocks(&full);
+                            if !visible.trim().is_empty() {
+                                last_emit = std::time::Instant::now();
+                                let _ = tx.send(Ok(AiStreamMsg::Partial(visible)));
+                            }
                         }
                     }
                 }
             }
-            if full.trim().is_empty() {
-                return Err("AI endpoint returned no explanation".to_string());
+            let final_text = strip_think_blocks(&full).trim().to_string();
+            if final_text.is_empty() {
+                return Err(empty_explanation_err(saw_reasoning, finish_reason.as_deref()));
             }
-            return Ok(full);
+            return Ok(final_text);
         }
         let mut text = String::new();
         response
             .into_reader()
-            .take(MAX_AI_BYTES as u64)
+            .take(MAX_AI_JSON_BYTES)
             .read_to_string(&mut text)
             .map_err(|e| e.to_string())?;
         let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
@@ -1710,12 +1793,24 @@ pub(crate) fn ai_explain_worker_with_image(
                 detail
             });
         }
-        value
+        let saw_reasoning = value
+            .pointer("/choices/0/message/reasoning_content")
+            .or_else(|| value.pointer("/choices/0/message/reasoning"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty());
+        let finish_reason = value
+            .pointer("/choices/0/finish_reason")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let final_text = value
             .pointer("/choices/0/message/content")
-            .and_then(|content| content.as_str())
-            .filter(|content| !content.trim().is_empty())
-            .map(|content| content.to_string())
-            .ok_or_else(|| "AI endpoint returned no explanation".to_string())
+            .map(extract_ai_text_field)
+            .map(|raw| strip_think_blocks(&raw).trim().to_string())
+            .unwrap_or_default();
+        if final_text.is_empty() {
+            return Err(empty_explanation_err(saw_reasoning, finish_reason));
+        }
+        Ok(final_text)
     };
     match run() {
         Ok(text) => {
