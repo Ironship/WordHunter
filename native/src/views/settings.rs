@@ -93,32 +93,42 @@ fn fetch_ai_models(endpoint: &str, api_key: &str) -> Result<Vec<String>, String>
         serde_json::from_slice(&raw).map_err(|e| format!("Invalid JSON response: {e}"))?;
     let is_chat_completions = crate::app::normalize_ai_chat_endpoint(endpoint)
         .ends_with("/chat/completions");
+    let ids = json
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|arr| extract_openai_chat_models(arr, is_chat_completions))
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return Err("AI endpoint returned no models.".to_string());
+    }
+    Ok(ids)
+}
+
+fn extract_openai_chat_models(arr: &[serde_json::Value], is_chat_completions: bool) -> Vec<String> {
     let mut all_ids: Vec<String> = Vec::new();
     let mut chat_ids: Vec<String> = Vec::new();
-    if let Some(arr) = json.get("data").and_then(|d| d.as_array()) {
-        for item in arr {
-            let Some(id) = item
-                .get("id")
-                .and_then(|id| id.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty() && s.len() <= 300)
-            else {
-                continue;
-            };
-            let excluded_by_type = item
-                .get("type")
+    for item in arr {
+        let Some(id) = item
+            .get("id")
+            .and_then(|id| id.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.len() <= 300)
+        else {
+            continue;
+        };
+        let excluded_by_type = item
+            .get("type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| !t.eq_ignore_ascii_case("chat"));
+        let excluded_by_api = is_chat_completions
+            && item
+                .get("recommended_api")
                 .and_then(|v| v.as_str())
-                .is_some_and(|t| !t.eq_ignore_ascii_case("chat"));
-            let excluded_by_api = is_chat_completions
-                && item
-                    .get("recommended_api")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|api| !api.eq_ignore_ascii_case("chat-completions"));
-            if !excluded_by_type && !excluded_by_api {
-                chat_ids.push(id.clone());
-            }
-            all_ids.push(id);
+                .is_some_and(|api| !api.eq_ignore_ascii_case("chat-completions"));
+        if !excluded_by_type && !excluded_by_api {
+            chat_ids.push(id.clone());
         }
+        all_ids.push(id);
     }
     let mut ids = if chat_ids.is_empty() {
         all_ids
@@ -127,10 +137,249 @@ fn fetch_ai_models(endpoint: &str, api_key: &str) -> Result<Vec<String>, String>
     };
     ids.sort();
     ids.dedup();
-    if ids.is_empty() {
-        return Err("AI endpoint returned no models.".to_string());
+    ids
+}
+
+#[derive(Clone)]
+struct DetectedLocalEndpoint {
+    label: String,
+    endpoint: String,
+    models: Vec<String>,
+    needs_api_key: bool,
+}
+
+#[derive(Default)]
+struct LocalEndpointScanState {
+    scanning: bool,
+    scanned_once: bool,
+    found: Vec<DetectedLocalEndpoint>,
+    rx: Option<mpsc::Receiver<Vec<DetectedLocalEndpoint>>>,
+}
+
+fn local_endpoints_state() -> &'static Mutex<LocalEndpointScanState> {
+    static STATE: OnceLock<Mutex<LocalEndpointScanState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(LocalEndpointScanState::default()))
+}
+
+const LOCAL_LLM_TARGETS: &[(&str, u16)] = &[
+    ("Unsloth Studio", 8888),
+    ("llama-server", 8001),
+    ("llama-server", 8080),
+    ("Ollama", 11434),
+    ("LM Studio", 1234),
+    ("vLLM / LocalAI", 8000),
+    ("KoboldCpp", 5001),
+    ("Jan", 1337),
+    ("GPT4All", 4891),
+    ("SGLang / llama-server", 30000),
+];
+
+fn parse_local_models_json(json: &serde_json::Value) -> Option<Vec<String>> {
+    if let Some(arr) = json.get("data").and_then(|d| d.as_array()) {
+        return Some(extract_openai_chat_models(arr, true));
     }
-    Ok(ids)
+    if let Some(arr) = json.get("models").and_then(|d| d.as_array()) {
+        let mut ids: Vec<String> = arr
+            .iter()
+            .filter_map(|item| {
+                item.get("id")
+                    .or_else(|| item.get("name"))
+                    .or_else(|| item.get("model"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && s.len() <= 300)
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        return Some(ids);
+    }
+    if json.get("object").and_then(|v| v.as_str()) == Some("list") {
+        return Some(Vec::new());
+    }
+    None
+}
+
+fn probe_local_llm_target(name: &'static str, port: u16) -> Option<DetectedLocalEndpoint> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(180)).is_err() {
+        return None;
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_millis(200))
+        .timeout_read(std::time::Duration::from_millis(600))
+        .redirects(0)
+        .build();
+    let models_url = format!("http://127.0.0.1:{port}/v1/models");
+    let resp = agent
+        .get(&models_url)
+        .set("User-Agent", concat!("WordHunter/", env!("CARGO_PKG_VERSION")))
+        .set("Accept", "application/json")
+        .call();
+    match resp {
+        Ok(resp) => {
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(resp.into_reader(), 1024 * 1024 + 1),
+                &mut raw,
+            )
+            .ok()?;
+            if raw.len() > 1024 * 1024 {
+                return None;
+            }
+            let json: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+            let mut models = parse_local_models_json(&json)?;
+            if port == 11434 && models.is_empty() {
+                if let Ok(tags_resp) = agent
+                    .get("http://127.0.0.1:11434/api/tags")
+                    .set("User-Agent", concat!("WordHunter/", env!("CARGO_PKG_VERSION")))
+                    .set("Accept", "application/json")
+                    .call()
+                {
+                    let mut tag_raw = Vec::new();
+                    if std::io::Read::read_to_end(
+                        &mut std::io::Read::take(tags_resp.into_reader(), 1024 * 1024),
+                        &mut tag_raw,
+                    )
+                    .is_ok()
+                    {
+                        if let Ok(tag_json) = serde_json::from_slice::<serde_json::Value>(&tag_raw) {
+                            if let Some(tag_models) = parse_local_models_json(&tag_json) {
+                                models = tag_models;
+                            }
+                        }
+                    }
+                }
+            }
+            Some(DetectedLocalEndpoint {
+                label: format!("{name} (:{port})"),
+                endpoint: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+                models,
+                needs_api_key: false,
+            })
+        }
+        Err(ureq::Error::Status(code, resp)) if matches!(code, 401 | 403) => {
+            let mut raw = Vec::new();
+            let _ = std::io::Read::read_to_end(
+                &mut std::io::Read::take(resp.into_reader(), 4096),
+                &mut raw,
+            );
+            let is_json = serde_json::from_slice::<serde_json::Value>(&raw).is_ok();
+            let lower = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+            let mentions_auth = [
+                "api key",
+                "api_key",
+                "bearer",
+                "unsloth",
+                "unauthorized",
+                "authorization",
+                "token",
+            ]
+            .iter()
+            .any(|kw| lower.contains(kw));
+            if is_json || mentions_auth {
+                Some(DetectedLocalEndpoint {
+                    label: format!("{name} (:{port})"),
+                    endpoint: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+                    models: Vec::new(),
+                    needs_api_key: true,
+                })
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+fn scan_local_llm_endpoints() -> Vec<DetectedLocalEndpoint> {
+    let handles: Vec<_> = LOCAL_LLM_TARGETS
+        .iter()
+        .map(|&(name, port)| std::thread::spawn(move || probe_local_llm_target(name, port)))
+        .collect();
+    handles
+        .into_iter()
+        .filter_map(|h| h.join().ok().flatten())
+        .collect()
+}
+
+fn poll_local_endpoints_scan(ctx: &egui::Context) -> (bool, bool, Vec<DetectedLocalEndpoint>) {
+    let mut st = local_endpoints_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(rx) = st.rx.take() {
+        match rx.try_recv() {
+            Ok(list) => {
+                st.scanning = false;
+                st.scanned_once = true;
+                st.found = list;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                st.rx = Some(rx);
+                ctx.request_repaint_after_secs(0.1);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                st.scanning = false;
+                st.scanned_once = true;
+            }
+        }
+    }
+    (st.scanning, st.scanned_once, st.found.clone())
+}
+
+fn start_local_endpoints_scan(ctx: &egui::Context) {
+    let (tx, rx) = mpsc::channel();
+    {
+        let mut st = local_endpoints_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if st.scanning {
+            return;
+        }
+        st.scanning = true;
+        st.rx = Some(rx);
+    }
+    std::thread::spawn(move || {
+        let _ = tx.send(scan_local_llm_endpoints());
+    });
+    ctx.request_repaint_after_secs(0.1);
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn format_local_endpoint_chip(item: &DetectedLocalEndpoint, needs_key_label: &str) -> String {
+    if item.needs_api_key {
+        format!("{} · {needs_key_label}", item.label)
+    } else if item.models.len() == 1 {
+        format!("{} · {}", item.label, truncate_chars(&item.models[0], 36))
+    } else if item.models.len() > 1 {
+        format!(
+            "{} · {} (+{})",
+            item.label,
+            truncate_chars(&item.models[0], 28),
+            item.models.len() - 1
+        )
+    } else {
+        item.label.clone()
+    }
+}
+
+fn local_endpoint_hover_text(item: &DetectedLocalEndpoint, needs_key_label: &str) -> String {
+    if item.needs_api_key {
+        format!("{}\n({needs_key_label})", item.endpoint)
+    } else if item.models.is_empty() {
+        item.endpoint.clone()
+    } else {
+        format!("{}\n{}", item.endpoint, item.models.join(", "))
+    }
 }
 
 /// Armed flag for the two-step "reset experiment data" confirmation.
@@ -2186,12 +2435,25 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 });
                 if app.data.prefs.ai_explanations_enabled {
                     stacked_row(ui, tokens, &app.t("settings.aiEndpoint"), |ui| {
+                        let (local_scanning, local_scanned, local_found) =
+                            poll_local_endpoints_scan(ui.ctx());
+                        let detect_lbl = if local_scanning {
+                            tr(app, "settings.aiDetectLocalScanning", "Scanning…")
+                        } else {
+                            tr(app, "settings.aiDetectLocal", "Detect local")
+                        };
+                        let detect_tip = tr(
+                            app,
+                            "settings.aiDetectLocalTooltip",
+                            "Scan 127.0.0.1 for running Ollama, LM Studio, llama-server, Unsloth Studio, vLLM, and similar OpenAI-compatible servers",
+                        );
                         let mut draft = ai_endpoint_draft()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         let buf = draft.get_or_insert_with(|| app.data.prefs.ai_endpoint.clone());
-                        ui.horizontal(|ui| {
-                            let field_w = (ui.available_width() - 88.0).clamp(160.0, 560.0);
+                        let mut trigger_scan = false;
+                        ui.horizontal_wrapped(|ui| {
+                            let field_w = (ui.available_width() - 210.0).clamp(160.0, 500.0);
                             ui.add(
                                 egui::TextEdit::singleline(buf)
                                     .desired_width(field_w)
@@ -2200,15 +2462,94 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             if ui
                                 .button("Ollama")
                                 .on_hover_text(app.t("settings.aiOllamaTooltip"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
                                 *buf = "http://localhost:11434/v1/chat/completions".to_string();
                             }
+                            if ui
+                                .add_enabled(!local_scanning, egui::Button::new(detect_lbl))
+                                .on_hover_text(detect_tip)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                trigger_scan = true;
+                            }
                         });
                         endpoint_typed = buf.clone();
                         drop(draft);
+                        if trigger_scan {
+                            start_local_endpoints_scan(ui.ctx());
+                        }
                         ui.add_space(3.0);
                         muted_note(ui, tokens, app.t("settings.aiOllamaHint"));
+                        if local_scanned && !local_scanning {
+                            ui.add_space(4.0);
+                            if local_found.is_empty() {
+                                muted_note(
+                                    ui,
+                                    tokens,
+                                    tr(
+                                        app,
+                                        "settings.aiDetectLocalNone",
+                                        "No local OpenAI-compatible servers detected on 127.0.0.1 (checked Ollama, LM Studio, llama-server, Unsloth Studio, vLLM, KoboldCpp, Jan, GPT4All).",
+                                    ),
+                                );
+                            } else {
+                                let needs_key_lbl = tr(
+                                    app,
+                                    "settings.aiDetectLocalNeedsKey",
+                                    "API key required",
+                                );
+                                let mut picked_local: Option<DetectedLocalEndpoint> = None;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                    for item in &local_found {
+                                        let chip = format_local_endpoint_chip(item, &needs_key_lbl);
+                                        let tip = local_endpoint_hover_text(item, &needs_key_lbl);
+                                        if ui
+                                            .button(chip)
+                                            .on_hover_text(tip)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            picked_local = Some(item.clone());
+                                        }
+                                    }
+                                });
+                                if let Some(picked) = picked_local {
+                                    *ai_endpoint_draft()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) =
+                                        Some(picked.endpoint.clone());
+                                    endpoint_typed = picked.endpoint.clone();
+                                    app.data.prefs.ai_endpoint = picked.endpoint.clone();
+                                    if !picked.models.is_empty() {
+                                        let first_model = picked.models[0].clone();
+                                        *ai_model_draft()
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) =
+                                            Some(first_model.clone());
+                                        app.data.prefs.ai_model = first_model;
+                                        {
+                                            let mut st = ai_models_state()
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            st.for_endpoint = picked.endpoint.clone();
+                                            st.models = picked.models.clone();
+                                            st.loading = false;
+                                            st.error = None;
+                                            st.rx = None;
+                                        }
+                                        app.data.prefs.ai_explanation_models_cache = Some(
+                                            write_ai_models_cache(&picked.endpoint, &picked.models),
+                                        );
+                                    }
+                                    app.save();
+                                    app.set_status(app.t("settings.aiSaved"));
+                                }
+                            }
+                        }
                     });
                     stacked_row(ui, tokens, &app.t("settings.aiModel"), |ui| {
                         // Poll in-flight AI model discovery worker and persist cache.
@@ -2778,21 +3119,103 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     });
                 }
                 if is_lmstudio {
-                    label_row(ui, tokens, &app.t("settings.lmStudioEndpoint"), |ui| {
+                    stacked_row(ui, tokens, &app.t("settings.lmStudioEndpoint"), |ui| {
+                        let (local_scanning, local_scanned, local_found) =
+                            poll_local_endpoints_scan(ui.ctx());
+                        let detect_lbl = if local_scanning {
+                            tr(app, "settings.aiDetectLocalScanning", "Scanning…")
+                        } else {
+                            tr(app, "settings.aiDetectLocal", "Detect local")
+                        };
+                        let detect_tip = tr(
+                            app,
+                            "settings.aiDetectLocalTooltip",
+                            "Scan 127.0.0.1 for running Ollama, LM Studio, llama-server, Unsloth Studio, vLLM, and similar OpenAI-compatible servers",
+                        );
                         let mut draft = lmstudio_endpoint_draft()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         let buf =
                             draft.get_or_insert_with(|| app.data.prefs.lmstudio_endpoint.clone());
-                        ui.add(
-                            egui::TextEdit::singleline(buf)
-                                .desired_width(ui.available_width().min(320.0).max(120.0))
-                                .hint_text("http://127.0.0.1:1234/v1/chat/completions"),
-                        );
+                        let mut trigger_scan = false;
+                        ui.horizontal_wrapped(|ui| {
+                            let field_w = (ui.available_width() - 140.0).clamp(160.0, 500.0);
+                            ui.add(
+                                egui::TextEdit::singleline(buf)
+                                    .desired_width(field_w)
+                                    .hint_text("http://127.0.0.1:1234/v1/chat/completions"),
+                            );
+                            if ui
+                                .add_enabled(!local_scanning, egui::Button::new(detect_lbl))
+                                .on_hover_text(detect_tip)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                trigger_scan = true;
+                            }
+                        });
                         lm_endpoint_typed = buf.clone();
                         drop(draft);
+                        if trigger_scan {
+                            start_local_endpoints_scan(ui.ctx());
+                        }
+                        if local_scanned && !local_scanning {
+                            ui.add_space(4.0);
+                            if local_found.is_empty() {
+                                muted_note(
+                                    ui,
+                                    tokens,
+                                    tr(
+                                        app,
+                                        "settings.aiDetectLocalNone",
+                                        "No local OpenAI-compatible servers detected on 127.0.0.1 (checked Ollama, LM Studio, llama-server, Unsloth Studio, vLLM, KoboldCpp, Jan, GPT4All).",
+                                    ),
+                                );
+                            } else {
+                                let needs_key_lbl = tr(
+                                    app,
+                                    "settings.aiDetectLocalNeedsKey",
+                                    "API key required",
+                                );
+                                let mut picked_local: Option<DetectedLocalEndpoint> = None;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                    for item in &local_found {
+                                        let chip = format_local_endpoint_chip(item, &needs_key_lbl);
+                                        let tip = local_endpoint_hover_text(item, &needs_key_lbl);
+                                        if ui
+                                            .button(chip)
+                                            .on_hover_text(tip)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            picked_local = Some(item.clone());
+                                        }
+                                    }
+                                });
+                                if let Some(picked) = picked_local {
+                                    *lmstudio_endpoint_draft()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) =
+                                        Some(picked.endpoint.clone());
+                                    lm_endpoint_typed = picked.endpoint.clone();
+                                    app.data.prefs.lmstudio_endpoint = picked.endpoint;
+                                    if !picked.models.is_empty() {
+                                        let first_model = picked.models[0].clone();
+                                        *lmstudio_model_draft()
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) =
+                                            Some(first_model.clone());
+                                        lm_model_typed = first_model.clone();
+                                        app.data.prefs.lmstudio_model = first_model;
+                                    }
+                                    app.save();
+                                    app.set_status(app.t("settings.translatorSaved"));
+                                }
+                            }
+                        }
                     });
-                    label_row(
+                    stacked_row(
                         ui,
                         tokens,
                         &tr(app, "settings.lmStudioModel", "LM Studio model"),
@@ -2804,7 +3227,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .get_or_insert_with(|| app.data.prefs.lmstudio_model.clone());
                             ui.add(
                                 egui::TextEdit::singleline(buf)
-                                    .desired_width(ui.available_width().min(260.0).max(120.0))
+                                    .desired_width(ui.available_width().clamp(160.0, 440.0))
                                     .hint_text(tr(
                                         app,
                                         "settings.lmStudioModelPlaceholder",
