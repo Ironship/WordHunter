@@ -1853,6 +1853,8 @@ fn hash_prefs(prefs: &crate::model::Prefs) -> u64 {
     prefs.ai_endpoint.hash(&mut h);
     prefs.ai_model.hash(&mut h);
     prefs.ai_api_key.hash(&mut h);
+    prefs.ai_profiles.hash(&mut h);
+    prefs.ai_active_profile_id.hash(&mut h);
     prefs.translation_provider.hash(&mut h);
     prefs.deepl_api_key.hash(&mut h);
     prefs.lmstudio_endpoint.hash(&mut h);
@@ -2718,6 +2720,60 @@ fn parse_records_dir_full(
             "aiExplanationApiKey" => match nonempty_str(value) {
                 Some(s) => {
                     data.prefs.ai_api_key = s;
+                    true
+                }
+                None => false,
+            },
+            "aiExplanationProfiles" => match value {
+                Value::Sequence(seq) => {
+                    let mut profiles = Vec::new();
+                    let mut seen_ids = std::collections::HashSet::new();
+                    for item in seq {
+                        let Some(map) = item.as_mapping() else {
+                            continue;
+                        };
+                        let get_str = |key: &str| {
+                            map.get(Value::from(key))
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                                .unwrap_or_default()
+                        };
+                        let id = get_str("id").trim().to_string();
+                        if id.is_empty() || !seen_ids.insert(id.clone()) {
+                            continue;
+                        }
+                        let endpoint = get_str("endpoint");
+                        let raw_name = get_str("name");
+                        let name = if raw_name.trim().is_empty() {
+                            crate::model::infer_ai_profile_name(&endpoint)
+                        } else {
+                            raw_name.trim().to_string()
+                        };
+                        let api_key = {
+                            let k = get_str("apiKey");
+                            if k.is_empty() {
+                                get_str("api_key")
+                            } else {
+                                k
+                            }
+                        };
+                        profiles.push(crate::model::AiExplanationProfile {
+                            id,
+                            name,
+                            endpoint,
+                            model: get_str("model"),
+                            api_key,
+                            effort: get_str("effort"),
+                        });
+                    }
+                    data.prefs.ai_profiles = profiles;
+                    true
+                }
+                _ => false,
+            },
+            "aiActiveProfileId" => match value.as_str() {
+                Some(s) => {
+                    data.prefs.ai_active_profile_id = s.trim().to_string();
                     true
                 }
                 None => false,
@@ -4496,6 +4552,29 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
             prefs.ai_explanation_effort.clone().into(),
         ),
         ("aiExplanationApiKey", prefs.ai_api_key.clone().into()),
+        (
+            "aiExplanationProfiles",
+            Value::Sequence(
+                prefs
+                    .ai_profiles
+                    .iter()
+                    .map(|p| {
+                        let mut m = Mapping::new();
+                        m.insert("id".into(), p.id.clone().into());
+                        m.insert("name".into(), p.name.clone().into());
+                        m.insert("endpoint".into(), p.endpoint.clone().into());
+                        m.insert("model".into(), p.model.clone().into());
+                        m.insert("apiKey".into(), p.api_key.clone().into());
+                        m.insert("effort".into(), p.effort.clone().into());
+                        Value::Mapping(m)
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "aiActiveProfileId",
+            prefs.ai_active_profile_id.clone().into(),
+        ),
         (
             "translationProvider",
             prefs.translation_provider.clone().into(),

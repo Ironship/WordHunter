@@ -19,6 +19,7 @@ use std::sync::{mpsc, Mutex, OnceLock};
 struct AiModelsDiscoveryState {
     for_endpoint: String,
     models: Vec<String>,
+    models_by_endpoint: std::collections::BTreeMap<String, Vec<String>>,
     loading: bool,
     error: Option<String>,
     rx: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
@@ -418,6 +419,99 @@ fn ai_api_key_draft() -> &'static Mutex<Option<String>> {
     DRAFT.get_or_init(|| Mutex::new(None))
 }
 
+fn ai_profile_name_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+fn ai_delete_armed_profile_id() -> &'static Mutex<Option<String>> {
+    static ARMED: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    ARMED.get_or_init(|| Mutex::new(None))
+}
+
+fn clear_ai_profile_drafts() {
+    *ai_profile_name_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *ai_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *ai_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    ai_model_filter_draft().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *ai_model_picker_open().lock().unwrap_or_else(|e| e.into_inner()) = false;
+    *ai_delete_armed_profile_id().lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn strip_port_suffix(label: &str) -> &str {
+    if let Some((head, tail)) = label.rsplit_once(" (:") {
+        if let Some(port) = tail.strip_suffix(')') {
+            if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+                return head.trim();
+            }
+        }
+    }
+    label.trim()
+}
+
+fn is_default_like_profile_name(name: &str, localized_default_fmt: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return true;
+    }
+    let has_num_suffix = |prefix: &str| {
+        trimmed
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if has_num_suffix("Profile ") || has_num_suffix("Profil ") {
+        return true;
+    }
+    if let Some((prefix, suffix)) = localized_default_fmt.split_once("{n}") {
+        if let Some(mid) = trimmed
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(suffix))
+        {
+            if !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn commit_active_ai_profile_drafts(app: &mut WordHunterApp) {
+    let idx = app.data.prefs.ensure_ai_profiles();
+    let draft_name = ai_profile_name_draft()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let draft_ep = ai_endpoint_draft()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let draft_model = ai_model_draft()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let draft_key = ai_api_key_draft()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let current = app.data.prefs.ai_profiles[idx].clone();
+    let endpoint = draft_ep.unwrap_or(current.endpoint);
+    let model = draft_model.unwrap_or(current.model);
+    let api_key = draft_key.unwrap_or(current.api_key);
+    let raw_name = draft_name.unwrap_or(current.name);
+    let name = if raw_name.trim().is_empty() {
+        crate::model::infer_ai_profile_name(&endpoint)
+    } else {
+        raw_name.trim().to_string()
+    };
+    let profile = &mut app.data.prefs.ai_profiles[idx];
+    profile.name = name;
+    profile.endpoint = endpoint;
+    profile.model = model;
+    profile.api_key = api_key;
+    app.data.prefs.sync_active_ai_profile_to_prefs();
+}
+
 /// Drafts for the translator fields (DeepL key, LM Studio endpoint/model),
 /// saved explicitly via one Save button, like the AI fields above.
 fn deepl_api_key_draft() -> &'static Mutex<Option<String>> {
@@ -532,14 +626,10 @@ fn default_production_dir() -> std::path::PathBuf {
 pub(crate) fn clear_all_drafts() {
     *learning_lang_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
     *dictionary_url_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *ai_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *ai_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    clear_ai_profile_drafts();
     *deepl_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
     *lmstudio_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
     *lmstudio_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
-    ai_model_filter_draft().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    *ai_model_picker_open().lock().unwrap_or_else(|e| e.into_inner()) = false;
     *custom_src_lang_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
     *custom_tgt_lang_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -2410,12 +2500,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             // --- AI explanations --------------------------------------------------------
             maybe_scroll(ui, "ai");
             section_card(ui, tokens, &app.t("settings.aiEyebrow"), false, |ui| {
-                let mut endpoint_typed = String::new();
-                let mut model_typed = String::new();
-                let mut key_typed = String::new();
                 // Enable toggle (production `aiExplanationsEnabled`):
                 // turning it off hides the rows below but preserves
-                // endpoint/model/key dormant for later re-enabling.
+                // profiles and credentials dormant for later re-enabling.
                 label_row(ui, tokens, &app.t("settings.aiExplanations"), |ui| {
                     let mut enabled = app.data.prefs.ai_explanations_enabled;
                     if ui.checkbox(&mut enabled, "").changed() {
@@ -2434,411 +2521,1008 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
                 if app.data.prefs.ai_explanations_enabled {
-                    stacked_row(ui, tokens, &app.t("settings.aiEndpoint"), |ui| {
-                        let (local_scanning, local_scanned, local_found) =
-                            poll_local_endpoints_scan(ui.ctx());
-                        let detect_lbl = if local_scanning {
-                            tr(app, "settings.aiDetectLocalScanning", "Scanning…")
-                        } else {
-                            tr(app, "settings.aiDetectLocal", "Detect local")
-                        };
-                        let detect_tip = tr(
-                            app,
-                            "settings.aiDetectLocalTooltip",
-                            "Scan 127.0.0.1 for running Ollama, LM Studio, llama-server, Unsloth Studio, vLLM, and similar OpenAI-compatible servers",
-                        );
-                        let mut draft = ai_endpoint_draft()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let buf = draft.get_or_insert_with(|| app.data.prefs.ai_endpoint.clone());
-                        let mut trigger_scan = false;
-                        ui.horizontal_wrapped(|ui| {
-                            let field_w = (ui.available_width() - 210.0).clamp(160.0, 500.0);
-                            ui.add(
-                                egui::TextEdit::singleline(buf)
-                                    .desired_width(field_w)
-                                    .hint_text("https://api.openai.com/v1/chat/completions"),
+                    let mut active_idx = app.data.prefs.ensure_ai_profiles();
+                    app.data.prefs.sync_active_ai_profile_to_prefs();
+                    let mut active_id = app.data.prefs.ai_profiles[active_idx].id.clone();
+
+                    // Saved configuration profile tabs
+                    ui.add_space(4.0);
+                    muted_note(ui, tokens, tr(app, "settings.aiProfiles", "Saved profiles"));
+                    ui.add_space(2.0);
+                    let profiles_snapshot = app.data.prefs.ai_profiles.clone();
+                    let has_key_lbl = tr(app, "settings.aiProfileHasKey", "API key saved");
+                    let new_profile_tip = tr(app, "settings.aiProfileNew", "New profile");
+                    let default_name_fmt =
+                        tr(app, "settings.aiProfileDefaultName", "Profile {n}");
+                    let mut tab_to_select: Option<String> = None;
+                    let mut create_new_profile = false;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        for p in &profiles_snapshot {
+                            let is_active = p.id == active_id;
+                            let disp_name = truncate_chars(
+                                if p.name.trim().is_empty() {
+                                    "Default"
+                                } else {
+                                    p.name.trim()
+                                },
+                                24,
                             );
-                            if ui
-                                .button("Ollama")
-                                .on_hover_text(app.t("settings.aiOllamaTooltip"))
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                *buf = "http://localhost:11434/v1/chat/completions".to_string();
+                            let label_text = if is_active {
+                                egui::RichText::new(disp_name)
+                                    .font(crate::app::semibold_font(12.5, tokens.name))
+                                    .color(tokens.ink)
+                            } else {
+                                egui::RichText::new(disp_name)
+                                    .size(12.5)
+                                    .color(tokens.muted)
+                            };
+                            let fill = if is_active {
+                                tokens.accent.gamma_multiply(0.22)
+                            } else {
+                                crate::app::glass_control_fill(&tokens, false, false)
+                            };
+                            let stroke = if is_active {
+                                egui::Stroke::new(1.2, tokens.accent)
+                            } else {
+                                crate::app::glass_control_stroke(&tokens, false, false)
+                            };
+                            let mut tip_lines = vec![p.name.trim().to_string()];
+                            if !p.endpoint.trim().is_empty() {
+                                tip_lines.push(p.endpoint.trim().to_string());
                             }
-                            if ui
-                                .add_enabled(!local_scanning, egui::Button::new(detect_lbl))
-                                .on_hover_text(detect_tip)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                trigger_scan = true;
+                            if !p.model.trim().is_empty() {
+                                tip_lines.push(p.model.trim().to_string());
                             }
-                        });
-                        endpoint_typed = buf.clone();
-                        drop(draft);
-                        if trigger_scan {
-                            start_local_endpoints_scan(ui.ctx());
+                            if !p.api_key.trim().is_empty() {
+                                tip_lines.push(has_key_lbl.clone());
+                            }
+                            let resp = ui
+                                .add(
+                                    egui::Button::new(label_text)
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(egui::CornerRadius::same(8))
+                                        .min_size(egui::vec2(0.0, 28.0)),
+                                )
+                                .on_hover_text(tip_lines.join("\n"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.clicked() && !is_active {
+                                tab_to_select = Some(p.id.clone());
+                            }
                         }
-                        ui.add_space(3.0);
-                        muted_note(ui, tokens, app.t("settings.aiOllamaHint"));
-                        if local_scanned && !local_scanning {
-                            ui.add_space(4.0);
-                            if local_found.is_empty() {
-                                muted_note(
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("+")
+                                        .font(crate::app::semibold_font(14.0, tokens.name))
+                                        .color(tokens.ink),
+                                )
+                                .fill(crate::app::glass_control_fill(&tokens, false, false))
+                                .stroke(crate::app::glass_control_stroke(&tokens, false, false))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .min_size(egui::vec2(28.0, 28.0)),
+                            )
+                            .on_hover_text(&new_profile_tip)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            create_new_profile = true;
+                        }
+                    });
+                    if let Some(target_id) = tab_to_select {
+                        commit_active_ai_profile_drafts(app);
+                        if app.data.prefs.select_ai_profile(&target_id) {
+                            clear_ai_profile_drafts();
+                            app.save();
+                            active_idx = app.data.prefs.ensure_ai_profiles();
+                            active_id = app.data.prefs.ai_profiles[active_idx].id.clone();
+                            let switched_name = app.data.prefs.ai_profiles[active_idx].name.clone();
+                            app.set_status(
+                                tr(app, "settings.aiProfileSwitched", "Switched to AI profile: {name}")
+                                    .replace("{name}", &switched_name),
+                            );
+                        }
+                    } else if create_new_profile {
+                        commit_active_ai_profile_drafts(app);
+                        let next_num = app.data.prefs.ai_profiles.len() + 1;
+                        let base_name = default_name_fmt.replace("{n}", &next_num.to_string());
+                        active_idx = app.data.prefs.add_ai_profile(
+                            base_name,
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                        );
+                        active_id = app.data.prefs.ai_profiles[active_idx].id.clone();
+                        let created_name = app.data.prefs.ai_profiles[active_idx].name.clone();
+                        clear_ai_profile_drafts();
+                        app.save();
+                        app.set_status(
+                            tr(app, "settings.aiProfileCreated", "Created AI profile: {name}")
+                                .replace("{name}", &created_name),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    let mut name_typed = String::new();
+                    let mut endpoint_typed = String::new();
+                    let mut model_typed = String::new();
+                    let mut key_typed = String::new();
+                    let mut profile_mutated = false;
+
+                    egui::Frame::new()
+                        .fill(crate::app::glass_input_fill(&tokens))
+                        .stroke(crate::app::glass_card_stroke(&tokens))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.push_id(("ai-profile-body", active_id.as_str()), |ui| {
+                                let profile_count = app.data.prefs.ai_profiles.len();
+                                let cur_profile = app.data.prefs.ai_profiles[active_idx].clone();
+                                let mut duplicate_clicked = false;
+                                let mut delete_clicked = false;
+
+                                // Profile name + Duplicate / Delete
+                                stacked_row(
                                     ui,
                                     tokens,
-                                    tr(
-                                        app,
-                                        "settings.aiDetectLocalNone",
-                                        "No local OpenAI-compatible servers detected on 127.0.0.1 (checked Ollama, LM Studio, llama-server, Unsloth Studio, vLLM, KoboldCpp, Jan, GPT4All).",
-                                    ),
-                                );
-                            } else {
-                                let needs_key_lbl = tr(
-                                    app,
-                                    "settings.aiDetectLocalNeedsKey",
-                                    "API key required",
-                                );
-                                let mut picked_local: Option<DetectedLocalEndpoint> = None;
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                                    for item in &local_found {
-                                        let chip = format_local_endpoint_chip(item, &needs_key_lbl);
-                                        let tip = local_endpoint_hover_text(item, &needs_key_lbl);
-                                        if ui
-                                            .button(chip)
-                                            .on_hover_text(tip)
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked()
-                                        {
-                                            picked_local = Some(item.clone());
-                                        }
-                                    }
-                                });
-                                if let Some(picked) = picked_local {
-                                    *ai_endpoint_draft()
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner()) =
-                                        Some(picked.endpoint.clone());
-                                    endpoint_typed = picked.endpoint.clone();
-                                    app.data.prefs.ai_endpoint = picked.endpoint.clone();
-                                    if !picked.models.is_empty() {
-                                        let first_model = picked.models[0].clone();
-                                        *ai_model_draft()
+                                    &tr(app, "settings.aiProfileName", "Profile name"),
+                                    |ui| {
+                                        let armed = ai_delete_armed_profile_id()
                                             .lock()
-                                            .unwrap_or_else(|e| e.into_inner()) =
-                                            Some(first_model.clone());
-                                        app.data.prefs.ai_model = first_model;
-                                        {
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .as_deref()
+                                            == Some(active_id.as_str());
+                                        let mut draft = ai_profile_name_draft()
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let buf =
+                                            draft.get_or_insert_with(|| cur_profile.name.clone());
+                                        ui.horizontal_wrapped(|ui| {
+                                            let reserve = if profile_count > 1 { 210.0 } else { 120.0 };
+                                            let field_w =
+                                                (ui.available_width() - reserve).clamp(150.0, 280.0);
+                                            ui.add(
+                                                egui::TextEdit::singleline(buf)
+                                                    .desired_width(field_w)
+                                                    .hint_text(tr(
+                                                        app,
+                                                        "settings.aiProfileNamePlaceholder",
+                                                        "e.g. Unsloth Studio, OpenCode, Ollama",
+                                                    )),
+                                            );
+                                            name_typed = buf.clone();
+                                            if ui
+                                                .button(tr(
+                                                    app,
+                                                    "settings.aiProfileDuplicate",
+                                                    "Duplicate",
+                                                ))
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                duplicate_clicked = true;
+                                            }
+                                            if profile_count > 1 {
+                                                let del_btn = if armed {
+                                                    egui::Button::new(
+                                                        egui::RichText::new(tr(
+                                                            app,
+                                                            "settings.aiProfileDeleteConfirm",
+                                                            "Confirm delete",
+                                                        ))
+                                                        .color(tokens.red),
+                                                    )
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0,
+                                                        tokens.red.gamma_multiply(0.75),
+                                                    ))
+                                                } else {
+                                                    egui::Button::new(tr(
+                                                        app,
+                                                        "settings.aiProfileDelete",
+                                                        "Delete",
+                                                    ))
+                                                };
+                                                if ui
+                                                    .add(del_btn)
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    delete_clicked = true;
+                                                }
+                                            }
+                                        });
+                                        drop(draft);
+                                    },
+                                );
+                                if duplicate_clicked {
+                                    commit_active_ai_profile_drafts(app);
+                                    let src_idx = app.data.prefs.ensure_ai_profiles();
+                                    let src = app.data.prefs.ai_profiles[src_idx].clone();
+                                    let dup_base = format!("{} 2", src.name.trim());
+                                    let new_idx = app.data.prefs.add_ai_profile(
+                                        dup_base,
+                                        src.endpoint,
+                                        src.model,
+                                        src.api_key,
+                                        src.effort,
+                                    );
+                                    let new_name = app.data.prefs.ai_profiles[new_idx].name.clone();
+                                    clear_ai_profile_drafts();
+                                    app.save();
+                                    app.set_status(
+                                        tr(
+                                            app,
+                                            "settings.aiProfileCreated",
+                                            "Created AI profile: {name}",
+                                        )
+                                        .replace("{name}", &new_name),
+                                    );
+                                    profile_mutated = true;
+                                    ui.ctx().request_repaint();
+                                } else if delete_clicked {
+                                    let is_blank = cur_profile.endpoint.trim().is_empty()
+                                        && cur_profile.api_key.trim().is_empty();
+                                    let mut armed_guard = ai_delete_armed_profile_id()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if is_blank || armed_guard.as_deref() == Some(active_id.as_str())
+                                    {
+                                        *armed_guard = None;
+                                        drop(armed_guard);
+                                        let deleted_name = cur_profile.name.clone();
+                                        if app.data.prefs.delete_ai_profile(&active_id) {
+                                            clear_ai_profile_drafts();
+                                            app.save();
+                                            app.set_status(
+                                                tr(
+                                                    app,
+                                                    "settings.aiProfileDeleted",
+                                                    "Deleted AI profile: {name}",
+                                                )
+                                                .replace("{name}", &deleted_name),
+                                            );
+                                            profile_mutated = true;
+                                            ui.ctx().request_repaint();
+                                        }
+                                    } else {
+                                        *armed_guard = Some(active_id.clone());
+                                    }
+                                }
+
+                                if !profile_mutated {
+                                    stacked_row(ui, tokens, &app.t("settings.aiEndpoint"), |ui| {
+                                        let (local_scanning, local_scanned, local_found) =
+                                            poll_local_endpoints_scan(ui.ctx());
+                                        let detect_lbl = if local_scanning {
+                                            tr(app, "settings.aiDetectLocalScanning", "Scanning…")
+                                        } else {
+                                            tr(app, "settings.aiDetectLocal", "Detect local")
+                                        };
+                                        let detect_tip = tr(
+                                            app,
+                                            "settings.aiDetectLocalTooltip",
+                                            "Scan 127.0.0.1 for running Ollama, LM Studio, llama-server, Unsloth Studio, vLLM, and similar OpenAI-compatible servers",
+                                        );
+                                        let mut draft = ai_endpoint_draft()
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let buf = draft
+                                            .get_or_insert_with(|| cur_profile.endpoint.clone());
+                                        let mut trigger_scan = false;
+                                        let mut clicked_ollama = false;
+                                        ui.horizontal_wrapped(|ui| {
+                                            let field_w =
+                                                (ui.available_width() - 210.0).clamp(160.0, 500.0);
+                                            ui.add(
+                                                egui::TextEdit::singleline(buf)
+                                                    .desired_width(field_w)
+                                                    .hint_text(
+                                                        "https://api.openai.com/v1/chat/completions",
+                                                    ),
+                                            );
+                                            if ui
+                                                .button("Ollama")
+                                                .on_hover_text(app.t("settings.aiOllamaTooltip"))
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                clicked_ollama = true;
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !local_scanning,
+                                                    egui::Button::new(detect_lbl),
+                                                )
+                                                .on_hover_text(detect_tip)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                trigger_scan = true;
+                                            }
+                                        });
+                                        endpoint_typed = buf.clone();
+                                        drop(draft);
+                                        if clicked_ollama {
+                                            let ollama_ep =
+                                                "http://localhost:11434/v1/chat/completions";
+                                            let cur_key = ai_api_key_draft()
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .clone()
+                                                .unwrap_or_else(|| cur_profile.api_key.clone());
+                                            let ep_key = crate::model::normalize_ai_endpoint_key(
+                                                &endpoint_typed,
+                                            );
+                                            let is_ollama_ep =
+                                                ep_key.starts_with("http://127.0.0.1:11434")
+                                                    || ep_key
+                                                        .starts_with("https://127.0.0.1:11434");
+                                            if !cur_key.trim().is_empty() && !is_ollama_ep {
+                                                commit_active_ai_profile_drafts(app);
+                                                if let Some(existing_id) = app
+                                                    .data
+                                                    .prefs
+                                                    .find_ai_profile_by_endpoint(ollama_ep)
+                                                {
+                                                    app.data.prefs.select_ai_profile(&existing_id);
+                                                    let idx = app.data.prefs.ensure_ai_profiles();
+                                                    let sw_name = app.data.prefs.ai_profiles[idx]
+                                                        .name
+                                                        .clone();
+                                                    app.set_status(
+                                                        tr(
+                                                            app,
+                                                            "settings.aiProfileSwitched",
+                                                            "Switched to AI profile: {name}",
+                                                        )
+                                                        .replace("{name}", &sw_name),
+                                                    );
+                                                } else {
+                                                    let new_idx = app.data.prefs.add_ai_profile(
+                                                        "Ollama".to_string(),
+                                                        ollama_ep.to_string(),
+                                                        String::new(),
+                                                        String::new(),
+                                                        String::new(),
+                                                    );
+                                                    let cr_name = app.data.prefs.ai_profiles
+                                                        [new_idx]
+                                                        .name
+                                                        .clone();
+                                                    app.set_status(
+                                                        tr(
+                                                            app,
+                                                            "settings.aiProfileCreated",
+                                                            "Created AI profile: {name}",
+                                                        )
+                                                        .replace("{name}", &cr_name),
+                                                    );
+                                                }
+                                                clear_ai_profile_drafts();
+                                                app.save();
+                                                profile_mutated = true;
+                                                ui.ctx().request_repaint();
+                                            } else {
+                                                *ai_endpoint_draft()
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner()) =
+                                                    Some(ollama_ep.to_string());
+                                                endpoint_typed = ollama_ep.to_string();
+                                                if is_default_like_profile_name(
+                                                    &name_typed,
+                                                    &default_name_fmt,
+                                                ) {
+                                                    *ai_profile_name_draft()
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner()) =
+                                                        Some("Ollama".to_string());
+                                                    name_typed = "Ollama".to_string();
+                                                }
+                                            }
+                                        }
+                                        if trigger_scan {
+                                            start_local_endpoints_scan(ui.ctx());
+                                        }
+                                        ui.add_space(3.0);
+                                        muted_note(ui, tokens, app.t("settings.aiOllamaHint"));
+                                        if !profile_mutated && local_scanned && !local_scanning {
+                                            ui.add_space(4.0);
+                                            if local_found.is_empty() {
+                                                muted_note(
+                                                    ui,
+                                                    tokens,
+                                                    tr(
+                                                        app,
+                                                        "settings.aiDetectLocalNone",
+                                                        "No local OpenAI-compatible servers detected on 127.0.0.1 (checked Ollama, LM Studio, llama-server, Unsloth Studio, vLLM, KoboldCpp, Jan, GPT4All).",
+                                                    ),
+                                                );
+                                            } else {
+                                                let needs_key_lbl = tr(
+                                                    app,
+                                                    "settings.aiDetectLocalNeedsKey",
+                                                    "API key required",
+                                                );
+                                                let mut picked_local: Option<
+                                                    DetectedLocalEndpoint,
+                                                > = None;
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing =
+                                                        egui::vec2(6.0, 4.0);
+                                                    for item in &local_found {
+                                                        let chip = format_local_endpoint_chip(
+                                                            item,
+                                                            &needs_key_lbl,
+                                                        );
+                                                        let tip = local_endpoint_hover_text(
+                                                            item,
+                                                            &needs_key_lbl,
+                                                        );
+                                                        if ui
+                                                            .button(chip)
+                                                            .on_hover_text(tip)
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            picked_local = Some(item.clone());
+                                                        }
+                                                    }
+                                                });
+                                                if let Some(picked) = picked_local {
+                                                    commit_active_ai_profile_drafts(app);
+                                                    let existing_id = app
+                                                        .data
+                                                        .prefs
+                                                        .find_ai_profile_by_endpoint(
+                                                            &picked.endpoint,
+                                                        );
+                                                    let cur_idx = app.data.prefs.ensure_ai_profiles();
+                                                    let cur_is_blank = app.data.prefs.ai_profiles
+                                                        [cur_idx]
+                                                        .endpoint
+                                                        .trim()
+                                                        .is_empty()
+                                                        && app.data.prefs.ai_profiles[cur_idx]
+                                                            .api_key
+                                                            .trim()
+                                                            .is_empty();
+                                                    if let Some(target_id) = existing_id {
+                                                        app.data.prefs.select_ai_profile(&target_id);
+                                                        let idx = app.data.prefs.ensure_ai_profiles();
+                                                        if !picked.models.is_empty()
+                                                            && app.data.prefs.ai_profiles[idx]
+                                                                .model
+                                                                .trim()
+                                                                .is_empty()
+                                                        {
+                                                            app.data.prefs.ai_profiles[idx].model =
+                                                                picked.models[0].clone();
+                                                            app.data
+                                                                .prefs
+                                                                .sync_active_ai_profile_to_prefs();
+                                                        }
+                                                        let sw_name = app.data.prefs.ai_profiles
+                                                            [idx]
+                                                            .name
+                                                            .clone();
+                                                        app.set_status(
+                                                            tr(
+                                                                app,
+                                                                "settings.aiProfileSwitched",
+                                                                "Switched to AI profile: {name}",
+                                                            )
+                                                            .replace("{name}", &sw_name),
+                                                        );
+                                                    } else if cur_is_blank {
+                                                        let base_name =
+                                                            strip_port_suffix(&picked.label);
+                                                        let unique_name = app
+                                                            .data
+                                                            .prefs
+                                                            .unique_ai_profile_name(base_name);
+                                                        let p = &mut app.data.prefs.ai_profiles
+                                                            [cur_idx];
+                                                        p.name = unique_name;
+                                                        p.endpoint = picked.endpoint.clone();
+                                                        if !picked.models.is_empty() {
+                                                            p.model = picked.models[0].clone();
+                                                        }
+                                                        app.data
+                                                            .prefs
+                                                            .sync_active_ai_profile_to_prefs();
+                                                        app.set_status(app.t("settings.aiSaved"));
+                                                    } else {
+                                                        let base_name =
+                                                            strip_port_suffix(&picked.label);
+                                                        let first_model = picked
+                                                            .models
+                                                            .first()
+                                                            .cloned()
+                                                            .unwrap_or_default();
+                                                        let new_idx =
+                                                            app.data.prefs.add_ai_profile(
+                                                                base_name.to_string(),
+                                                                picked.endpoint.clone(),
+                                                                first_model,
+                                                                String::new(),
+                                                                String::new(),
+                                                            );
+                                                        let cr_name = app.data.prefs.ai_profiles
+                                                            [new_idx]
+                                                            .name
+                                                            .clone();
+                                                        app.set_status(
+                                                            tr(
+                                                                app,
+                                                                "settings.aiProfileCreated",
+                                                                "Created AI profile: {name}",
+                                                            )
+                                                            .replace("{name}", &cr_name),
+                                                        );
+                                                    }
+                                                    if !picked.models.is_empty() {
+                                                        {
+                                                            let mut st = ai_models_state()
+                                                                .lock()
+                                                                .unwrap_or_else(|e| e.into_inner());
+                                                            st.for_endpoint =
+                                                                picked.endpoint.clone();
+                                                            st.models = picked.models.clone();
+                                                            st.models_by_endpoint.insert(
+                                                                picked.endpoint.clone(),
+                                                                picked.models.clone(),
+                                                            );
+                                                            st.loading = false;
+                                                            st.error = None;
+                                                            st.rx = None;
+                                                        }
+                                                        app.data.prefs.ai_explanation_models_cache =
+                                                            Some(write_ai_models_cache(
+                                                                &picked.endpoint,
+                                                                &picked.models,
+                                                            ));
+                                                    }
+                                                    clear_ai_profile_drafts();
+                                                    app.save();
+                                                    profile_mutated = true;
+                                                    ui.ctx().request_repaint();
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+
+                                if !profile_mutated {
+                                    stacked_row(ui, tokens, &app.t("settings.aiModel"), |ui| {
+                                        // Poll in-flight AI model discovery worker and persist cache.
+                                        let mut fetched_cache: Option<(String, Vec<String>)> = None;
+                                        let ep_key = endpoint_typed.trim();
+                                        let (loading, models_for_cur, err_msg) = {
                                             let mut st = ai_models_state()
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner());
-                                            st.for_endpoint = picked.endpoint.clone();
-                                            st.models = picked.models.clone();
-                                            st.loading = false;
-                                            st.error = None;
-                                            st.rx = None;
+                                            if let Some(rx) = st.rx.take() {
+                                                match rx.try_recv() {
+                                                    Ok(Ok(list)) => {
+                                                        let ep_done = st.for_endpoint.clone();
+                                                        st.loading = false;
+                                                        st.error = None;
+                                                        st.models_by_endpoint.insert(
+                                                            ep_done.clone(),
+                                                            list.clone(),
+                                                        );
+                                                        fetched_cache = Some((
+                                                            ep_done,
+                                                            list.clone(),
+                                                        ));
+                                                        st.models = list;
+                                                    }
+                                                    Ok(Err(e)) => {
+                                                        st.loading = false;
+                                                        st.error = Some(e);
+                                                    }
+                                                    Err(mpsc::TryRecvError::Empty) => {
+                                                        st.rx = Some(rx);
+                                                        ui.ctx().request_repaint_after_secs(0.2);
+                                                    }
+                                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                                        st.loading = false;
+                                                    }
+                                                }
+                                            }
+                                            let matching = st.for_endpoint == ep_key;
+                                            let models = if matching && !st.models.is_empty() {
+                                                st.models.clone()
+                                            } else if let Some(cached) =
+                                                st.models_by_endpoint.get(ep_key)
+                                            {
+                                                if !cached.is_empty() {
+                                                    cached.clone()
+                                                } else {
+                                                    read_ai_models_cache(
+                                                        &app.data.prefs.ai_explanation_models_cache,
+                                                        ep_key,
+                                                    )
+                                                }
+                                            } else {
+                                                read_ai_models_cache(
+                                                    &app.data.prefs.ai_explanation_models_cache,
+                                                    ep_key,
+                                                )
+                                            };
+                                            (
+                                                st.loading && matching,
+                                                models,
+                                                if matching { st.error.clone() } else { None },
+                                            )
+                                        };
+                                        if let Some((ep, list)) = fetched_cache {
+                                            app.data.prefs.ai_explanation_models_cache =
+                                                Some(write_ai_models_cache(&ep, &list));
+                                            app.save_without_vocab_rev();
                                         }
-                                        app.data.prefs.ai_explanation_models_cache = Some(
-                                            write_ai_models_cache(&picked.endpoint, &picked.models),
-                                        );
-                                    }
-                                    app.save();
-                                    app.set_status(app.t("settings.aiSaved"));
-                                }
-                            }
-                        }
-                    });
-                    stacked_row(ui, tokens, &app.t("settings.aiModel"), |ui| {
-                        // Poll in-flight AI model discovery worker and persist cache.
-                        let mut fetched_cache: Option<(String, Vec<String>)> = None;
-                        let (loading, models_for_cur, err_msg) = {
-                            let mut st =
-                                ai_models_state().lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(rx) = st.rx.take() {
-                                match rx.try_recv() {
-                                    Ok(Ok(list)) => {
-                                        st.loading = false;
-                                        st.error = None;
-                                        fetched_cache = Some((st.for_endpoint.clone(), list.clone()));
-                                        st.models = list;
-                                    }
-                                    Ok(Err(e)) => {
-                                        st.loading = false;
-                                        st.error = Some(e);
-                                    }
-                                    Err(mpsc::TryRecvError::Empty) => {
-                                        st.rx = Some(rx);
-                                        ui.ctx().request_repaint_after_secs(0.2);
-                                    }
-                                    Err(mpsc::TryRecvError::Disconnected) => {
-                                        st.loading = false;
-                                    }
-                                }
-                            }
-                            let matching = st.for_endpoint == endpoint_typed.trim();
-                            let models = if matching && !st.models.is_empty() {
-                                st.models.clone()
-                            } else {
-                                read_ai_models_cache(
-                                    &app.data.prefs.ai_explanation_models_cache,
-                                    endpoint_typed.trim(),
-                                )
-                            };
-                            (
-                                st.loading,
-                                models,
-                                if matching { st.error.clone() } else { None },
-                            )
-                        };
-                        if let Some((ep, list)) = fetched_cache {
-                            app.data.prefs.ai_explanation_models_cache =
-                                Some(write_ai_models_cache(&ep, &list));
-                            app.save_without_vocab_rev();
-                        }
-                        let mut draft = ai_model_draft().lock().unwrap_or_else(|e| e.into_inner());
-                        let buf = draft.get_or_insert_with(|| app.data.prefs.ai_model.clone());
-                        ui.horizontal(|ui| {
-                            let field_w = (ui.available_width() - 164.0).clamp(160.0, 440.0);
-                            ui.add(
-                                egui::TextEdit::singleline(buf)
-                                    .desired_width(field_w)
-                                    .hint_text(app.t("settings.aiModelPlaceholder")),
-                            );
-                            model_typed = buf.clone();
-                            let fetch_label = if loading {
-                                app.t("settings.aiModelsLoading")
-                            } else {
-                                app.t("settings.aiModelsRefresh")
-                            };
-                            let can_fetch = !loading && !endpoint_typed.trim().is_empty();
-                            if ui
-                                .add_enabled(can_fetch, egui::Button::new(fetch_label))
-                                .clicked()
-                            {
-                                let ep = endpoint_typed.trim().to_string();
-                                let draft_key = ai_api_key_draft()
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .clone();
-                                let same_host = ai_host(&ep)
-                                    .zip(ai_host(&app.data.prefs.ai_endpoint))
-                                    .is_some_and(|(a, b)| a == b);
-                                let key = match draft_key {
-                                    Some(typed) if typed != app.data.prefs.ai_api_key => typed,
-                                    _ if same_host => app.data.prefs.ai_api_key.clone(),
-                                    _ => String::new(),
-                                };
-                                if !crate::app::is_safe_ai_endpoint(&ai_models_url(&ep)) {
-                                    app.set_status(app.t("settings.aiUnsafeEndpoint"));
-                                } else {
-                                    let (tx, rx) = mpsc::channel();
-                                    {
-                                        let mut st = ai_models_state()
+                                        let mut draft = ai_model_draft()
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner());
-                                        st.for_endpoint = ep.clone();
-                                        st.loading = true;
-                                        st.error = None;
-                                        st.models.clear();
-                                        st.rx = Some(rx);
-                                    }
-                                    std::thread::spawn(move || {
-                                        let _ = tx.send(fetch_ai_models(&ep, &key));
-                                    });
-                                    ui.ctx().request_repaint_after_secs(0.2);
-                                }
-                            }
-                        });
-                        if !models_for_cur.is_empty() {
-                            ui.add_space(4.0);
-                            let mut filter = ai_model_filter_draft()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            let mut picker_open = ai_model_picker_open()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            let q_preview = filter.trim().to_lowercase();
-                            let tokens_preview: Vec<&str> = q_preview.split_whitespace().collect();
-                            let filtered: Vec<String> = models_for_cur
-                                .iter()
-                                .filter(|m| {
-                                    let low = m.to_lowercase();
-                                    tokens_preview.iter().all(|tok| low.contains(tok))
-                                })
-                                .cloned()
-                                .collect();
-                            let mut enter_pick = false;
-                            let mut search_has_focus = false;
-                            ui.horizontal_wrapped(|ui| {
-                                let search_w = (ui.available_width() - 180.0).clamp(160.0, 300.0);
-                                let search_resp = ui.add(
-                                    egui::TextEdit::singleline(&mut *filter)
-                                        .desired_width(search_w)
-                                        .hint_text(tr(
-                                            app,
-                                            "settings.aiModelsSearch",
-                                            "Search models by phrase",
-                                        )),
-                                );
-                                search_has_focus = search_resp.has_focus();
-                                if search_resp.gained_focus() || search_resp.changed() {
-                                    *picker_open = true;
-                                }
-                                if search_resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                    && !filtered.is_empty()
-                                {
-                                    enter_pick = true;
-                                }
-                                if !filter.is_empty()
-                                    && ui
-                                        .small_button("×")
-                                        .on_hover_text(tr(app, "common.clear", "Clear"))
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                {
-                                    filter.clear();
-                                    *picker_open = false;
-                                }
-                                let toggle_label = if q_preview.is_empty() {
-                                    format!("{} ({})", app.t("settings.aiPickModel"), filtered.len())
-                                } else {
-                                    format!(
-                                        "{} ({}/{})",
-                                        app.t("settings.aiPickModel"),
-                                        filtered.len(),
-                                        models_for_cur.len()
-                                    )
-                                };
-                                if ui
-                                    .button(toggle_label)
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    *picker_open = !*picker_open;
-                                }
-                            });
-                            if ui.input(|i| i.key_pressed(egui::Key::Escape))
-                                && (search_has_focus || *picker_open)
-                            {
-                                *picker_open = false;
-                                filter.clear();
-                            }
-                            let show_results = !filter.trim().is_empty() || *picker_open;
-                            drop(filter);
-                            drop(picker_open);
-                            let mut picked: Option<String> = None;
-                            if show_results {
-                                ui.add_space(4.0);
-                                let list_w = ui.available_width().clamp(180.0, 520.0);
-                                egui::Frame::new()
-                                    .fill(crate::app::glass_input_fill(&tokens))
-                                    .stroke(crate::app::glass_card_stroke(&tokens))
-                                    .corner_radius(egui::CornerRadius::same(8))
-                                    .inner_margin(egui::Margin::same(6))
-                                    .show(ui, |ui| {
-                                        ui.set_width(list_w - 12.0);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("settings-ai-model-results")
-                                            .max_height(180.0)
-                                            .auto_shrink([false, true])
-                                            .show(ui, |ui| {
-                                                if filtered.is_empty() {
-                                                    muted_note(
-                                                        ui,
-                                                        tokens,
-                                                        tr(
-                                                            app,
-                                                            "settings.aiModelsNoResults",
-                                                            "No models match this search.",
-                                                        ),
+                                        let buf = draft
+                                            .get_or_insert_with(|| cur_profile.model.clone());
+                                        ui.horizontal(|ui| {
+                                            let field_w =
+                                                (ui.available_width() - 164.0).clamp(160.0, 440.0);
+                                            ui.add(
+                                                egui::TextEdit::singleline(buf)
+                                                    .desired_width(field_w)
+                                                    .hint_text(app.t("settings.aiModelPlaceholder")),
+                                            );
+                                            model_typed = buf.clone();
+                                            let fetch_label = if loading {
+                                                app.t("settings.aiModelsLoading")
+                                            } else {
+                                                app.t("settings.aiModelsRefresh")
+                                            };
+                                            let can_fetch =
+                                                !loading && !endpoint_typed.trim().is_empty();
+                                            if ui
+                                                .add_enabled(
+                                                    can_fetch,
+                                                    egui::Button::new(fetch_label),
+                                                )
+                                                .clicked()
+                                            {
+                                                let ep = endpoint_typed.trim().to_string();
+                                                let draft_key = ai_api_key_draft()
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .clone();
+                                                let same_host = ai_host(&ep)
+                                                    .zip(ai_host(&cur_profile.endpoint))
+                                                    .is_some_and(|(a, b)| a == b);
+                                                let key = match draft_key {
+                                                    Some(typed) if typed != cur_profile.api_key => {
+                                                        typed
+                                                    }
+                                                    _ if same_host => cur_profile.api_key.clone(),
+                                                    _ => String::new(),
+                                                };
+                                                if !crate::app::is_safe_ai_endpoint(&ai_models_url(
+                                                    &ep,
+                                                )) {
+                                                    app.set_status(
+                                                        app.t("settings.aiUnsafeEndpoint"),
                                                     );
                                                 } else {
-                                                    ui.with_layout(
-                                                        egui::Layout::top_down_justified(
-                                                            egui::Align::Min,
-                                                        ),
-                                                        |ui| {
-                                                            for m in &filtered {
-                                                                if ui
-                                                                    .selectable_label(
-                                                                        *buf == *m,
-                                                                        m,
-                                                                    )
-                                                                    .on_hover_cursor(
-                                                                        egui::CursorIcon::PointingHand,
-                                                                    )
-                                                                    .clicked()
-                                                                {
-                                                                    picked = Some(m.clone());
-                                                                }
-                                                            }
-                                                        },
-                                                    );
+                                                    let (tx, rx) = mpsc::channel();
+                                                    {
+                                                        let mut st = ai_models_state()
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner());
+                                                        st.for_endpoint = ep.clone();
+                                                        st.loading = true;
+                                                        st.error = None;
+                                                        st.models.clear();
+                                                        st.rx = Some(rx);
+                                                    }
+                                                    std::thread::spawn(move || {
+                                                        let _ = tx.send(fetch_ai_models(&ep, &key));
+                                                    });
+                                                    ui.ctx().request_repaint_after_secs(0.2);
+                                                }
+                                            }
+                                        });
+                                        if !models_for_cur.is_empty() {
+                                            ui.add_space(4.0);
+                                            let mut filter = ai_model_filter_draft()
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            let mut picker_open = ai_model_picker_open()
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            let q_preview = filter.trim().to_lowercase();
+                                            let tokens_preview: Vec<&str> =
+                                                q_preview.split_whitespace().collect();
+                                            let filtered: Vec<String> = models_for_cur
+                                                .iter()
+                                                .filter(|m| {
+                                                    let low = m.to_lowercase();
+                                                    tokens_preview
+                                                        .iter()
+                                                        .all(|tok| low.contains(tok))
+                                                })
+                                                .cloned()
+                                                .collect();
+                                            let mut enter_pick = false;
+                                            let mut search_has_focus = false;
+                                            ui.horizontal_wrapped(|ui| {
+                                                let search_w = (ui.available_width() - 180.0)
+                                                    .clamp(160.0, 300.0);
+                                                let search_resp = ui.add(
+                                                    egui::TextEdit::singleline(&mut *filter)
+                                                        .desired_width(search_w)
+                                                        .hint_text(tr(
+                                                            app,
+                                                            "settings.aiModelsSearch",
+                                                            "Search models by phrase",
+                                                        )),
+                                                );
+                                                search_has_focus = search_resp.has_focus();
+                                                if search_resp.gained_focus()
+                                                    || search_resp.changed()
+                                                {
+                                                    *picker_open = true;
+                                                }
+                                                if search_resp.lost_focus()
+                                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                                    && !filtered.is_empty()
+                                                {
+                                                    enter_pick = true;
+                                                }
+                                                if !filter.is_empty()
+                                                    && ui
+                                                        .small_button("×")
+                                                        .on_hover_text(tr(
+                                                            app,
+                                                            "common.clear",
+                                                            "Clear",
+                                                        ))
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    filter.clear();
+                                                    *picker_open = false;
+                                                }
+                                                let toggle_label = if q_preview.is_empty() {
+                                                    format!(
+                                                        "{} ({})",
+                                                        app.t("settings.aiPickModel"),
+                                                        filtered.len()
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{} ({}/{})",
+                                                        app.t("settings.aiPickModel"),
+                                                        filtered.len(),
+                                                        models_for_cur.len()
+                                                    )
+                                                };
+                                                if ui
+                                                    .button(toggle_label)
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    *picker_open = !*picker_open;
                                                 }
                                             });
+                                            if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                                && (search_has_focus || *picker_open)
+                                            {
+                                                *picker_open = false;
+                                                filter.clear();
+                                            }
+                                            let show_results =
+                                                !filter.trim().is_empty() || *picker_open;
+                                            drop(filter);
+                                            drop(picker_open);
+                                            let mut picked: Option<String> = None;
+                                            if show_results {
+                                                ui.add_space(4.0);
+                                                let list_w =
+                                                    ui.available_width().clamp(180.0, 520.0);
+                                                egui::Frame::new()
+                                                    .fill(crate::app::glass_input_fill(&tokens))
+                                                    .stroke(crate::app::glass_card_stroke(&tokens))
+                                                    .corner_radius(egui::CornerRadius::same(8))
+                                                    .inner_margin(egui::Margin::same(6))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(list_w - 12.0);
+                                                        egui::ScrollArea::vertical()
+                                                            .id_salt("settings-ai-model-results")
+                                                            .max_height(180.0)
+                                                            .auto_shrink([false, true])
+                                                            .show(ui, |ui| {
+                                                                if filtered.is_empty() {
+                                                                    muted_note(
+                                                                        ui,
+                                                                        tokens,
+                                                                        tr(
+                                                                            app,
+                                                                            "settings.aiModelsNoResults",
+                                                                            "No models match this search.",
+                                                                        ),
+                                                                    );
+                                                                } else {
+                                                                    ui.with_layout(
+                                                                        egui::Layout::top_down_justified(
+                                                                            egui::Align::Min,
+                                                                        ),
+                                                                        |ui| {
+                                                                            for m in &filtered {
+                                                                                if ui
+                                                                                    .selectable_label(
+                                                                                        *buf == *m,
+                                                                                        m,
+                                                                                    )
+                                                                                    .on_hover_cursor(
+                                                                                        egui::CursorIcon::PointingHand,
+                                                                                    )
+                                                                                    .clicked()
+                                                                                {
+                                                                                    picked = Some(
+                                                                                        m.clone(),
+                                                                                    );
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                    );
+                                                                }
+                                                            });
+                                                    });
+                                            }
+                                            if picked.is_none() && enter_pick {
+                                                picked = Some(filtered[0].clone());
+                                            }
+                                            if let Some(m) = picked {
+                                                *buf = m.clone();
+                                                model_typed = m.clone();
+                                                let draft_k = ai_api_key_draft()
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .clone();
+                                                let resolved_name = if name_typed.trim().is_empty()
+                                                {
+                                                    crate::model::infer_ai_profile_name(
+                                                        &endpoint_typed,
+                                                    )
+                                                } else {
+                                                    name_typed.trim().to_string()
+                                                };
+                                                let idx = app.data.prefs.ensure_ai_profiles();
+                                                let p = &mut app.data.prefs.ai_profiles[idx];
+                                                p.name = resolved_name;
+                                                p.endpoint = endpoint_typed.clone();
+                                                p.model = m;
+                                                if let Some(k) = draft_k {
+                                                    p.api_key = k;
+                                                }
+                                                app.data.prefs.sync_active_ai_profile_to_prefs();
+                                                app.save();
+                                                ai_model_filter_draft()
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .clear();
+                                                *ai_model_picker_open()
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner()) = false;
+                                            }
+                                        }
+                                        drop(draft);
+                                        if let Some(err) = err_msg {
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(err)
+                                                        .small()
+                                                        .color(tokens.red),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
                                     });
-                            }
-                            if picked.is_none() && enter_pick {
-                                picked = Some(filtered[0].clone());
-                            }
-                            if let Some(m) = picked {
-                                *buf = m.clone();
-                                model_typed = m.clone();
-                                app.data.prefs.ai_endpoint = endpoint_typed.clone();
-                                app.data.prefs.ai_model = m;
-                                if let Some(k) = ai_api_key_draft()
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .clone()
-                                {
-                                    app.data.prefs.ai_api_key = k;
+
+                                    stacked_row(ui, tokens, &app.t("settings.aiApiKey"), |ui| {
+                                        let mut draft = ai_api_key_draft()
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let buf = draft
+                                            .get_or_insert_with(|| cur_profile.api_key.clone());
+                                        let field_w = ui.available_width().clamp(160.0, 520.0);
+                                        ui.add(
+                                            egui::TextEdit::singleline(buf)
+                                                .desired_width(field_w)
+                                                .password(true)
+                                                .hint_text(app.t("settings.aiApiKeyPlaceholder")),
+                                        );
+                                        key_typed = buf.clone();
+                                        drop(draft);
+                                    });
+
+                                    label_row(ui, tokens, &app.t("settings.aiEffort"), |ui| {
+                                        let idx = app.data.prefs.ensure_ai_profiles();
+                                        let current =
+                                            app.data.prefs.ai_profiles[idx].effort.clone();
+                                        let effort_label = |code: &str| match code {
+                                            "minimal" => app.t("settings.aiEffortMinimal"),
+                                            "low" => app.t("settings.aiEffortLow"),
+                                            "medium" => app.t("settings.aiEffortMedium"),
+                                            "high" => app.t("settings.aiEffortHigh"),
+                                            "max" => app.t("settings.aiEffortMax"),
+                                            _ => app.t("settings.aiEffortAuto"),
+                                        };
+                                        let mut chosen: Option<String> = None;
+                                        egui::ComboBox::from_id_salt("settings-ai-effort")
+                                            .selected_text(effort_label(&current))
+                                            .show_ui(ui, |ui| {
+                                                for code in
+                                                    ["", "minimal", "low", "medium", "high", "max"]
+                                                {
+                                                    if ui
+                                                        .selectable_label(
+                                                            current == code,
+                                                            effort_label(code),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        chosen = Some(code.to_string());
+                                                    }
+                                                }
+                                            });
+                                        if let Some(code) = chosen {
+                                            if code != current {
+                                                let idx = app.data.prefs.ensure_ai_profiles();
+                                                app.data.prefs.ai_profiles[idx].effort = code;
+                                                app.data.prefs.sync_active_ai_profile_to_prefs();
+                                                app.save();
+                                            }
+                                        }
+                                    });
+                                    muted_note(ui, tokens, app.t("settings.aiEffortHint"));
+                                    ui.add_space(6.0);
+
+                                    if ui
+                                        .button(app.t("editBook.save"))
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        let resolved_name = if name_typed.trim().is_empty() {
+                                            crate::model::infer_ai_profile_name(&endpoint_typed)
+                                        } else {
+                                            name_typed.trim().to_string()
+                                        };
+                                        let idx = app.data.prefs.ensure_ai_profiles();
+                                        let p = &mut app.data.prefs.ai_profiles[idx];
+                                        p.name = resolved_name.clone();
+                                        p.endpoint = endpoint_typed;
+                                        p.model = model_typed;
+                                        p.api_key = key_typed;
+                                        app.data.prefs.sync_active_ai_profile_to_prefs();
+                                        *ai_profile_name_draft()
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) =
+                                            Some(resolved_name);
+                                        app.save();
+                                        app.set_status(app.t("settings.aiSaved"));
+                                    }
                                 }
-                                app.save();
-                                ai_model_filter_draft()
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .clear();
-                                *ai_model_picker_open()
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner()) = false;
-                            }
-                        }
-                        drop(draft);
-                        if let Some(err) = err_msg {
-                            ui.add_space(4.0);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(err).small().color(tokens.red),
-                                )
-                                .wrap(),
-                            );
-                        }
-                    });
-                    stacked_row(ui, tokens, &app.t("settings.aiApiKey"), |ui| {
-                        let mut draft =
-                            ai_api_key_draft().lock().unwrap_or_else(|e| e.into_inner());
-                        let buf = draft.get_or_insert_with(|| app.data.prefs.ai_api_key.clone());
-                        let field_w = ui.available_width().clamp(160.0, 520.0);
-                        ui.add(
-                            egui::TextEdit::singleline(buf)
-                                .desired_width(field_w)
-                                .password(true)
-                                .hint_text(app.t("settings.aiApiKeyPlaceholder")),
-                        );
-                        key_typed = buf.clone();
-                        drop(draft);
-                    });
-                    if ui.button(app.t("editBook.save")).clicked() {
-                        app.data.prefs.ai_endpoint = endpoint_typed;
-                        app.data.prefs.ai_model = model_typed;
-                        app.data.prefs.ai_api_key = key_typed;
-                        app.save();
-                        app.set_status(app.t("settings.aiSaved"));
-                    }
+                            });
+                        });
+
                     ui.add_space(8.0);
                     // Auto-trigger AI explanations for words without one
                     // (production `aiExplanationAutoTrigger`, default off).
@@ -2850,34 +3534,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     });
                     muted_note(ui, tokens, app.t("settings.aiAutoTriggerHint"));
-                    label_row(ui, tokens, &app.t("settings.aiEffort"), |ui| {
-                        let current = app.data.prefs.ai_explanation_effort.clone();
-                        let effort_label = |code: &str| match code {
-                            "minimal" => app.t("settings.aiEffortMinimal"),
-                            "low" => app.t("settings.aiEffortLow"),
-                            "medium" => app.t("settings.aiEffortMedium"),
-                            "high" => app.t("settings.aiEffortHigh"),
-                            "max" => app.t("settings.aiEffortMax"),
-                            _ => app.t("settings.aiEffortAuto"),
-                        };
-                        let mut chosen: Option<String> = None;
-                        egui::ComboBox::from_id_salt("settings-ai-effort")
-                            .selected_text(effort_label(&current))
-                            .show_ui(ui, |ui| {
-                                for code in ["", "minimal", "low", "medium", "high", "max"] {
-                                    if ui.selectable_label(current == code, effort_label(code)).clicked() {
-                                        chosen = Some(code.to_string());
-                                    }
-                                }
-                            });
-                        if let Some(code) = chosen {
-                            if code != app.data.prefs.ai_explanation_effort {
-                                app.data.prefs.ai_explanation_effort = code;
-                                app.save();
-                            }
-                        }
-                    });
-                    muted_note(ui, tokens, app.t("settings.aiEffortHint"));
                     ui.add_space(4.0);
                     muted_note(ui, tokens, app.t("settings.aiExplanationsHint"));
                 }

@@ -1002,6 +1002,20 @@ impl<'de> Deserialize<'de> for BookmarkItem {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AiExplanationProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub effort: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Prefs {
     /// glass | familiar | alt | classic-auto | classic-light | classic-dark | pixel
@@ -1122,6 +1136,13 @@ pub struct Prefs {
     pub ai_model: String,
     #[serde(default)]
     pub ai_api_key: String,
+    /// Saved AI explanation profiles (endpoint, model, API key, reasoning effort)
+    /// so users can switch providers without overwriting credentials.
+    #[serde(default)]
+    pub ai_profiles: Vec<AiExplanationProfile>,
+    /// Active profile ID inside `ai_profiles`.
+    #[serde(default)]
+    pub ai_active_profile_id: String,
     /// Word auto-translation provider: "google" (default), "deepl", or
     /// "lmstudio" (mirrors production `translationProvider`).
     #[serde(default = "default_translation_provider")]
@@ -1679,6 +1700,8 @@ impl Default for Prefs {
             ai_endpoint: "https://opencode.ai/zen/go/v1/chat/completions".to_string(),
             ai_model: "deepseek-v4-flash".to_string(),
             ai_api_key: String::new(),
+            ai_profiles: Vec::new(),
+            ai_active_profile_id: String::new(),
             translation_provider: default_translation_provider(),
             deepl_api_key: String::new(),
             lmstudio_endpoint: default_lmstudio_endpoint(),
@@ -1877,6 +1900,244 @@ impl Prefs {
     /// True once the user has allowed online features (not in offline-only mode).
     pub fn online_auto_allowed(&self) -> bool {
         self.privacy_choice_made && !self.offline_only
+    }
+
+    /// Ensure `ai_profiles` has at least one entry and `ai_active_profile_id`
+    /// points to a valid index, seeding from legacy flat `ai_*` fields when empty.
+    pub fn ensure_ai_profiles(&mut self) -> usize {
+        if self.ai_profiles.is_empty() {
+            let id = "ai-profile-1".to_string();
+            let name = infer_ai_profile_name(&self.ai_endpoint);
+            self.ai_profiles.push(AiExplanationProfile {
+                id: id.clone(),
+                name,
+                endpoint: self.ai_endpoint.clone(),
+                model: self.ai_model.clone(),
+                api_key: self.ai_api_key.clone(),
+                effort: self.ai_explanation_effort.clone(),
+            });
+            self.ai_active_profile_id = id;
+            return 0;
+        }
+        if let Some(idx) = self
+            .ai_profiles
+            .iter()
+            .position(|p| p.id == self.ai_active_profile_id)
+        {
+            return idx;
+        }
+        self.ai_active_profile_id = self.ai_profiles[0].id.clone();
+        0
+    }
+
+    /// Mirror the active AI profile back into the flat `ai_*` preference fields
+    /// so Reader, Translator, Flashcards, Graphs, and classic live-mirror stay in sync.
+    pub fn sync_active_ai_profile_to_prefs(&mut self) {
+        if let Some(profile) = self
+            .ai_profiles
+            .iter()
+            .find(|p| p.id == self.ai_active_profile_id)
+            .or_else(|| self.ai_profiles.first())
+        {
+            self.ai_active_profile_id = profile.id.clone();
+            self.ai_endpoint = profile.endpoint.clone();
+            self.ai_model = profile.model.clone();
+            self.ai_api_key = profile.api_key.clone();
+            self.ai_explanation_effort = profile.effort.clone();
+        }
+    }
+
+    pub fn next_ai_profile_id(&self) -> String {
+        let mut n = 1usize;
+        loop {
+            let candidate = format!("ai-profile-{n}");
+            if !self.ai_profiles.iter().any(|p| p.id == candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    pub fn unique_ai_profile_name(&self, base: &str) -> String {
+        let trimmed = base.trim();
+        let root = if trimmed.is_empty() {
+            "Profile"
+        } else {
+            trimmed
+        };
+        let exists = |name: &str| {
+            self.ai_profiles
+                .iter()
+                .any(|p| p.name.trim().eq_ignore_ascii_case(name))
+        };
+        if !exists(root) {
+            return root.to_string();
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{root} {n}");
+            if !exists(&candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    pub fn add_ai_profile(
+        &mut self,
+        name: String,
+        endpoint: String,
+        model: String,
+        api_key: String,
+        effort: String,
+    ) -> usize {
+        let id = self.next_ai_profile_id();
+        let unique_name = self.unique_ai_profile_name(&name);
+        self.ai_profiles.push(AiExplanationProfile {
+            id: id.clone(),
+            name: unique_name,
+            endpoint,
+            model,
+            api_key,
+            effort,
+        });
+        self.ai_active_profile_id = id;
+        self.sync_active_ai_profile_to_prefs();
+        self.ai_profiles.len() - 1
+    }
+
+    pub fn select_ai_profile(&mut self, id: &str) -> bool {
+        if self.ai_profiles.iter().any(|p| p.id == id) {
+            self.ai_active_profile_id = id.to_string();
+            self.sync_active_ai_profile_to_prefs();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn delete_ai_profile(&mut self, id: &str) -> bool {
+        if self.ai_profiles.len() <= 1 {
+            return false;
+        }
+        let Some(idx) = self.ai_profiles.iter().position(|p| p.id == id) else {
+            return false;
+        };
+        self.ai_profiles.remove(idx);
+        let next_idx = idx.min(self.ai_profiles.len() - 1);
+        self.ai_active_profile_id = self.ai_profiles[next_idx].id.clone();
+        self.sync_active_ai_profile_to_prefs();
+        true
+    }
+
+    pub fn find_ai_profile_by_endpoint(&self, endpoint: &str) -> Option<String> {
+        let key = normalize_ai_endpoint_key(endpoint);
+        if key.is_empty() {
+            return None;
+        }
+        self.ai_profiles
+            .iter()
+            .find(|p| normalize_ai_endpoint_key(&p.endpoint) == key)
+            .map(|p| p.id.clone())
+    }
+}
+
+fn split_ai_endpoint_parts(endpoint: &str) -> (String, String, Option<u16>, String) {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return (String::new(), String::new(), None, String::new());
+    }
+    let (scheme, rest) = if let Some((s, r)) = trimmed.split_once("://") {
+        (s.to_ascii_lowercase(), r)
+    } else {
+        (String::new(), trimmed)
+    };
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        if let Some((h, tail)) = after_bracket.split_once(']') {
+            let p = tail.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
+            (format!("[{}]", h.to_ascii_lowercase()), p)
+        } else {
+            (host_port.to_ascii_lowercase(), None)
+        }
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        if let Ok(p) = p_str.parse::<u16>() {
+            (h.to_ascii_lowercase(), Some(p))
+        } else {
+            (host_port.to_ascii_lowercase(), None)
+        }
+    } else {
+        (host_port.to_ascii_lowercase(), None)
+    };
+    (scheme, host, port, path.to_string())
+}
+
+pub fn normalize_ai_endpoint_key(endpoint: &str) -> String {
+    let (scheme, mut host, port, path) = split_ai_endpoint_parts(endpoint);
+    if host.is_empty() {
+        return String::new();
+    }
+    if host == "localhost" {
+        host = "127.0.0.1".to_string();
+    }
+    let port_part = match port {
+        Some(p) => format!(":{p}"),
+        None => String::new(),
+    };
+    if scheme.is_empty() {
+        format!("{host}{port_part}{path}")
+    } else {
+        format!("{scheme}://{host}{port_part}{path}")
+    }
+}
+
+pub fn infer_ai_profile_name(endpoint: &str) -> String {
+    let (_, host, port, _) = split_ai_endpoint_parts(endpoint);
+    if host.is_empty() {
+        return "Default".to_string();
+    }
+    let is_local = matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0");
+    if is_local {
+        return match port {
+            Some(8888) => "Unsloth Studio".to_string(),
+            Some(11434) => "Ollama".to_string(),
+            Some(1234) => "LM Studio".to_string(),
+            Some(8001 | 8080) => "llama-server".to_string(),
+            Some(8000) => "vLLM / LocalAI".to_string(),
+            Some(5001) => "KoboldCpp".to_string(),
+            Some(1337) => "Jan".to_string(),
+            Some(4891) => "GPT4All".to_string(),
+            Some(30000) => "SGLang / llama-server".to_string(),
+            _ => host,
+        };
+    }
+    let matches_domain = |domain: &str| {
+        host == domain || host.ends_with(&format!(".{domain}"))
+    };
+    if matches_domain("opencode.ai") {
+        "OpenCode".to_string()
+    } else if host == "api.openai.com" {
+        "OpenAI".to_string()
+    } else if host == "api.deepseek.com" {
+        "DeepSeek".to_string()
+    } else if matches_domain("openrouter.ai") {
+        "OpenRouter".to_string()
+    } else if host == "api.anthropic.com" {
+        "Anthropic".to_string()
+    } else if host == "generativelanguage.googleapis.com" {
+        "Gemini".to_string()
+    } else if host == "api.groq.com" {
+        "Groq".to_string()
+    } else if host == "api.mistral.ai" {
+        "Mistral".to_string()
+    } else if host == "api.x.ai" {
+        "xAI".to_string()
+    } else {
+        host
     }
 }
 
