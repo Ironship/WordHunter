@@ -37,6 +37,14 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.2.6" date="2026-12-22">
+      <description>
+        <ul>
+          <li>Character-accurate mouse-drag text selection in the desktop Reader with Ctrl+C / Cmd+C, floating Copy pill, right-click Copy menu, and viewport-edge auto-scroll</li>
+          <li>Suppressed Reader drag-scrolling and horizontal swipe gestures during desktop mouse text selection without affecting single-click word lookup or Android touch gestures</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.2.5" date="2026-12-22">
       <description>
         <ul>

@@ -1,0 +1,3 @@
+Word Hunter 1.2.6
+
+Word Hunter 1.2.6 adds character-accurate mouse-drag text selection in the desktop Reader so you can copy full sentences or multiple paragraphs via Ctrl+C / Cmd+C, the floating Copy pill, or right-click menu, with smooth edge auto-scroll and intact word-click lookup.

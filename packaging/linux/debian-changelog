@@ -1,3 +1,10 @@
+word-hunter (1.2.6) unstable; urgency=medium
+
+  * Character-accurate mouse-drag text selection in the desktop Reader with Ctrl+C / Cmd+C, floating Copy pill, right-click Copy menu, and viewport-edge auto-scroll
+  * Suppressed Reader drag-scrolling and horizontal swipe gestures during desktop mouse text selection without affecting single-click word lookup or Android touch gestures
+
+ -- Word Hunter maintainers <maintainers@wordhunter.app>  Tue, 22 Dec 2026 12:00:00 +0000
+
 word-hunter (1.2.5) unstable; urgency=medium
 
   * YouTube discovery source (videos, channels, playlists, search, Atom feeds) and synchronized inline Reader video player with yt-dlp HLS, ffmpeg, rodio, clickable paragraph timestamps, Auto-follow page turns, and 1-click subtitle recovery
