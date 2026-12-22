@@ -1,0 +1,3 @@
+Word Hunter 1.2.3
+
+Word Hunter 1.2.3 adds a distinct KDE Glass icon for Word Hunter Native (desktop, Android, and inside the sidebar), one-click local LLM server detection on 127.0.0.1 (Unsloth Studio, llama-server, Ollama, LM Studio, and more), and live inline AI model phrase search.

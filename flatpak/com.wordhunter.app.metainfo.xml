@@ -37,6 +37,15 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.2.3" date="2026-12-22">
+      <description>
+        <ul>
+          <li>New KDE Glass app icon for Word Hunter Native across desktop, Android, installers, and in-app sidebar/drawer</li>
+          <li>One-click local LLM server detection on 127.0.0.1 (Unsloth Studio, llama-server / Muse Glimmer, Ollama, LM Studio, vLLM, KoboldCpp, Jan, GPT4All)</li>
+          <li>Live inline multi-word AI model phrase search with match counter, clear button, Enter selection, and empty-state feedback</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.2.2" date="2026-12-22">
       <description>
         <ul>

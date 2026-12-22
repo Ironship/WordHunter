@@ -2,7 +2,7 @@
 name = "wordhunter-native"
 # Tracks the production app version (src-tauri/tauri.conf.json) so the
 # in-app update checker compares against the right baseline.
-version = "1.2.2"
+version = "1.2.3"
 description = "Word Hunter native desktop and Android app"
 authors = ["Ironship"]
 edition = "2021"

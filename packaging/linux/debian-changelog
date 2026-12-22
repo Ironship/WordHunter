@@ -1,3 +1,11 @@
+word-hunter (1.2.3) unstable; urgency=medium
+
+  * New KDE Glass app icon for Word Hunter Native across desktop, Android, installers, and in-app sidebar/drawer
+  * One-click local LLM server detection on 127.0.0.1 (Unsloth Studio, llama-server / Muse Glimmer, Ollama, LM Studio, vLLM, KoboldCpp, Jan, GPT4All)
+  * Live inline multi-word AI model phrase search with match counter, clear button, Enter selection, and empty-state feedback
+
+ -- Word Hunter maintainers <maintainers@wordhunter.app>  Tue, 22 Dec 2026 12:00:00 +0000
+
 word-hunter (1.2.2) unstable; urgency=medium
 
   * Fix PDF PageUp/PageDown to step one PDF page at a time in overlay and text-only modes (#302)
