@@ -1,3 +1,12 @@
+word-hunter (1.2.2) unstable; urgency=medium
+
+  * Fix PDF PageUp/PageDown to step one PDF page at a time in overlay and text-only modes (#302)
+  * Fix blank PDF text-only pages past the first word-count page, Ctrl+G footer focus, and Android swipe persistence
+  * Surface full AI server HTTP and SSE error messages, retry without unsupported optional parameters, and filter non-chat models
+  * Fix Settings AI explanations layout with full-width stacked Endpoint, Model, and API Key rows and wrapped error text
+
+ -- Word Hunter maintainers <maintainers@wordhunter.app>  Tue, 22 Dec 2026 12:00:00 +0000
+
 word-hunter (1.2.1) unstable; urgency=medium
 
   * Allow zooming PDF OCR pages out to 25% with persistent zoom and fixed Ctrl+wheel / keyboard zoom.

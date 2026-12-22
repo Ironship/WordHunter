@@ -37,6 +37,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.2.2" date="2026-12-22">
+      <description>
+        <ul>
+          <li>Fix PDF PageUp/PageDown to step one PDF page at a time in overlay and text-only modes (#302)</li>
+          <li>Fix blank PDF text-only pages past the first word-count page, Ctrl+G footer focus, and Android swipe persistence</li>
+          <li>Surface full AI server HTTP and SSE error messages, retry without unsupported optional parameters, and filter non-chat models</li>
+          <li>Fix Settings AI explanations layout with full-width stacked Endpoint, Model, and API Key rows and wrapped error text</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.2.1" date="2026-12-21">
       <description>
         <ul>

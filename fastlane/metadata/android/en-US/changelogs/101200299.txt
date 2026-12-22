@@ -1,0 +1,3 @@
+Word Hunter 1.2.2
+
+Word Hunter 1.2.2 fixes PDF PageUp/PageDown stepping one page at a time (#302), text-only PDF page rendering and Android swipe persistence, adds full AI server error messages with smarter OpenAI-compatible retries and chat model filtering, and fixes the AI explanations Settings layout.
