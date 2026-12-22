@@ -24,8 +24,8 @@ InstallDirRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WordH
 BrandingText "Word Hunter"
 
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\WordHunter"
-!define MUI_ICON "${REPO_ROOT}\src\assets\icon.ico"
-!define MUI_UNICON "${REPO_ROOT}\src\assets\icon.ico"
+!define MUI_ICON "${REPO_ROOT}\native\assets\icons\icon.ico"
+!define MUI_UNICON "${REPO_ROOT}\native\assets\icons\icon.ico"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\wordhunter-native.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Launch Word Hunter"

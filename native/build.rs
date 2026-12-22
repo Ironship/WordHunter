@@ -74,9 +74,8 @@ fn embed_windows_resources(manifest_dir: &Path) {
         return;
     }
     let icon_path = manifest_dir
-        .join("..")
-        .join("src")
         .join("assets")
+        .join("icons")
         .join("icon.ico");
     println!("cargo:rerun-if-changed={}", icon_path.display());
     if icon_path.exists() {

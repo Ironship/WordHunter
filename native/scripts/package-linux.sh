@@ -76,7 +76,7 @@ install -m 0644 "$METAINFO_FILE" "$DEB_ROOT/usr/share/metainfo/com.wordhunter.ap
 for sz in 32 48 64 128 256; do
   icon_dir="$DEB_ROOT/usr/share/icons/hicolor/${sz}x${sz}/apps"
   mkdir -p "$icon_dir"
-  install -m 0644 "$REPO_ROOT/src/assets/icon-${sz}.png" "$icon_dir/com.wordhunter.app.png"
+  install -m 0644 "$REPO_ROOT/native/assets/icons/icon-${sz}.png" "$icon_dir/com.wordhunter.app.png"
 done
 
 install -m 0644 "$REPO_ROOT/packaging/linux/debian-copyright" "$DEB_ROOT/usr/share/doc/word-hunter/copyright"
@@ -128,9 +128,9 @@ install -m 0755 "$BIN" "$APPDIR/usr/bin/wordhunter-native"
 install -m 0644 "$DESKTOP_FILE" "$APPDIR/com.wordhunter.app.desktop"
 install -m 0644 "$DESKTOP_FILE" "$APPDIR/usr/share/applications/com.wordhunter.app.desktop"
 install -m 0644 "$METAINFO_FILE" "$APPDIR/usr/share/metainfo/com.wordhunter.app.metainfo.xml"
-install -m 0644 "$REPO_ROOT/src/assets/icon-256.png" "$APPDIR/com.wordhunter.app.png"
-install -m 0644 "$REPO_ROOT/src/assets/icon-256.png" "$APPDIR/.DirIcon"
-install -m 0644 "$REPO_ROOT/src/assets/icon-256.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/com.wordhunter.app.png"
+install -m 0644 "$REPO_ROOT/native/assets/icons/icon-256.png" "$APPDIR/com.wordhunter.app.png"
+install -m 0644 "$REPO_ROOT/native/assets/icons/icon-256.png" "$APPDIR/.DirIcon"
+install -m 0644 "$REPO_ROOT/native/assets/icons/icon-256.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/com.wordhunter.app.png"
 install -m 0644 "$REPO_ROOT/LICENSE" "$APPDIR/usr/share/doc/word-hunter/LICENSE"
 install -m 0644 "$REPO_ROOT/THIRD-PARTY-NOTICES.md" "$APPDIR/usr/share/doc/word-hunter/THIRD-PARTY-NOTICES.md"
 

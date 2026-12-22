@@ -2831,13 +2831,25 @@ impl WordHunterApp {
     /// panel/area cannot be used to derive it).
     fn sidebar_content(&mut self, ui: &mut egui::Ui, tokens: &ThemeTokens, compact: bool) {
         ui.vertical(|ui| {
-            ui.label(
-                egui::RichText::new(self.t("app.title"))
-                    .strong()
-                    .font(crate::app::heading_font(17.0, &self.data.prefs.theme))
-                    .size(17.0)
-                    .color(tokens.sidebar_ink),
-            );
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 9.0;
+                if let Some(tex) = app_brand_icon_texture(ui.ctx()) {
+                    ui.add(
+                        egui::Image::new(egui::load::SizedTexture::new(
+                            tex.id(),
+                            egui::vec2(26.0, 26.0),
+                        ))
+                        .fit_to_exact_size(egui::vec2(26.0, 26.0)),
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(self.t("app.title"))
+                        .strong()
+                        .font(crate::app::heading_font(17.0, &self.data.prefs.theme))
+                        .size(17.0)
+                        .color(tokens.sidebar_ink),
+                );
+            });
             ui.add_space(6.0);
             // Language row: clickable native (interface lang) -> learning lang flags.
             ui.horizontal(|ui| {
@@ -3103,6 +3115,26 @@ impl WordHunterApp {
             }
         });
     }
+}
+
+fn app_brand_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let tex_id = egui::Id::unique("wh-native-brand-icon-tex");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(tex_id)) {
+        return Some(tex);
+    }
+    let bytes = include_bytes!("../assets/icons/icon-128.png");
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    let tex = ctx.load_texture(
+        "wh-native-brand-icon",
+        color_image,
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| d.insert_temp(tex_id, tex.clone()));
+    Some(tex)
 }
 
 /// Paints a 1:1 production Lucide SVG navigation icon centered at `center`.

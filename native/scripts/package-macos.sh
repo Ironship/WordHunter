@@ -34,7 +34,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-ICON_SRC="$REPO_ROOT/src/assets/icon-256.png"
+ICON_SRC="$REPO_ROOT/native/assets/icons/icon-1024.png"
 ICONSET_DIR="$WORK_DIR/AppIcon.iconset"
 ICNS_PATH="$WORK_DIR/AppIcon.icns"
 mkdir -p "$ICONSET_DIR"

@@ -719,7 +719,7 @@ mod preferred_monitor {
 
 #[cfg(not(target_os = "android"))]
 fn load_window_icon() -> Option<Arc<egui::IconData>> {
-    let bytes = include_bytes!("../../src/assets/icon-256.png");
+    let bytes = include_bytes!("../assets/icons/icon-256.png");
     let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
         .ok()?
         .to_rgba8();
