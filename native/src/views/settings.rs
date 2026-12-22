@@ -191,6 +191,11 @@ fn ai_model_filter_draft() -> &'static Mutex<String> {
     DRAFT.get_or_init(|| Mutex::new(String::new()))
 }
 
+fn ai_model_picker_open() -> &'static Mutex<bool> {
+    static OPEN: OnceLock<Mutex<bool>> = OnceLock::new();
+    OPEN.get_or_init(|| Mutex::new(false))
+}
+
 fn custom_src_lang_draft() -> &'static Mutex<Option<String>> {
     static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
     DRAFT.get_or_init(|| Mutex::new(None))
@@ -285,6 +290,7 @@ pub(crate) fn clear_all_drafts() {
     *lmstudio_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
     *lmstudio_model_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
     ai_model_filter_draft().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *ai_model_picker_open().lock().unwrap_or_else(|e| e.into_inner()) = false;
     *custom_src_lang_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
     *custom_tgt_lang_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -2307,59 +2313,158 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         });
                         if !models_for_cur.is_empty() {
                             ui.add_space(4.0);
+                            let mut filter = ai_model_filter_draft()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let mut picker_open = ai_model_picker_open()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let q_preview = filter.trim().to_lowercase();
+                            let tokens_preview: Vec<&str> = q_preview.split_whitespace().collect();
+                            let filtered: Vec<String> = models_for_cur
+                                .iter()
+                                .filter(|m| {
+                                    let low = m.to_lowercase();
+                                    tokens_preview.iter().all(|tok| low.contains(tok))
+                                })
+                                .cloned()
+                                .collect();
+                            let mut enter_pick = false;
+                            let mut search_has_focus = false;
                             ui.horizontal_wrapped(|ui| {
-                                let mut filter = ai_model_filter_draft()
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                ui.add(
+                                let search_w = (ui.available_width() - 180.0).clamp(160.0, 300.0);
+                                let search_resp = ui.add(
                                     egui::TextEdit::singleline(&mut *filter)
-                                        .desired_width(220.0_f32.min(ui.available_width()))
+                                        .desired_width(search_w)
                                         .hint_text(tr(
                                             app,
                                             "settings.aiModelsSearch",
                                             "Search models by phrase",
                                         )),
                                 );
-                                let q = filter.trim().to_lowercase();
-                                drop(filter);
-                                let filtered: Vec<&String> = models_for_cur
-                                    .iter()
-                                    .filter(|m| q.is_empty() || m.to_lowercase().contains(&q))
-                                    .collect();
-                                let mut picked: Option<String> = None;
-                                egui::ComboBox::from_id_salt("settings-ai-model-picked")
-                                    .width(260.0_f32.min(ui.available_width()))
-                                    .selected_text(app.t("settings.aiPickModel"))
-                                    .show_ui(ui, |ui| {
-                                        if filtered.is_empty() {
-                                            ui.label(tr(
-                                                app,
-                                                "settings.aiModelsNoResults",
-                                                "No models match this search.",
-                                            ));
-                                        } else {
-                                            for m in filtered {
-                                                if ui.selectable_label(*buf == *m, m).clicked() {
-                                                    picked = Some(m.clone());
-                                                }
-                                            }
-                                        }
-                                    });
-                                if let Some(m) = picked {
-                                    *buf = m.clone();
-                                    model_typed = m.clone();
-                                    app.data.prefs.ai_endpoint = endpoint_typed.clone();
-                                    app.data.prefs.ai_model = m;
-                                    if let Some(k) = ai_api_key_draft()
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .clone()
-                                    {
-                                        app.data.prefs.ai_api_key = k;
-                                    }
-                                    app.save();
+                                search_has_focus = search_resp.has_focus();
+                                if search_resp.gained_focus() || search_resp.changed() {
+                                    *picker_open = true;
+                                }
+                                if search_resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    && !filtered.is_empty()
+                                {
+                                    enter_pick = true;
+                                }
+                                if !filter.is_empty()
+                                    && ui
+                                        .small_button("×")
+                                        .on_hover_text(tr(app, "common.clear", "Clear"))
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                {
+                                    filter.clear();
+                                    *picker_open = false;
+                                }
+                                let toggle_label = if q_preview.is_empty() {
+                                    format!("{} ({})", app.t("settings.aiPickModel"), filtered.len())
+                                } else {
+                                    format!(
+                                        "{} ({}/{})",
+                                        app.t("settings.aiPickModel"),
+                                        filtered.len(),
+                                        models_for_cur.len()
+                                    )
+                                };
+                                if ui
+                                    .button(toggle_label)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    *picker_open = !*picker_open;
                                 }
                             });
+                            if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                && (search_has_focus || *picker_open)
+                            {
+                                *picker_open = false;
+                                filter.clear();
+                            }
+                            let show_results = !filter.trim().is_empty() || *picker_open;
+                            drop(filter);
+                            drop(picker_open);
+                            let mut picked: Option<String> = None;
+                            if show_results {
+                                ui.add_space(4.0);
+                                let list_w = ui.available_width().clamp(180.0, 520.0);
+                                egui::Frame::new()
+                                    .fill(crate::app::glass_input_fill(&tokens))
+                                    .stroke(crate::app::glass_card_stroke(&tokens))
+                                    .corner_radius(egui::CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::same(6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(list_w - 12.0);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("settings-ai-model-results")
+                                            .max_height(180.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                if filtered.is_empty() {
+                                                    muted_note(
+                                                        ui,
+                                                        tokens,
+                                                        tr(
+                                                            app,
+                                                            "settings.aiModelsNoResults",
+                                                            "No models match this search.",
+                                                        ),
+                                                    );
+                                                } else {
+                                                    ui.with_layout(
+                                                        egui::Layout::top_down_justified(
+                                                            egui::Align::Min,
+                                                        ),
+                                                        |ui| {
+                                                            for m in &filtered {
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        *buf == *m,
+                                                                        m,
+                                                                    )
+                                                                    .on_hover_cursor(
+                                                                        egui::CursorIcon::PointingHand,
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    picked = Some(m.clone());
+                                                                }
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                    });
+                            }
+                            if picked.is_none() && enter_pick {
+                                picked = Some(filtered[0].clone());
+                            }
+                            if let Some(m) = picked {
+                                *buf = m.clone();
+                                model_typed = m.clone();
+                                app.data.prefs.ai_endpoint = endpoint_typed.clone();
+                                app.data.prefs.ai_model = m;
+                                if let Some(k) = ai_api_key_draft()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone()
+                                {
+                                    app.data.prefs.ai_api_key = k;
+                                }
+                                app.save();
+                                ai_model_filter_draft()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clear();
+                                *ai_model_picker_open()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = false;
+                            }
                         }
                         drop(draft);
                         if let Some(err) = err_msg {
