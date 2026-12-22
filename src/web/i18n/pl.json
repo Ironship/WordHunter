@@ -356,7 +356,8 @@
     "videoFfmpegMissing": "Zainstaluj ffmpeg, aby odtwarzać wideo YouTube w aplikacji.",
     "videoJumpToCue": "Skocz w wideo do {time}",
     "hideHeader": "Ukryj pasek czytnika",
-    "showHeader": "Pokaż pasek czytnika"
+    "showHeader": "Pokaż pasek czytnika",
+    "copySelection": "Kopiuj"
   },
   "vocab": {
     "eyebrow": "Twoje słowa",

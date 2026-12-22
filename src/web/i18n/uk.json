@@ -356,7 +356,8 @@
     "videoFfmpegMissing": "Встановіть ffmpeg для вбудованого відтворення відео YouTube.",
     "videoJumpToCue": "Перейти до {time} у відео",
     "hideHeader": "Сховати панель читання",
-    "showHeader": "Показати панель читання"
+    "showHeader": "Показати панель читання",
+    "copySelection": "Копіювати"
   },
   "vocab": {
     "eyebrow": "Ваші слова",

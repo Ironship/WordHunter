@@ -276,6 +276,89 @@ pub struct ReaderState {
             Result<crate::import_formats::YtFetchedVideo, String>,
         )>,
     >,
+    /// Desktop mouse-drag text selection (multi-word / multi-paragraph copy).
+    pub text_sel_anchor: Option<TextCursorPos>,
+    pub text_sel_head: Option<TextCursorPos>,
+    pub text_sel_dragging: bool,
+    pub text_sel_press_pos: Option<egui::Pos2>,
+    pub text_sel_press_cursor: Option<TextCursorPos>,
+    pub text_sel_just_finished: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TextCursorPos {
+    pub para_idx: usize,
+    pub char_idx: usize,
+}
+
+fn normalized_text_selection(r: &ReaderState) -> Option<(TextCursorPos, TextCursorPos)> {
+    match (r.text_sel_anchor, r.text_sel_head) {
+        (Some(a), Some(b)) if a != b => Some(if a <= b { (a, b) } else { (b, a) }),
+        _ => None,
+    }
+}
+
+fn clear_text_selection(r: &mut ReaderState) {
+    r.text_sel_anchor = None;
+    r.text_sel_head = None;
+    r.text_sel_dragging = false;
+    r.text_sel_press_pos = None;
+    r.text_sel_press_cursor = None;
+    r.text_sel_just_finished = false;
+}
+
+fn extract_text_selection(
+    tokenized: &[Vec<TokenInfo>],
+    lo: TextCursorPos,
+    hi: TextCursorPos,
+) -> String {
+    if tokenized.is_empty() {
+        return String::new();
+    }
+    let last_p = hi.para_idx.min(tokenized.len() - 1);
+    if lo.para_idx > last_p {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for (p, tokens) in tokenized.iter().enumerate().take(last_p + 1).skip(lo.para_idx) {
+        let start_c = if p == lo.para_idx { lo.char_idx } else { 0 };
+        let end_c = if p == hi.para_idx {
+            hi.char_idx
+        } else {
+            usize::MAX
+        };
+        let mut buf = String::new();
+        for t in tokens {
+            if t.kind == TokenKind::Image {
+                continue;
+            }
+            if t.plain_char_end <= start_c || t.plain_char_start >= end_c {
+                continue;
+            }
+            let skip = start_c.saturating_sub(t.plain_char_start);
+            let take = end_c
+                .saturating_sub(t.plain_char_start)
+                .saturating_sub(skip);
+            for ch in t.display.chars().skip(skip).take(take) {
+                buf.push(ch);
+            }
+        }
+        if !buf.is_empty() || (p > lo.para_idx && p < last_p) {
+            parts.push(buf);
+        }
+    }
+    parts.join("\n\n")
+}
+
+fn format_copied_status(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let preview = if collapsed.chars().count() > 64 {
+        let cut: String = collapsed.chars().take(63).collect();
+        format!("{cut}…")
+    } else {
+        collapsed
+    };
+    format!("Copied: {preview}")
 }
 
 impl ReaderState {
@@ -325,6 +408,7 @@ impl ReaderState {
         self.pocket_sheet_touch_dragging_height = false;
         self.last_scrolled_sub_frac = 0.0;
         self.long_press_fired = false;
+        clear_text_selection(self);
     }
 }
 
@@ -512,6 +596,12 @@ impl Default for ReaderState {
             video_scrub_draft: None,
             video_last_id: None,
             video_sub_fetch_rx: None,
+            text_sel_anchor: None,
+            text_sel_head: None,
+            text_sel_dragging: false,
+            text_sel_press_pos: None,
+            text_sel_press_cursor: None,
+            text_sel_just_finished: false,
         }
     }
 }
@@ -5651,6 +5741,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         ui.ctx().memory_mut(|mem| mem.surrender_focus(id));
                     }
                 }
+            } else if app.reader.text_sel_anchor.is_some() || app.reader.text_sel_dragging {
+                clear_text_selection(&mut app.reader);
             } else if in_panel_edit {
                 if let Some(id) = focused_id {
                     ui.ctx().memory_mut(|mem| mem.surrender_focus(id));
@@ -5810,7 +5902,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 key_b: plain && i.key_pressed(egui::Key::B),
                 key_i: plain && i.key_pressed(egui::Key::I),
                 key_5: plain && i.key_pressed(egui::Key::Num5),
-                ctrl_c: exact_ctrl && i.key_pressed(egui::Key::C),
+                ctrl_c: ((exact_ctrl || (m.mac_cmd && !m.ctrl && !m.alt && !m.shift))
+                    && i.key_pressed(egui::Key::C))
+                    || i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
                 ctrl_e: exact_ctrl && i.key_pressed(egui::Key::E),
                 key_r: plain && i.key_pressed(egui::Key::R),
                 enter: plain && i.key_pressed(egui::Key::Enter),
@@ -6189,13 +6283,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         }
         if keys.ctrl_c {
-            // Ctrl+C: copy the selected word/phrase (production
-            // copySelectedWordToClipboard). Context::copy_text exists in
-            // egui 0.38.1 (context.rs). While an edit is focused the
-            // guard above keeps egui's own copy behaviour instead.
-            if let Some(text) = selected_action_text(app, &word_positions, &tokenized) {
+            // Ctrl+C / Cmd+C: copy active mouse-drag text selection first,
+            // otherwise fall back to the selected word/phrase.
+            if let Some((lo, hi)) = normalized_text_selection(&app.reader) {
+                let text = extract_text_selection(tokenized, lo, hi);
+                if !text.trim().is_empty() {
+                    ui.ctx().copy_text(text.clone());
+                    app.set_status(format_copied_status(&text));
+                }
+            } else if let Some(text) = selected_action_text(app, &word_positions, &tokenized) {
                 ui.ctx().copy_text(text.clone());
-                app.set_status(format!("Copied: {text}"));
+                app.set_status(format_copied_status(&text));
             }
         }
         if keys.ctrl_e
@@ -9978,7 +10076,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     .auto_shrink([false, false])
                                     .max_height(max_scroll_h)
                                     .animated(app.ui_state.animations_enabled());
-                                if body_horiz_swiping {
+                                if body_horiz_swiping || !compact_reader {
                                     scroll_area = scroll_area.scroll_source(
                                         egui::scroll_area::ScrollSource {
                                             drag: egui::scroll_area::DragScroll::Never,
@@ -9986,6 +10084,32 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         },
                                     );
                                 }
+                                app.reader.text_sel_just_finished = false;
+                                let (primary_pressed, primary_down, primary_released, ptr_pos) =
+                                    if !compact_reader {
+                                        ui.ctx().input(|i| {
+                                            (
+                                                i.pointer.primary_pressed(),
+                                                i.pointer.primary_down(),
+                                                i.pointer.primary_released(),
+                                                i.pointer.interact_pos(),
+                                            )
+                                        })
+                                    } else {
+                                        (false, false, false, None)
+                                    };
+                                let copy_sel_label =
+                                    reader_tr(app, "reader.copySelection", "Copy");
+                                let copy_menu_label = format!("{copy_sel_label} (Ctrl+C)");
+                                let active_drag_sel = if !compact_reader {
+                                    normalized_text_selection(&app.reader)
+                                } else {
+                                    None
+                                };
+                                let mut drag_best_hit: Option<(f32, TextCursorPos)> = None;
+                                let mut drag_sel_pill_pos: Option<egui::Pos2> = None;
+                                let mut copy_drag_sel_requested = false;
+                                let mut clear_drag_sel_requested = false;
                                 let total_delta = pending_delta + comp_dy;
                                 if let Some(bench_off) =
                                     crate::profiler::next_bench_scroll_offset(ui.ctx())
@@ -10645,6 +10769,61 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                             rendered_slot_h += size.y;
                                                             let galley_pos = rect.min;
                                                             let seg_tokens = &tokens[*lo..*hi];
+                                                            if !compact_reader {
+                                                                if primary_pressed {
+                                                                    if let Some(p) = ptr_pos.filter(|p| rect.contains(*p)) {
+                                                                        let cur = galley.cursor_from_pos(p - galley_pos);
+                                                                        let cpos = TextCursorPos {
+                                                                            para_idx: p_idx,
+                                                                            char_idx: usize::from(cur.index) + *seg_start_char,
+                                                                        };
+                                                                        app.reader.text_sel_press_pos = Some(p);
+                                                                        app.reader.text_sel_press_cursor = Some(cpos);
+                                                                        app.reader.text_sel_dragging = false;
+                                                                    }
+                                                                }
+                                                                if primary_down {
+                                                                    if let (Some(press_p), Some(press_cur), Some(p)) = (
+                                                                        app.reader.text_sel_press_pos,
+                                                                        app.reader.text_sel_press_cursor,
+                                                                        ptr_pos,
+                                                                    ) {
+                                                                        if !app.reader.text_sel_dragging
+                                                                            && p.distance(press_p) >= 5.0
+                                                                        {
+                                                                            app.reader.text_sel_dragging = true;
+                                                                            app.reader.text_sel_anchor = Some(press_cur);
+                                                                            app.reader.text_sel_head = Some(press_cur);
+                                                                        }
+                                                                        if app.reader.text_sel_dragging {
+                                                                            let dy = if p.y < rect.min.y {
+                                                                                rect.min.y - p.y
+                                                                            } else if p.y > rect.max.y {
+                                                                                p.y - rect.max.y
+                                                                            } else {
+                                                                                0.0
+                                                                            };
+                                                                            if drag_best_hit
+                                                                                .is_none_or(|(best_dy, _)| dy < best_dy)
+                                                                            {
+                                                                                let clamped = egui::pos2(
+                                                                                    p.x.clamp(rect.min.x, rect.max.x),
+                                                                                    p.y.clamp(rect.min.y, rect.max.y),
+                                                                                );
+                                                                                let cur = galley.cursor_from_pos(clamped - galley_pos);
+                                                                                drag_best_hit = Some((
+                                                                                    dy,
+                                                                                    TextCursorPos {
+                                                                                        para_idx: p_idx,
+                                                                                        char_idx: usize::from(cur.index)
+                                                                                            + *seg_start_char,
+                                                                                    },
+                                                                                ));
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
                                                             if !app.reader.long_press_fired {
                                                                 if let Some(lp_pos) = app
                                                                     .gestures
@@ -10686,7 +10865,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                             if ui.is_rect_visible(rect) {
                                                                 let mut hover_rects: Vec<egui::Rect> = Vec::new();
                                                                 let mut hover_color = theme_tokens.accent;
-                                                                if response.hovered() {
+                                                                if response.hovered() && !app.reader.text_sel_dragging {
                                                                     if let Some(hpos) = response.hover_pos() {
                                                                         let hcursor = galley.cursor_from_pos(hpos - galley_pos);
                                                                         let hplain: usize = usize::from(hcursor.index) + *seg_start_char;
@@ -10802,6 +10981,55 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                         egui::CornerRadius::same(4),
                                                                         hover_color.gamma_multiply(0.14),
                                                                     );
+                                                                }
+                                                                if let Some((sel_lo, sel_hi)) = active_drag_sel {
+                                                                    if p_idx >= sel_lo.para_idx && p_idx <= sel_hi.para_idx {
+                                                                        let lo_c = if p_idx == sel_lo.para_idx {
+                                                                            sel_lo.char_idx
+                                                                        } else {
+                                                                            0
+                                                                        };
+                                                                        let hi_c = if p_idx == sel_hi.para_idx {
+                                                                            sel_hi.char_idx
+                                                                        } else {
+                                                                            usize::MAX
+                                                                        };
+                                                                        let mut ci = *seg_start_char;
+                                                                        let clip = ui.clip_rect();
+                                                                        for placed in &galley.rows {
+                                                                            let mut r_x0 = f32::INFINITY;
+                                                                            let mut r_x1 = f32::NEG_INFINITY;
+                                                                            let r_y0 = galley_pos.y + placed.pos.y;
+                                                                            let r_y1 = r_y0 + placed.size.y;
+                                                                            for glyph in &placed.row.glyphs {
+                                                                                if ci >= lo_c && ci < hi_c {
+                                                                                    let gx0 = galley_pos.x
+                                                                                        + placed.pos.x
+                                                                                        + glyph.pos.x;
+                                                                                    r_x0 = r_x0.min(gx0);
+                                                                                    r_x1 = r_x1.max(gx0 + glyph.advance_width);
+                                                                                }
+                                                                                ci += 1;
+                                                                            }
+                                                                            if placed.ends_with_newline {
+                                                                                ci += 1;
+                                                                            }
+                                                                            if r_x0.is_finite() && r_x1 > r_x0 {
+                                                                                let sel_r = egui::Rect::from_min_max(
+                                                                                    egui::pos2(r_x0, r_y0),
+                                                                                    egui::pos2(r_x1, r_y1),
+                                                                                );
+                                                                                ui.painter().rect_filled(
+                                                                                    sel_r,
+                                                                                    egui::CornerRadius::same(2),
+                                                                                    theme_tokens.accent.gamma_multiply(0.30),
+                                                                                );
+                                                                                if clip.intersects(sel_r) {
+                                                                                    drag_sel_pill_pos = Some(egui::pos2(r_x1, r_y1));
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
                                                                 }
                                                                 ui.painter().add(
                                                                     egui::epaint::TextShape::new(
@@ -10972,9 +11200,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                 );
                                                             }
 
+                                                            if !compact_reader && active_drag_sel.is_some() {
+                                                                response.context_menu(|ui| {
+                                                                    if ui.button(&copy_menu_label).clicked() {
+                                                                        copy_drag_sel_requested = true;
+                                                                        ui.close();
+                                                                    }
+                                                                });
+                                                            }
                                                             if response.clicked()
                                                                 && !app.gestures.clicks_suppressed()
+                                                                && !app.reader.text_sel_dragging
+                                                                && !app.reader.text_sel_just_finished
                                                             {
+                                                                clear_drag_sel_requested = true;
                                                                 if let Some(pos) =
                                                                     response.interact_pointer_pos()
                                                                 {
@@ -11316,6 +11555,159 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     );
                                 });
                                 text_scroll_inner_rect = Some(text_scroll_out.inner_rect);
+                                if !compact_reader {
+                                    if app.reader.text_sel_dragging {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                                        if let Some((_, hit_cur)) = drag_best_hit {
+                                            app.reader.text_sel_head = Some(hit_cur);
+                                        }
+                                        if let Some(p) = ptr_pos {
+                                            if p.y < scroll_top_screen_y + 28.0 {
+                                                app.reader.pending_scroll_delta -= 12.0;
+                                                ui.ctx().request_repaint();
+                                            } else if p.y > scroll_top_screen_y + max_scroll_h - 28.0 {
+                                                app.reader.pending_scroll_delta += 12.0;
+                                                ui.ctx().request_repaint();
+                                            }
+                                        }
+                                    }
+                                    if primary_released || !primary_down {
+                                        if app.reader.text_sel_dragging {
+                                            app.reader.text_sel_dragging = false;
+                                            app.reader.text_sel_just_finished = true;
+                                            if app.reader.text_sel_anchor == app.reader.text_sel_head {
+                                                clear_text_selection(&mut app.reader);
+                                            }
+                                        }
+                                        app.reader.text_sel_press_pos = None;
+                                        app.reader.text_sel_press_cursor = None;
+                                    }
+                                    let active_after = normalized_text_selection(&app.reader);
+                                    if !app.reader.text_sel_dragging {
+                                        if let (Some(_), Some(anchor_pt)) =
+                                            (active_after, drag_sel_pill_pos)
+                                        {
+                                            let inner = text_scroll_out.inner_rect;
+                                            let pill_h = 30.0_f32;
+                                            let px = (anchor_pt.x - 42.0).clamp(
+                                                inner.min.x + 8.0,
+                                                (inner.max.x - 140.0).max(inner.min.x + 8.0),
+                                            );
+                                            let py = if anchor_pt.y + 6.0 + pill_h <= inner.max.y {
+                                                anchor_pt.y + 6.0
+                                            } else {
+                                                (anchor_pt.y - pill_h - 24.0).max(inner.min.y + 6.0)
+                                            };
+                                            let pill_area = egui::Area::new(egui::Id::unique(
+                                                "reader-drag-copy-pill",
+                                            ))
+                                            .order(egui::Order::Foreground)
+                                            .fixed_pos(egui::pos2(px, py))
+                                            .movable(false)
+                                            .show(ui.ctx(), |ui| {
+                                                let frame = crate::app::card_frame(
+                                                    &theme_tokens,
+                                                    8,
+                                                    egui::Margin::symmetric(6, 3),
+                                                )
+                                                .fill(if theme_tokens.glass {
+                                                    theme_tokens.panel_strong
+                                                } else {
+                                                    theme_tokens.panel
+                                                });
+                                                let mut do_copy = false;
+                                                let mut do_clear = false;
+                                                frame.show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        let lbl_g = ui.painter().layout_no_wrap(
+                                                            copy_sel_label.clone(),
+                                                            egui::FontId::proportional(12.0),
+                                                            theme_tokens.accent_ink,
+                                                        );
+                                                        let copy_w = lbl_g.size().x + 30.0;
+                                                        let copy_btn = ui
+                                                            .add(
+                                                                egui::Button::new("")
+                                                                    .fill(theme_tokens.accent)
+                                                                    .corner_radius(
+                                                                        egui::CornerRadius::same(6),
+                                                                    )
+                                                                    .min_size(egui::vec2(
+                                                                        copy_w, 22.0,
+                                                                    )),
+                                                            )
+                                                            .on_hover_text(&copy_menu_label);
+                                                        crate::svg_assets::paint_icon_at(
+                                                            ui.ctx(),
+                                                            ui.painter(),
+                                                            egui::pos2(
+                                                                copy_btn.rect.min.x + 12.0,
+                                                                copy_btn.rect.center().y,
+                                                            ),
+                                                            12.5,
+                                                            crate::svg_assets::UiIcon::Copy,
+                                                            theme_tokens.accent_ink,
+                                                        );
+                                                        ui.painter().text(
+                                                            egui::pos2(
+                                                                copy_btn.rect.min.x + 22.0,
+                                                                copy_btn.rect.center().y,
+                                                            ),
+                                                            egui::Align2::LEFT_CENTER,
+                                                            &copy_sel_label,
+                                                            egui::FontId::proportional(12.0),
+                                                            theme_tokens.accent_ink,
+                                                        );
+                                                        if copy_btn.clicked() {
+                                                            do_copy = true;
+                                                        }
+                                                        let close_btn = ui
+                                                            .add(
+                                                                egui::Button::new("")
+                                                                    .min_size(egui::vec2(
+                                                                        22.0, 22.0,
+                                                                    ))
+                                                                    .corner_radius(
+                                                                        egui::CornerRadius::same(6),
+                                                                    ),
+                                                            )
+                                                            .on_hover_text("Esc");
+                                                        crate::svg_assets::paint_icon_at(
+                                                            ui.ctx(),
+                                                            ui.painter(),
+                                                            close_btn.rect.center(),
+                                                            11.0,
+                                                            crate::svg_assets::UiIcon::X,
+                                                            theme_tokens.muted,
+                                                        );
+                                                        if close_btn.clicked() {
+                                                            do_clear = true;
+                                                        }
+                                                    });
+                                                });
+                                                (do_copy, do_clear)
+                                            });
+                                            if pill_area.inner.0 {
+                                                copy_drag_sel_requested = true;
+                                            } else if pill_area.inner.1 {
+                                                clear_drag_sel_requested = true;
+                                            }
+                                        }
+                                    }
+                                    if copy_drag_sel_requested {
+                                        if let Some((lo, hi)) = active_after {
+                                            let text = extract_text_selection(tokenized, lo, hi);
+                                            if !text.trim().is_empty() {
+                                                ui.ctx().copy_text(text.clone());
+                                                app.set_status(format_copied_status(&text));
+                                            }
+                                        }
+                                        clear_text_selection(&mut app.reader);
+                                    } else if clear_drag_sel_requested {
+                                        clear_text_selection(&mut app.reader);
+                                    }
+                                }
                                 if let Some((_pulse_off, started)) = app.reader.arrival_pulse {
                                     if started.elapsed().as_secs_f32() < 1.4 {
                                         ui.ctx().request_repaint();
@@ -11474,7 +11866,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     (None, None) => ui.max_rect(),
                                 };
                                 app.reader.reader_body_rect = Some(body_rect);
-                                if !reader_modal_open && !ui.ctx().egui_wants_keyboard_input() {
+                                if !reader_modal_open
+                                    && !ui.ctx().egui_wants_keyboard_input()
+                                    && !app.reader.text_sel_dragging
+                                    && !app.reader.text_sel_just_finished
+                                {
                                     let swipe_origin_ok =
                                         app.gestures.completed().is_some_and(|c| {
                                             body_rect.contains(c.start_pos)

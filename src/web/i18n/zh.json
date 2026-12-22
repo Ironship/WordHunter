@@ -356,7 +356,8 @@
     "videoFfmpegMissing": "请安装 ffmpeg 以在应用内播放 YouTube 视频。",
     "videoJumpToCue": "跳转到视频 {time}",
     "hideHeader": "隐藏阅读栏",
-    "showHeader": "显示阅读栏"
+    "showHeader": "显示阅读栏",
+    "copySelection": "复制"
   },
   "vocab": {
     "eyebrow": "你的单词",

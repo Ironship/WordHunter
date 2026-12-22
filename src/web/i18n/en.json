@@ -356,7 +356,8 @@
     "videoFfmpegMissing": "Install ffmpeg to play YouTube video inline.",
     "videoJumpToCue": "Jump video to {time}",
     "hideHeader": "Hide reader bar",
-    "showHeader": "Show reader bar"
+    "showHeader": "Show reader bar",
+    "copySelection": "Copy"
   },
   "vocab": {
     "eyebrow": "Your words",

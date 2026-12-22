@@ -356,7 +356,8 @@
     "videoFfmpegMissing": "Installiere ffmpeg, um YouTube-Videos direkt abzuspielen.",
     "videoJumpToCue": "Video zu {time} springen",
     "hideHeader": "Leseleiste ausblenden",
-    "showHeader": "Leseleiste anzeigen"
+    "showHeader": "Leseleiste anzeigen",
+    "copySelection": "Kopieren"
   },
   "vocab": {
     "eyebrow": "Deine Worte",

@@ -356,7 +356,8 @@
     "videoFfmpegMissing": "アプリ内でYouTube動画を再生するにはffmpegをインストールしてください。",
     "videoJumpToCue": "動画の {time} へ移動",
     "hideHeader": "リーダーバーを隠す",
-    "showHeader": "リーダーバーを表示"
+    "showHeader": "リーダーバーを表示",
+    "copySelection": "コピー"
   },
   "vocab": {
     "eyebrow": "あなたの単語",

@@ -356,7 +356,8 @@
     "videoFfmpegMissing": "Installa ffmpeg per riprodurre video YouTube qui.",
     "videoJumpToCue": "Vai a {time} nel video",
     "hideHeader": "Nascondi barra di lettura",
-    "showHeader": "Mostra barra di lettura"
+    "showHeader": "Mostra barra di lettura",
+    "copySelection": "Copia"
   },
   "vocab": {
     "eyebrow": "Le tue parole",
