@@ -3002,6 +3002,7 @@ impl WordHunterApp {
                 || self.reader.edit_modal_open
                 || self.reader.delete_confirm_open
                 || self.reader.ocr_correction_open
+                || self.reader.ocr_box_editor.is_some()
                 || self.reader.image_picker_open
                 || self.reader.ai_note_choice.is_some();
             if esc_key
@@ -3907,6 +3908,12 @@ impl eframe::App for WordHunterApp {
                     self.reader.bookmarks_modal_open = false;
                 } else if self.reader.ocr_correction_open {
                     self.reader.ocr_correction_open = false;
+                } else if let Some(ed) = self.reader.ocr_box_editor.as_mut() {
+                    if ed.dirty {
+                        ed.confirm_discard = true;
+                    } else {
+                        self.reader.ocr_box_editor = None;
+                    }
                 } else if self.reader.image_picker_open {
                     self.reader.image_picker_open = false;
                 } else if self.reader.ai_note_choice.is_some() {

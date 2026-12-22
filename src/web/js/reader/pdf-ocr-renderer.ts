@@ -623,9 +623,22 @@ function correctLegacyPdfTextLayerRect(rect: PdfOcrRect, page: PdfOcrPage, curre
 }
 
 function usesLegacyPdfTextLayerBounds(page: PdfOcrPage, current?: PdfOcrDocument): boolean {
-  if (String(page?.boundsVersion || "") === PDF_TEXT_LAYER_BOUNDS_VERSION) return false;
+  if (String(page?.boundsVersion || "").trim()) return false;
   const engine = String(current?.pdfOcrEngine || "");
-  return engine.includes("pdf-text-layer") || engine.includes("pdfium-text-layer");
+  if (!engine.includes("pdf-text-layer") && !engine.includes("pdfium-text-layer")) return false;
+  if (
+    Array.isArray(current?.pdfOcrPages)
+    && current.pdfOcrPages.some((p) => String(p?.boundsVersion || "") === PDF_TEXT_LAYER_BOUNDS_VERSION)
+  ) {
+    return false;
+  }
+  if (
+    Array.isArray(page?.words)
+    && page.words.some((w) => typeof w?.confidence === "number" && Number.isFinite(w.confidence) && w.confidence < 0.9999)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function renderPdfOcrWord(
