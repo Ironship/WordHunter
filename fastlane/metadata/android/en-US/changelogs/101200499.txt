@@ -1,0 +1,3 @@
+Word Hunter 1.2.4
+
+Word Hunter 1.2.4 brings a classic-faithful vector Dark Glass icon for Native, saved AI explanation profile tabs that keep API keys isolated across Unsloth Studio, OpenCode, Ollama, and other providers, and fixes empty replies from reasoning models like Muse-Glimmer-1.5-30B-GGUF.

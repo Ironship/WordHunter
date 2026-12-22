@@ -37,6 +37,15 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.2.4" date="2026-12-22">
+      <description>
+        <ul>
+          <li>Classic-faithful vector Dark Glass icon for Word Hunter Native across desktop, Android, installers, and sidebar (exact 1:1 favicon.svg geometry)</li>
+          <li>Saved AI explanation configuration profile tabs (add, switch, duplicate, delete) with isolated API keys, endpoints, models, and reasoning effort</li>
+          <li>Fixed SSE stream truncation for reasoning/thinking models (such as Unsloth Muse-Glimmer-1.5-30B-GGUF): 16 MiB raw SSE cap, 256 KiB output cap, max_tokens 4096, <think> stripping, and profile-scoped Reader AI cache</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.2.3" date="2026-12-22">
       <description>
         <ul>
