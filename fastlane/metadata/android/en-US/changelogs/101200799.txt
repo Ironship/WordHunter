@@ -1,0 +1,3 @@
+Word Hunter 1.2.7
+
+Fixed cover and scanned-page alignment in hybrid PDFs. Added quick per-word OCR actions (merge previous/next, inline edit) and a visual OCR tile editor with drag, resize, Move All, split, delete, add, and undo/redo.

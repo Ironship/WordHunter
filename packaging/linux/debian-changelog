@@ -1,3 +1,11 @@
+word-hunter (1.2.7) unstable; urgency=medium
+
+  * Fix upward bounding-box shift on covers and scanned pages in hybrid PDFs.
+  * Add quick per-word PDF OCR bar with merge previous, merge next, and inline word edit.
+  * Add interactive visual PDF OCR tile editor with drag, resize, move all, split, delete, add, and undo/redo.
+
+ -- Word Hunter maintainers <maintainers@wordhunter.app>  Tue, 22 Dec 2026 12:00:00 +0000
+
 word-hunter (1.2.6) unstable; urgency=medium
 
   * Character-accurate mouse-drag text selection in the desktop Reader with Ctrl+C / Cmd+C, floating Copy pill, right-click Copy menu, and viewport-edge auto-scroll
