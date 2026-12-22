@@ -3391,6 +3391,46 @@ fn pdf_page_char_range(content: &str, page: u32) -> (usize, usize) {
     (start, content.chars().count())
 }
 
+fn current_pdf_page(
+    app: &WordHunterApp,
+    text_id: &str,
+    content: &str,
+    total_pages: u32,
+) -> u32 {
+    let total = total_pages.max(1);
+    match &app.reader.pdf_page_override {
+        Some((id, p)) if id == text_id => (*p).clamp(1, total),
+        _ => page_of_position(content, app.reader.position_chars).clamp(1, total),
+    }
+}
+
+fn switch_pdf_page(
+    app: &mut WordHunterApp,
+    text_id: &str,
+    content: &str,
+    total_pages: u32,
+    target: u32,
+) {
+    let target = target.clamp(1, total_pages.max(1));
+    let current = current_pdf_page(app, text_id, content, total_pages);
+    if target == current {
+        return;
+    }
+    let (seg_start, _) = pdf_page_char_range(content, target);
+    app.reader.pdf_page_override = Some((text_id.to_string(), target));
+    app.reader.position_chars = seg_start;
+    app.data.update_text_position(text_id, seg_start);
+    app.selected_word_key = None;
+    app.reader.nav_ordinal = None;
+    app.reader.review_revealed_for = None;
+    app.reader.review_completed_for = None;
+    app.reader.phrase_anchor = None;
+    app.reader.transient_range = None;
+    app.reader.pending_scroll_offset = Some(0.0);
+    app.reader.scroll_save_due =
+        Some(Instant::now() + std::time::Duration::from_millis(600));
+}
+
 /// Compact dark translucent icon control matching Tauri `.pdf-ocr-toolbar`.
 fn paint_pdf_icon_btn(
     ui: &mut egui::Ui,
@@ -3472,6 +3512,7 @@ fn show_pdf_pagination_footer(
     tokens: &crate::app::ThemeTokens,
     prev_tip: &str,
     next_tip: &str,
+    page_input_focus_pending: &mut bool,
 ) -> Option<u32> {
     if total_pages <= 1 {
         return None;
@@ -3502,12 +3543,16 @@ fn show_pdf_pagination_footer(
         if prev_btn.clicked() {
             goto_page = Some(current_page.saturating_sub(1).max(1));
         }
+        let focus_pending = std::mem::take(page_input_focus_pending);
         let drag_resp = ui.add_sized(
             egui::vec2(46.0, 28.0),
             egui::DragValue::new(&mut page_num)
                 .range(1..=total_pages as i64)
                 .speed(0.0),
         );
+        if focus_pending {
+            drag_resp.request_focus();
+        }
         if drag_resp.changed() {
             goto_page = Some((page_num.clamp(1, total_pages as i64)) as u32);
         }
@@ -5014,24 +5059,43 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         });
         let count = word_positions.len();
-        if count > 0 {
-            if keys.page_up {
-                if continuous_mode {
-                    app.reader.pending_scroll_delta -= (app.reader.last_viewport_height * 0.85).max(180.0);
-                } else {
-                    let next = app.reader.page.saturating_sub(1);
-                    apply_reader_page(
-                        app,
-                        &text_id,
-                        &word_positions,
-                        &tokenized,
-                        &paragraph_char_offsets,
-                        next,
-                    );
+        let any_reader_modal_open = app.reader.ocr_correction_open
+            || app.reader.bookmarks_modal_open
+            || app.reader.edit_modal_open
+            || app.reader.delete_confirm_open
+            || app.reader.image_picker_open
+            || app.reader.ai_note_choice.is_some();
+        if !any_reader_modal_open && (keys.page_up || keys.page_down) {
+            if is_pdf_source {
+                let pdf_total = pdf_total_pages(&content);
+                if pdf_total > 1 {
+                    let cur_pdf = current_pdf_page(app, &text_id, &content, pdf_total);
+                    let target = if keys.page_up {
+                        cur_pdf.saturating_sub(1).max(1)
+                    } else {
+                        (cur_pdf + 1).min(pdf_total)
+                    };
+                    switch_pdf_page(app, &text_id, &content, pdf_total, target);
                 }
-            } else if keys.page_down {
-                if continuous_mode {
-                    app.reader.pending_scroll_delta += (app.reader.last_viewport_height * 0.85).max(180.0);
+            } else if count > 0 {
+                if keys.page_up {
+                    if continuous_mode {
+                        app.reader.pending_scroll_delta -=
+                            (app.reader.last_viewport_height * 0.85).max(180.0);
+                    } else {
+                        let next = app.reader.page.saturating_sub(1);
+                        apply_reader_page(
+                            app,
+                            &text_id,
+                            &word_positions,
+                            &tokenized,
+                            &paragraph_char_offsets,
+                            next,
+                        );
+                    }
+                } else if continuous_mode {
+                    app.reader.pending_scroll_delta +=
+                        (app.reader.last_viewport_height * 0.85).max(180.0);
                 } else {
                     let next = app.reader.page + 1;
                     apply_reader_page(
@@ -5044,6 +5108,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     );
                 }
             }
+        }
+        if count > 0 {
             if keys.ctrl_home || keys.ctrl_end {
                 app.reader.phrase_anchor = None;
                 app.reader.transient_range = None;
@@ -6929,10 +6995,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         &paragraph_char_offsets,
         &bookmark_ordinals,
     );
-    let current_pdf_page_for_img = match &app.reader.pdf_page_override {
-        Some((id, p)) if id == &text_id => (*p).clamp(1, pdf_total_pages(&content)),
-        _ => page_of_position(&content, app.reader.position_chars).clamp(1, pdf_total_pages(&content)),
-    };
+    let current_pdf_page_for_img =
+        current_pdf_page(app, &text_id, &content, pdf_total_pages(&content));
     let stored_pdf_image_name: Option<String> = app
         .data
         .text(&text_id)
@@ -7976,13 +8040,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 let mut pdf_image_rect: Option<egui::Rect> = None;
                                 let mut text_scroll_inner_rect: Option<egui::Rect> = None;
                                 let pdf_page_total = pdf_total_pages(&content);
-                                let current_pdf_page = match &app.reader.pdf_page_override {
-                                    Some((id, p)) if id == &text_id => {
-                                        (*p).clamp(1, pdf_page_total)
-                                    }
-                                    _ => page_of_position(&content, app.reader.position_chars)
-                                        .clamp(1, pdf_page_total),
-                                };
+                                let current_pdf_page = current_pdf_page(
+                                    app,
+                                    &text_id,
+                                    &content,
+                                    pdf_page_total,
+                                );
                                 header_page = current_pdf_page;
                                 let pdf_has_image_source = stored_pdf_image_name.is_some()
                                     || (!source_path.trim().is_empty()
@@ -8010,21 +8073,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         app.reader.ocr_correction_focus_pending = true;
                                     }
                                     app.reader.ocr_correction_open = true;
-                                };
-                                let switch_pdf_page = |app: &mut WordHunterApp, target: u32| {
-                                    let target = target.clamp(1, pdf_page_total);
-                                    let (seg_start, _) = pdf_page_char_range(&content, target);
-                                    app.reader.pdf_page_override = Some((text_id.clone(), target));
-                                    app.reader.position_chars = seg_start;
-                                    app.data.update_text_position(&text_id, seg_start);
-                                    app.selected_word_key = None;
-                                    app.reader.nav_ordinal = None;
-                                    app.reader.phrase_anchor = None;
-                                    app.reader.transient_range = None;
-                                    app.reader.pending_scroll_offset = Some(0.0);
-                                    app.reader.scroll_save_due = Some(
-                                        Instant::now() + std::time::Duration::from_millis(600),
-                                    );
                                 };
                                 if is_pdf_source {
                                     let correct_label = {
@@ -8173,10 +8221,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             &theme_tokens,
                                             &pdf_prev_tip,
                                             &pdf_next_tip,
+                                            &mut app.reader.page_input_focus_pending,
                                         ) {
-                                            switch_pdf_page(app, target);
+                                            switch_pdf_page(
+                                                app,
+                                                &text_id,
+                                                &content,
+                                                pdf_page_total,
+                                                target,
+                                            );
                                         }
-                                    } else if app.reader.pdf_view_mode == "text" {
+                                    } else {
                                         pdf_segment_range =
                                             Some(pdf_page_char_range(&content, current_pdf_page));
                                         ui.horizontal(|ui| {
@@ -8184,14 +8239,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
                                                     ui.spacing_mut().item_spacing.x = 5.0;
-                                                    if paint_pdf_icon_btn(
-                                                        ui,
-                                                        crate::svg_assets::UiIcon::FileImage,
-                                                        &show_background_label,
-                                                        true,
-                                                        &theme_tokens,
-                                                    )
-                                                    .clicked()
+                                                    if pdf_has_image_source
+                                                        && paint_pdf_icon_btn(
+                                                            ui,
+                                                            crate::svg_assets::UiIcon::FileImage,
+                                                            &show_background_label,
+                                                            true,
+                                                            &theme_tokens,
+                                                        )
+                                                        .clicked()
                                                     {
                                                         app.reader.pdf_view_mode =
                                                             "overlay".to_string();
@@ -8255,7 +8311,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     text_id: text_id.clone(),
                                     doc_rev: doc_arc.doc_rev,
                                     continuous_mode,
-                                    page: current_page,
+                                    page: if pdf_segment_range.is_some() {
+                                        1
+                                    } else {
+                                        current_page
+                                    },
                                     words_per_page,
                                     wrap_width_q: (content_col_w * 2.0).round() as i32,
                                     font_size_bits: font_size.to_bits(),
@@ -8325,21 +8385,29 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     for (p_idx, paragraph) in paragraphs.iter().enumerate() {
                                         let tokens = &tokenized[p_idx];
                                         let para_start = para_token_starts[p_idx];
-                                        let lo = page_start_token
-                                            .saturating_sub(para_start)
-                                            .min(tokens.len());
-                                        let hi = page_end_token
-                                            .saturating_sub(para_start)
-                                            .min(tokens.len());
+                                        let (lo, hi, visible_by_slice) =
+                                            if pdf_segment_range.is_some() {
+                                                (0, tokens.len(), true)
+                                            } else {
+                                                let lo = page_start_token
+                                                    .saturating_sub(para_start)
+                                                    .min(tokens.len());
+                                                let hi = page_end_token
+                                                    .saturating_sub(para_start)
+                                                    .min(tokens.len());
+                                                let visible_len = hi.saturating_sub(lo);
+                                                let ok = visible_len > 0
+                                                    || (tokens.is_empty()
+                                                        && ((para_start >= page_start_token
+                                                            && para_start < page_end_token)
+                                                            || (page_start_token == page_end_token
+                                                                && para_start == page_start_token)));
+                                                (lo, hi, ok)
+                                            };
                                         let visible_len = hi.saturating_sub(lo);
                                         let para_visible = !(paragraph.chars().count() > 0
                                             && paragraph.chars().all(|c| c == '\u{C}'))
-                                            && (visible_len > 0
-                                                || (tokens.is_empty()
-                                                    && ((para_start >= page_start_token
-                                                        && para_start < page_end_token)
-                                                        || (page_start_token == page_end_token
-                                                            && para_start == page_start_token))))
+                                            && visible_by_slice
                                             && pdf_segment_range.is_none_or(
                                                 |(seg_start, seg_end)| {
                                                     let para_char_start =
@@ -9904,8 +9972,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         &theme_tokens,
                                         &pdf_prev_tip,
                                         &pdf_next_tip,
+                                        &mut app.reader.page_input_focus_pending,
                                     ) {
-                                        switch_pdf_page(app, target);
+                                        switch_pdf_page(
+                                            app,
+                                            &text_id,
+                                            &content,
+                                            pdf_page_total,
+                                            target,
+                                        );
                                     }
                                 } else if continuous_mode {
                                     ui.add_space(4.0);
@@ -10126,24 +10201,29 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 .gestures
                                                 .horizontal_swipe_dir(body_rect, 60.0, 1.25, 130.0)
                                             {
-                                                if is_pdf_source
-                                                    && app.reader.pdf_view_mode != "text"
-                                                {
+                                                if is_pdf_source {
                                                     let total = pdf_total_pages(&content);
-                                                    let target = (header_page as i32 + dir)
-                                                        .clamp(1, total as i32)
-                                                        as u32;
-                                                    app.gestures.take_completed();
-                                                    app.gestures.suppress_clicks(0.35);
-                                                    if target != header_page {
-                                                        app.reader.pdf_page_override =
-                                                            Some((text_id.clone(), target));
-                                                        app.selected_word_key = None;
-                                                        app.reader.nav_ordinal = None;
-                                                        app.reader.phrase_anchor = None;
-                app.reader.transient_range = None;
-                                                        app.reader.pending_scroll_offset =
-                                                            Some(0.0);
+                                                    if total > 1 {
+                                                        let cur = self::current_pdf_page(
+                                                            app,
+                                                            &text_id,
+                                                            &content,
+                                                            total,
+                                                        );
+                                                        let target = (cur as i32 + dir)
+                                                            .clamp(1, total as i32)
+                                                            as u32;
+                                                        app.gestures.take_completed();
+                                                        app.gestures.suppress_clicks(0.35);
+                                                        if target != cur {
+                                                            switch_pdf_page(
+                                                                app,
+                                                                &text_id,
+                                                                &content,
+                                                                total,
+                                                                target,
+                                                            );
+                                                        }
                                                     }
                                                 } else if !continuous_mode && total_pages > 1 {
                                                     let target = (current_page as i32 + dir)
