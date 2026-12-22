@@ -1,0 +1,3 @@
+Word Hunter 1.2.5
+
+Word Hunter 1.2.5 adds YouTube video discovery and a synchronized inline desktop video player, custom Library book categories and grouping, Wikipedia default search with custom Web URL/RSS sources, collapsible topbar and Reader bars, classic boat underlines with offset, and text smoothing controls — plus fixes for category freeze and YouTube playback.

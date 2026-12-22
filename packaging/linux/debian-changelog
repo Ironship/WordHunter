@@ -1,3 +1,13 @@
+word-hunter (1.2.5) unstable; urgency=medium
+
+  * YouTube discovery source (videos, channels, playlists, search, Atom feeds) and synchronized inline Reader video player with yt-dlp HLS, ffmpeg, rodio, clickable paragraph timestamps, Auto-follow page turns, and 1-click subtitle recovery
+  * Custom Library book categories (create, rename, delete, assign, filter pills, and Group by category) plus fix for the category assignment deadlock freeze and two-column card overlap
+  * Discover defaults to Wikipedia with auto-loaded results and a full-height list, plus custom Web URL, RSS, and Atom feed sources
+  * Independent collapsible desktop topbar and Reader bar with deduplicated metadata/progress strip, aligned compact top pager, and always-visible Keyboard Shortcuts
+  * Classic boat underline style with configurable vertical offset and live anti-aliasing/text smoothing controls, plus dark-mode aliasing fixes
+
+ -- Word Hunter maintainers <maintainers@wordhunter.app>  Tue, 22 Dec 2026 12:00:00 +0000
+
 word-hunter (1.2.4) unstable; urgency=medium
 
   * Classic-faithful vector Dark Glass icon for Word Hunter Native across desktop, Android, installers, and sidebar (exact 1:1 favicon.svg geometry)
