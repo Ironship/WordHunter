@@ -691,7 +691,7 @@ fn strip_tags_manual(markup: &str) -> String {
 
 /// Decode the common named entities plus decimal/hex numeric references.
 /// Unknown entities are left untouched.
-fn decode_entities(text: &str) -> String {
+pub(crate) fn decode_entities(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -749,6 +749,12 @@ fn decode_entity(entity: &str) -> Option<String> {
         "quot" => "\"",
         "apos" => "'",
         "nbsp" => "\u{00A0}",
+        "ensp" => " ",
+        "emsp" => " ",
+        "thinsp" => " ",
+        "shy" => "",
+        "bdquo" => "„",
+        "sbquo" => "‚",
         "copy" => "©",
         "reg" => "®",
         "trade" => "™",
@@ -3112,13 +3118,331 @@ pub struct YtTrack {
     pub base_url: Option<String>,
 }
 
-/// Video details + caption tracks for the track-picker dialog.
+/// One timestamped subtitle cue (VTT / SRT / grouped transcript paragraph).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubtitleCue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+/// Video metadata + caption tracks for the track-picker dialog.
 #[derive(Debug, Clone, Default)]
 pub struct YtVideoInfo {
     pub title: String,
     pub author: String,
     pub thumbnail_url: String,
+    pub duration_secs: Option<u64>,
     pub tracks: Vec<YtTrack>,
+}
+
+/// Fully fetched YouTube video with pre-selected captions and grouped cues.
+#[derive(Debug, Clone)]
+pub struct YtFetchedVideo {
+    pub video_id: String,
+    pub watch_url: String,
+    pub title: String,
+    pub author: String,
+    pub thumbnail_url: String,
+    pub duration_secs: Option<u64>,
+    pub track_label: String,
+    pub content: String,
+    pub cues: Vec<SubtitleCue>,
+}
+
+/// Lightweight entry returned by YouTube channel / playlist / search listing.
+#[derive(Debug, Clone)]
+pub struct YtSearchEntry {
+    pub video_id: String,
+    pub title: String,
+    pub author: String,
+    pub duration_secs: Option<u64>,
+    pub thumbnail_url: String,
+    pub watch_url: String,
+}
+
+/// Direct media stream URLs resolved via `yt-dlp` for inline playback.
+#[derive(Debug, Clone)]
+pub struct YtStreamInfo {
+    pub video_url: String,
+    pub audio_url: String,
+    pub video_headers: Vec<(String, String)>,
+    pub audio_headers: Vec<(String, String)>,
+    pub video_is_hls: bool,
+    pub audio_is_hls: bool,
+    pub duration_secs: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn parse_timestamp_ms(raw: &str) -> Option<u64> {
+    let token = raw.trim().split_whitespace().next()?;
+    let (hms, ms_str) = match token.split_once(['.', ',']) {
+        Some((l, r)) => (l, r),
+        None => (token, "0"),
+    };
+    let parts: Vec<u64> = hms
+        .split(':')
+        .map(|p| p.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let base_secs = match parts.as_slice() {
+        [h, m, s] => h * 3600 + m * 60 + s,
+        [m, s] => m * 60 + s,
+        [s] => *s,
+        _ => return None,
+    };
+    let mut digits: String = ms_str
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .take(3)
+        .collect();
+    while digits.len() < 3 {
+        digits.push('0');
+    }
+    let ms = digits.parse::<u64>().unwrap_or(0);
+    Some(base_secs * 1000 + ms)
+}
+
+/// Parse VTT/SRT content into timestamped cues, deduplicating YouTube's
+/// rolling ASR caption lines where each cue repeats the previous cue's tail.
+pub fn parse_subtitle_cues(raw: &str) -> Vec<SubtitleCue> {
+    let body = raw
+        .trim_start_matches('\u{FEFF}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let is_vtt = body.trim_start().to_ascii_lowercase().starts_with("webvtt");
+
+    let mut blocks: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line.to_string());
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
+    let mut cues: Vec<SubtitleCue> = Vec::new();
+    let mut last_emitted_line = String::new();
+    for block in &blocks {
+        let first_lower = block[0].to_ascii_lowercase();
+        if is_block_header_line(&first_lower) {
+            continue;
+        }
+        let Some(timing_pos) = block.iter().position(|line| line.contains("-->")) else {
+            if is_vtt && first_lower.starts_with("webvtt") {
+                continue;
+            }
+            continue;
+        };
+        let timing_line = &block[timing_pos];
+        let Some((lhs, rhs)) = timing_line.split_once("-->") else {
+            continue;
+        };
+        let Some(start_ms) = parse_timestamp_ms(lhs) else {
+            continue;
+        };
+        let end_ms = parse_timestamp_ms(rhs).unwrap_or(start_ms + 2_000).max(start_ms);
+
+        let mut normalized_lines: Vec<String> = Vec::new();
+        for line in &block[timing_pos + 1..] {
+            let norm = normalize_subtitle_line(line);
+            if norm.is_empty() {
+                continue;
+            }
+            if normalized_lines.last() == Some(&norm) {
+                continue;
+            }
+            normalized_lines.push(norm);
+        }
+        if normalized_lines.is_empty() {
+            continue;
+        }
+
+        // Rolling ASR dedupe: drop leading lines identical to the previous cue's tail
+        // or strip matching prefix word run.
+        if !last_emitted_line.is_empty() {
+            while normalized_lines.first() == Some(&last_emitted_line) {
+                normalized_lines.remove(0);
+            }
+            if let Some(first) = normalized_lines.first_mut() {
+                let prefix = format!("{last_emitted_line} ");
+                if first.starts_with(&prefix) {
+                    let trimmed = first[prefix.len()..].trim().to_string();
+                    *first = trimmed;
+                }
+            }
+            normalized_lines.retain(|l| !l.is_empty());
+        }
+        if normalized_lines.is_empty() {
+            continue;
+        }
+        if let Some(last) = normalized_lines.last() {
+            last_emitted_line = last.clone();
+        }
+        let text = normalized_lines.join(" ");
+        if cues.last().is_some_and(|c| c.text == text) {
+            continue;
+        }
+        cues.push(SubtitleCue {
+            start_ms,
+            end_ms,
+            text,
+        });
+    }
+    cues
+}
+
+/// Merge short subtitle cues into readable timed paragraphs so paragraph index
+/// `p_idx` in Reader maps 1-to-1 with `grouped[p_idx]`.
+pub fn group_subtitle_cues_into_paragraphs(cues: Vec<SubtitleCue>) -> (String, Vec<SubtitleCue>) {
+    if cues.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let mut grouped: Vec<SubtitleCue> = Vec::new();
+    let mut cur_start = cues[0].start_ms;
+    let mut cur_end = cues[0].end_ms;
+    let mut cur_text = cues[0].text.clone();
+    let mut cur_chars = cur_text.chars().count();
+
+    for cue in cues.into_iter().skip(1) {
+        let gap_break = cue.start_ms > cur_end.saturating_add(2_500);
+        let span_ms = cur_end.saturating_sub(cur_start);
+        let ends_sentence = cur_text
+            .trim_end()
+            .ends_with(['.', '!', '?', '。', '！', '？']);
+        let flush = gap_break
+            || (ends_sentence && (cur_chars >= 110 || span_ms >= 8_000))
+            || cur_chars >= 260
+            || span_ms >= 18_000;
+        if flush {
+            grouped.push(SubtitleCue {
+                start_ms: cur_start,
+                end_ms: cur_end,
+                text: std::mem::take(&mut cur_text),
+            });
+            cur_start = cue.start_ms;
+            cur_end = cue.end_ms;
+            cur_text = cue.text;
+            cur_chars = cur_text.chars().count();
+        } else {
+            if !cur_text.is_empty() {
+                cur_text.push(' ');
+                cur_chars += 1;
+            }
+            cur_chars += cue.text.chars().count();
+            cur_text.push_str(&cue.text);
+            cur_end = cur_end.max(cue.end_ms);
+        }
+    }
+    if !cur_text.trim().is_empty() {
+        grouped.push(SubtitleCue {
+            start_ms: cur_start,
+            end_ms: cur_end,
+            text: cur_text,
+        });
+    }
+    let content = grouped
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (content, grouped)
+}
+
+/// Canonical YouTube watch URL for a validated 11-character video ID.
+pub fn canonical_youtube_watch_url(video_id: &str) -> String {
+    format!("https://www.youtube.com/watch?v={video_id}")
+}
+
+/// True when `url` points to a YouTube host (video, Shorts, channel, playlist, etc.).
+pub fn is_youtube_url(url: &str) -> bool {
+    let raw = url.trim();
+    let without_scheme = raw.split("://").nth(1).unwrap_or(raw);
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "youtube.com"
+            | "www.youtube.com"
+            | "m.youtube.com"
+            | "music.youtube.com"
+            | "youtu.be"
+            | "youtube-nocookie.com"
+            | "www.youtube-nocookie.com"
+    )
+}
+
+/// Extract a validated 11-character YouTube video ID from a direct URL, ID,
+/// or arbitrary text containing a YouTube link (e.g. legacy fallback notes).
+pub fn extract_youtube_video_id(text: &str) -> Option<String> {
+    let raw = text.trim();
+    if yt_is_video_id(raw) {
+        return Some(raw.to_string());
+    }
+    if let Ok(id) = yt_video_id_strict(raw) {
+        return Some(id);
+    }
+    for token in raw.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| {
+            matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';')
+        });
+        let cleaned = cleaned.trim_end_matches('.');
+        if is_youtube_url(cleaned) {
+            if let Ok(id) = yt_video_id_strict(cleaned) {
+                return Some(id);
+            }
+        }
+        if let Some(pos) = cleaned.find("https://").or_else(|| cleaned.find("http://")) {
+            let sub = &cleaned[pos..];
+            if is_youtube_url(sub) {
+                if let Ok(id) = yt_video_id_strict(sub) {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Choose the best caption track for `preferred_lang`:
+/// manual exact -> manual base-prefix -> auto exact -> auto base-prefix ->
+/// any manual track -> first track.
+pub fn pick_best_youtube_track<'a>(
+    tracks: &'a [YtTrack],
+    preferred_lang: &str,
+) -> Option<&'a YtTrack> {
+    if tracks.is_empty() {
+        return None;
+    }
+    let want = preferred_lang.trim().to_ascii_lowercase();
+    let want_base = want.split(['-', '_']).next().unwrap_or("");
+    let base_match = |lang: &str| {
+        let l = lang.trim().to_ascii_lowercase();
+        let lb = l.split(['-', '_']).next().unwrap_or("");
+        !want_base.is_empty() && lb == want_base
+    };
+    let exact_match = |lang: &str| {
+        !want.is_empty() && lang.trim().to_ascii_lowercase() == want
+    };
+    tracks
+        .iter()
+        .find(|t| !t.auto && exact_match(&t.language))
+        .or_else(|| tracks.iter().find(|t| !t.auto && base_match(&t.language)))
+        .or_else(|| tracks.iter().find(|t| t.auto && exact_match(&t.language)))
+        .or_else(|| tracks.iter().find(|t| t.auto && base_match(&t.language)))
+        .or_else(|| tracks.iter().find(|t| !t.auto))
+        .or_else(|| tracks.first())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -3457,6 +3781,9 @@ fn yt_scrape_video_info(id: &str) -> Result<YtVideoInfo, String> {
         .unwrap_or_default();
     let thumbnail_url = yt_thumbnail_url(&player)
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+    let duration_secs = player
+        .pointer("/videoDetails/lengthSeconds")
+        .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()));
     let tracks = player
         .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
         .and_then(|v| v.as_array())
@@ -3484,6 +3811,7 @@ fn yt_scrape_video_info(id: &str) -> Result<YtVideoInfo, String> {
         title,
         author,
         thumbnail_url,
+        duration_secs,
         tracks,
     })
 }
@@ -3525,12 +3853,16 @@ fn yt_xml_caption_to_text(raw: &str) -> String {
     parse_subtitle_text(&lines.join("\n"))
 }
 
-fn yt_caption_body_to_text(raw: &str) -> String {
+fn yt_caption_body_to_text_and_cues(raw: &str) -> (String, Vec<SubtitleCue>) {
     let trimmed = raw.trim_start();
     if trimmed.starts_with("<?xml") || trimmed.starts_with("<transcript") {
-        return yt_xml_caption_to_text(raw);
+        return (yt_xml_caption_to_text(raw), Vec::new());
     }
-    parse_subtitle_text(raw)
+    let cues = parse_subtitle_cues(raw);
+    if !cues.is_empty() {
+        return group_subtitle_cues_into_paragraphs(cues);
+    }
+    (parse_subtitle_text(raw), Vec::new())
 }
 
 fn is_safe_yt_caption_url(url: &str) -> bool {
@@ -3565,14 +3897,13 @@ fn is_safe_yt_track_lang(lang: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Direct caption download for a scraped track (production
-/// `download_caption_text_direct`).
-fn yt_download_caption_direct(base_url: &str) -> Result<String, String> {
+/// Direct caption download returning grouped text and timestamped cues.
+fn yt_download_caption_direct(base_url: &str) -> Result<(String, Vec<SubtitleCue>), String> {
     if !is_safe_yt_caption_url(base_url) {
         return Err("Rejected unexpected YouTube caption URL host.".to_string());
     }
     let raw = yt_fetch_text(&yt_format_caption_url(base_url), YT_MAX_CAPTION_BODY)?;
-    Ok(yt_caption_body_to_text(&raw))
+    Ok(yt_caption_body_to_text_and_cues(&raw))
 }
 
 /// List the caption tracks for a YouTube URL (production
@@ -3653,6 +3984,10 @@ fn ytdlp_video_tracks(url: &str, strict_id: Option<&str>) -> Result<Option<YtVid
     } else {
         thumbnail
     };
+    let duration_secs = json
+        .get("duration")
+        .and_then(|v| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0))
+        .map(|f| f.round() as u64);
     let mut tracks = yt_group(&json, "subtitles", false);
     tracks.extend(yt_group(&json, "automatic_captions", true));
     Ok(Some(YtVideoInfo {
@@ -3663,18 +3998,19 @@ fn ytdlp_video_tracks(url: &str, strict_id: Option<&str>) -> Result<Option<YtVid
         },
         author: clean("uploader"),
         thumbnail_url,
+        duration_secs,
         tracks,
     }))
 }
 
-/// Download one chosen caption track's text (production
-/// `download_caption_text`): scraped tracks with a direct timedtext
-/// URL go straight to the caption endpoint (`fmt=vtt`); on desktop,
-/// yt-dlp-listed tracks and any direct failure fall back to yt-dlp.
-pub fn youtube_captions_for_track(url: &str, track: &YtTrack) -> Result<String, String> {
+/// Download one chosen caption track returning `(grouped_text, paragraph_cues)`.
+pub fn youtube_captions_with_cues(
+    url: &str,
+    track: &YtTrack,
+) -> Result<(String, Vec<SubtitleCue>), String> {
     let direct_error = if let Some(base_url) = &track.base_url {
         match yt_download_caption_direct(base_url) {
-            Ok(text) if !text.trim().is_empty() => return Ok(text),
+            Ok((text, cues)) if !text.trim().is_empty() => return Ok((text, cues)),
             Ok(_) => "caption track is empty".to_string(),
             Err(err) => err,
         }
@@ -3698,11 +4034,319 @@ pub fn youtube_captions_for_track(url: &str, track: &YtTrack) -> Result<String, 
     }
 }
 
-/// Download one chosen caption track's text via yt-dlp (110s budget,
-/// production `download_caption_text_with_ytdlp` flags): exact language
-/// code from `--sub-langs`, `--write-auto-subs` for ASR tracks.
+/// Download one chosen caption track's text (compat wrapper over `youtube_captions_with_cues`).
+#[allow(dead_code)]
+pub fn youtube_captions_for_track(url: &str, track: &YtTrack) -> Result<String, String> {
+    youtube_captions_with_cues(url, track).map(|(text, _)| text)
+}
+
+/// One-shot helper for Discover / Reader recovery: list tracks, pick the best
+/// match for `preferred_lang`, and download grouped captions + cues.
+pub fn fetch_youtube_video_with_captions(
+    url: &str,
+    preferred_lang: &str,
+) -> Result<YtFetchedVideo, String> {
+    let video_id = extract_youtube_video_id(url)
+        .ok_or_else(|| "Enter a valid YouTube video URL or 11-character video ID.".to_string())?;
+    let watch_url = canonical_youtube_watch_url(&video_id);
+    let info = youtube_video_tracks(&watch_url)?;
+    let track = pick_best_youtube_track(&info.tracks, preferred_lang)
+        .ok_or_else(|| "No captions found for this video.".to_string())?;
+    let (content, cues) = youtube_captions_with_cues(&watch_url, track)?;
+    if content.trim().is_empty() {
+        return Err("No captions found for this video.".to_string());
+    }
+    let track_label = if track.auto {
+        format!("{} (auto)", track.language)
+    } else {
+        track.language.clone()
+    };
+    Ok(YtFetchedVideo {
+        video_id,
+        watch_url,
+        title: info.title,
+        author: info.author,
+        thumbnail_url: info.thumbnail_url,
+        duration_secs: info.duration_secs,
+        track_label,
+        content,
+        cues,
+    })
+}
+
+/// List videos from a YouTube channel URL, playlist URL, or `ytsearchN:` query.
+pub fn ytdlp_list_videos(target: &str, limit: usize) -> Result<Vec<YtSearchEntry>, String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (target, limit);
+        Err("YouTube channel/search listing requires desktop yt-dlp; paste a direct video link instead.".to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let bin = yt_dlp_bin();
+        let cap = limit.clamp(1, 50).to_string();
+        let args: Vec<String> = [
+            "--flat-playlist",
+            "-J",
+            "--no-warnings",
+            "--playlist-end",
+            &cap,
+            "--",
+            target.trim(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (stdout, stderr, code) = run_ytdlp(&bin, &args, 60)?;
+        if code != 0 {
+            return Err(ytdlp_error_message(&stderr, code));
+        }
+        let json: serde_json::Value = serde_json::from_slice(&stdout)
+            .map_err(|e| format!("yt-dlp printed invalid JSON: {e}"))?;
+        let root_uploader = json
+            .get("uploader")
+            .or_else(|| json.get("channel"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let raw_entries: Vec<&serde_json::Value> =
+            if let Some(arr) = json.get("entries").and_then(|v| v.as_array()) {
+                arr.iter().collect()
+            } else {
+                vec![&json]
+            };
+        let mut out = Vec::new();
+        for entry in raw_entries {
+            let vid = entry
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| yt_is_video_id(s))
+                .map(str::to_string)
+                .or_else(|| {
+                    entry
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .and_then(extract_youtube_video_id)
+                });
+            let Some(video_id) = vid else {
+                continue;
+            };
+            let title = entry
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| video_id.clone());
+            let author = entry
+                .get("uploader")
+                .or_else(|| entry.get("channel"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| root_uploader.clone());
+            let duration_secs = entry
+                .get("duration")
+                .and_then(|v| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0))
+                .map(|f| f.round() as u64);
+            let thumbnail_url = entry
+                .get("thumbnails")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.last())
+                .and_then(|t| t.get("url"))
+                .and_then(|u| u.as_str())
+                .or_else(|| entry.get("thumbnail").and_then(|v| v.as_str()))
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
+            out.push(YtSearchEntry {
+                watch_url: canonical_youtube_watch_url(&video_id),
+                video_id,
+                title,
+                author,
+                duration_secs,
+                thumbnail_url,
+            });
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(not(target_os = "android"))]
-fn youtube_captions_for_track_via_ytdlp(url: &str, track: &YtTrack) -> Result<String, String> {
+fn ytdlp_js_runtime_arg() -> Option<&'static str> {
+    static JS_RT: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *JS_RT.get_or_init(|| {
+        for candidate in ["deno", "node", "bun"] {
+            let mut cmd = Command::new(candidate);
+            cmd.arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt as _;
+                cmd.creation_flags(0x0800_0000);
+            }
+            if cmd.status().is_ok_and(|s| s.success()) {
+                return Some(candidate);
+            }
+        }
+        None
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+fn extract_yt_headers(
+    format_val: &serde_json::Value,
+    root_val: &serde_json::Value,
+) -> Vec<(String, String)> {
+    let map = format_val
+        .get("http_headers")
+        .or_else(|| root_val.get("http_headers"))
+        .and_then(serde_json::Value::as_object);
+    let Some(map) = map else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(k, v)| {
+            let kl = k.to_ascii_lowercase();
+            if matches!(kl.as_str(), "host" | "range" | "content-length") {
+                return None;
+            }
+            let val = v.as_str()?.trim();
+            if val.is_empty() {
+                return None;
+            }
+            Some((k.clone(), val.to_string()))
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "android"))]
+fn is_yt_hls(format_val: &serde_json::Value, url: &str) -> bool {
+    let proto = format_val
+        .get("protocol")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    proto.contains("m3u8") || url.contains(".m3u8")
+}
+
+/// Resolve direct stream URLs for inline playback using `yt-dlp`.
+pub fn ytdlp_resolve_stream(url: &str) -> Result<YtStreamInfo, String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = url;
+        Err("Inline video playback is desktop-only in this build.".to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let video_id = extract_youtube_video_id(url)
+            .ok_or_else(|| "Enter a valid YouTube video URL or 11-character video ID.".to_string())?;
+        let canonical = canonical_youtube_watch_url(&video_id);
+        let bin = yt_dlp_bin();
+        let fmt_selector = "bv*[protocol*=m3u8][height<=480][vcodec^=avc1]+ba[protocol*=m3u8]/bv*[protocol*=m3u8][height<=480]+ba[protocol*=m3u8]/18/b[height<=480][ext=mp4]/b[height<=480]/bv*[height<=480]+ba/b";
+        let mut args: Vec<String> = vec![
+            "--no-playlist".to_string(),
+            "--no-warnings".to_string(),
+            "--no-update".to_string(),
+            "-J".to_string(),
+            "-f".to_string(),
+            fmt_selector.to_string(),
+        ];
+        if let Some(rt) = ytdlp_js_runtime_arg() {
+            args.push("--js-runtimes".to_string());
+            args.push(rt.to_string());
+        }
+        args.push("--".to_string());
+        args.push(canonical.clone());
+
+        let (mut stdout, mut stderr, mut code) = run_ytdlp(&bin, &args, 60)?;
+        if code != 0 {
+            let err_l = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
+            if err_l.contains("no such option")
+                && (err_l.contains("js-runtimes") || err_l.contains("no-update"))
+            {
+                let fallback_args = vec![
+                    "--no-playlist".to_string(),
+                    "--no-warnings".to_string(),
+                    "-J".to_string(),
+                    "-f".to_string(),
+                    fmt_selector.to_string(),
+                    "--".to_string(),
+                    canonical,
+                ];
+                let res = run_ytdlp(&bin, &fallback_args, 60)?;
+                stdout = res.0;
+                stderr = res.1;
+                code = res.2;
+            }
+        }
+        if code != 0 {
+            return Err(ytdlp_error_message(&stderr, code));
+        }
+        let json: serde_json::Value = serde_json::from_slice(&stdout)
+            .map_err(|e| format!("yt-dlp printed invalid stream JSON: {e}"))?;
+        let duration_secs = json
+            .get("duration")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .unwrap_or(0.0);
+        let (vf, af) = match json
+            .get("requested_formats")
+            .and_then(serde_json::Value::as_array)
+        {
+            Some(arr) if !arr.is_empty() => (&arr[0], arr.get(1).unwrap_or(&arr[0])),
+            _ => (&json, &json),
+        };
+        let width = vf
+            .get("width")
+            .or_else(|| json.get("width"))
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&w| w > 0)
+            .unwrap_or(854) as u32;
+        let height = vf
+            .get("height")
+            .or_else(|| json.get("height"))
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&h| h > 0)
+            .unwrap_or(480) as u32;
+        let video_url = vf
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.starts_with("http"))
+            .ok_or_else(|| "yt-dlp did not return a playable video URL.".to_string())?
+            .to_string();
+        let audio_url = af
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.starts_with("http"))
+            .map(str::to_string)
+            .unwrap_or_else(|| video_url.clone());
+        let video_headers = extract_yt_headers(vf, &json);
+        let audio_headers = extract_yt_headers(af, &json);
+        let video_is_hls = is_yt_hls(vf, &video_url);
+        let audio_is_hls = is_yt_hls(af, &audio_url);
+        Ok(YtStreamInfo {
+            video_url,
+            audio_url,
+            video_headers,
+            audio_headers,
+            video_is_hls,
+            audio_is_hls,
+            duration_secs,
+            width,
+            height,
+        })
+    }
+}
+
+/// Download one chosen caption track's text + cues via yt-dlp (110s budget).
+#[cfg(not(target_os = "android"))]
+fn youtube_captions_for_track_via_ytdlp(
+    url: &str,
+    track: &YtTrack,
+) -> Result<(String, Vec<SubtitleCue>), String> {
     let url = url.trim();
     if url.is_empty() {
         return Err("Paste a YouTube URL first.".to_string());
@@ -3759,11 +4403,13 @@ fn youtube_captions_for_track_via_ytdlp(url: &str, track: &YtTrack) -> Result<St
             let Some(vtt_path) = vtt_files.into_iter().next() else {
                 return Err("no captions found".to_string());
             };
-            let text = subtitle_text(&vtt_path)?;
+            let raw_bytes = std::fs::read(&vtt_path).map_err(|e| e.to_string())?;
+            let raw = decode_text_bytes(&raw_bytes);
+            let (text, cues) = yt_caption_body_to_text_and_cues(&raw);
             if text.trim().is_empty() {
                 return Err("no captions found".to_string());
             }
-            Ok(text)
+            Ok((text, cues))
         })
 }
 

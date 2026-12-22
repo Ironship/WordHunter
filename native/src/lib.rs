@@ -13,6 +13,7 @@ mod store;
 mod svg_assets;
 mod tokenizer;
 pub mod tts;
+pub mod video_player;
 mod views;
 
 use eframe::egui;
@@ -167,11 +168,24 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
             include_bytes!("../assets/fonts/PixelifySans-Bold.ttf"),
         ),
     ];
-    for (name, bytes) in bundled {
-        fonts.font_data.insert(
-            name.to_string(),
-            Arc::new(egui::FontData::from_static(bytes)),
+    fn with_smooth_hinting(mut data: egui::FontData) -> egui::FontData {
+        data.tweak.hinting_target = egui::epaint::text::HintingTarget::Smooth(
+            egui::epaint::text::SmoothHinting {
+                light: true,
+                symmetric_rendering: true,
+                preserve_linear_metrics: true,
+            },
         );
+        data
+    }
+    for (name, bytes) in bundled {
+        let data = egui::FontData::from_static(bytes);
+        let data = if *name == "pixelify" || *name == "pixelify-bold" {
+            data
+        } else {
+            with_smooth_hinting(data)
+        };
+        fonts.font_data.insert(name.to_string(), Arc::new(data));
     }
     if profiler::enabled() {
         eprintln!(
@@ -213,7 +227,7 @@ pub fn set_app_fonts(ctx: &egui::Context, pixel: bool) {
                     break;
                 }
                 if let Ok(bytes) = std::fs::read(path) {
-                    let data = Arc::new(egui::FontData::from_owned(bytes));
+                    let data = Arc::new(with_smooth_hinting(egui::FontData::from_owned(bytes)));
                     by_path.insert((*path).to_string(), data.clone());
                     if profiler::enabled() {
                         eprintln!("loaded system font {name} from {path}");

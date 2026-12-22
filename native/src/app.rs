@@ -412,6 +412,126 @@ pub(crate) fn paint_edge_tab(
     painter.add(egui::Shape::line(pts, stroke));
 }
 
+/// Paints an attached top-edge toggle tab (`^` / `v`) with a flat top edge,
+/// rounded bottom corners, and a stroke along ONLY the 3 exposed sides so
+/// translucent Glass edge tabs never show a double-painted horizontal seam.
+pub(crate) fn paint_top_edge_tab(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    radius: f32,
+    fill: egui::Color32,
+    stroke: egui::Stroke,
+) {
+    let r = radius
+        .min(rect.height() * 0.9)
+        .min(rect.width() * 0.45)
+        .max(0.0);
+    let r_u8 = r.round().clamp(0.0, 255.0) as u8;
+    let cr = egui::CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: r_u8,
+        se: r_u8,
+    };
+    painter.rect_filled(rect, cr, fill);
+    if stroke.width <= 0.0 || stroke.color == egui::Color32::TRANSPARENT {
+        return;
+    }
+    let inset = stroke.width * 0.5;
+    let left = rect.left() + inset;
+    let right = rect.right() - inset;
+    let bot = rect.bottom() - inset;
+    let arc_r = (r - inset).max(0.0);
+    let segs = 6usize;
+    let mut pts = Vec::with_capacity(2 + (segs + 1) * 2);
+    // Attached on the top: stroke left -> bottom-left arc -> bottom -> bottom-right arc -> right.
+    pts.push(egui::pos2(left, rect.top()));
+    let cx_l = left + arc_r;
+    let cy_b = bot - arc_r;
+    for i in 0..=segs {
+        let ang = std::f32::consts::PI
+            - (i as f32 / segs as f32) * std::f32::consts::FRAC_PI_2;
+        pts.push(egui::pos2(cx_l + ang.cos() * arc_r, cy_b + ang.sin() * arc_r));
+    }
+    let cx_r = right - arc_r;
+    for i in 0..=segs {
+        let ang = std::f32::consts::FRAC_PI_2
+            - (i as f32 / segs as f32) * std::f32::consts::FRAC_PI_2;
+        pts.push(egui::pos2(cx_r + ang.cos() * arc_r, cy_b + ang.sin() * arc_r));
+    }
+    pts.push(egui::pos2(right, rect.top()));
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_circle_icon_btn(
+    ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    icon: crate::svg_assets::UiIcon,
+    icon_size: f32,
+    btn_size: f32,
+    on_dark_sidebar: bool,
+    hover: &str,
+) -> bool {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(btn_size, btn_size), egui::Sense::click());
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hover);
+    let ht = crate::anim::hover_t(ui.ctx(), ui.scope_id().with(id_salt), resp.hovered());
+    let radius = egui::CornerRadius::same((btn_size * 0.5).round().clamp(0.0, 255.0) as u8);
+    let (fill, stroke, icon_color) = if tokens.glass {
+        let [ar, ag, ab, _] = tokens.accent.to_srgba_unmultiplied();
+        let fill = crate::anim::lerp_color(
+            egui::Color32::from_rgba_unmultiplied(18, 38, 62, 118),
+            egui::Color32::from_rgba_unmultiplied(ar, ag, ab, 72),
+            ht,
+        );
+        let idle = glass_control_stroke(tokens, false, false).color;
+        let hov = glass_control_stroke(tokens, true, false).color;
+        (
+            fill,
+            egui::Stroke::new(1.25, crate::anim::lerp_color(idle, hov, ht)),
+            tokens.ink,
+        )
+    } else if on_dark_sidebar {
+        let fill = crate::anim::lerp_color(
+            egui::Color32::from_white_alpha(22),
+            tokens.sidebar_active,
+            ht,
+        );
+        let stroke = egui::Stroke::new(
+            1.0,
+            crate::anim::lerp_color(egui::Color32::from_white_alpha(44), tokens.accent, ht),
+        );
+        (fill, stroke, tokens.sidebar_ink)
+    } else {
+        let fill = crate::anim::lerp_color(
+            tokens.panel_strong,
+            tokens.sidebar_active,
+            ht * 0.45,
+        );
+        let stroke = egui::Stroke::new(
+            1.0,
+            crate::anim::lerp_color(tokens.line, tokens.accent, ht),
+        );
+        (fill, stroke, tokens.ink)
+    };
+    ui.painter().rect_filled(rect, radius, fill);
+    ui.painter()
+        .rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+    crate::svg_assets::paint_icon_at(
+        ui.ctx(),
+        ui.painter(),
+        rect.center(),
+        icon_size,
+        icon,
+        icon_color,
+    );
+    resp.clicked()
+}
+
 /// Shared card frame: keeps opaque themes unchanged and gives KDE Glass cards
 /// rounded corners, smooth anti-aliased 1.25px rims, and frosted translucent fills
 /// (no outer drop shadow so ScrollAreas / tight column clips never slice shadows).
@@ -884,7 +1004,7 @@ pub fn theme_display_name(app: &WordHunterApp, theme: &str) -> String {
     }
 }
 
-fn apply_theme(ctx: &egui::Context, theme: &str, touch_controls: bool) {
+fn apply_theme(ctx: &egui::Context, theme: &str, touch_controls: bool, text_smoothing: &str) {
     let t = tokens_for(theme);
     let radius = if theme == "pixel" {
         2
@@ -900,6 +1020,41 @@ fn apply_theme(ctx: &egui::Context, theme: &str, touch_controls: bool) {
     } else {
         egui::Visuals::light()
     };
+    if theme == "pixel" {
+        visuals.text_options.font_hinting = true;
+        visuals.text_options.subpixel_binning = false;
+        visuals.text_options.color_transfer_function =
+            egui::epaint::FontColorTransferFunction::DARK_MODE_DEFAULT;
+    } else {
+        match text_smoothing {
+            "soft" => {
+                visuals.text_options.font_hinting = false;
+                visuals.text_options.subpixel_binning = true;
+                visuals.text_options.color_transfer_function =
+                    egui::epaint::FontColorTransferFunction::Off;
+            }
+            "sharp" => {
+                visuals.text_options.font_hinting = true;
+                visuals.text_options.subpixel_binning = false;
+                visuals.text_options.color_transfer_function = if t.dark {
+                    egui::epaint::FontColorTransferFunction::TwoCoverageMinusCoverageSq
+                } else {
+                    egui::epaint::FontColorTransferFunction::Off
+                };
+            }
+            _ => {
+                // "smooth" (default): light vertical-only hinting + balanced dark-mode gamma
+                // avoids TwoCoverageMinusCoverageSq edge clipping and uneven subpixel stem widths.
+                visuals.text_options.font_hinting = true;
+                visuals.text_options.subpixel_binning = false;
+                visuals.text_options.color_transfer_function = if t.dark {
+                    egui::epaint::FontColorTransferFunction::Gamma(0.82)
+                } else {
+                    egui::epaint::FontColorTransferFunction::Off
+                };
+            }
+        }
+    }
     visuals.panel_fill = t.panel;
     if t.glass {
         let [pr, pg, pb, _] = t.panel.to_srgba_unmultiplied();
@@ -1058,6 +1213,7 @@ pub struct WordHunterApp {
     /// `ctx.global_style_mut` on unchanged frames.
     pub(crate) last_applied_theme: Option<(String, bool)>,
     last_applied_glass: Option<(u32, u8)>,
+    last_applied_rendering: Option<(&'static str, bool)>,
     #[cfg(windows)]
     last_win_appearance: Option<(bool, bool, u8, bool, bool)>,
     #[cfg(windows)]
@@ -1929,6 +2085,7 @@ impl WordHunterApp {
             data_rev: 1,
             last_applied_theme: None,
             last_applied_glass: None,
+            last_applied_rendering: None,
             #[cfg(windows)]
             last_win_appearance: None,
             #[cfg(windows)]
@@ -2719,6 +2876,9 @@ impl WordHunterApp {
     }
 
     pub fn goto(&mut self, view: View) {
+        if view != View::Reader {
+            crate::video_player::stop();
+        }
         self.view = view;
     }
 
@@ -2777,7 +2937,7 @@ impl WordHunterApp {
             return;
         }
         if !cfg!(target_os = "android") {
-            let (sidebar_toggle_key, f11_key) = ctx.input(|i| {
+            let (sidebar_toggle_key, topbar_toggle_key, f11_key) = ctx.input(|i| {
                 let cmd = i.modifiers.ctrl || i.modifiers.mac_cmd || i.modifiers.command;
                 let toggle_sb = (cmd
                     && !i.modifiers.alt
@@ -2787,8 +2947,12 @@ impl WordHunterApp {
                         && i.modifiers.shift
                         && !i.modifiers.alt
                         && i.key_pressed(egui::Key::B));
+                let toggle_tb = cmd
+                    && i.modifiers.shift
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::H);
                 let f11 = !cmd && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::F11);
-                (toggle_sb, f11)
+                (toggle_sb, toggle_tb, f11)
             });
             if sidebar_toggle_key {
                 if self.view == View::Reader && self.data.prefs.reader_focus_mode {
@@ -2800,6 +2964,20 @@ impl WordHunterApp {
                     self.set_status(msg);
                 } else {
                     self.ui_state.sidebar_collapsed = !self.ui_state.sidebar_collapsed;
+                    self.store.save_ui_state(&self.ui_state);
+                }
+                return;
+            }
+            if topbar_toggle_key {
+                if self.view == View::Reader && self.data.prefs.reader_focus_mode {
+                    self.data.prefs.reader_focus_mode = false;
+                    self.ui_state.topbar_collapsed = false;
+                    self.save_without_vocab_rev();
+                    self.store.save_ui_state(&self.ui_state);
+                    let msg = self.t("toast.exitedFocusMode");
+                    self.set_status(msg);
+                } else {
+                    self.ui_state.topbar_collapsed = !self.ui_state.topbar_collapsed;
                     self.store.save_ui_state(&self.ui_state);
                 }
                 return;
@@ -2919,13 +3097,89 @@ impl WordHunterApp {
         }
     }
 
+    fn topbar_vocab_counts(&mut self) -> (usize, usize, usize, usize) {
+        let cur_lang = self.current_lang();
+        match &self.topbar_counts_cache {
+            Some((cached_lang, cached_rev, w, k, l, n))
+                if cached_lang == &cur_lang && *cached_rev == self.data_rev =>
+            {
+                (*w, *k, *l, *n)
+            }
+            _ => {
+                let computed = match self.data.profiles.get(&cur_lang) {
+                    Some(p) => {
+                        let mut known = 0usize;
+                        let mut learning = 0usize;
+                        let mut non_ignored = 0usize;
+                        let mut session_added = 0usize;
+                        for (k, w) in &p.vocab {
+                            if w.status != crate::model::VocabStatus::Ignored {
+                                non_ignored += 1;
+                            }
+                            if self.is_session_added(&cur_lang, k) {
+                                session_added += 1;
+                            }
+                            match w.status.as_str() {
+                                "known" => known += 1,
+                                "learning" => learning += 1,
+                                _ => {}
+                            }
+                        }
+                        (non_ignored, known, learning, session_added)
+                    }
+                    None => (0, 0, 0, 0),
+                };
+                self.topbar_counts_cache = Some((
+                    cur_lang,
+                    self.data_rev,
+                    computed.0,
+                    computed.1,
+                    computed.2,
+                    computed.3,
+                ));
+                computed
+            }
+        }
+    }
+
+    fn view_eyebrow_text(&self) -> String {
+        let key = self.view.eyebrow_key();
+        let s = self.t(key);
+        if s == key {
+            match self.view {
+                View::Library => "CATALOGUE",
+                View::Reader => "READING",
+                View::Translator => "TRANSLATOR",
+                View::Discover => "DISCOVER",
+                View::Vocabulary => "VOCABULARY",
+                View::Flashcards => "REVIEW",
+                View::Graphs => "PROGRESS",
+                View::Export => "EXPORT",
+                View::Settings => "SETTINGS",
+                View::Help => "HELP",
+            }
+            .to_string()
+        } else {
+            s.to_uppercase()
+        }
+    }
+
     /// Sidebar content shared by the desktop panel and the compact
-    /// (Pocket) overlay drawer: title, language row, nav rows, theme button.
+    /// (Pocket) overlay drawer: title, language row, nav rows, and (on desktop
+    /// when the topbar is collapsed) the relocated section/stats footer card.
     /// `compact` is passed in because the nav-click handler closes the
     /// drawer only in the compact layout (the available width inside a
     /// panel/area cannot be used to derive it).
-    fn sidebar_content(&mut self, ui: &mut egui::Ui, tokens: &ThemeTokens, compact: bool) {
+    fn sidebar_content(
+        &mut self,
+        ui: &mut egui::Ui,
+        tokens: &ThemeTokens,
+        compact: bool,
+        footer_t: f32,
+        min_content_h: f32,
+    ) {
         ui.vertical(|ui| {
+            let top_y = ui.cursor().top();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 9.0;
                 if let Some(tex) = app_brand_icon_texture(ui.ctx()) {
@@ -3208,6 +3462,192 @@ impl WordHunterApp {
                     ),
                 );
             }
+            if !compact && footer_t > 0.002 {
+                let (words, known, learning, new_words) = self.topbar_vocab_counts();
+                let theme_name = self.data.prefs.theme.clone();
+                let active_theme_icon = crate::svg_assets::theme_icon(&theme_name);
+                let total_label = {
+                    let s = self
+                        .t("topbar.total")
+                        .replace("{count}", &words.to_string())
+                        .replace("{n}", &words.to_string());
+                    if s == "topbar.total" {
+                        format!("{words} in vocab")
+                    } else {
+                        s
+                    }
+                };
+                let reload_tip = {
+                    let s = self.t("topbar.reload");
+                    if s == "topbar.reload" {
+                        "Reload data (F5)".to_string()
+                    } else {
+                        s
+                    }
+                };
+                let theme_tip = {
+                    let s = self.t("topbar.themeToggle");
+                    if s == "topbar.themeToggle" {
+                        "Switch theme (Ctrl+Shift+T)".to_string()
+                    } else {
+                        s
+                    }
+                };
+                let known_tip = self.t("topbar.knownTooltip");
+                let learning_tip = self.t("topbar.learningTooltip");
+                let new_tip = self.t("topbar.newTooltip");
+                let total_tip = self.t("topbar.totalTooltip");
+                let nav_used_h = (ui.cursor().top() - top_y).max(0.0);
+                let footer_h_id = egui::Id::unique("sidebar-topbar-footer-h");
+                let last_footer_h = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<f32>(footer_h_id))
+                    .unwrap_or(76.0);
+                ui.add_space((min_content_h - nav_used_h - last_footer_h).max(12.0));
+                ui.add_space((1.0 - footer_t) * 10.0);
+                let mut footer_reload = false;
+                let mut footer_theme = false;
+                let mut measured_footer_h = None;
+                let (known_c, learning_c, new_c) = if tokens.dark {
+                    (tokens.green, tokens.blue, tokens.purple)
+                } else {
+                    (
+                        egui::Color32::from_rgb(0x5f, 0xd3, 0x9a),
+                        egui::Color32::from_rgb(0x6f, 0xaa, 0xe0),
+                        egui::Color32::from_rgb(0xb7, 0xa6, 0xe8),
+                    )
+                };
+                let footer_frame = egui::Frame::new()
+                    .fill(if tokens.glass {
+                        glass_subpanel_fill(tokens)
+                    } else {
+                        egui::Color32::from_white_alpha(16)
+                    })
+                    .stroke(if tokens.glass {
+                        glass_card_stroke(tokens)
+                    } else {
+                        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(32))
+                    })
+                    .corner_radius(egui::CornerRadius::same(if tokens.glass { 10 } else { 8 }))
+                    .inner_margin(egui::Margin::symmetric(10, 9));
+                ui.scope(|ui| {
+                    ui.multiply_opacity(footer_t.powf(0.65));
+                    let frame_resp = footer_frame.show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let left_max_w = (ui.available_width() - 64.0).max(70.0);
+                            ui.add_sized(
+                                egui::vec2(left_max_w, 26.0),
+                                egui::Label::new(
+                                    egui::RichText::new(&total_label)
+                                        .font(crate::app::heading_font(12.5, &theme_name))
+                                        .color(tokens.sidebar_ink),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(total_tip.as_str());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if paint_circle_icon_btn(
+                                        ui,
+                                        tokens,
+                                        ("sidebar-footer-circle-hover", active_theme_icon as u8),
+                                        active_theme_icon,
+                                        15.0,
+                                        26.0,
+                                        true,
+                                        &theme_tip,
+                                    ) {
+                                        footer_theme = true;
+                                    }
+                                    if paint_circle_icon_btn(
+                                        ui,
+                                        tokens,
+                                        (
+                                            "sidebar-footer-circle-hover",
+                                            crate::svg_assets::UiIcon::Reload as u8,
+                                        ),
+                                        crate::svg_assets::UiIcon::Reload,
+                                        14.0,
+                                        26.0,
+                                        true,
+                                        &reload_tip,
+                                    ) {
+                                        footer_reload = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(5.0);
+                        let (div_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 1.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().hline(
+                            div_rect.x_range(),
+                            div_rect.center().y,
+                            egui::Stroke::new(
+                                1.0,
+                                if tokens.glass {
+                                    tokens.line
+                                } else {
+                                    egui::Color32::from_white_alpha(28)
+                                },
+                            ),
+                        );
+                        ui.add_space(5.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            for (icon, count, color, tip) in [
+                                (
+                                    crate::svg_assets::UiIcon::Check,
+                                    known,
+                                    known_c,
+                                    known_tip.as_str(),
+                                ),
+                                (
+                                    crate::svg_assets::UiIcon::Pencil,
+                                    learning,
+                                    learning_c,
+                                    learning_tip.as_str(),
+                                ),
+                                (
+                                    crate::svg_assets::UiIcon::Star,
+                                    new_words,
+                                    new_c,
+                                    new_tip.as_str(),
+                                ),
+                            ] {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    crate::svg_assets::inline_icon(ui, 12.5, icon, color);
+                                    ui.label(
+                                        egui::RichText::new(format!("{count}"))
+                                            .font(crate::app::semibold_font(12.5, &theme_name))
+                                            .color(color),
+                                    )
+                                    .on_hover_text(tip);
+                                });
+                            }
+                        });
+                    });
+                    measured_footer_h = Some(frame_resp.response.rect.height());
+                });
+                if footer_t >= 0.99 {
+                    if let Some(h) = measured_footer_h {
+                        ui.ctx().data_mut(|d| d.insert_temp(footer_h_id, h));
+                    }
+                }
+                if footer_reload {
+                    self.reload_from_disk();
+                }
+                if footer_theme {
+                    self.cycle_theme();
+                }
+            }
         });
     }
 }
@@ -3329,17 +3769,25 @@ impl eframe::App for WordHunterApp {
         GLASS_OPACITY_PCT.store(glass_pct, std::sync::atomic::Ordering::Relaxed);
         GLASS_BACKDROP_ID.store(glass_bd_id, std::sync::atomic::Ordering::Relaxed);
         let touch_flag = self.data.prefs.touch_controls && !cfg!(target_os = "android");
+        let text_smoothing = self.ui_state.text_smoothing_mode();
+        let ui_aa = self.ui_state.ui_antialiasing_enabled();
         let need_theme = self
             .last_applied_theme
             .as_ref()
             .is_none_or(|(prev_theme, prev_touch)| {
                 prev_theme != &theme || *prev_touch != touch_flag
             })
-            || (theme == "glass" && self.last_applied_glass != Some((glass_pct, glass_bd_id)));
+            || (theme == "glass" && self.last_applied_glass != Some((glass_pct, glass_bd_id)))
+            || self.last_applied_rendering != Some((text_smoothing, ui_aa));
         if need_theme {
-            apply_theme(&ctx, &theme, touch_flag);
+            apply_theme(&ctx, &theme, touch_flag, text_smoothing);
+            ctx.tessellation_options_mut(|opts| {
+                opts.feathering = ui_aa;
+                opts.round_text_to_pixels = theme == "pixel" || text_smoothing != "soft";
+            });
             self.last_applied_theme = Some((theme.clone(), touch_flag));
             self.last_applied_glass = Some((glass_pct, glass_bd_id));
+            self.last_applied_rendering = Some((text_smoothing, ui_aa));
         }
         let tokens = tokens_for(&theme);
         #[cfg(windows)]
@@ -3519,6 +3967,27 @@ impl eframe::App for WordHunterApp {
         };
         let sidebar_full_w = 240.0_f32;
         let sidebar_visible_w = (sidebar_full_w * sidebar_t).round();
+        let topbar_target_open = !focus_reader && (compact || !self.ui_state.topbar_collapsed);
+        let topbar_t = if compact {
+            if focus_reader { 0.0 } else { 1.0 }
+        } else {
+            crate::anim::bool_t(
+                &ctx,
+                egui::Id::unique("anim-desktop-topbar"),
+                topbar_target_open,
+                crate::anim::LONG_DUR,
+            )
+        };
+        let sidebar_footer_t = if compact {
+            0.0
+        } else {
+            crate::anim::bool_t(
+                &ctx,
+                egui::Id::unique("anim-sidebar-topbar-footer"),
+                self.ui_state.topbar_collapsed && !focus_reader,
+                crate::anim::LONG_DUR,
+            )
+        };
         if !compact && sidebar_visible_w >= 1.0 {
             egui::Panel::left("sidebar")
                 .exact_size(sidebar_visible_w)
@@ -3539,7 +4008,21 @@ impl eframe::App for WordHunterApp {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
                         ui.set_clip_rect(panel_rect);
                         ui.multiply_opacity(sidebar_t.powf(0.55));
-                        self.sidebar_content(ui, &tokens, false);
+                        egui::ScrollArea::vertical()
+                            .id_salt("desktop-sidebar-scroll")
+                            .auto_shrink([false, false])
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                            )
+                            .show(ui, |ui| {
+                                self.sidebar_content(
+                                    ui,
+                                    &tokens,
+                                    false,
+                                    sidebar_footer_t,
+                                    inner_rect.height(),
+                                );
+                            });
                     });
                     if tokens.glass {
                         paint_glass_sheen(ui.painter(), panel_rect, 0, &tokens);
@@ -3650,6 +4133,100 @@ impl eframe::App for WordHunterApp {
                     self.store.save_ui_state(&self.ui_state);
                 }
             }
+            let topbar_tip = if focus_reader {
+                self.t("topbar.exitFocusShowTopbar")
+            } else if topbar_target_open {
+                self.t("topbar.hideTopbar")
+            } else {
+                self.t("topbar.showTopbar")
+            };
+            let tb_tab_w = 44.0_f32;
+            let main_left = screen.min.x + sidebar_visible_w;
+            let main_w = (screen.max.x - main_left).max(0.0);
+            let max_x = (screen.max.x - tb_tab_w - 8.0).max(main_left);
+            let min_x = (main_left + 26.0).min(max_x);
+            let handle_x = (main_left + (main_w - tb_tab_w) * 0.5).clamp(min_x, max_x);
+            let tb_handle_area = egui::Area::new(egui::Id::unique("desktop-topbar-toggle"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(handle_x, screen.min.y))
+                .movable(false)
+                .constrain(false)
+                .show(&ctx, |ui| {
+                    let (hit_rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(tb_tab_w, 22.0),
+                        egui::Sense::click(),
+                    );
+                    let resp = resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(&topbar_tip);
+                    let ht = crate::anim::hover_t(
+                        &ctx,
+                        egui::Id::unique("anim-topbar-handle-hover"),
+                        resp.hovered(),
+                    );
+                    let tab_h = crate::anim::lerp(16.0, 20.0, ht);
+                    let tab_rect = egui::Rect::from_min_size(
+                        hit_rect.min,
+                        egui::vec2(tb_tab_w, tab_h),
+                    );
+                    let alpha = if topbar_target_open {
+                        crate::anim::lerp(0.88, 1.0, ht)
+                    } else {
+                        crate::anim::lerp(0.84, 1.0, ht)
+                    };
+                    let base_fill = if tokens.glass {
+                        egui::Color32::from_rgba_unmultiplied(20, 40, 64, 136)
+                    } else {
+                        tokens.panel_strong
+                    };
+                    let fill = crate::anim::lerp_color(base_fill, tokens.sidebar_active, ht * 0.45)
+                        .gamma_multiply(alpha);
+                    let stroke_c = crate::anim::lerp_color(
+                        if tokens.glass {
+                            glass_control_stroke(&tokens, false, false).color
+                        } else {
+                            tokens.line
+                        },
+                        tokens.accent,
+                        ht,
+                    )
+                    .gamma_multiply(alpha);
+                    paint_top_edge_tab(
+                        ui.painter(),
+                        tab_rect,
+                        7.0,
+                        fill,
+                        egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, stroke_c),
+                    );
+                    let icon = if topbar_target_open {
+                        crate::svg_assets::UiIcon::ChevronUp
+                    } else {
+                        crate::svg_assets::UiIcon::ChevronDown
+                    };
+                    let icon_c = crate::anim::lerp_color(tokens.muted, tokens.ink, ht);
+                    crate::svg_assets::paint_icon_at(
+                        &ctx,
+                        ui.painter(),
+                        tab_rect.center(),
+                        12.5,
+                        icon,
+                        icon_c,
+                    );
+                    resp.clicked()
+                });
+            if tb_handle_area.inner {
+                if focus_reader {
+                    self.data.prefs.reader_focus_mode = false;
+                    self.ui_state.topbar_collapsed = false;
+                    self.save_without_vocab_rev();
+                    self.store.save_ui_state(&self.ui_state);
+                    let msg = self.t("toast.exitedFocusMode");
+                    self.set_status(msg);
+                } else {
+                    self.ui_state.topbar_collapsed = !self.ui_state.topbar_collapsed;
+                    self.store.save_ui_state(&self.ui_state);
+                }
+            }
         } else {
             let drawer_t = crate::anim::bool_t(
                 &ctx,
@@ -3721,7 +4298,7 @@ impl eframe::App for WordHunterApp {
                                 );
                                 egui::ScrollArea::vertical()
                                     .id_salt("pocket-drawer-scroll")
-                                    .show(ui, |ui| self.sidebar_content(ui, &tokens, compact));
+                                    .show(ui, |ui| self.sidebar_content(ui, &tokens, compact, 0.0, 0.0));
                             })
                     });
                 if self.sidebar_open {
@@ -3785,114 +4362,8 @@ impl eframe::App for WordHunterApp {
                     }),
             )
             .show(ui, |ui| {
-                let topbar_t = if compact {
-                    if focus_reader { 0.0 } else { 1.0 }
-                } else {
-                    crate::anim::bool_t(
-                        &ctx,
-                        egui::Id::unique("anim-desktop-topbar"),
-                        !focus_reader,
-                        crate::anim::LONG_DUR,
-                    )
-                };
                 if (!compact && topbar_t > 0.002) || (compact && !focus_reader) {
-                    let cur_lang = self.current_lang();
-                    let (words, known, learning, new_words) = match &self.topbar_counts_cache {
-                        Some((cached_lang, cached_rev, w, k, l, n))
-                            if cached_lang == &cur_lang && *cached_rev == self.data_rev =>
-                        {
-                            (*w, *k, *l, *n)
-                        }
-                        _ => {
-                            let computed = match self.data.profiles.get(&cur_lang) {
-                                Some(p) => {
-                                    let mut known = 0usize;
-                                    let mut learning = 0usize;
-                                    let mut non_ignored = 0usize;
-                                    let mut session_added = 0usize;
-                                    for (k, w) in &p.vocab {
-                                        if w.status != crate::model::VocabStatus::Ignored {
-                                            non_ignored += 1;
-                                        }
-                                        if self.is_session_added(&cur_lang, k) {
-                                            session_added += 1;
-                                        }
-                                        match w.status.as_str() {
-                                            "known" => known += 1,
-                                            "learning" => learning += 1,
-                                            _ => {}
-                                        }
-                                    }
-                                    (non_ignored, known, learning, session_added)
-                                }
-                                None => (0, 0, 0, 0),
-                            };
-                            self.topbar_counts_cache = Some((
-                                cur_lang,
-                                self.data_rev,
-                                computed.0,
-                                computed.1,
-                                computed.2,
-                                computed.3,
-                            ));
-                            computed
-                        }
-                    };
-                    let circle_icon_btn = |ui: &mut egui::Ui,
-                                           icon: crate::svg_assets::UiIcon,
-                                           size: f32,
-                                           hover: &str| {
-                        let (rect, resp) = ui.allocate_exact_size(
-                            egui::vec2(32.0, 32.0),
-                            egui::Sense::click(),
-                        );
-                        let resp = resp
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(hover);
-                        let ht = crate::anim::hover_t(
-                            ui.ctx(),
-                            ui.scope_id().with(("topbar-circle-hover", icon as u8)),
-                            resp.hovered(),
-                        );
-                        let fill = if tokens.glass {
-                            let [ar, ag, ab, _] = tokens.accent.to_srgba_unmultiplied();
-                            crate::anim::lerp_color(
-                                egui::Color32::from_rgba_unmultiplied(18, 38, 62, 118),
-                                egui::Color32::from_rgba_unmultiplied(ar, ag, ab, 72),
-                                ht,
-                            )
-                        } else {
-                            crate::anim::lerp_color(
-                                tokens.panel_strong,
-                                tokens.sidebar_active,
-                                ht * 0.45,
-                            )
-                        };
-                        let stroke = if tokens.glass {
-                            let idle = glass_control_stroke(&tokens, false, false).color;
-                            let hov = glass_control_stroke(&tokens, true, false).color;
-                            egui::Stroke::new(1.25, crate::anim::lerp_color(idle, hov, ht))
-                        } else {
-                            egui::Stroke::new(1.0, crate::anim::lerp_color(tokens.line, tokens.accent, ht))
-                        };
-                        ui.painter()
-                            .rect_filled(rect, egui::CornerRadius::same(16), fill);
-                        ui.painter().rect_stroke(
-                            rect,
-                            egui::CornerRadius::same(16),
-                            stroke,
-                            egui::StrokeKind::Inside,
-                        );
-                        crate::svg_assets::paint_icon_at(
-                            ui.ctx(),
-                            ui.painter(),
-                            rect.center(),
-                            size,
-                            icon,
-                            tokens.ink,
-                        );
-                        resp.clicked()
-                    };
+                    let (words, known, learning, new_words) = self.topbar_vocab_counts();
                     let active_theme_icon = crate::svg_assets::theme_icon(&theme);
                     let total_label = {
                         let s = self.t("topbar.total").replace("{count}", &words.to_string()).replace("{n}", &words.to_string());
@@ -3914,27 +4385,7 @@ impl eframe::App for WordHunterApp {
                     let learning_tip = self.t("topbar.learningTooltip");
                     let new_tip = self.t("topbar.newTooltip");
                     let total_tip = self.t("topbar.totalTooltip");
-                    let eyebrow_text = {
-                        let key = self.view.eyebrow_key();
-                        let s = self.t(key);
-                        if s == key {
-                            match self.view {
-                                View::Library => "CATALOGUE",
-                                View::Reader => "READING",
-                                View::Translator => "TRANSLATOR",
-                                View::Discover => "DISCOVER",
-                                View::Vocabulary => "VOCABULARY",
-                                View::Flashcards => "REVIEW",
-                                View::Graphs => "PROGRESS",
-                                View::Export => "EXPORT",
-                                View::Settings => "SETTINGS",
-                                View::Help => "HELP",
-                            }
-                            .to_string()
-                        } else {
-                            s.to_uppercase()
-                        }
-                    };
+                    let eyebrow_text = self.view_eyebrow_text();
                     if compact {
                         // Pocket header: hamburger + title on row 1, counts +
                         // circular refresh/theme buttons on row 2 (matching
@@ -3998,15 +4449,28 @@ impl eframe::App for WordHunterApp {
                                     .color(tokens.ink),
                             )
                             .on_hover_text(total_tip.as_str());
-                            if circle_icon_btn(
+                            if paint_circle_icon_btn(
                                 ui,
+                                &tokens,
+                                ("topbar-circle-hover", crate::svg_assets::UiIcon::Reload as u8),
                                 crate::svg_assets::UiIcon::Reload,
                                 16.0,
+                                32.0,
+                                false,
                                 &reload_tip,
                             ) {
                                 self.reload_from_disk();
                             }
-                            if circle_icon_btn(ui, active_theme_icon, 17.0, &theme_tip) {
+                            if paint_circle_icon_btn(
+                                ui,
+                                &tokens,
+                                ("topbar-circle-hover", active_theme_icon as u8),
+                                active_theme_icon,
+                                17.0,
+                                32.0,
+                                false,
+                                &theme_tip,
+                            ) {
                                 self.cycle_theme();
                             }
                         });
@@ -4056,13 +4520,29 @@ impl eframe::App for WordHunterApp {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if circle_icon_btn(ui, active_theme_icon, 17.0, &theme_tip) {
+                                            if paint_circle_icon_btn(
+                                                ui,
+                                                &tokens,
+                                                ("topbar-circle-hover", active_theme_icon as u8),
+                                                active_theme_icon,
+                                                17.0,
+                                                32.0,
+                                                false,
+                                                &theme_tip,
+                                            ) {
                                                 topbar_theme = true;
                                             }
-                                            if circle_icon_btn(
+                                            if paint_circle_icon_btn(
                                                 ui,
+                                                &tokens,
+                                                (
+                                                    "topbar-circle-hover",
+                                                    crate::svg_assets::UiIcon::Reload as u8,
+                                                ),
                                                 crate::svg_assets::UiIcon::Reload,
                                                 16.0,
+                                                32.0,
+                                                false,
                                                 &reload_tip,
                                             ) {
                                                 topbar_reload = true;
@@ -4112,13 +4592,29 @@ impl eframe::App for WordHunterApp {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if circle_icon_btn(ui, active_theme_icon, 17.0, &theme_tip) {
+                                            if paint_circle_icon_btn(
+                                                ui,
+                                                &tokens,
+                                                ("topbar-circle-hover", active_theme_icon as u8),
+                                                active_theme_icon,
+                                                17.0,
+                                                32.0,
+                                                false,
+                                                &theme_tip,
+                                            ) {
                                                 topbar_theme = true;
                                             }
-                                            if circle_icon_btn(
+                                            if paint_circle_icon_btn(
                                                 ui,
+                                                &tokens,
+                                                (
+                                                    "topbar-circle-hover",
+                                                    crate::svg_assets::UiIcon::Reload as u8,
+                                                ),
                                                 crate::svg_assets::UiIcon::Reload,
                                                 16.0,
+                                                32.0,
+                                                false,
                                                 &reload_tip,
                                             ) {
                                                 topbar_reload = true;
@@ -4433,6 +4929,9 @@ impl eframe::App for WordHunterApp {
                     self.data.prefs.online_auto_allowed(),
                 );
                 if self.view != self.last_animated_view {
+                    if self.view != View::Reader {
+                        crate::video_player::stop();
+                    }
                     self.last_animated_view = self.view;
                     self.view_transition_at = anim_now;
                 }

@@ -1,168 +1,37 @@
-//! Discover view: Project Gutenberg catalog search via the Gutendex API,
-//! plus Wikipedia/Wikinews search via the MediaWiki API.
+//! Discover view: Wikipedia & Wikinews search via MediaWiki API, plus custom
+//! web article, plain-text, and RSS/Atom feed URL import and saved sources.
 //!
-//! Mirrors production (`src/web/js/discover/gutendex.ts` +
-//! `src/web/js/views/discover.ts`): `GET https://gutendex.com/books/` with
-//! `search`, `languages` (production always passes the current learning
-//! language, `effectiveLearningLanguage(...).split("-")[0]`) and `page`
-//! parameters. The sort select carries production's options (default
-//! `popular`; Gutendex `sort` param mapping in `search_url`, with the
-//! author-year sorts reordered client-side). Book text comes from the
-//! formats map (`text/plain; charset=utf-8`, else any `text/plain*` key),
-//! falling back to the Gutenberg cache URL as in production
-//! `book-actions/sources.ts`.
-//!
-//! The wiki sources port `src/web/js/discover/mediawiki.ts`
-//! (`searchMediaWiki`) and article import from
-//! `src/web/js/book-actions/sources.ts` (`mediaWikiArticleTextUrl`,
-//! `mediaWikiBookId`). The sort select is disabled for Wikipedia
-//! (production rule); for Wikinews its value passes through the same
-//! `mediawiki_search_url` sort branches, so an empty wiki query hits the
-//! production `generator=random` branch unless the sort is `newest`.
-//!
-//! Pagination is a native "Load more" button (production uses Prev/Next
-//! page replacement): the next Gutendex page / MediaWiki offset page is
-//! appended, deduped by book/page id preserving order.
-//!
-//! Network work runs on a background `std::thread` per request; results are
-//! handed back over an `mpsc` channel stored in the view state and polled
-//! each frame (with `request_repaint` while pending).
+//! Wikipedia is the default source and auto-loads articles on open unless
+//! `offline_only` is enabled. Network work runs on background `std::thread`
+//! workers and hands results back via `mpsc` channels polled each frame.
 
 use crate::app::{tokens_for, View, WordHunterApp};
 use crate::model::{now_iso, TextDoc};
+use crate::store::CustomDiscoverSource;
 use eframe::egui;
+use regex::Regex;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::Read;
+use std::net::IpAddr;
 use std::sync::mpsc::Receiver;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-/// Upper bound for a downloaded book text (production streams lazily; the
-/// native experiment adds the whole text to the library, so cap it).
+/// Upper bound for a downloaded MediaWiki article's plain text.
 const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
-const GUTENDEX_URL: &str = "https://gutendex.com/books/";
-/// Gutendex's fixed page size (no `page_size` param is sent); a full page
-/// means another page may follow.
-const GUTENDEX_PAGE_SIZE: usize = 32;
-/// MediaWiki `gsrlimit`/`grclimit`/`grnlimit` in `mediawiki_search_url`.
+/// Upper bound for a fetched custom HTML/XML/plain-text URL response.
+const MAX_CUSTOM_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum RSS/Atom items shown per feed fetch.
+const MAX_FEED_ITEMS: usize = 30;
+/// MediaWiki `gsrlimit`/`grclimit`/`grnlimit`.
 const MEDIAWIKI_PAGE_SIZE: usize = 10;
+const MEDIAWIKI_ALLOWED_HOSTS: &[&str] = &["wikipedia.org", "wikinews.org", "wikimedia.org"];
 
-#[derive(Debug, Clone, Default, Deserialize)]
-struct GutendexAuthor {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    birth_year: Option<i64>,
-    #[serde(default)]
-    death_year: Option<i64>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct GutendexBook {
-    #[serde(default)]
-    id: i64,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    authors: Vec<GutendexAuthor>,
-    #[serde(default)]
-    formats: BTreeMap<String, String>,
-    #[serde(default)]
-    languages: Vec<String>,
-    #[serde(default)]
-    summaries: Vec<String>,
-    #[serde(default)]
-    download_count: i64,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct GutendexResponse {
-    #[serde(default)]
-    results: Vec<GutendexBook>,
-    #[serde(default)]
-    count: Option<usize>,
-    /// Next-page URL (null on the last page) — production's `next`.
-    #[serde(default)]
-    next: Option<String>,
-}
-
+/// Supported MediaWiki sources in Discover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum DiscoverSource {
-    #[default]
-    Gutenberg,
-    Wikipedia,
-    Wikinews,
-}
-
-/// Production `#discover-sort` options (`index.html`, default `popular`).
-/// Author-year sorts map to Gutendex `sort=popular` plus a client-side
-/// reorder of the current page (production `gutendex.ts`); every value
-/// passes through to the MediaWiki sort branches unchanged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum DiscoverSort {
-    #[default]
-    Popular,
-    Ascending,
-    Descending,
-    YearAsc,
-    YearDesc,
-}
-
-impl DiscoverSort {
-    const ALL: [DiscoverSort; 5] = [
-        DiscoverSort::Popular,
-        DiscoverSort::Ascending,
-        DiscoverSort::Descending,
-        DiscoverSort::YearAsc,
-        DiscoverSort::YearDesc,
-    ];
-
-    fn as_str(self) -> &'static str {
-        match self {
-            DiscoverSort::Popular => "popular",
-            DiscoverSort::Ascending => "ascending",
-            DiscoverSort::Descending => "descending",
-            DiscoverSort::YearAsc => "year-asc",
-            DiscoverSort::YearDesc => "year-desc",
-        }
-    }
-
-    fn mediawiki_sort(self) -> &'static str {
-        match self {
-            DiscoverSort::Descending => "newest",
-            DiscoverSort::Ascending => "oldest",
-            _ => "relevance",
-        }
-    }
-
-    /// Gutendex `sort` param (production `apiSort`): author-year sorts
-    /// request `popular` and reorder the page client-side instead.
-    fn gutendex_api_sort(self) -> &'static str {
-        match self {
-            DiscoverSort::YearAsc | DiscoverSort::YearDesc => "popular",
-            other => other.as_str(),
-        }
-    }
-
-    fn is_year(self) -> bool {
-        matches!(self, DiscoverSort::YearAsc | DiscoverSort::YearDesc)
-    }
-
-    /// `(i18n key, fallback)` for the sort label (`en.json` `discover.sort*`).
-    fn label(self) -> (&'static str, &'static str) {
-        match self {
-            DiscoverSort::Popular => ("discover.sortPopular", "Popular"),
-            DiscoverSort::Ascending => ("discover.sortAsc", "Oldest ID"),
-            DiscoverSort::Descending => ("discover.sortDesc", "Newest ID"),
-            DiscoverSort::YearAsc => ("discover.sortYearAsc", "Author year ↑"),
-            DiscoverSort::YearDesc => ("discover.sortYearDesc", "Author year ↓"),
-        }
-    }
-}
-
-/// Production `MediaWikiSource` (`discover/mediawiki.ts`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MediaWikiSource {
+    #[default]
     Wikipedia,
     Wikinews,
 }
@@ -174,20 +43,63 @@ impl MediaWikiSource {
             MediaWikiSource::Wikinews => "wikinews",
         }
     }
+}
 
-    fn discover(self) -> DiscoverSource {
+/// Active source selected in the Discover source dropdown.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum ActiveSource {
+    #[default]
+    Wikipedia,
+    Wikinews,
+    YouTube,
+    CustomUrl,
+    SavedCustom(String),
+}
+
+impl ActiveSource {
+    fn mediawiki(&self) -> Option<MediaWikiSource> {
         match self {
-            MediaWikiSource::Wikipedia => DiscoverSource::Wikipedia,
-            MediaWikiSource::Wikinews => DiscoverSource::Wikinews,
+            ActiveSource::Wikipedia => Some(MediaWikiSource::Wikipedia),
+            ActiveSource::Wikinews => Some(MediaWikiSource::Wikinews),
+            ActiveSource::YouTube | ActiveSource::CustomUrl | ActiveSource::SavedCustom(_) => None,
         }
     }
 }
 
-/// One Wikipedia/Wikinews search result (production `mapPage` in
-/// `searchMediaWiki`): `id` is the profile-less `mediaWikiBookId`,
-/// `summary` is `extract[..200] + "..."` and `cover_url` is the
-/// `thumbnail.source` URL from the `pageimages` prop (production
-/// `coverDataUrl`), stored onto the added `TextDoc`.
+/// MediaWiki sort options (Wikipedia always uses `Relevance`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DiscoverSort {
+    #[default]
+    Relevance,
+    Newest,
+    Oldest,
+}
+
+impl DiscoverSort {
+    const ALL: [DiscoverSort; 3] = [
+        DiscoverSort::Relevance,
+        DiscoverSort::Newest,
+        DiscoverSort::Oldest,
+    ];
+
+    fn as_api_str(self) -> &'static str {
+        match self {
+            DiscoverSort::Relevance => "relevance",
+            DiscoverSort::Newest => "newest",
+            DiscoverSort::Oldest => "oldest",
+        }
+    }
+
+    fn label(self, app: &WordHunterApp) -> String {
+        match self {
+            DiscoverSort::Relevance => tr(app, "discover.sortRelevance", "Relevance"),
+            DiscoverSort::Newest => tr(app, "discover.sortNewest", "Newest"),
+            DiscoverSort::Oldest => tr(app, "discover.sortOldest", "Oldest"),
+        }
+    }
+}
+
+/// One Wikipedia/Wikinews search result.
 #[derive(Debug, Clone)]
 struct MediaWikiBook {
     id: String,
@@ -197,6 +109,27 @@ struct MediaWikiBook {
     source: MediaWikiSource,
     summary: String,
     cover_url: String,
+}
+
+/// One fetched web page or RSS/Atom feed item.
+#[derive(Debug, Clone)]
+struct WebArticleItem {
+    id: String,
+    title: String,
+    url: String,
+    source_label: String,
+    summary: String,
+    cover_url: String,
+    /// Pre-extracted full article text (present for direct single-page fetches).
+    full_text: Option<String>,
+    /// Fallback text from RSS/Atom description/content if fetching the page fails.
+    fallback_content: String,
+    word_count: usize,
+    is_feed_item: bool,
+    is_youtube: bool,
+    video_id: String,
+    duration_secs: Option<u64>,
+    cues: Vec<crate::import_formats::SubtitleCue>,
 }
 
 #[derive(Deserialize)]
@@ -209,8 +142,6 @@ struct MediaWikiQuery {
 struct MediaWikiResponse {
     #[serde(default)]
     query: Option<MediaWikiQuery>,
-    /// Continuation state: `grccontinue` (recentchanges generator) is the
-    /// token the next page needs; search-generator paging uses offsets.
     #[serde(default, rename = "continue")]
     cont: Option<MediaWikiContinue>,
 }
@@ -243,32 +174,44 @@ struct MediaWikiThumbnail {
     source: Option<String>,
 }
 
-enum SearchOutcome {
-    Gutendex {
-        count: usize,
-        results: Vec<GutendexBook>,
-        page: u32,
-        has_more: bool,
-    },
-    MediaWiki {
-        results: Vec<MediaWikiBook>,
-        page: u32,
-        has_more: bool,
-        continue_token: Option<String>,
-    },
+struct SearchOutcome {
+    results: Vec<MediaWikiBook>,
+    page: u32,
+    has_more: bool,
+    continue_token: Option<String>,
 }
 
-enum DownloadOutcome {
-    Gutendex {
-        book: GutendexBook,
-        content: String,
-        learning_language: String,
-    },
+struct CustomFetchOutcome {
+    is_feed: bool,
+    source_label: String,
+    discovered_feed_url: Option<String>,
+    items: Vec<WebArticleItem>,
+}
+
+enum DownloadPayload {
     MediaWiki {
         book: MediaWikiBook,
         content: String,
-        /// Learning language captured when the download started
-        /// (production `importMediaWikiArticle` profiles the stored id).
+    },
+    Web {
+        item: WebArticleItem,
+        content: String,
+    },
+}
+
+struct DownloadOutcome {
+    payload: DownloadPayload,
+    learning_language: String,
+}
+
+#[derive(Clone)]
+enum BulkDownload {
+    MediaWiki {
+        book: MediaWikiBook,
+        learning_language: String,
+    },
+    Web {
+        item: WebArticleItem,
         learning_language: String,
     },
 }
@@ -276,63 +219,52 @@ enum DownloadOutcome {
 #[derive(Default)]
 struct DiscoverState {
     query: String,
-    source: DiscoverSource,
+    active_source: ActiveSource,
     sort: DiscoverSort,
-    /// CEFR level filter ("" = any); Gutenberg topic heuristic only.
-    level: String,
-    results: Vec<GutendexBook>,
-    mw_results: Vec<MediaWikiBook>,
-    mw_results_source: Option<MediaWikiSource>,
+    // MediaWiki search state
+    results: Vec<MediaWikiBook>,
+    results_source: Option<MediaWikiSource>,
     searched: bool,
-    mw_searched: bool,
-    search_is_mediawiki: bool,
     status: String,
-    /// Last fetched page per source (1-based; 0 = none yet) and whether
-    /// another full page may follow ("Load more" visibility).
-    gut_page: u32,
-    mw_page: u32,
+    page: u32,
     has_more: bool,
-    /// MediaWiki recentchanges continuation for the next page.
-    mw_continue_token: Option<String>,
-    /// The pending search is a "Load more" append (vs. a page-1 replace).
+    continue_token: Option<String>,
     pending_append: bool,
     pending_search: Option<Receiver<Result<SearchOutcome, String>>>,
-    pending_download: Option<Receiver<Result<DownloadOutcome, String>>>,
-    downloading_id: Option<i64>,
-    mw_downloading_id: Option<String>,
-    /// Bulk-add selection (`gut:<id>` / `mw:<id>` keys; production
-    /// keeps selected ids across searches, resolving them against
-    /// the current results at add time).
-    selected: HashSet<String>,
-    /// Pending bulk-add downloads (sequential, production
-    /// `addSelected`); `bulk_total > 0` marks an active run.
-    bulk_queue: VecDeque<BulkDownload>,
-    bulk_total: usize,
-    bulk_added: usize,
-    bulk_failed: usize,
-    /// A bulk download failed; the next `show()` frame advances the
-    /// queue (poll runs under an immutable borrow).
-    bulk_failed_pending: bool,
     last_lang: String,
     error_message: String,
     last_failed_append: bool,
     retry_requested: bool,
+    // Custom URL / RSS / saved source state
+    youtube_query: String,
+    custom_url: String,
+    custom_name: String,
+    custom_filter: String,
+    custom_results: Vec<WebArticleItem>,
+    custom_loaded_for: Option<ActiveSource>,
+    custom_is_feed: bool,
+    custom_feed_url: Option<String>,
+    custom_source_label: String,
+    custom_searched: bool,
+    custom_error: String,
+    pending_custom_fetch: Option<Receiver<Result<CustomFetchOutcome, String>>>,
+    confirm_remove_source_id: Option<String>,
+    // Shared download & bulk queue
+    pending_download: Option<Receiver<Result<DownloadOutcome, String>>>,
+    downloading_id: Option<String>,
+    selected: HashSet<String>,
+    bulk_queue: VecDeque<BulkDownload>,
+    bulk_total: usize,
+    bulk_added: usize,
+    bulk_failed: usize,
+    bulk_failed_pending: bool,
     confirm_remove_id: Option<String>,
 }
 
-/// One queued bulk-add download (book snapshot + learning lang).
-#[derive(Clone)]
-enum BulkDownload {
-    Gutendex(GutendexBook, String),
-    MediaWiki(MediaWikiBook, String),
-}
-
-/// Reset paging (new search, source change, sort change).
 fn reset_paging(st: &mut DiscoverState) {
-    st.gut_page = 1;
-    st.mw_page = 1;
+    st.page = 1;
     st.has_more = false;
-    st.mw_continue_token = None;
+    st.continue_token = None;
     st.pending_append = false;
 }
 
@@ -345,13 +277,40 @@ fn state_lock() -> MutexGuard<'static, DiscoverState> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// `app.t(key)` with a literal fallback when the key is missing.
 fn tr(app: &WordHunterApp, key: &str, fallback: &str) -> String {
     let s = app.t(key);
     if s == key {
         fallback.to_string()
     } else {
         s
+    }
+}
+
+fn tr_fmt(app: &WordHunterApp, key: &str, fallback: &str, pairs: &[(&str, &str)]) -> String {
+    let mut s = tr(app, key, fallback);
+    for (k, v) in pairs {
+        s = s.replace(&format!("{{{k}}}"), v);
+    }
+    s
+}
+
+fn is_pl(app: &WordHunterApp) -> bool {
+    app.data.prefs.locale.to_ascii_lowercase().starts_with("pl")
+}
+
+fn tr_confirm(app: &WordHunterApp) -> String {
+    if is_pl(app) {
+        "Potwierdź".to_string()
+    } else {
+        "Confirm".to_string()
+    }
+}
+
+fn tr_cancel(app: &WordHunterApp) -> String {
+    if is_pl(app) {
+        "Anuluj".to_string()
+    } else {
+        "Cancel".to_string()
     }
 }
 
@@ -368,81 +327,39 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
-/// Strip Project Gutenberg header/footer boilerplate markers.
-fn clean_gutenberg_text(raw: &str) -> String {
-    let text = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let start_idx = text
-        .lines()
-        .scan(0usize, |pos, line| {
-            let start = *pos;
-            *pos += line.len() + 1;
-            Some((start, line))
-        })
-        .find(|(_, line)| {
-            let u = line.trim().to_ascii_uppercase();
-            u.starts_with("*** START OF") && u.contains("PROJECT GUTENBERG")
-        })
-        .map(|(start, line)| (start + line.len() + 1).min(text.len()))
-        .unwrap_or(0);
-    let after_start = &text[start_idx..];
-    let end_idx = after_start
-        .lines()
-        .scan(0usize, |pos, line| {
-            let start = *pos;
-            *pos += line.len() + 1;
-            Some((start, line))
-        })
-        .find(|(_, line)| {
-            let u = line.trim().to_ascii_uppercase();
-            u.starts_with("*** END OF") && u.contains("PROJECT GUTENBERG")
-        })
-        .map(|(start, _)| start)
-        .unwrap_or(after_start.len());
-    after_start[..end_idx].trim().to_string()
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Normalize catalog titles (collapse whitespace, strip trailing punctuation).
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn clean_catalog_title(raw: &str) -> String {
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     collapsed.trim().trim_end_matches(';').trim().to_string()
 }
 
-fn author_display_with_years(book: &GutendexBook) -> String {
-    book.authors
-        .iter()
-        .filter_map(|a| {
-            let name = a.name.trim();
-            if name.is_empty() {
-                return None;
-            }
-            let years = match (a.birth_year, a.death_year) {
-                (Some(b), Some(d)) => format!(" ({b}–{d})"),
-                (Some(b), None) => format!(" ({b}–)"),
-                (None, Some(d)) => format!(" (–{d})"),
-                (None, None) => String::new(),
-            };
-            Some(format!("{name}{years}"))
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn book_blurb(book: &GutendexBook) -> String {
-    let raw = book.summaries.first().map(|s| s.trim()).unwrap_or("");
-    if raw.is_empty() {
-        return String::new();
-    }
-    if raw.chars().count() > 200 {
-        let mut s: String = raw.chars().take(200).collect();
-        s.push('…');
-        s
-    } else {
-        raw.to_string()
-    }
-}
-
-/// Gutendex language code for the current effective learning language.
-fn gutendex_language(app: &WordHunterApp) -> String {
+fn discover_language(app: &WordHunterApp) -> String {
     crate::model::effective_learning_language(&app.data.prefs)
         .split('-')
         .next()
@@ -451,55 +368,6 @@ fn gutendex_language(app: &WordHunterApp) -> String {
         .to_lowercase()
 }
 
-/// Production CEFR level → Gutendex topic heuristic
-/// (`LEVEL_TOPICS` in `discover/gutendex.ts`); empty/unknown level
-/// omits the `topic` param entirely.
-/// Localized label for a CEFR level filter value ("" = any).
-fn level_label(app: &WordHunterApp, level: &str) -> String {
-    match level {
-        "" => tr(app, "discover.levelAny", "Any"),
-        "A1" => tr(app, "discover.levelA1", "A1 — children's tales"),
-        "A2" => tr(app, "discover.levelA2", "A2 — children's stories"),
-        "B1" => tr(app, "discover.levelB1", "B1 — fiction"),
-        "B2" => tr(app, "discover.levelB2", "B2 — drama / novellas"),
-        "C1" => tr(app, "discover.levelC1", "C1 — philosophy"),
-        "C2" => tr(app, "discover.levelC2", "C2 — essays / criticism"),
-        other => other.to_string(),
-    }
-}
-
-fn level_topic(level: &str) -> Option<&'static str> {
-    match level {
-        "A1" => Some("children"),
-        "A2" => Some("fairy"),
-        "B1" => Some("fiction"),
-        "B2" => Some("drama"),
-        "C1" => Some("philosophy"),
-        "C2" => Some("essays"),
-        _ => None,
-    }
-}
-
-fn search_url(query: &str, language: &str, sort: DiscoverSort, level: &str, page: u32) -> String {
-    let mut params: Vec<String> = Vec::new();
-    let query = query.trim();
-    if !query.is_empty() {
-        params.push(format!("search={}", percent_encode(query)));
-    }
-    if !language.is_empty() {
-        params.push(format!("languages={}", percent_encode(language)));
-    }
-    // Production `apiSort` (author-year sorts request `popular`); with no
-    // query the default yields the top books.
-    params.push(format!("sort={}", sort.gutendex_api_sort()));
-    if let Some(topic) = level_topic(level) {
-        params.push(format!("topic={topic}"));
-    }
-    params.push(format!("page={page}"));
-    format!("{GUTENDEX_URL}?{}", params.join("&"))
-}
-
-/// Production `mediaWikiDomain`.
 fn mediawiki_domain(source: MediaWikiSource) -> &'static str {
     match source {
         MediaWikiSource::Wikinews => "wikinews.org",
@@ -507,9 +375,6 @@ fn mediawiki_domain(source: MediaWikiSource) -> &'static str {
     }
 }
 
-/// Production `mediaWikiLang(source, lang)`: `lang || "en"`. Callers pass
-/// the base learning language (`split("-")[0]`, as in `gutendex_language`);
-/// missing editions are handled by `mediawiki_edition_exists` in the UI.
 fn mediawiki_lang(lang: &str) -> String {
     if lang.is_empty() {
         "en".to_string()
@@ -518,8 +383,6 @@ fn mediawiki_lang(lang: &str) -> String {
     }
 }
 
-/// Production `mediaWikiEditionExists` + `MISSING_EDITIONS`: there is no
-/// Ancient Greek Wikipedia and no Latin/Ancient Greek Wikinews.
 fn mediawiki_edition_exists(source: MediaWikiSource, lang: &str) -> bool {
     match source {
         MediaWikiSource::Wikipedia => lang != "grc",
@@ -527,7 +390,6 @@ fn mediawiki_edition_exists(source: MediaWikiSource, lang: &str) -> bool {
     }
 }
 
-/// Production `mediaWikiSourceName` (localized).
 fn mediawiki_source_name(app: &WordHunterApp, source: MediaWikiSource) -> String {
     match source {
         MediaWikiSource::Wikipedia => tr(app, "discover.sourceWikipedia", "Wikipedia"),
@@ -535,8 +397,6 @@ fn mediawiki_source_name(app: &WordHunterApp, source: MediaWikiSource) -> String
     }
 }
 
-/// JS `replace(/[^...]+/g, "-")`: each maximal run of excluded characters
-/// becomes one `-`; kept characters (including `-`) do not merge with runs.
 fn sanitize_id_part(input: &str, lower: bool, keep_upper: bool) -> String {
     let mut out = String::new();
     let mut in_run = false;
@@ -557,7 +417,6 @@ fn sanitize_id_part(input: &str, lower: bool, keep_upper: bool) -> String {
     out
 }
 
-/// Production `mediaWikiBookId` verbatim.
 fn mediawiki_book_id(
     source: MediaWikiSource,
     api_lang: &str,
@@ -576,9 +435,36 @@ fn mediawiki_book_id(
     format!("mw-{profile_namespace}{}-{language}-{id}", source.as_str())
 }
 
-/// Production `searchMediaWiki` URL. `page` maps to `gsroffset` for the
-/// search generator; the `newest` (recentchanges) branch pages via
-/// `continue_token` (ignored on page 1, as in production).
+fn short_hash_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+fn web_article_book_id(url: &str, profile_id: &str) -> String {
+    let profile = sanitize_id_part(profile_id, true, false);
+    let h = short_hash_hex(url.trim());
+    if profile.is_empty() {
+        format!("web-{h}")
+    } else {
+        format!("web-{profile}-{h}")
+    }
+}
+
+fn custom_source_id(url: &str) -> String {
+    format!("src-{}", short_hash_hex(url.trim()))
+}
+
+fn host_display_label(url: &str) -> String {
+    let Some((host, _)) = extract_host_and_port(url) else {
+        return "Web".to_string();
+    };
+    host.strip_prefix("www.").unwrap_or(&host).to_string()
+}
+
 fn mediawiki_search_url(
     source: MediaWikiSource,
     api_lang: &str,
@@ -595,9 +481,9 @@ fn mediawiki_search_url(
             "oldest" => "&gsrsort=create_timestamp_asc",
             _ => "",
         };
-        let offset = page.saturating_sub(1) * 10;
+        let offset = page.saturating_sub(1) * MEDIAWIKI_PAGE_SIZE as u32;
         format!(
-            "{base}?action=query&generator=search&gsrsearch={}&gsroffset={offset}&gsrlimit=10{sort_param}&prop=pageimages|extracts&exintro=1&explaintext=1&pithumbsize=300&utf8=&format=json&origin=*",
+            "{base}?action=query&generator=search&gsrsearch={}&gsroffset={offset}&gsrlimit={MEDIAWIKI_PAGE_SIZE}{sort_param}&prop=pageimages|extracts&exintro=1&explaintext=1&exlimit=max&exchars=260&pilimit=max&pithumbsize=300&utf8=&format=json&origin=*",
             percent_encode(query)
         )
     } else if sort == "newest" {
@@ -609,16 +495,15 @@ fn mediawiki_search_url(
             _ => String::new(),
         };
         format!(
-            "{base}?action=query&generator=recentchanges&grctype=new&grcnamespace=0&grclimit=10{continue_param}&prop=pageimages|extracts&exintro=1&explaintext=1&pithumbsize=300&format=json&origin=*"
+            "{base}?action=query&generator=recentchanges&grctype=new|edit&grctoponly=1&grcnamespace=0&grclimit={MEDIAWIKI_PAGE_SIZE}{continue_param}&prop=pageimages|extracts&exintro=1&explaintext=1&exlimit=max&exchars=260&pilimit=max&pithumbsize=300&format=json&origin=*"
         )
     } else {
         format!(
-            "{base}?action=query&generator=random&grnnamespace=0&grnlimit=10&prop=pageimages|extracts&exintro=1&explaintext=1&pithumbsize=300&format=json&origin=*"
+            "{base}?action=query&generator=random&grnnamespace=0&grnlimit={MEDIAWIKI_PAGE_SIZE}&prop=pageimages|extracts&exintro=1&explaintext=1&exlimit=max&exchars=260&pilimit=max&pithumbsize=300&format=json&origin=*"
         )
     }
 }
 
-/// Production `mediaWikiArticleTextUrl` (plain-text extracts API request).
 fn mediawiki_article_text_url(source: MediaWikiSource, api_lang: &str, page_id: &str) -> String {
     let lang = if api_lang.is_empty() { "en" } else { api_lang };
     format!(
@@ -628,91 +513,59 @@ fn mediawiki_article_text_url(source: MediaWikiSource, api_lang: &str, page_id: 
     )
 }
 
-/// Cover URL for a Gutendex result (production `views/discover.ts` /
-/// `book-actions/sources.ts`): the `image/jpeg` format when present,
-/// else the Gutenberg cache cover URL.
-fn gutendex_cover_url(book: &GutendexBook) -> String {
-    if let Some(url) = book.formats.get("image/jpeg") {
-        if !url.trim().is_empty() {
-            return url.clone();
-        }
+fn clean_extract_summary(extract: &str) -> String {
+    let clean = extract.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return String::new();
     }
-    format!(
-        "https://www.gutenberg.org/cache/epub/{}/pg{}.cover.medium.jpg",
-        book.id, book.id
-    )
+    if clean.chars().count() > 240 {
+        let mut s: String = clean.chars().take(240).collect();
+        s.push('…');
+        s
+    } else {
+        clean
+    }
 }
 
-fn pick_text_url(book: &GutendexBook) -> String {
-    if let Some(url) = book.formats.get("text/plain; charset=utf-8") {
-        return url.clone();
-    }
-    if let Some((_, url)) = book
-        .formats
-        .iter()
-        .find(|(key, _)| key.starts_with("text/plain"))
-    {
-        return url.clone();
-    }
-    // Production fallback (book-actions/sources.ts).
-    format!(
-        "https://www.gutenberg.org/cache/epub/{}/pg{}.txt",
-        book.id, book.id
-    )
-}
-
-fn author_names(book: &GutendexBook) -> String {
-    book.authors
-        .iter()
-        .map(|a| a.name.trim())
-        .filter(|name| !name.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Cover tile (64×88): renders a real cover image only when covers are enabled
-/// and a URL is present (no fake colored initial placeholders).
-fn draw_cover_tile(
-    ui: &mut egui::Ui,
-    _seed: &str,
-    _title: &str,
-    cover_url: &str,
-    show_covers: bool,
-) {
+fn draw_cover_tile(ui: &mut egui::Ui, cover_url: &str, show_covers: bool) {
     if !show_covers || cover_url.trim().is_empty() {
         return;
     }
-    let (cover_rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 88.0), egui::Sense::hover());
+    let (cover_rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 84.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(cover_rect, egui::CornerRadius::same(6), egui::Color32::from_white_alpha(12));
     crate::views::flashcards::paint_cover_image(ui, cover_url, cover_rect);
     ui.add_space(12.0);
 }
 
-/// Production client-side author-year sort (`gutendex.ts` `yearOf`): by
-/// each book's minimum author birth year; books without one sort last in
-/// either direction.
-fn sort_by_author_year(books: &mut [GutendexBook], desc: bool) {
-    let year_of = |book: &GutendexBook| {
-        book.authors
-            .iter()
-            .filter_map(|author| author.birth_year)
-            .min()
-    };
-    books.sort_by(|a, b| match (year_of(a), year_of(b)) {
-        (None, None) => std::cmp::Ordering::Equal,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (Some(ya), Some(yb)) => {
-            if desc {
-                yb.cmp(&ya)
-            } else {
-                ya.cmp(&yb)
-            }
-        }
-    });
-}
+// --- URL validation & SSRF protection ---------------------------------------
 
-const GUTENBERG_ALLOWED_HOSTS: &[&str] = &["gutendex.com", "gutenberg.org"];
-const MEDIAWIKI_ALLOWED_HOSTS: &[&str] = &["wikipedia.org", "wikinews.org", "wikimedia.org"];
+fn extract_host_and_port(url: &str) -> Option<(String, String)> {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (ipv6, tail) = after_open.split_once(']')?;
+        if ipv6.is_empty() {
+            return None;
+        }
+        let port = tail.strip_prefix(':').unwrap_or("").to_string();
+        return Some((ipv6.to_string(), port));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, p),
+        None => (authority, ""),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port.to_string()))
+}
 
 fn url_host_allowed(url: &str, allowed_suffixes: &[&str]) -> bool {
     let trimmed = url.trim();
@@ -720,62 +573,151 @@ fn url_host_allowed(url: &str, allowed_suffixes: &[&str]) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("https://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
+    if !lower.starts_with("https://") {
         return false;
     }
-    let host = if authority.starts_with('[') {
-        authority
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    if host.is_empty() {
+    let Some((host, _)) = extract_host_and_port(trimmed) else {
         return false;
-    }
+    };
     allowed_suffixes
         .iter()
         .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
 }
 
-fn resolve_redirect_url(current: &str, location: &str) -> Option<String> {
-    let loc = location.trim();
+fn normalize_custom_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a URL first.".to_string());
+    }
+    if trimmed.contains(['\\', '\r', '\n', '\0', ' ', '\t']) {
+        return Err("URL contains invalid characters.".to_string());
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let lower = candidate.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err("Only http:// and https:// URLs are supported.".to_string());
+    }
+    custom_url_allowed(&candidate)?;
+    Ok(candidate)
+}
+
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]);
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || cgnat
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            let unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || unique_local
+                || link_local
+        }
+    }
+}
+
+fn custom_url_allowed(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.contains(['\\', '\r', '\n', '\0']) {
+        return Err("URL contains invalid characters.".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err("Only http:// and https:// URLs are allowed.".to_string());
+    }
+    let Some((raw_host, _)) = extract_host_and_port(trimmed) else {
+        return Err("Invalid URL host.".to_string());
+    };
+    let host = raw_host.trim_end_matches('.');
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return Err("Local and private network URLs are blocked.".to_string());
+    }
+    if host.parse::<u128>().is_ok() || host.starts_with("0x") {
+        return Err("Numeric host literals are blocked.".to_string());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_blocked_ip(ip) {
+            return Err("Private, loopback, and link-local addresses are blocked.".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn resolve_relative_url(base: &str, target: &str, force_https: bool) -> Option<String> {
+    let loc = target.trim();
     if loc.is_empty() || loc.contains(['\\', '\r', '\n', '\0']) {
         return None;
     }
+    let (base_scheme, rest) = base.split_once("://")?;
+    let scheme = if force_https { "https" } else { base_scheme };
     if loc.starts_with("//") {
-        return Some(format!("https:{loc}"));
+        return Some(format!("{scheme}:{loc}"));
     }
     let loc_lower = loc.to_ascii_lowercase();
     if loc_lower.starts_with("https://") {
         return Some(loc.to_string());
     }
     if loc_lower.starts_with("http://") {
-        return Some(format!("https://{}", &loc["http://".len()..]));
+        return if force_https {
+            Some(format!("https://{}", &loc["http://".len()..]))
+        } else {
+            Some(loc.to_string())
+        };
     }
-    let (scheme, rest) = current.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
+    if loc_lower.starts_with("javascript:")
+        || loc_lower.starts_with("mailto:")
+        || loc_lower.starts_with("data:")
+    {
+        return None;
+    }
+    let (authority, path_and_query) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest.split(['?', '#']).next()?, "/".to_string()),
+    };
+    if authority.is_empty() {
+        return None;
+    }
     if loc.starts_with('/') {
         return Some(format!("{scheme}://{authority}{loc}"));
     }
-    let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
-    let base_path = &rest[..path_end];
+    let path_end = path_and_query
+        .find(['?', '#'])
+        .unwrap_or(path_and_query.len());
+    let base_path = &path_and_query[..path_end];
+    if loc.starts_with('?') {
+        return Some(format!("{scheme}://{authority}{base_path}{loc}"));
+    }
     let dir = match base_path.rfind('/') {
         Some(idx) => &base_path[..=idx],
         None => "/",
     };
-    let rel = if dir.starts_with(authority) {
-        &dir[authority.len()..]
-    } else {
-        "/"
-    };
-    Some(format!("{scheme}://{authority}{rel}{loc}"))
+    Some(format!("{scheme}://{authority}{dir}{loc}"))
 }
 
-/// Bounded HTTP GET validating every redirect hop against an explicit host
-/// allowlist (issue #103) with connect/read timeouts.
+/// Bounded HTTP GET for MediaWiki endpoints with strict host allowlist.
 fn discover_http_get(url: &str, allowed_suffixes: &[&str]) -> Result<ureq::Response, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(15))
@@ -797,7 +739,7 @@ fn discover_http_get(url: &str, allowed_suffixes: &[&str]) -> Result<ureq::Respo
             let loc = resp
                 .header("location")
                 .ok_or_else(|| "Redirect missing Location header.".to_string())?;
-            current = resolve_redirect_url(&current, loc)
+            current = resolve_relative_url(&current, loc, true)
                 .ok_or_else(|| "Invalid redirect Location URL.".to_string())?;
             continue;
         }
@@ -806,48 +748,808 @@ fn discover_http_get(url: &str, allowed_suffixes: &[&str]) -> Result<ureq::Respo
     Err("Too many redirects.".to_string())
 }
 
-/// Runs on a background thread: GET the Gutendex search page and parse it.
-/// No explicit headers, mirroring the existing native requests (production
-/// browser fetches likewise set no User-Agent).
-fn fetch_search(url: String, sort: DiscoverSort, page: u32) -> Result<SearchOutcome, String> {
-    let mut last_err = String::new();
-    for attempt in 0..2 {
-        match discover_http_get(&url, GUTENBERG_ALLOWED_HOSTS) {
-            Ok(resp) => {
-                let body = resp.into_string().map_err(|e| e.to_string())?;
-                let parsed: GutendexResponse = serde_json::from_str(&body)
-                    .map_err(|e| format!("Invalid Gutendex response: {e}"))?;
-                let count = parsed.count.unwrap_or_else(|| parsed.results.len());
-                let GutendexResponse {
-                    results: mut books,
-                    next,
-                    ..
-                } = parsed;
-                if sort.is_year() {
-                    sort_by_author_year(&mut books, sort == DiscoverSort::YearDesc);
+/// Bounded HTTP GET for custom public URLs (redirects re-validated per hop).
+fn custom_http_get(url: &str) -> Result<(String, String, Vec<u8>), String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(15))
+        .timeout_read(std::time::Duration::from_secs(30))
+        .redirects(0)
+        .build();
+    let mut current = url.to_string();
+    for _ in 0..=5 {
+        custom_url_allowed(&current)?;
+        let resp = agent
+            .get(&current)
+            .set("User-Agent", "WordHunter-Native/1.2")
+            .set(
+                "Accept",
+                "text/html,application/xhtml+xml,application/rss+xml,application/atom+xml,application/xml,text/plain;q=0.9,*/*;q=0.5",
+            )
+            .call()
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let loc = resp
+                .header("location")
+                .ok_or_else(|| "Redirect missing Location header.".to_string())?;
+            current = resolve_relative_url(&current, loc, false)
+                .ok_or_else(|| "Invalid redirect Location URL.".to_string())?;
+            continue;
+        }
+        let ct = resp.header("content-type").unwrap_or("").to_ascii_lowercase();
+        if is_binary_content_type(&ct) {
+            return Err(format!("Unsupported binary content type: {ct}"));
+        }
+        let mut bytes = Vec::new();
+        resp.into_reader()
+            .take((MAX_CUSTOM_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_CUSTOM_BYTES {
+            bytes.truncate(MAX_CUSTOM_BYTES);
+        }
+        return Ok((current, ct, bytes));
+    }
+    Err("Too many redirects.".to_string())
+}
+
+fn is_binary_content_type(ct: &str) -> bool {
+    let base = ct.split(';').next().unwrap_or("").trim();
+    base.starts_with("image/")
+        || base.starts_with("video/")
+        || base.starts_with("audio/")
+        || base.starts_with("font/")
+        || matches!(
+            base,
+            "application/pdf"
+                | "application/zip"
+                | "application/gzip"
+                | "application/x-gzip"
+                | "application/octet-stream"
+                | "application/wasm"
+        )
+}
+
+fn decode_response_bytes(bytes: &[u8], content_type: &str) -> String {
+    static META_CHARSET_RE: OnceLock<Regex> = OnceLock::new();
+    let header_charset = content_type.split(';').find_map(|part| {
+        let p = part.trim();
+        let lower = p.to_ascii_lowercase();
+        lower.strip_prefix("charset=").map(|rest| {
+            rest.trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string()
+        })
+    });
+    let charset = header_charset.or_else(|| {
+        let re = META_CHARSET_RE
+            .get_or_init(|| Regex::new(r#"(?i)charset\s*=\s*["']?([A-Za-z0-9._-]+)"#).unwrap());
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
+        re.captures(&head)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string())
+    });
+    if let Some(label) = charset {
+        if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+            let (cow, _, _) = enc.decode(bytes);
+            return cow.into_owned();
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+// --- Wikipedia/Wikinews URL fast path ---------------------------------------
+
+fn parse_mediawiki_article_url(url: &str) -> Option<(MediaWikiSource, String, String)> {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    let (authority, path_raw) = rest.split_once('/')?;
+    let host = authority.split(':').next()?;
+    let (sub, source) = if let Some(s) = host.strip_suffix(".wikipedia.org") {
+        (s, MediaWikiSource::Wikipedia)
+    } else {
+        let s = host.strip_suffix(".wikinews.org")?;
+        (s, MediaWikiSource::Wikinews)
+    };
+    let lang = sub.strip_suffix(".m").unwrap_or(sub);
+    if lang.is_empty() || lang.contains('.') {
+        return None;
+    }
+    let orig_rest = url
+        .trim()
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or("");
+    let (_, orig_path) = orig_rest.split_once('/')?;
+    let wiki_tail = orig_path
+        .strip_prefix("wiki/")
+        .or_else(|| orig_path.strip_prefix("Wiki/"))?;
+    let title_part = wiki_tail.split(['?', '#']).next()?;
+    if title_part.is_empty() {
+        return None;
+    }
+    let _ = path_raw;
+    let decoded = percent_decode(title_part).replace('_', " ");
+    let title = decoded.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    Some((source, lang.to_string(), title))
+}
+
+fn fetch_mediawiki_by_title(
+    source: MediaWikiSource,
+    api_lang: String,
+    title: String,
+    original_url: String,
+) -> Result<CustomFetchOutcome, String> {
+    let url = format!(
+        "https://{api_lang}.{}/w/api.php?action=query&prop=extracts|pageimages&explaintext=1&exsectionformat=plain&pithumbsize=300&redirects=1&titles={}&format=json&origin=*",
+        mediawiki_domain(source),
+        percent_encode(&title)
+    );
+    let resp = discover_http_get(&url, MEDIAWIKI_ALLOWED_HOSTS)?;
+    let body = resp.into_string().map_err(|e| e.to_string())?;
+    let data: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid MediaWiki response: {e}"))?;
+    let page = data
+        .get("query")
+        .and_then(|q| q.get("pages"))
+        .and_then(|p| p.as_object())
+        .and_then(|m| m.values().next())
+        .ok_or_else(|| "Article not found on MediaWiki.".to_string())?;
+    if page.get("missing").is_some() {
+        return Err("Article not found.".to_string());
+    }
+    let resolved_title = page
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&title)
+        .to_string();
+    let extract = page
+        .get("extract")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if extract.is_empty() {
+        return Err("Article has no extractable text.".to_string());
+    }
+    let cover_url = page
+        .get("thumbnail")
+        .and_then(|t| t.get("source"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let src_label = format!(
+        "{} · {}",
+        if source == MediaWikiSource::Wikipedia {
+            "Wikipedia"
+        } else {
+            "Wikinews"
+        },
+        api_lang
+    );
+    let word_count = extract.split_whitespace().count();
+    let summary = clean_extract_summary(&extract);
+    let item = WebArticleItem {
+        id: web_article_book_id(&original_url, ""),
+        title: resolved_title,
+        url: original_url.clone(),
+        source_label: src_label.clone(),
+        summary,
+        cover_url,
+        full_text: Some(extract),
+        fallback_content: String::new(),
+        word_count,
+        is_feed_item: false,
+        is_youtube: false,
+        video_id: String::new(),
+        duration_secs: None,
+        cues: Vec::new(),
+    };
+    Ok(CustomFetchOutcome {
+        is_feed: false,
+        source_label: src_label,
+        discovered_feed_url: None,
+        items: vec![item],
+    })
+}
+
+// --- HTML / RSS / Atom parsing ----------------------------------------------
+
+fn is_feed_payload(content_type: &str, text: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    if ct.contains("rss")
+        || ct.contains("atom")
+        || ct.contains("application/xml")
+        || ct.contains("text/xml")
+    {
+        return true;
+    }
+    let start = text
+        .trim_start_matches('\u{FEFF}')
+        .trim_start()
+        .to_ascii_lowercase();
+    start.starts_with("<?xml")
+        || start.starts_with("<rss")
+        || start.starts_with("<feed")
+        || start.starts_with("<rdf:rdf")
+}
+
+fn escape_bare_ampersands(xml: &str) -> String {
+    static BARE_AMP_RE: OnceLock<Regex> = OnceLock::new();
+    let re = BARE_AMP_RE.get_or_init(|| {
+        Regex::new(r"&(?:amp|lt|gt|quot|apos|#[0-9]+|#x[0-9a-fA-F]+);|&").unwrap()
+    });
+    re.replace_all(xml, |caps: &regex::Captures| {
+        if caps.get(0).map(|m| m.as_str()) == Some("&") {
+            "&amp;".to_string()
+        } else {
+            caps[0].to_string()
+        }
+    })
+    .into_owned()
+}
+
+fn extract_first_img_src(html_fragment: &str, base_url: &str) -> String {
+    static IMG_SRC_RE: OnceLock<Regex> = OnceLock::new();
+    let re = IMG_SRC_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))"#).unwrap()
+    });
+    let Some(caps) = re.captures(html_fragment) else {
+        return String::new();
+    };
+    let raw = caps
+        .get(1)
+        .or_else(|| caps.get(2))
+        .or_else(|| caps.get(3))
+        .map(|m| crate::import_formats::decode_entities(m.as_str()))
+        .unwrap_or_default();
+    resolve_relative_url(base_url, &raw, false).unwrap_or_default()
+}
+
+fn parse_rss_or_atom(xml: &str, feed_url: &str) -> Option<CustomFetchOutcome> {
+    let cleaned = xml.trim_start_matches('\u{FEFF}').trim();
+    let escaped;
+    let doc = match roxmltree::Document::parse(cleaned) {
+        Ok(d) => d,
+        Err(_) => {
+            escaped = escape_bare_ampersands(cleaned);
+            roxmltree::Document::parse(&escaped).ok()?
+        }
+    };
+    let root = doc.root_element();
+    let root_name = root.tag_name().name().to_ascii_lowercase();
+    if !matches!(root_name.as_str(), "rss" | "feed" | "rdf") {
+        return None;
+    }
+    let fallback_host = host_display_label(feed_url);
+    let source_label = root
+        .descendants()
+        .find(|n| {
+            n.is_element()
+                && n.tag_name().name().eq_ignore_ascii_case("title")
+                && n.parent()
+                    .map(|p| {
+                        let pn = p.tag_name().name().to_ascii_lowercase();
+                        pn == "channel" || pn == "feed"
+                    })
+                    .unwrap_or(false)
+        })
+        .and_then(|n| n.text())
+        .map(clean_catalog_title)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_host);
+
+    let mut items = Vec::new();
+    for node in root.descendants() {
+        if !node.is_element() {
+            continue;
+        }
+        let name = node.tag_name().name().to_ascii_lowercase();
+        if name != "item" && name != "entry" {
+            continue;
+        }
+        let mut title = String::new();
+        let mut link = String::new();
+        let mut summary_raw = String::new();
+        let mut content_raw = String::new();
+        let mut cover_url = String::new();
+        for child in node.children().filter(|c| c.is_element()) {
+            let cname = child.tag_name().name().to_ascii_lowercase();
+            match cname.as_str() {
+                "title" if title.is_empty() => {
+                    if let Some(t) = child.text() {
+                        title = clean_catalog_title(&html_to_paragraphs(t, false));
+                    }
                 }
-                let has_more =
-                    !sort.is_year() && (next.is_some() || books.len() >= GUTENDEX_PAGE_SIZE);
-                return Ok(SearchOutcome::Gutendex {
-                    count,
-                    results: books,
-                    page,
-                    has_more,
-                });
+                "link" => {
+                    if let Some(href) = child.attribute("href") {
+                        let rel = child.attribute("rel").unwrap_or("alternate");
+                        if rel.eq_ignore_ascii_case("alternate") || link.is_empty() {
+                            if let Some(abs) = resolve_relative_url(feed_url, href, false) {
+                                link = abs;
+                            }
+                        }
+                    } else if link.is_empty() {
+                        if let Some(t) = child.text() {
+                            if let Some(abs) = resolve_relative_url(feed_url, t, false) {
+                                link = abs;
+                            }
+                        }
+                    }
+                }
+                "guid" if link.is_empty() => {
+                    if let Some(t) = child.text() {
+                        let tt = t.trim();
+                        if tt.starts_with("http://") || tt.starts_with("https://") {
+                            link = tt.to_string();
+                        }
+                    }
+                }
+                "description" | "summary" if summary_raw.is_empty() => {
+                    summary_raw = child.text().unwrap_or("").to_string();
+                }
+                "encoded" | "content" if content_raw.is_empty() => {
+                    content_raw = child.text().unwrap_or("").to_string();
+                }
+                "enclosure" if cover_url.is_empty() => {
+                    let ty = child.attribute("type").unwrap_or("").to_ascii_lowercase();
+                    if ty.starts_with("image/") {
+                        if let Some(u) = child.attribute("url") {
+                            cover_url = resolve_relative_url(feed_url, u, false).unwrap_or_default();
+                        }
+                    }
+                }
+                "thumbnail" if cover_url.is_empty() => {
+                    if let Some(u) = child.attribute("url") {
+                        cover_url = resolve_relative_url(feed_url, u, false).unwrap_or_default();
+                    }
+                }
+                _ => {}
             }
-            Err(e) => {
-                last_err = e;
-                if attempt == 0 {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        if title.is_empty() && link.is_empty() {
+            continue;
+        }
+        if title.is_empty() {
+            title = host_display_label(&link);
+        }
+        let desc_source = if !summary_raw.is_empty() {
+            &summary_raw
+        } else {
+            &content_raw
+        };
+        if cover_url.is_empty() {
+            cover_url = extract_first_img_src(desc_source, if link.is_empty() { feed_url } else { &link });
+            if cover_url.is_empty() && !content_raw.is_empty() {
+                cover_url = extract_first_img_src(&content_raw, if link.is_empty() { feed_url } else { &link });
+            }
+        }
+        let fallback_src = if !content_raw.is_empty() {
+            &content_raw
+        } else {
+            &summary_raw
+        };
+        let fallback_content = html_to_paragraphs(fallback_src, false);
+        let summary_plain = html_to_paragraphs(desc_source, false);
+        let summary = clean_extract_summary(if !summary_plain.is_empty() {
+            &summary_plain
+        } else {
+            &fallback_content
+        });
+        let word_count = fallback_content.split_whitespace().count();
+        let id_seed = if !link.is_empty() { &link } else { &title };
+            let is_yt = crate::import_formats::is_youtube_url(&link)
+                && crate::import_formats::extract_youtube_video_id(&link).is_some();
+            let yt_vid = if is_yt {
+                crate::import_formats::extract_youtube_video_id(&link).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            items.push(WebArticleItem {
+                id: web_article_book_id(id_seed, ""),
+                title,
+                url: link,
+                source_label: source_label.clone(),
+                summary,
+                cover_url,
+                full_text: None,
+                fallback_content,
+                word_count,
+                is_feed_item: true,
+                is_youtube: is_yt,
+                video_id: yt_vid,
+                duration_secs: None,
+                cues: Vec::new(),
+            });
+        if items.len() >= MAX_FEED_ITEMS {
+            break;
+        }
+    }
+
+    Some(CustomFetchOutcome {
+        is_feed: true,
+        source_label,
+        discovered_feed_url: None,
+        items,
+    })
+}
+
+fn strip_html_comments(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        if let Some(end) = after.find("-->") {
+            rest = &after[end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_meta_attr(html: &str, key_names: &[&str]) -> Option<String> {
+    static META_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    let tag_re = META_TAG_RE.get_or_init(|| Regex::new(r"(?is)<meta\b[^>]*>").unwrap());
+    let attr_re = ATTR_RE.get_or_init(|| {
+        Regex::new(r#"(?is)\b([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
+            .unwrap()
+    });
+    for m in tag_re.find_iter(html) {
+        let mut matched_key = false;
+        let mut content = None;
+        for cap in attr_re.captures_iter(m.as_str()) {
+            let name = cap[1].to_ascii_lowercase();
+            let val = cap
+                .get(2)
+                .or_else(|| cap.get(3))
+                .or_else(|| cap.get(4))
+                .map(|v| v.as_str())
+                .unwrap_or("");
+            if name == "property" || name == "name" {
+                let vl = val.trim().to_ascii_lowercase();
+                if key_names.iter().any(|k| vl == *k) {
+                    matched_key = true;
                 }
+            } else if name == "content" {
+                content = Some(crate::import_formats::decode_entities(val).trim().to_string());
+            }
+        }
+        if matched_key {
+            if let Some(c) = content.filter(|s| !s.is_empty()) {
+                return Some(c);
             }
         }
     }
-    Err(last_err)
+    None
 }
 
-/// Runs on a background thread: GET one MediaWiki search page and map it
-/// (production `searchMediaWiki` + `mapPage`).
+fn discover_alternate_feed_url(html: &str, base_url: &str) -> Option<String> {
+    static LINK_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    let tag_re = LINK_TAG_RE.get_or_init(|| Regex::new(r"(?is)<link\b[^>]*>").unwrap());
+    let attr_re = ATTR_RE.get_or_init(|| {
+        Regex::new(r#"(?is)\b([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
+            .unwrap()
+    });
+    for m in tag_re.find_iter(html) {
+        let mut is_alt = false;
+        let mut is_feed = false;
+        let mut href = None;
+        for cap in attr_re.captures_iter(m.as_str()) {
+            let name = cap[1].to_ascii_lowercase();
+            let val = cap
+                .get(2)
+                .or_else(|| cap.get(3))
+                .or_else(|| cap.get(4))
+                .map(|v| v.as_str())
+                .unwrap_or("");
+            match name.as_str() {
+                "rel" => {
+                    is_alt = val
+                        .split_whitespace()
+                        .any(|tok| tok.eq_ignore_ascii_case("alternate"));
+                }
+                "type" => {
+                    let tl = val.trim().to_ascii_lowercase();
+                    is_feed = tl.contains("rss+xml") || tl.contains("atom+xml");
+                }
+                "href" => {
+                    let decoded = crate::import_formats::decode_entities(val);
+                    href = resolve_relative_url(base_url, &decoded, false);
+                }
+                _ => {}
+            }
+        }
+        if is_alt && is_feed {
+            if let Some(url) = href {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+fn extract_tag_blocks<'a>(html: &'a str, target_tag: &str) -> Vec<&'a str> {
+    let bytes = html.as_bytes();
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut content_start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') else {
+            break;
+        };
+        let end = i + 1 + rel_end;
+        let inside = &html[i + 1..end];
+        let trimmed = inside.trim();
+        let closing = trimmed.starts_with('/');
+        let name: String = trimmed
+            .trim_start_matches('/')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let self_closing = trimmed.ends_with('/');
+        if name == target_tag {
+            if !closing && !self_closing {
+                if depth == 0 {
+                    content_start = end + 1;
+                }
+                depth += 1;
+            } else if closing && depth > 0 {
+                depth -= 1;
+                if depth == 0 && content_start <= i {
+                    blocks.push(&html[content_start..i]);
+                }
+            }
+        }
+        i = end + 1;
+    }
+    blocks
+}
+
+fn is_html_skip_tag(tag: &str, skip_header: bool) -> bool {
+    matches!(
+        tag,
+        "script"
+            | "style"
+            | "noscript"
+            | "head"
+            | "svg"
+            | "math"
+            | "template"
+            | "iframe"
+            | "nav"
+            | "footer"
+            | "aside"
+            | "form"
+            | "button"
+            | "select"
+            | "textarea"
+            | "menu"
+            | "dialog"
+    ) || (skip_header && tag == "header")
+}
+
+fn is_html_void_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta"
+            | "param" | "source" | "track" | "wbr"
+    )
+}
+
+fn is_html_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "div"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "li"
+            | "section"
+            | "article"
+            | "blockquote"
+            | "pre"
+            | "ul"
+            | "ol"
+            | "tr"
+            | "td"
+            | "th"
+            | "header"
+            | "footer"
+            | "main"
+            | "figure"
+            | "figcaption"
+            | "dt"
+            | "dd"
+    )
+}
+
+fn html_to_paragraphs(markup: &str, skip_header: bool) -> String {
+    let mut out = String::with_capacity(markup.len());
+    let mut skip_tag: Option<String> = None;
+    let mut skip_depth = 0usize;
+    let bytes = markup.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') else {
+                break;
+            };
+            let end = i + 1 + rel_end;
+            let inside = &markup[i + 1..end];
+            let trimmed = inside.trim();
+            if trimmed.starts_with('!') || trimmed.starts_with('?') {
+                i = end + 1;
+                continue;
+            }
+            let closing = trimmed.starts_with('/');
+            let name: String = trimmed
+                .trim_start_matches('/')
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == ':' || *c == '-' || *c == '_')
+                .collect::<String>()
+                .rsplit(':')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let self_closing = trimmed.ends_with('/') || is_html_void_tag(&name);
+            if let Some(skip) = &skip_tag {
+                if !closing && name == *skip && !self_closing {
+                    skip_depth += 1;
+                } else if closing && name == *skip {
+                    if skip_depth == 0 {
+                        skip_tag = None;
+                    } else {
+                        skip_depth -= 1;
+                    }
+                }
+            } else if !closing && !self_closing && is_html_skip_tag(&name, skip_header) {
+                skip_tag = Some(name);
+            } else if is_html_block_tag(&name) {
+                out.push('\u{E000}');
+            } else if name == "br" {
+                out.push(' ');
+            }
+            i = end + 1;
+            continue;
+        }
+        if skip_tag.is_none() {
+            // Advance one UTF-8 char safely.
+            let rest = &markup[i..];
+            if let Some(ch) = rest.chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let decoded = crate::import_formats::decode_entities(&out);
+    let mut lines: Vec<String> = Vec::new();
+    for block in decoded.split('\u{E000}') {
+        let norm = block.split_whitespace().collect::<Vec<_>>().join(" ");
+        if norm.is_empty() {
+            continue;
+        }
+        if lines.last().map(String::as_str) == Some(norm.as_str()) {
+            continue;
+        }
+        lines.push(norm);
+    }
+    lines.join("\n\n")
+}
+
+fn plain_text_to_paragraphs(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
+        .split("\n\n")
+        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn extract_html_article(raw_html: &str, final_url: &str) -> CustomFetchOutcome {
+    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    static H1_RE: OnceLock<Regex> = OnceLock::new();
+    let html = strip_html_comments(raw_html);
+    let discovered_feed_url = discover_alternate_feed_url(&html, final_url);
+
+    let og_title = extract_meta_attr(&html, &["og:title", "twitter:title"]);
+    let h1_title = H1_RE
+        .get_or_init(|| Regex::new(r"(?is)<h1\b[^>]*>(.*?)</h1>").unwrap())
+        .captures(&html)
+        .and_then(|c| c.get(1))
+        .map(|m| clean_catalog_title(&html_to_paragraphs(m.as_str(), false)))
+        .filter(|s| !s.is_empty());
+    let doc_title = TITLE_RE
+        .get_or_init(|| Regex::new(r"(?is)<title\b[^>]*>(.*?)</title>").unwrap())
+        .captures(&html)
+        .and_then(|c| c.get(1))
+        .map(|m| clean_catalog_title(&crate::import_formats::decode_entities(m.as_str())))
+        .filter(|s| !s.is_empty());
+    let source_label = host_display_label(final_url);
+    let title = og_title
+        .or(h1_title)
+        .or(doc_title)
+        .unwrap_or_else(|| source_label.clone());
+
+    let cover_url = extract_meta_attr(&html, &["og:image", "twitter:image"])
+        .and_then(|u| resolve_relative_url(final_url, &u, false))
+        .unwrap_or_default();
+
+    let best_article = extract_tag_blocks(&html, "article")
+        .into_iter()
+        .map(|b| html_to_paragraphs(b, false))
+        .max_by_key(|s| s.len())
+        .filter(|s| s.chars().count() >= 250);
+    let best_main = extract_tag_blocks(&html, "main")
+        .into_iter()
+        .map(|b| html_to_paragraphs(b, true))
+        .max_by_key(|s| s.len())
+        .filter(|s| s.chars().count() >= 250);
+    let full_text = best_article.or(best_main).unwrap_or_else(|| {
+        let body = extract_tag_blocks(&html, "body").into_iter().next().unwrap_or(&html);
+        html_to_paragraphs(body, true)
+    });
+
+    let meta_desc = extract_meta_attr(&html, &["og:description", "description"]);
+    let summary = clean_extract_summary(
+        meta_desc
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&full_text),
+    );
+    let word_count = full_text.split_whitespace().count();
+    let items = if full_text.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![WebArticleItem {
+            id: web_article_book_id(final_url, ""),
+            title,
+            url: final_url.to_string(),
+            source_label: source_label.clone(),
+            summary,
+            cover_url,
+            full_text: Some(full_text),
+            fallback_content: String::new(),
+            word_count,
+            is_feed_item: false,
+            is_youtube: false,
+            video_id: String::new(),
+            duration_secs: None,
+            cues: Vec::new(),
+        }]
+    };
+    CustomFetchOutcome {
+        is_feed: false,
+        source_label,
+        discovered_feed_url,
+        items,
+    }
+}
+
+// --- Background workers -----------------------------------------------------
+
 fn fetch_mediawiki_search(
     url: String,
     source: MediaWikiSource,
@@ -901,12 +1603,11 @@ fn fetch_mediawiki_search(
                 Some(serde_json::Value::String(s)) => s.clone(),
                 _ => String::new(),
             };
-            let summary = match p.extract.as_deref() {
-                Some(extract) if !extract.is_empty() => {
-                    format!("{}...", extract.chars().take(200).collect::<String>())
-                }
-                _ => String::new(),
-            };
+            let summary = p
+                .extract
+                .as_deref()
+                .map(clean_extract_summary)
+                .unwrap_or_default();
             let cover_url = p
                 .thumbnail
                 .and_then(|thumbnail| thumbnail.source)
@@ -924,7 +1625,7 @@ fn fetch_mediawiki_search(
         })
         .collect::<Vec<_>>();
     let count = results.len();
-    let uses_recentchanges = query_empty && sort.mediawiki_sort() == "newest";
+    let uses_recentchanges = query_empty && sort == DiscoverSort::Newest;
     let has_more = if uses_recentchanges {
         continue_token.is_some()
     } else if !query_empty {
@@ -932,7 +1633,7 @@ fn fetch_mediawiki_search(
     } else {
         count >= MEDIAWIKI_PAGE_SIZE
     };
-    Ok(SearchOutcome::MediaWiki {
+    Ok(SearchOutcome {
         results,
         page,
         has_more,
@@ -940,53 +1641,204 @@ fn fetch_mediawiki_search(
     })
 }
 
-/// Runs on a background thread: download a book's plain text (capped).
-/// `into_reader` + `take` bounds the read instead of loading unbounded text.
-fn fetch_book_text(
-    book: GutendexBook,
-    url: String,
+fn format_yt_duration(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn youtube_video_to_item(video: crate::import_formats::YtFetchedVideo) -> WebArticleItem {
+    let word_count = video.content.split_whitespace().count();
+    let summary = if video.track_label.is_empty() {
+        clean_extract_summary(&video.content)
+    } else {
+        format!(
+            "[{}] {}",
+            video.track_label,
+            clean_extract_summary(&video.content)
+        )
+    };
+    let source_label = if video.author.trim().is_empty() {
+        "YouTube".to_string()
+    } else {
+        video.author.clone()
+    };
+    WebArticleItem {
+        id: web_article_book_id(&video.watch_url, ""),
+        title: video.title,
+        url: video.watch_url,
+        source_label,
+        summary,
+        cover_url: video.thumbnail_url,
+        full_text: Some(video.content),
+        fallback_content: String::new(),
+        word_count,
+        is_feed_item: false,
+        is_youtube: true,
+        video_id: video.video_id,
+        duration_secs: video.duration_secs,
+        cues: video.cues,
+    }
+}
+
+fn youtube_entry_to_item(entry: crate::import_formats::YtSearchEntry) -> WebArticleItem {
+    let source_label = if entry.author.trim().is_empty() {
+        "YouTube".to_string()
+    } else {
+        entry.author
+    };
+    WebArticleItem {
+        id: web_article_book_id(&entry.watch_url, ""),
+        title: entry.title,
+        url: entry.watch_url,
+        source_label,
+        summary: String::new(),
+        cover_url: entry.thumbnail_url,
+        full_text: None,
+        fallback_content: String::new(),
+        word_count: 0,
+        is_feed_item: true,
+        is_youtube: true,
+        video_id: entry.video_id,
+        duration_secs: entry.duration_secs,
+        cues: Vec::new(),
+    }
+}
+
+fn fetch_youtube_discover_target(
+    raw_input: String,
     learning_language: String,
-) -> Result<DownloadOutcome, String> {
-    let resp = discover_http_get(&url, GUTENBERG_ALLOWED_HOSTS)?;
-    let reader = resp.into_reader();
-    let mut bytes = Vec::new();
-    reader
-        .take(MAX_TEXT_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_TEXT_BYTES {
-        bytes.truncate(MAX_TEXT_BYTES as usize);
+) -> Result<CustomFetchOutcome, String> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a YouTube link, channel, playlist, or search phrase.".to_string());
     }
-    let raw_content = String::from_utf8_lossy(&bytes).into_owned();
-    let content = clean_gutenberg_text(&raw_content);
-    if content.trim().is_empty() {
-        return Err("Downloaded text is empty.".to_string());
+    if crate::import_formats::extract_youtube_video_id(trimmed).is_some()
+        && (crate::import_formats::is_youtube_url(trimmed) || trimmed.len() == 11)
+    {
+        let video =
+            crate::import_formats::fetch_youtube_video_with_captions(trimmed, &learning_language)?;
+        let label = if video.author.trim().is_empty() {
+            "YouTube".to_string()
+        } else {
+            video.author.clone()
+        };
+        return Ok(CustomFetchOutcome {
+            is_feed: false,
+            source_label: label,
+            discovered_feed_url: None,
+            items: vec![youtube_video_to_item(video)],
+        });
     }
-    Ok(DownloadOutcome::Gutendex {
-        book,
-        content,
-        learning_language,
+    let is_yt_link = crate::import_formats::is_youtube_url(trimmed)
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://");
+    let target = if is_yt_link {
+        trimmed.to_string()
+    } else {
+        format!("ytsearch12:{trimmed}")
+    };
+    let limit = if is_yt_link { 20 } else { 12 };
+    let entries = crate::import_formats::ytdlp_list_videos(&target, limit)?;
+    let source_label = entries
+        .first()
+        .map(|e| e.author.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "YouTube".to_string());
+    let items: Vec<WebArticleItem> = entries.into_iter().map(youtube_entry_to_item).collect();
+    Ok(CustomFetchOutcome {
+        is_feed: items.len() > 1,
+        source_label,
+        discovered_feed_url: None,
+        items,
     })
 }
 
-/// Runs on a background thread: fetch one article's plain text via the
-/// extracts API (`mediaWikiArticleTextUrl`), capped at `MAX_TEXT_BYTES`.
+fn fetch_custom_url(
+    raw_url: String,
+    learning_language: String,
+) -> Result<CustomFetchOutcome, String> {
+    let url = normalize_custom_url(&raw_url)?;
+    if crate::import_formats::is_youtube_url(&url) && !url.contains("/feeds/videos.xml") {
+        return fetch_youtube_discover_target(url, learning_language);
+    }
+    if let Some((mw_source, lang, title)) = parse_mediawiki_article_url(&url) {
+        return fetch_mediawiki_by_title(mw_source, lang, title, url);
+    }
+    let (final_url, content_type, bytes) = custom_http_get(&url)?;
+    if crate::import_formats::is_youtube_url(&final_url) && !final_url.contains("/feeds/videos.xml")
+    {
+        return fetch_youtube_discover_target(final_url, learning_language);
+    }
+    if let Some((mw_source, lang, title)) = parse_mediawiki_article_url(&final_url) {
+        return fetch_mediawiki_by_title(mw_source, lang, title, final_url);
+    }
+    let text = decode_response_bytes(&bytes, &content_type);
+    if is_feed_payload(&content_type, &text) {
+        if let Some(feed_outcome) = parse_rss_or_atom(&text, &final_url) {
+            return Ok(feed_outcome);
+        }
+    }
+    let base_ct = content_type.split(';').next().unwrap_or("").trim();
+    if base_ct == "text/plain" || base_ct == "text/markdown" {
+        let content = plain_text_to_paragraphs(&text);
+        if content.is_empty() {
+            return Err("No readable text found at this URL.".to_string());
+        }
+        let source_label = host_display_label(&final_url);
+        let title = final_url
+            .split(['?', '#'])
+            .next()
+            .and_then(|p| p.rsplit('/').next())
+            .filter(|s| !s.is_empty())
+            .map(percent_decode)
+            .unwrap_or_else(|| source_label.clone());
+        let word_count = content.split_whitespace().count();
+        let summary = clean_extract_summary(&content);
+        return Ok(CustomFetchOutcome {
+            is_feed: false,
+            source_label: source_label.clone(),
+            discovered_feed_url: None,
+            items: vec![WebArticleItem {
+                id: web_article_book_id(&final_url, ""),
+                title,
+                url: final_url,
+                source_label,
+                summary,
+                cover_url: String::new(),
+                full_text: Some(content),
+                fallback_content: String::new(),
+                word_count,
+                is_feed_item: false,
+                is_youtube: false,
+                video_id: String::new(),
+                duration_secs: None,
+                cues: Vec::new(),
+            }],
+        });
+    }
+    Ok(extract_html_article(&text, &final_url))
+}
+
 fn fetch_mediawiki_text(
     book: MediaWikiBook,
     learning_language: String,
     url: String,
 ) -> Result<DownloadOutcome, String> {
     let resp = discover_http_get(&url, MEDIAWIKI_ALLOWED_HOSTS)?;
-    let reader = resp.into_reader();
     let mut bytes = Vec::new();
-    reader
+    resp.into_reader()
         .take(MAX_TEXT_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     let body = String::from_utf8_lossy(&bytes).into_owned();
     let data: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("Invalid MediaWiki response: {e}"))?;
-    // Production: query.pages[pageId].extract, trimmed; empty is an error.
     let extract = data
         .get("query")
         .and_then(|q| q.get("pages"))
@@ -1006,40 +1858,76 @@ fn fetch_mediawiki_text(
         content =
             String::from_utf8_lossy(&content.as_bytes()[..MAX_TEXT_BYTES as usize]).into_owned();
     }
-    Ok(DownloadOutcome::MediaWiki {
-        book,
-        content,
+    Ok(DownloadOutcome {
+        payload: DownloadPayload::MediaWiki { book, content },
         learning_language,
     })
 }
 
-fn start_search(
-    query: String,
-    language: String,
-    sort: DiscoverSort,
-    level: String,
-    page: u32,
-    append: bool,
-) {
-    let url = search_url(&query, &language, sort, &level, page);
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(fetch_search(url, sort, page));
-    });
-    let mut st = state_lock();
-    st.pending_search = Some(rx);
-    st.search_is_mediawiki = false;
-    st.pending_append = append;
-    if append {
-        // Keep the shown results and paging state; the outcome appends
-        // deduped by book id and advances the page on success.
-    } else {
-        reset_paging(&mut st);
-        st.results.clear();
-        st.searched = false;
+fn fetch_web_article_text(
+    mut item: WebArticleItem,
+    learning_language: String,
+) -> Result<DownloadOutcome, String> {
+    let is_yt = item.is_youtube
+        || crate::import_formats::extract_youtube_video_id(&item.url).is_some();
+    if is_yt {
+        if let Some(pre) = item.full_text.clone().filter(|s| !s.trim().is_empty()) {
+            return Ok(DownloadOutcome {
+                payload: DownloadPayload::Web { item, content: pre },
+                learning_language,
+            });
+        }
+        let video = crate::import_formats::fetch_youtube_video_with_captions(
+            &item.url,
+            &learning_language,
+        )?;
+        let content = video.content;
+        item.is_youtube = true;
+        item.video_id = video.video_id;
+        item.url = video.watch_url;
+        if item.title.trim().is_empty() && !video.title.trim().is_empty() {
+            item.title = video.title;
+        }
+        if !video.author.trim().is_empty() {
+            item.source_label = video.author;
+        }
+        if item.cover_url.trim().is_empty() && !video.thumbnail_url.trim().is_empty() {
+            item.cover_url = video.thumbnail_url;
+        }
+        if item.duration_secs.is_none() {
+            item.duration_secs = video.duration_secs;
+        }
+        item.cues = video.cues;
+        return Ok(DownloadOutcome {
+            payload: DownloadPayload::Web { item, content },
+            learning_language,
+        });
     }
-    st.status.clear();
-    st.error_message.clear();
+    if let Some(pre) = item.full_text.clone().filter(|s| !s.trim().is_empty()) {
+        return Ok(DownloadOutcome {
+            payload: DownloadPayload::Web { item, content: pre },
+            learning_language,
+        });
+    }
+    let fetched = if !item.url.trim().is_empty() {
+        fetch_custom_url(item.url.clone(), learning_language.clone())
+            .ok()
+            .and_then(|out| out.items.into_iter().next())
+            .and_then(|a| a.full_text)
+    } else {
+        None
+    };
+    let content = match fetched {
+        Some(text) if text.chars().count() >= 120 => text,
+        Some(text) if text.chars().count() > item.fallback_content.chars().count() => text,
+        _ if !item.fallback_content.trim().is_empty() => item.fallback_content.clone(),
+        Some(text) if !text.trim().is_empty() => text,
+        _ => return Err("Could not extract readable text from this article URL.".to_string()),
+    };
+    Ok(DownloadOutcome {
+        payload: DownloadPayload::Web { item, content },
+        learning_language,
+    })
 }
 
 fn start_mediawiki_search(
@@ -1051,14 +1939,12 @@ fn start_mediawiki_search(
     continue_token: Option<String>,
     append: bool,
 ) {
-    // `api_lang` is already `mediaWikiLang`-derived; `page` maps to the
-    // search generator's offset, recentchanges pages use the token.
     let url = mediawiki_search_url(
         source,
         &api_lang,
         &query,
         page,
-        sort.mediawiki_sort(),
+        sort.as_api_str(),
         continue_token.as_deref(),
     );
     let query_empty = query.trim().is_empty();
@@ -1075,34 +1961,41 @@ fn start_mediawiki_search(
     });
     let mut st = state_lock();
     st.pending_search = Some(rx);
-    st.search_is_mediawiki = true;
     st.pending_append = append;
-    if append {
-        // Keep the shown results and paging state (see `start_search`).
-    } else {
+    if !append {
         reset_paging(&mut st);
-        st.mw_results.clear();
-        st.mw_results_source = Some(source);
-        st.mw_searched = false;
+        st.results.clear();
+        st.results_source = Some(source);
+        st.searched = false;
     }
     st.status.clear();
     st.error_message.clear();
 }
 
-fn start_download(book: GutendexBook, learning_language: String) {
-    let url = pick_text_url(&book);
-    let downloading_id = book.id;
+fn start_custom_fetch(url: String, target: ActiveSource, learning_language: String) {
+    let is_yt = target == ActiveSource::YouTube;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(fetch_book_text(book, url, learning_language));
+        let res = if is_yt {
+            fetch_youtube_discover_target(url, learning_language)
+        } else {
+            fetch_custom_url(url, learning_language)
+        };
+        let _ = tx.send(res);
     });
     let mut st = state_lock();
-    st.pending_download = Some(rx);
-    st.downloading_id = Some(downloading_id);
-    st.status = "Downloading…".to_string();
+    st.pending_custom_fetch = Some(rx);
+    st.custom_loaded_for = Some(target);
+    st.custom_results.clear();
+    st.custom_is_feed = false;
+    st.custom_feed_url = None;
+    st.custom_searched = false;
+    st.custom_error.clear();
+    st.status.clear();
+    st.selected.retain(|k| !k.starts_with("web:"));
 }
 
-fn start_mediawiki_download(book: MediaWikiBook, learning_language: String) {
+fn start_mediawiki_download(book: MediaWikiBook, learning_language: String, status_text: String) {
     let url = mediawiki_article_text_url(book.source, &book.api_lang, &book.mw_id);
     let downloading_id = book.id.clone();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1111,72 +2004,65 @@ fn start_mediawiki_download(book: MediaWikiBook, learning_language: String) {
     });
     let mut st = state_lock();
     st.pending_download = Some(rx);
-    st.mw_downloading_id = Some(downloading_id);
-    st.status = "Downloading…".to_string();
+    st.downloading_id = Some(downloading_id);
+    st.status = status_text;
 }
 
-/// Stored text id for a queued bulk item (dedupe check).
-fn bulk_item_book_id(item: &BulkDownload) -> String {
-    match item {
-        BulkDownload::Gutendex(book, _) => format!("user-{}", book.id),
-        BulkDownload::MediaWiki(book, learning_language) => {
-            mediawiki_book_id(book.source, &book.api_lang, &book.mw_id, learning_language)
-        }
-    }
-}
-
-/// Selection key for a result book (production selects by String(id)).
-fn bulk_selection_key_gut(book_id: i64) -> String {
-    format!("gut:{book_id}")
+fn start_web_download(item: WebArticleItem, learning_language: String, status_text: String) {
+    let downloading_id = item.id.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(fetch_web_article_text(item, learning_language));
+    });
+    let mut st = state_lock();
+    st.pending_download = Some(rx);
+    st.downloading_id = Some(downloading_id);
+    st.status = status_text;
 }
 
 fn bulk_selection_key_mw(book_id: &str) -> String {
     format!("mw:{book_id}")
 }
 
-/// Start a bulk-add run over the current selection (production
-/// `addSelected`): resolve keys against the current results (stale
-/// ids count as skipped), then download sequentially.
+fn bulk_selection_key_web(item_id: &str) -> String {
+    format!("web:{item_id}")
+}
+
 fn start_bulk(app: &mut WordHunterApp) {
-    let (selected, results, mw_results) = {
+    let (selected, results, web_results) = {
         let st = state_lock();
-        (
-            st.selected.clone(),
-            st.results.clone(),
-            st.mw_results.clone(),
-        )
+        (st.selected.clone(), st.results.clone(), st.custom_results.clone())
     };
     if selected.is_empty() {
         return;
     }
     let mut queue: VecDeque<BulkDownload> = VecDeque::new();
     let learning_language = crate::model::effective_learning_language(&app.data.prefs);
-    let active_source = state_lock().source;
     for key in &selected {
-        if active_source == DiscoverSource::Gutenberg {
-            if let Some(id) = key.strip_prefix("gut:") {
-                if let Ok(n) = id.parse::<i64>() {
-                    if let Some(book) = results.iter().find(|b| b.id == n) {
-                        queue.push_back(BulkDownload::Gutendex(
-                            book.clone(),
-                            learning_language.clone(),
-                        ));
-                    }
-                }
+        if let Some(id) = key.strip_prefix("mw:") {
+            if let Some(book) = results.iter().find(|b| b.id == id) {
+                queue.push_back(BulkDownload::MediaWiki {
+                    book: book.clone(),
+                    learning_language: learning_language.clone(),
+                });
             }
-        } else if let Some(id) = key.strip_prefix("mw:") {
-            if let Some(book) = mw_results.iter().find(|b| b.id == id) {
-                queue.push_back(BulkDownload::MediaWiki(
-                    book.clone(),
-                    learning_language.clone(),
-                ));
+        } else if let Some(id) = key.strip_prefix("web:") {
+            if let Some(item) = web_results.iter().find(|b| b.id == id) {
+                queue.push_back(BulkDownload::Web {
+                    item: item.clone(),
+                    learning_language: learning_language.clone(),
+                });
             }
         }
     }
+    if queue.is_empty() {
+        return;
+    }
+    let total = queue.len();
     {
         let mut st = state_lock();
         st.bulk_queue = queue;
-        st.bulk_total = selected.len();
+        st.bulk_total = total;
         st.bulk_added = 0;
         st.bulk_failed = 0;
         st.bulk_failed_pending = false;
@@ -1184,51 +2070,64 @@ fn start_bulk(app: &mut WordHunterApp) {
     process_next_bulk(app);
 }
 
-/// Advance the bulk queue: skip already-in-library books (counted
-/// as skipped via total-added at finish), start the next download,
-/// or finish with the production outcome toast.
 fn process_next_bulk(app: &mut WordHunterApp) {
+    let downloading_label = tr(app, "discover.downloading", "Downloading…");
     loop {
         let item = state_lock().bulk_queue.pop_front();
         let Some(item) = item else {
             finish_bulk(app);
             return;
         };
-        let book_id = bulk_item_book_id(&item);
-        let already = match &item {
-            BulkDownload::Gutendex(b, item_lang) => app.data.texts.iter().any(|t| {
-                (t.language.trim().is_empty() || t.language.eq_ignore_ascii_case(item_lang))
-                    && (t.id == book_id
-                        || t.id == format!("gutendex-{}", b.id)
-                        || t.gutenberg_id == Some(b.id as u64))
-            }),
-            BulkDownload::MediaWiki(b, item_lang) => {
+        match item {
+            BulkDownload::MediaWiki {
+                book,
+                learning_language,
+            } => {
+                let book_id = mediawiki_book_id(
+                    book.source,
+                    &book.api_lang,
+                    &book.mw_id,
+                    &learning_language,
+                );
                 let src_url = format!(
                     "https://{}.{}/?curid={}",
-                    b.api_lang,
-                    mediawiki_domain(b.source),
-                    b.mw_id
+                    book.api_lang,
+                    mediawiki_domain(book.source),
+                    book.mw_id
                 );
-                app.data.texts.iter().any(|t| {
-                    (t.language.trim().is_empty() || t.language.eq_ignore_ascii_case(item_lang))
+                let already = app.data.texts.iter().any(|t| {
+                    (t.language.trim().is_empty()
+                        || t.language.eq_ignore_ascii_case(&learning_language))
                         && (t.id == book_id
-                            || t.id == b.id
+                            || t.id == book.id
                             || (!t.source_url.is_empty() && t.source_url == src_url))
-                })
+                });
+                if already {
+                    continue;
+                }
+                start_mediawiki_download(book, learning_language, downloading_label);
+                return;
             }
-        };
-        if already {
-            continue;
+            BulkDownload::Web {
+                item,
+                learning_language,
+            } => {
+                let book_id = web_article_book_id(&item.url, &learning_language);
+                let already = app.data.texts.iter().any(|t| {
+                    (t.language.trim().is_empty()
+                        || t.language.eq_ignore_ascii_case(&learning_language))
+                        && (t.id == book_id
+                            || (!item.url.is_empty()
+                                && !t.source_url.is_empty()
+                                && t.source_url == item.url))
+                });
+                if already {
+                    continue;
+                }
+                start_web_download(item, learning_language, downloading_label);
+                return;
+            }
         }
-        match item {
-            BulkDownload::Gutendex(book, learning_language) => {
-                start_download(book, learning_language)
-            }
-            BulkDownload::MediaWiki(book, learning_language) => {
-                start_mediawiki_download(book, learning_language)
-            }
-        }
-        return;
     }
 }
 
@@ -1249,27 +2148,116 @@ fn finish_bulk(app: &mut WordHunterApp) {
     }
     let skipped = total.saturating_sub(added).saturating_sub(failed);
     let message = if added == 0 && failed > 0 {
-        format!("Failed to add {failed} book(s).")
+        format!("Failed to add {failed} article(s).")
     } else if added == 0 {
         tr(app, "toast.addedNone", "No new books selected.")
     } else if failed > 0 {
-        format!("Added {added} book(s). Failed: {failed}. Skipped (already in library): {skipped}.")
+        format!("Added {added} article(s). Failed: {failed}. Skipped: {skipped}.")
     } else if skipped == 0 {
-        tr(app, "toast.addedMany", "Added {n} books.").replace("{n}", &added.to_string())
+        tr_fmt(
+            app,
+            "toast.addedMany",
+            "Added {n} books.",
+            &[("n", &added.to_string())],
+        )
     } else {
-        tr(
+        tr_fmt(
             app,
             "toast.addedManyWithSkipped",
             "Added {added} books. Skipped {skipped} (already in library).",
+            &[
+                ("added", &added.to_string()),
+                ("skipped", &skipped.to_string()),
+            ],
         )
-        .replace("{added}", &added.to_string())
-        .replace("{skipped}", &skipped.to_string())
     };
     app.set_status(message);
 }
 
-/// Polls pending receivers; returns a finished download for the caller to
-/// insert into `app.data` outside the state lock.
+fn insert_web_article(
+    app: &mut WordHunterApp,
+    item: &WebArticleItem,
+    content: String,
+    learning_language: &str,
+) -> Option<String> {
+    let yt_vid = if !item.video_id.trim().is_empty() {
+        Some(item.video_id.clone())
+    } else {
+        crate::import_formats::extract_youtube_video_id(&item.url)
+    };
+    let canonical_url = yt_vid
+        .as_deref()
+        .map(crate::import_formats::canonical_youtube_watch_url)
+        .unwrap_or_else(|| item.url.clone());
+    let book_id = web_article_book_id(&canonical_url, learning_language);
+    if app.data.texts.iter().any(|t| {
+        (t.language.trim().is_empty() || t.language.eq_ignore_ascii_case(learning_language))
+            && (t.id == book_id
+                || (!canonical_url.is_empty()
+                    && !t.source_url.is_empty()
+                    && t.source_url == canonical_url))
+    }) {
+        state_lock().status = tr(app, "discover.added", "In library");
+        return None;
+    }
+    let title = if item.title.trim().is_empty() {
+        tr(app, "library.untitled", "Untitled")
+    } else {
+        clean_catalog_title(&item.title)
+    };
+    let now = now_iso();
+    let profile_key = app.current_lang();
+    app.data.ensure_profile(&profile_key, &profile_key);
+    let is_yt = yt_vid.is_some();
+    app.data.texts.push(TextDoc {
+        id: book_id.clone(),
+        title: title.clone(),
+        author: item.source_label.clone(),
+        language: profile_key,
+        level: "custom".to_string(),
+        tags: Vec::new(),
+        cover_url: item.cover_url.clone(),
+        content,
+        kind: if is_yt {
+            "youtube".to_string()
+        } else {
+            "web".to_string()
+        },
+        created_at: now.clone(),
+        updated_at: now,
+        position_chars: 0,
+        source_path: String::new(),
+        source_url: canonical_url.clone(),
+        page_url: canonical_url,
+        blurb: item.summary.clone(),
+        gutenberg_id: None,
+        pdf_ocr_pages: Vec::new(),
+        pdf_ocr_engine: String::new(),
+        source: if is_yt {
+            "youtube".to_string()
+        } else {
+            "url".to_string()
+        },
+        text_url: String::new(),
+        experimental: false,
+    });
+    if !item.cues.is_empty() {
+        app.ui_state.video_cues.insert(
+            book_id,
+            item.cues
+                .iter()
+                .map(|c| crate::store::PersistedVideoCue {
+                    start_ms: c.start_ms,
+                    end_ms: c.end_ms,
+                })
+                .collect(),
+        );
+        app.store.save_ui_state(&app.ui_state);
+    }
+    app.save();
+    Some(title)
+}
+
 fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
     let mut downloaded = None;
 
@@ -1280,88 +2268,61 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
                 let mut st = state_lock();
                 let append = st.pending_append;
                 st.pending_append = false;
-                let display_count = match outcome {
-                    SearchOutcome::Gutendex {
-                        count,
-                        results: fresh,
-                        page,
-                        has_more,
-                    } => {
-                        if append {
-                            // Append deduped by Gutendex id, order preserved.
-                            let mut seen: HashSet<i64> =
-                                st.results.iter().map(|book| book.id).collect();
-                            for book in fresh {
-                                if seen.insert(book.id) {
-                                    st.results.push(book);
-                                }
+                let SearchOutcome {
+                    results: fresh,
+                    page,
+                    has_more,
+                    continue_token,
+                } = outcome;
+                if append {
+                    let mut seen: HashSet<String> = st
+                        .results
+                        .iter()
+                        .map(|book| {
+                            if book.mw_id.is_empty() {
+                                book.id.clone()
+                            } else {
+                                book.mw_id.clone()
                             }
+                        })
+                        .collect();
+                    for book in fresh {
+                        let key = if book.mw_id.is_empty() {
+                            book.id.clone()
                         } else {
-                            st.results = fresh;
+                            book.mw_id.clone()
+                        };
+                        if seen.insert(key) {
+                            st.results.push(book);
                         }
-                        st.gut_page = page;
-                        st.has_more = has_more;
-                        st.searched = true;
-                        count
                     }
-                    SearchOutcome::MediaWiki {
-                        results: fresh,
-                        page,
-                        has_more,
-                        continue_token,
-                        ..
-                    } => {
-                        if append {
-                            // Append deduped by MediaWiki page id.
-                            let mut seen: HashSet<String> = st
-                                .mw_results
-                                .iter()
-                                .map(|book| {
-                                    if book.mw_id.is_empty() {
-                                        book.id.clone()
-                                    } else {
-                                        book.mw_id.clone()
-                                    }
-                                })
-                                .collect();
-                            for book in fresh {
-                                let key = if book.mw_id.is_empty() {
-                                    book.id.clone()
-                                } else {
-                                    book.mw_id.clone()
-                                };
-                                if seen.insert(key) {
-                                    st.mw_results.push(book);
-                                }
-                            }
-                        } else {
-                            st.mw_results = fresh;
-                        }
-                        st.mw_page = page;
-                        st.has_more = has_more;
-                        st.mw_continue_token = continue_token;
-                        st.mw_searched = true;
-                        st.mw_results.len()
-                    }
-                };
-                let query = st.query.trim().to_string();
-                let (sort_key, sort_fallback) = st.sort.label();
-                let sort_label = tr(app, sort_key, sort_fallback).to_lowercase();
-                st.status = if query.is_empty() {
-                    format!("{display_count} · ({sort_label})")
                 } else {
-                    format!("{display_count} · „{query}”")
+                    st.results = fresh;
+                }
+                st.page = page;
+                st.has_more = has_more;
+                st.continue_token = continue_token;
+                st.searched = true;
+                let display_count = st.results.len();
+                let query = st.query.trim().to_string();
+                st.status = if query.is_empty() {
+                    let mode_label = if st.active_source == ActiveSource::Wikinews
+                        && st.sort == DiscoverSort::Newest
+                    {
+                        tr(app, "discover.sortNewest", "Newest")
+                    } else {
+                        tr(app, "discover.sourceWikipedia", "Wikipedia")
+                    };
+                    format!("{display_count} · ({mode_label})")
+                } else {
+                    format!("{display_count} · “{query}”")
                 };
             }
             Ok(Err(e)) => {
                 let mut st = state_lock();
                 st.last_failed_append = st.pending_append;
                 if st.pending_append {
-                    // A failed "Load more" keeps the shown results.
                     st.pending_append = false;
-                } else if st.search_is_mediawiki {
-                    st.mw_results.clear();
-                    st.mw_searched = true;
                 } else {
                     st.results.clear();
                     st.searched = true;
@@ -1379,12 +2340,46 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 let mut st = state_lock();
                 st.pending_append = false;
-                if st.search_is_mediawiki {
-                    st.mw_searched = true;
-                } else {
-                    st.searched = true;
-                }
+                st.searched = true;
                 st.status = tr(app, "discover.error", "Could not fetch results. Try again.");
+            }
+        }
+    }
+
+    let custom_rx = state_lock().pending_custom_fetch.take();
+    if let Some(rx) = custom_rx {
+        match rx.try_recv() {
+            Ok(Ok(outcome)) => {
+                let mut st = state_lock();
+                st.custom_is_feed = outcome.is_feed;
+                st.custom_feed_url = outcome.discovered_feed_url;
+                st.custom_source_label = outcome.source_label;
+                if st.custom_name.trim().is_empty() && !st.custom_source_label.is_empty() {
+                    st.custom_name = st.custom_source_label.clone();
+                }
+                st.custom_results = outcome.items;
+                st.custom_searched = true;
+                st.custom_error.clear();
+                st.status = format!("{} · {}", st.custom_results.len(), st.custom_source_label);
+            }
+            Ok(Err(e)) => {
+                let mut st = state_lock();
+                st.custom_results.clear();
+                st.custom_searched = true;
+                let msg = format!(
+                    "{} {e}",
+                    tr(app, "discover.error", "Could not fetch results. Try again.")
+                );
+                st.custom_error = msg.clone();
+                st.status = msg;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                state_lock().pending_custom_fetch = Some(rx);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let mut st = state_lock();
+                st.custom_searched = true;
+                st.custom_error = tr(app, "discover.error", "Could not fetch results. Try again.");
             }
         }
     }
@@ -1395,19 +2390,17 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
             Ok(Ok(outcome)) => {
                 let mut st = state_lock();
                 st.downloading_id = None;
-                st.mw_downloading_id = None;
                 st.status.clear();
                 downloaded = Some(outcome);
             }
             Ok(Err(e)) => {
                 let mut st = state_lock();
                 st.downloading_id = None;
-                st.mw_downloading_id = None;
                 if st.bulk_total > 0 {
                     st.bulk_failed += 1;
                     st.bulk_failed_pending = true;
                 } else {
-                    st.status = format!("Download failed: {e}");
+                    st.status = e;
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1416,12 +2409,11 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 let mut st = state_lock();
                 st.downloading_id = None;
-                st.mw_downloading_id = None;
                 if st.bulk_total > 0 {
                     st.bulk_failed += 1;
                     st.bulk_failed_pending = true;
                 } else {
-                    st.status = "Download failed: worker stopped.".to_string();
+                    st.status = tr(app, "discover.error", "Could not fetch results. Try again.");
                 }
             }
         }
@@ -1432,114 +2424,48 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
 
 pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let tokens = tokens_for(&app.data.prefs.theme);
-    let language = gutendex_language(app);
+    let language = discover_language(app);
     let wiki_api_lang = mediawiki_lang(&language);
+    let offline_only = app.data.prefs.offline_only;
+    let saved_sources = app.ui_state.custom_discover_sources.clone();
+
     {
         let mut st = state_lock();
         if st.last_lang != language {
             st.last_lang = language.clone();
             st.selected.clear();
             st.results.clear();
-            st.mw_results.clear();
+            st.results_source = None;
             st.searched = false;
-            st.mw_searched = false;
             st.status.clear();
             st.error_message.clear();
             st.pending_search = None;
             st.last_failed_append = false;
             reset_paging(&mut st);
         }
-    }
-
-    // Production `syncDiscoverSources`: a wiki source with no edition for
-    // the learning language falls back to Gutenberg.
-    {
-        let mut st = state_lock();
-        let missing = match st.source {
-            DiscoverSource::Wikipedia => {
-                !mediawiki_edition_exists(MediaWikiSource::Wikipedia, &language)
+        // If a saved custom source was deleted externally, fall back to Wikipedia.
+        if let ActiveSource::SavedCustom(id) = &st.active_source {
+            if !saved_sources.iter().any(|s| &s.id == id) {
+                st.active_source = ActiveSource::Wikipedia;
             }
-            DiscoverSource::Wikinews => {
-                !mediawiki_edition_exists(MediaWikiSource::Wikinews, &language)
-            }
-            DiscoverSource::Gutenberg => false,
-        };
-        if missing {
-            st.source = DiscoverSource::Gutenberg;
+        }
+        // Fall back from Wikinews to Wikipedia when the language lacks a Wikinews edition.
+        if st.active_source == ActiveSource::Wikinews
+            && !mediawiki_edition_exists(MediaWikiSource::Wikinews, &language)
+            && mediawiki_edition_exists(MediaWikiSource::Wikipedia, &language)
+        {
+            st.active_source = ActiveSource::Wikipedia;
             reset_paging(&mut st);
         }
     }
-    let active_source = state_lock().source;
 
     // --- Poll background workers -------------------------------------------
     let mut bulk_inserted = false;
     let mut bulk_sel_key: Option<String> = None;
     if let Some(outcome) = poll_pending(app) {
-        match outcome {
-            DownloadOutcome::Gutendex {
-                book,
-                content,
-                learning_language,
-            } => {
-                bulk_sel_key = Some(bulk_selection_key_gut(book.id));
-                let lang = learning_language;
-                let book_id = format!("user-{}", book.id);
-                let legacy_id = format!("gutendex-{}", book.id);
-                let gid_u64 = book.id.max(0) as u64;
-                if app.data.texts.iter().any(|t| {
-                    (t.language.trim().is_empty() || t.language.eq_ignore_ascii_case(&lang))
-                        && (t.id == book_id || t.id == legacy_id || t.gutenberg_id == Some(gid_u64))
-                }) {
-                    state_lock().status = tr(app, "discover.added", "In library");
-                } else {
-                    let title = clean_catalog_title(&book.title);
-                    let cover_url = gutendex_cover_url(&book);
-                    let page_url = format!("https://www.gutenberg.org/ebooks/{}", book.id);
-                    let blurb = book_blurb(&book);
-                    let now = now_iso();
-                    let profile_key = app.current_lang();
-                    app.data.ensure_profile(&profile_key, &profile_key);
-                    app.data.texts.push(TextDoc {
-                        id: book_id,
-                        title: title.clone(),
-                        author: author_names(&book),
-                        language: profile_key,
-                        level: "custom".to_string(),
-                        tags: Vec::new(),
-                        cover_url,
-                        content,
-                        kind: "gutenberg".to_string(),
-                        created_at: now.clone(),
-                        updated_at: now,
-                        position_chars: 0,
-                        source_path: String::new(),
-                        source_url: String::new(),
-                        page_url,
-                        blurb,
-                        gutenberg_id: Some(gid_u64),
-                        pdf_ocr_pages: Vec::new(),
-                        pdf_ocr_engine: String::new(),
-                        source: "gutenberg".to_string(),
-                        text_url: String::new(),
-                        experimental: false,
-                    });
-                    bulk_inserted = true;
-                    app.save();
-                    if state_lock().bulk_total == 0 {
-                        app.set_status(format!(
-                            "{}: {}",
-                            tr(app, "toast.textAdded", "Text added to library")
-                                .trim_end_matches('.'),
-                            title
-                        ));
-                    }
-                }
-            }
-            DownloadOutcome::MediaWiki {
-                book,
-                content,
-                learning_language,
-            } => {
+        let learning_language = outcome.learning_language;
+        match outcome.payload {
+            DownloadPayload::MediaWiki { book, content } => {
                 bulk_sel_key = Some(bulk_selection_key_mw(&book.id));
                 let source_name = mediawiki_source_name(app, book.source);
                 let book_id =
@@ -1607,12 +2533,23 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 }
             }
+            DownloadPayload::Web { item, content } => {
+                bulk_sel_key = Some(bulk_selection_key_web(&item.id));
+                if let Some(title) = insert_web_article(app, &item, content, &learning_language) {
+                    bulk_inserted = true;
+                    if state_lock().bulk_total == 0 {
+                        app.set_status(format!(
+                            "{}: {}",
+                            tr(app, "toast.textAdded", "Text added to library")
+                                .trim_end_matches('.'),
+                            title
+                        ));
+                    }
+                }
+            }
         }
     }
 
-    // Bulk-add continuation (production addSelected loop): count
-    // the insertion, drop its selection key, and advance the queue; stay
-    // on Discover instead of navigating into the Reader.
     if state_lock().bulk_total > 0 {
         let mut st = state_lock();
         if bulk_inserted {
@@ -1629,560 +2566,1587 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     }
 
-    let (is_searching, is_downloading) = {
+    let (is_searching, is_fetching_custom, is_downloading) = {
         let st = state_lock();
-        (st.pending_search.is_some(), st.pending_download.is_some())
+        (
+            st.pending_search.is_some(),
+            st.pending_custom_fetch.is_some(),
+            st.pending_download.is_some(),
+        )
     };
-    if is_searching || is_downloading {
+    if is_searching || is_fetching_custom || is_downloading {
         ui.ctx().request_repaint_after_secs(0.1);
     }
 
-    // --- Top card: intro, Gutendex note, search row ---------------------------
-    let avail_discover = ui.available_width();
-    let max_discover_w = avail_discover.min(1260.0);
-    let discover_pad = ((avail_discover - max_discover_w) / 2.0).max(0.0);
-    let mut search_clicked = false;
-    let mut download_request: Option<GutendexBook> = None;
-    let mut mw_download_request: Option<(MediaWikiBook, String)> = None;
-    let mut load_more_clicked = false;
-    let learning_language_now = crate::model::effective_learning_language(&app.data.prefs);
-    let show_added_sidebar = avail_discover >= 980.0;
-    let sidebar_w = if show_added_sidebar { 276.0 } else { 0.0 };
-    let main_w = if show_added_sidebar {
-        (max_discover_w - sidebar_w - 14.0).max(400.0)
-    } else {
-        max_discover_w
+    let active_source = state_lock().active_source.clone();
+    let active_mw = active_source.mediawiki();
+    let edition_available = active_mw
+        .map(|mw| mediawiki_edition_exists(mw, &language))
+        .unwrap_or(true);
+    let active_saved = match &active_source {
+        ActiveSource::SavedCustom(id) => saved_sources.iter().find(|s| &s.id == id).cloned(),
+        _ => None,
     };
+    let active_source_label = match &active_source {
+        ActiveSource::Wikipedia => mediawiki_source_name(app, MediaWikiSource::Wikipedia),
+        ActiveSource::Wikinews => mediawiki_source_name(app, MediaWikiSource::Wikinews),
+        ActiveSource::YouTube => tr(app, "discover.sourceYouTube", "YouTube video"),
+        ActiveSource::CustomUrl => tr(app, "discover.sourceCustomUrl", "Web URL / Custom"),
+        ActiveSource::SavedCustom(_) => active_saved
+            .as_ref()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| tr(app, "discover.sourceCustomUrl", "Web URL / Custom")),
+    };
+
+    // Auto-load Wikipedia articles on open when online and empty.
+    let mut auto_wiki_search = false;
+    {
+        let st = state_lock();
+        if active_source == ActiveSource::Wikipedia
+            && !st.searched
+            && st.pending_search.is_none()
+            && st.error_message.is_empty()
+            && edition_available
+            && !offline_only
+        {
+            auto_wiki_search = true;
+        }
+    }
+
+    // --- Layout geometry ----------------------------------------------------
+    let avail_discover = ui.available_width().max(240.0);
+    let avail_h = ui.available_height().max(260.0);
+    let max_discover_w = avail_discover.min(1380.0);
+    let discover_pad = ((avail_discover - max_discover_w) * 0.5).max(0.0);
+    let show_added_sidebar = avail_discover >= 960.0;
+    let sidebar_gap = if show_added_sidebar { 14.0 } else { 0.0 };
+    let sidebar_w = if show_added_sidebar { 290.0 } else { 0.0 };
+    let main_w = (max_discover_w - sidebar_w - sidebar_gap)
+        .max(320.0)
+        .min(avail_discover);
+
+    let mut search_clicked = auto_wiki_search;
+    let mut custom_fetch_url: Option<(String, ActiveSource)> = None;
+    let mut save_custom_source: Option<(String, String)> = None;
+    let mut remove_custom_source_id: Option<String> = None;
+    let mut download_mw_request: Option<(MediaWikiBook, String)> = None;
+    let mut download_web_request: Option<(WebArticleItem, String)> = None;
+    let mut add_inline_web: Option<(WebArticleItem, String, String)> = None;
+    let mut load_more_clicked = false;
     let mut open_added_id: Option<String> = None;
     let mut remove_added_id: Option<String> = None;
-    let error_banner = state_lock().error_message.clone();
-    ui.horizontal(|ui| {
-        if discover_pad > 0.0 {
-            ui.add_space(discover_pad);
-        }
-        ui.vertical(|ui| {
-            ui.set_min_width(main_w);
-            ui.set_max_width(main_w);
-            let inner_w = (main_w - 30.0).max(200.0);
-            egui::Frame::new()
-        .fill(tokens.panel)
-        .stroke(crate::app::glass_card_stroke(&tokens))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(14))
-        .show(ui, |ui| {
-            ui.set_width(inner_w);
-            ui.set_max_width(inner_w);
-            let heading = match active_source {
-                DiscoverSource::Gutenberg => tr(app, "discover.heading", "Book search"),
-                DiscoverSource::Wikipedia => {
-                    format!(
-                        "{} search",
-                        mediawiki_source_name(app, MediaWikiSource::Wikipedia)
-                    )
-                }
-                DiscoverSource::Wikinews => {
-                    format!(
-                        "{} search",
-                        mediawiki_source_name(app, MediaWikiSource::Wikinews)
-                    )
-                }
-            };
-            ui.label(
-                egui::RichText::new(heading)
-                    .strong()
-                    .font(crate::app::heading_font(17.0, &app.data.prefs.theme))
-                    .size(17.0)
-                    .color(tokens.ink),
-            );
-            let info_text = match active_source {
-                DiscoverSource::Gutenberg => tr(
-                    app,
-                    "discover.infoBody",
-                    "Search uses the open gutendex.com API. Once added, metadata is stored locally and the text is fetched from Project Gutenberg on demand.",
-                )
-                .replace("<code>", "")
-                .replace("</code>", ""),
-                DiscoverSource::Wikipedia => {
-                    "Search Wikipedia articles in your learning language. Once added, articles are saved locally for offline reading.".to_string()
-                }
-                DiscoverSource::Wikinews => {
-                    "Search Wikinews articles in your learning language. Once added, articles are saved locally for offline reading.".to_string()
-                }
-            };
-            ui.label(egui::RichText::new(info_text).small().color(tokens.muted));
-            ui.add_space(8.0);
-            {
-                let clicked_source = std::cell::Cell::new(None::<DiscoverSource>);
-                let current_sort = state_lock().sort;
-                let picked_sort = std::cell::Cell::new(None::<DiscoverSort>);
-                let current_level = state_lock().level.clone();
-                let picked_level = std::cell::Cell::new(None::<String>);
-                let active_source_label = match active_source {
-                    DiscoverSource::Gutenberg => tr(app, "discover.sourceGutenberg", "Gutenberg"),
-                    DiscoverSource::Wikipedia => {
-                        mediawiki_source_name(app, MediaWikiSource::Wikipedia)
-                    }
-                    DiscoverSource::Wikinews => {
-                        mediawiki_source_name(app, MediaWikiSource::Wikinews)
-                    }
-                };
-                let show_source_picker = |ui: &mut egui::Ui, width: f32| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(tr(app, "discover.source", "Source"))
-                                .small()
-                                .strong()
-                                .color(tokens.muted),
-                        );
-                        egui::ComboBox::from_id_salt("discover-source")
-                            .selected_text(active_source_label.clone())
-                            .width(width)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(
-                                        active_source == DiscoverSource::Gutenberg,
-                                        tr(app, "discover.sourceGutenberg", "Gutenberg"),
+    let learning_language_now = crate::model::effective_learning_language(&app.data.prefs);
+
+    let (
+        results,
+        searched,
+        results_source,
+        has_more,
+        error_banner,
+        custom_results,
+        custom_searched,
+        custom_is_feed,
+        custom_feed_url,
+        custom_error,
+        custom_filter_val,
+        selected_snapshot,
+        downloading_id,
+    ) = {
+        let st = state_lock();
+        (
+            st.results.clone(),
+            st.searched,
+            st.results_source,
+            st.has_more,
+            st.error_message.clone(),
+            st.custom_results.clone(),
+            st.custom_searched,
+            st.custom_is_feed,
+            st.custom_feed_url.clone(),
+            st.custom_error.clone(),
+            st.custom_filter.clone(),
+            st.selected.clone(),
+            st.downloading_id.clone(),
+        )
+    };
+
+    ui.allocate_ui_with_layout(
+        egui::vec2(avail_discover, avail_h),
+        egui::Layout::left_to_right(egui::Align::Min),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if discover_pad > 0.0 {
+                ui.add_space(discover_pad);
+            }
+            ui.allocate_ui_with_layout(
+                egui::vec2(main_w, avail_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    let inner_w = (main_w - 30.0).max(200.0);
+                    egui::Frame::new()
+                        .fill(tokens.panel)
+                        .stroke(crate::app::glass_card_stroke(&tokens))
+                        .corner_radius(egui::CornerRadius::same(if tokens.glass { 10 } else { 8 }))
+                        .inner_margin(egui::Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+
+                            let heading = match &active_source {
+                                ActiveSource::Wikipedia | ActiveSource::Wikinews => tr_fmt(
+                                    app,
+                                    "discover.wikiHeading",
+                                    "{source} search",
+                                    &[("source", &active_source_label)],
+                                ),
+                                ActiveSource::YouTube => tr(
+                                    app,
+                                    "discover.youtubeHeading",
+                                    "YouTube videos & subtitles",
+                                ),
+                                ActiveSource::CustomUrl => tr(
+                                    app,
+                                    "discover.customHeading",
+                                    "Import from URL & custom sources",
+                                ),
+                                ActiveSource::SavedCustom(_) => active_source_label.clone(),
+                            };
+                            ui.label(
+                                egui::RichText::new(heading)
+                                    .strong()
+                                    .font(crate::app::heading_font(17.0, &app.data.prefs.theme))
+                                    .size(17.0)
+                                    .color(tokens.ink),
+                            );
+                            let info_text = match &active_source {
+                                ActiveSource::Wikipedia | ActiveSource::Wikinews => tr_fmt(
+                                    app,
+                                    "discover.wikiDescription",
+                                    "Search {source} articles in your learning language. Once added, articles are saved locally for offline reading.",
+                                    &[("source", &active_source_label)],
+                                ),
+                                ActiveSource::YouTube => tr(
+                                    app,
+                                    "discover.youtubeDescription",
+                                    "Paste a YouTube video, channel, playlist link, or search phrase. Subtitles are fetched automatically and synced with the built-in player.",
+                                ),
+                                ActiveSource::CustomUrl => tr(
+                                    app,
+                                    "discover.customDescription",
+                                    "Paste any web article, plain-text, YouTube, or RSS/Atom feed URL to read offline, or save favorite sites as reusable sources.",
+                                ),
+                                ActiveSource::SavedCustom(_) => active_saved
+                                    .as_ref()
+                                    .map(|s| s.url.clone())
+                                    .unwrap_or_default(),
+                            };
+                            if !info_text.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(info_text).small().color(tokens.muted),
                                     )
-                                    .clicked()
-                                {
-                                    clicked_source.set(Some(DiscoverSource::Gutenberg));
-                                }
-                                for (source, key, fallback) in [
-                                    (
-                                        MediaWikiSource::Wikipedia,
-                                        "discover.sourceWikipedia",
-                                        "Wikipedia",
-                                    ),
-                                    (
-                                        MediaWikiSource::Wikinews,
-                                        "discover.sourceWikinews",
-                                        "Wikinews",
-                                    ),
-                                ] {
-                                    let exists = mediawiki_edition_exists(source, &language);
-                                    let resp = ui.add_enabled_ui(exists, |ui| {
-                                        ui.selectable_label(
-                                            active_source == source.discover(),
-                                            tr(app, key, fallback),
-                                        )
-                                    });
-                                    if exists && resp.inner.clicked() {
-                                        clicked_source.set(Some(source.discover()));
-                                    }
-                                }
-                            });
-                    });
-                };
-                let show_sort_picker = |ui: &mut egui::Ui, width: f32| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(tr(app, "discover.sort", "Sort"))
-                                .small()
-                                .strong()
-                                .color(tokens.muted),
-                        );
-                        let sort_label = if active_source == DiscoverSource::Wikinews {
-                            match current_sort {
-                                DiscoverSort::Descending => "Newest",
-                                DiscoverSort::Ascending => "Oldest",
-                                _ => "Relevance",
+                                    .wrap(),
+                                );
                             }
-                            .to_string()
-                        } else {
-                            let (key, fallback) = current_sort.label();
-                            tr(app, key, fallback)
-                        };
-                        egui::ComboBox::from_id_salt("discover-sort")
-                            .selected_text(sort_label)
-                            .width(width)
-                            .show_ui(ui, |ui| {
-                                if active_source == DiscoverSource::Wikinews {
-                                    for (opt, lbl) in [
-                                        (DiscoverSort::Popular, "Relevance"),
-                                        (DiscoverSort::Descending, "Newest"),
-                                        (DiscoverSort::Ascending, "Oldest"),
-                                    ] {
-                                        if ui
-                                            .selectable_label(current_sort == opt, lbl)
-                                            .clicked()
+                            if offline_only {
+                                ui.add_space(6.0);
+                                egui::Frame::new()
+                                    .fill(tokens.amber.gamma_multiply(0.14))
+                                    .stroke(egui::Stroke::new(1.0, tokens.amber.gamma_multiply(0.5)))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(tr(
+                                                    app,
+                                                    "discover.offlineNotice",
+                                                    "Offline-only mode is enabled in Settings. Disable it to search online or fetch URLs.",
+                                                ))
+                                                .small()
+                                                .color(tokens.ink),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            }
+                            ui.add_space(8.0);
+
+                            // Source (+ optional Wikinews Sort) selector row.
+                            {
+                                let clicked_source = std::cell::RefCell::new(None::<ActiveSource>);
+                                let current_sort = state_lock().sort;
+                                let picked_sort = std::cell::Cell::new(None::<DiscoverSort>);
+                                let show_source_picker = |ui: &mut egui::Ui, width: f32| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(tr(app, "discover.source", "Source"))
+                                                .small()
+                                                .strong()
+                                                .color(tokens.muted),
+                                        );
+                                        egui::ComboBox::from_id_salt("discover-source")
+                                            .selected_text(active_source_label.clone())
+                                            .width(width)
+                                            .show_ui(ui, |ui| {
+                                                for (source, mw, key, fallback) in [
+                                                    (
+                                                        ActiveSource::Wikipedia,
+                                                        MediaWikiSource::Wikipedia,
+                                                        "discover.sourceWikipedia",
+                                                        "Wikipedia",
+                                                    ),
+                                                    (
+                                                        ActiveSource::Wikinews,
+                                                        MediaWikiSource::Wikinews,
+                                                        "discover.sourceWikinews",
+                                                        "Wikinews",
+                                                    ),
+                                                ] {
+                                                    let exists =
+                                                        mediawiki_edition_exists(mw, &language);
+                                                    let resp = ui.add_enabled_ui(exists, |ui| {
+                                                        ui.selectable_label(
+                                                            active_source == source,
+                                                            tr(app, key, fallback),
+                                                        )
+                                                    });
+                                                    if exists && resp.inner.clicked() {
+                                                        *clicked_source.borrow_mut() = Some(source);
+                                                    }
+                                                }
+                                                if ui
+                                                    .selectable_label(
+                                                        active_source == ActiveSource::YouTube,
+                                                        tr(
+                                                            app,
+                                                            "discover.sourceYouTube",
+                                                            "YouTube video",
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    *clicked_source.borrow_mut() =
+                                                        Some(ActiveSource::YouTube);
+                                                }
+                                                if ui
+                                                    .selectable_label(
+                                                        active_source == ActiveSource::CustomUrl,
+                                                        tr(
+                                                            app,
+                                                            "discover.sourceCustomUrl",
+                                                            "Web URL / Custom",
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    *clicked_source.borrow_mut() =
+                                                        Some(ActiveSource::CustomUrl);
+                                                }
+                                                if !saved_sources.is_empty() {
+                                                    ui.separator();
+                                                    for src in &saved_sources {
+                                                        let target = ActiveSource::SavedCustom(
+                                                            src.id.clone(),
+                                                        );
+                                                        if ui
+                                                            .selectable_label(
+                                                                active_source == target,
+                                                                &src.name,
+                                                            )
+                                                            .on_hover_text(&src.url)
+                                                            .clicked()
+                                                        {
+                                                            *clicked_source.borrow_mut() =
+                                                                Some(target);
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                    });
+                                };
+                                let show_sort_picker = |ui: &mut egui::Ui, width: f32| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(tr(app, "discover.sort", "Sort"))
+                                                .small()
+                                                .strong()
+                                                .color(tokens.muted),
+                                        );
+                                        egui::ComboBox::from_id_salt("discover-sort")
+                                            .selected_text(current_sort.label(app))
+                                            .width(width)
+                                            .show_ui(ui, |ui| {
+                                                for opt in DiscoverSort::ALL {
+                                                    if ui
+                                                        .selectable_label(
+                                                            current_sort == opt,
+                                                            opt.label(app),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        picked_sort.set(Some(opt));
+                                                    }
+                                                }
+                                            });
+                                    });
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
+                                    let picker_w = inner_w.min(210.0);
+                                    show_source_picker(ui, picker_w);
+                                    if active_source == ActiveSource::Wikinews {
+                                        show_sort_picker(ui, 136.0);
+                                    }
+                                });
+                                if let Some(next_source) = clicked_source.into_inner() {
+                                    if next_source != active_source {
+                                        let saved_target_url = match &next_source {
+                                            ActiveSource::SavedCustom(id) => saved_sources
+                                                .iter()
+                                                .find(|s| &s.id == id)
+                                                .map(|s| s.url.clone()),
+                                            _ => None,
+                                        };
                                         {
-                                            picked_sort.set(Some(opt));
+                                            let mut st = state_lock();
+                                            st.active_source = next_source.clone();
+                                            if next_source == ActiveSource::Wikipedia {
+                                                st.sort = DiscoverSort::Relevance;
+                                            }
+                                            st.selected.clear();
+                                            st.status.clear();
+                                            st.error_message.clear();
+                                            st.custom_error.clear();
+                                            st.custom_filter.clear();
+                                            st.confirm_remove_source_id = None;
+                                            if next_source.mediawiki().is_some() {
+                                                reset_paging(&mut st);
+                                            }
+                                        }
+                                        if let Some(url) = saved_target_url {
+                                            if !offline_only {
+                                                custom_fetch_url = Some((url, next_source));
+                                            }
+                                        } else if next_source.mediawiki().is_some() && !offline_only
+                                        {
+                                            search_clicked = true;
                                         }
                                     }
-                                } else {
-                                    for option in DiscoverSort::ALL {
-                                        let (opt_key, opt_fallback) = option.label();
+                                }
+                                if let Some(sort) = picked_sort.take() {
+                                    if sort != current_sort {
+                                        {
+                                            let mut st = state_lock();
+                                            st.sort = sort;
+                                            reset_paging(&mut st);
+                                        }
+                                        if !offline_only {
+                                            search_clicked = true;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // --- Mode-specific controls --------------------
+                            if let Some(_mw) = active_mw {
+                                ui.add_space(4.0);
+                                let filter_line = tr_fmt(
+                                    app,
+                                    "discover.wikiFilterLine",
+                                    "Source: {source} · language: {lang}",
+                                    &[("source", &active_source_label), ("lang", &wiki_api_lang)],
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(filter_line).small().color(tokens.muted),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        app,
+                                        "discover.wikiQueryLabel",
+                                        "Search by title or topic",
+                                    ))
+                                    .small()
+                                    .color(tokens.muted),
+                                );
+                                ui.add_space(4.0);
+                                let mut st = state_lock();
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let search_label = tr(app, "discover.submit", "Search");
+                                    let sfont = egui::FontId::proportional(14.5);
+                                    let stw = ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            search_label.clone(),
+                                            sfont.clone(),
+                                            tokens.accent_ink,
+                                        )
+                                        .size()
+                                        .x;
+                                    let btn_w = (stw + 46.0).max(96.0);
+                                    let input_width = (inner_w - btn_w - 8.0).max(100.0);
+                                    let search_id =
+                                        ui.make_persistent_id("discover-search-input");
+                                    let resp = ui.add_enabled(
+                                        edition_available && !offline_only,
+                                        egui::TextEdit::singleline(&mut st.query)
+                                            .id(search_id)
+                                            .hint_text(tr(
+                                                app,
+                                                "discover.wikiQueryPlaceholder",
+                                                "e.g. Berlin, history, science…",
+                                            ))
+                                            .margin(egui::Margin {
+                                                left: 8,
+                                                right: 24,
+                                                top: 5,
+                                                bottom: 5,
+                                            })
+                                            .desired_width(input_width),
+                                    );
+                                    if edition_available
+                                        && !offline_only
+                                        && !ui.ctx().egui_wants_keyboard_input()
+                                        && ui.input(|i| {
+                                            i.key_pressed(egui::Key::Slash)
+                                                && !i.modifiers.ctrl
+                                                && !i.modifiers.command
+                                                && !i.modifiers.alt
+                                        })
+                                    {
+                                        resp.request_focus();
+                                    }
+                                    crate::app::paint_search_slash_badge(ui, resp.rect, &tokens);
+                                    if edition_available
+                                        && !offline_only
+                                        && resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
+                                        search_clicked = true;
+                                    }
+                                    let sresp = ui.add_enabled(
+                                        edition_available && !offline_only && !is_searching,
+                                        egui::Button::new("")
+                                            .fill(tokens.accent)
+                                            .min_size(egui::vec2(btn_w, 34.0)),
+                                    );
+                                    let sstart = sresp.rect.center().x - (15.0 + 6.0 + stw) * 0.5;
+                                    crate::svg_assets::paint_icon_at(
+                                        ui.ctx(),
+                                        ui.painter(),
+                                        egui::pos2(sstart + 7.5, sresp.rect.center().y),
+                                        15.0,
+                                        crate::svg_assets::UiIcon::Search,
+                                        tokens.accent_ink,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(sstart + 21.0, sresp.rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        search_label,
+                                        sfont,
+                                        tokens.accent_ink,
+                                    );
+                                    if sresp.clicked() {
+                                        search_clicked = true;
+                                    }
+                                });
+                            } else if active_source == ActiveSource::YouTube {
+                                ui.add_space(8.0);
+                                let (yt_fetch_opt, yt_save_opt) = {
+                                    let mut st = state_lock();
+                                    let mut do_fetch = None;
+                                    let mut do_save = None;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let fetch_label = tr(
+                                            app,
+                                            "discover.youtubeSearchBtn",
+                                            "Search / Fetch",
+                                        );
+                                        let ffont = egui::FontId::proportional(14.5);
+                                        let ftw = ui
+                                            .painter()
+                                            .layout_no_wrap(
+                                                fetch_label.clone(),
+                                                ffont,
+                                                tokens.accent_ink,
+                                            )
+                                            .size()
+                                            .x;
+                                        let btn_w = (ftw + 32.0).max(116.0);
+                                        let input_w = (inner_w - btn_w - 8.0).max(100.0);
+                                        let resp = ui.add_enabled(
+                                            !offline_only,
+                                            egui::TextEdit::singleline(&mut st.youtube_query)
+                                                .hint_text(tr(
+                                                    app,
+                                                    "discover.youtubePlaceholder",
+                                                    "YouTube URL, @channel, playlist, or search…",
+                                                ))
+                                                .desired_width(input_w),
+                                        );
+                                        if !offline_only
+                                            && resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        {
+                                            do_fetch = Some(st.youtube_query.clone());
+                                        }
                                         if ui
-                                            .selectable_label(
-                                                current_sort == option,
-                                                tr(app, opt_key, opt_fallback),
+                                            .add_enabled(
+                                                !offline_only && !is_fetching_custom,
+                                                egui::Button::new(
+                                                    egui::RichText::new(fetch_label)
+                                                        .strong()
+                                                        .color(tokens.accent_ink),
+                                                )
+                                                .fill(tokens.accent)
+                                                .min_size(egui::vec2(btn_w, 34.0)),
                                             )
                                             .clicked()
                                         {
-                                            picked_sort.set(Some(option));
+                                            do_fetch = Some(st.youtube_query.clone());
                                         }
+                                    });
+                                    let trimmed_yt = st.youtube_query.trim();
+                                    let is_channel_or_playlist =
+                                        crate::import_formats::is_youtube_url(trimmed_yt)
+                                            && crate::import_formats::extract_youtube_video_id(
+                                                trimmed_yt,
+                                            )
+                                            .is_none();
+                                    if is_channel_or_playlist {
+                                        ui.add_space(6.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                                            let name_w = (inner_w - 170.0).clamp(140.0, 280.0);
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut st.custom_name)
+                                                    .hint_text(tr(
+                                                        app,
+                                                        "discover.customSourceNamePlaceholder",
+                                                        "Source name (optional)",
+                                                    ))
+                                                    .desired_width(name_w),
+                                            );
+                                            if ui
+                                                .button(tr(
+                                                    app,
+                                                    "discover.customSaveSource",
+                                                    "Save source",
+                                                ))
+                                                .clicked()
+                                            {
+                                                do_save = Some((
+                                                    st.youtube_query.clone(),
+                                                    st.custom_name.clone(),
+                                                ));
+                                            }
+                                        });
                                     }
+                                    if custom_is_feed && custom_results.len() > 1 {
+                                        ui.add_space(6.0);
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut st.custom_filter)
+                                                .hint_text(tr(
+                                                    app,
+                                                    "discover.customFilterPlaceholder",
+                                                    "Filter loaded articles…",
+                                                ))
+                                                .desired_width(inner_w.min(360.0)),
+                                        );
+                                    }
+                                    (do_fetch, do_save)
+                                };
+                                if let Some(q) = yt_fetch_opt {
+                                    custom_fetch_url = Some((q, ActiveSource::YouTube));
                                 }
-                            });
-                    });
-                };
-                let show_level_picker = |ui: &mut egui::Ui, width: f32| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(tr(app, "discover.level", "Level"))
-                                .small()
-                                .strong()
-                                .color(tokens.muted),
-                        );
-                        egui::ComboBox::from_id_salt("discover-level")
-                            .selected_text(level_label(app, &current_level))
-                            .width(width)
-                            .show_ui(ui, |ui| {
-                                for option in ["", "A1", "A2", "B1", "B2", "C1", "C2"] {
+                                if let Some(pair) = yt_save_opt {
+                                    save_custom_source = Some(pair);
+                                }
+                            } else if active_source == ActiveSource::CustomUrl {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        app,
+                                        "discover.customUrlLabel",
+                                        "Website or RSS/Atom feed URL",
+                                    ))
+                                    .small()
+                                    .color(tokens.muted),
+                                );
+                                ui.add_space(4.0);
+                                let (fetch_url_opt, save_opt) = {
+                                    let mut st = state_lock();
+                                    let mut do_fetch = None;
+                                    let mut do_save = None;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let fetch_label = tr(app, "discover.customFetch", "Fetch");
+                                        let ffont = egui::FontId::proportional(14.5);
+                                        let ftw = ui
+                                            .painter()
+                                            .layout_no_wrap(
+                                                fetch_label.clone(),
+                                                ffont.clone(),
+                                                tokens.accent_ink,
+                                            )
+                                            .size()
+                                            .x;
+                                        let btn_w = (ftw + 36.0).max(96.0);
+                                        let input_w = (inner_w - btn_w - 8.0).max(100.0);
+                                        let resp = ui.add_enabled(
+                                            !offline_only,
+                                            egui::TextEdit::singleline(&mut st.custom_url)
+                                                .hint_text(tr(
+                                                    app,
+                                                    "discover.customUrlPlaceholder",
+                                                    "https://example.com/article or RSS feed URL…",
+                                                ))
+                                                .desired_width(input_w),
+                                        );
+                                        if !offline_only
+                                            && resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        {
+                                            do_fetch = Some(st.custom_url.clone());
+                                        }
+                                        let bresp = ui.add_enabled(
+                                            !offline_only && !is_fetching_custom,
+                                            egui::Button::new(
+                                                egui::RichText::new(fetch_label)
+                                                    .strong()
+                                                    .color(tokens.accent_ink),
+                                            )
+                                            .fill(tokens.accent)
+                                            .min_size(egui::vec2(btn_w, 34.0)),
+                                        );
+                                        if bresp.clicked() {
+                                            do_fetch = Some(st.custom_url.clone());
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    let url_valid = normalize_custom_url(&st.custom_url).is_ok();
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                                        let name_w = (inner_w - 160.0).clamp(140.0, 280.0);
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut st.custom_name)
+                                                .hint_text(tr(
+                                                    app,
+                                                    "discover.customSourceNamePlaceholder",
+                                                    "Source name (optional)",
+                                                ))
+                                                .desired_width(name_w),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                url_valid,
+                                                egui::Button::new(tr(
+                                                    app,
+                                                    "discover.customSaveSource",
+                                                    "Save source",
+                                                )),
+                                            )
+                                            .clicked()
+                                        {
+                                            do_save =
+                                                Some((st.custom_url.clone(), st.custom_name.clone()));
+                                        }
+                                    });
+                                    if custom_is_feed && custom_results.len() > 1 {
+                                        ui.add_space(6.0);
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut st.custom_filter)
+                                                .hint_text(tr(
+                                                    app,
+                                                    "discover.customFilterPlaceholder",
+                                                    "Filter loaded articles…",
+                                                ))
+                                                .desired_width(inner_w.min(360.0)),
+                                        );
+                                    }
+                                    (do_fetch, do_save)
+                                };
+                                if let Some(u) = fetch_url_opt {
+                                    custom_fetch_url = Some((u, ActiveSource::CustomUrl));
+                                }
+                                if let Some(pair) = save_opt {
+                                    save_custom_source = Some(pair);
+                                }
+                                if let Some(feed_url) = &custom_feed_url {
+                                    ui.add_space(8.0);
+                                    egui::Frame::new()
+                                        .fill(tokens.accent.gamma_multiply(0.14))
+                                        .stroke(egui::Stroke::new(
+                                            1.0,
+                                            tokens.accent.gamma_multiply(0.45),
+                                        ))
+                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .inner_margin(egui::Margin::symmetric(10, 6))
+                                        .show(ui, |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(tr(
+                                                        app,
+                                                        "discover.customFeedDetected",
+                                                        "RSS/Atom feed detected on this site",
+                                                    ))
+                                                    .small()
+                                                    .color(tokens.ink),
+                                                );
+                                                if ui
+                                                    .add_enabled(
+                                                        !offline_only && !is_fetching_custom,
+                                                        egui::Button::new(tr(
+                                                            app,
+                                                            "discover.customBrowseFeed",
+                                                            "Browse feed articles",
+                                                        )),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    state_lock().custom_url = feed_url.clone();
+                                                    custom_fetch_url = Some((
+                                                        feed_url.clone(),
+                                                        ActiveSource::CustomUrl,
+                                                    ));
+                                                }
+                                            });
+                                        });
+                                }
+                            } else if let Some(saved) = &active_saved {
+                                ui.add_space(6.0);
+                                let armed_id = state_lock().confirm_remove_source_id.clone();
+                                let armed = armed_id.as_deref() == Some(saved.id.as_str());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                                    if custom_is_feed && custom_results.len() > 1 {
+                                        let mut st = state_lock();
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut st.custom_filter)
+                                                .hint_text(tr(
+                                                    app,
+                                                    "discover.customFilterPlaceholder",
+                                                    "Filter loaded articles…",
+                                                ))
+                                                .desired_width(inner_w.min(280.0)),
+                                        );
+                                    }
                                     if ui
-                                        .selectable_label(
-                                            current_level == option,
-                                            level_label(app, option),
+                                        .add_enabled(
+                                            !offline_only && !is_fetching_custom,
+                                            egui::Button::new(tr(
+                                                app,
+                                                "discover.customRefresh",
+                                                "Refresh",
+                                            )),
                                         )
                                         .clicked()
                                     {
-                                        picked_level.set(Some(option.to_string()));
+                                        custom_fetch_url =
+                                            Some((saved.url.clone(), active_source.clone()));
+                                    }
+                                    if armed {
+                                        if ui
+                                            .button(
+                                                egui::RichText::new(tr_confirm(app))
+                                                    .color(tokens.red),
+                                            )
+                                            .clicked()
+                                        {
+                                            remove_custom_source_id = Some(saved.id.clone());
+                                        }
+                                        if ui.button(tr_cancel(app)).clicked() {
+                                            state_lock().confirm_remove_source_id = None;
+                                        }
+                                    } else if ui
+                                        .button(
+                                            egui::RichText::new(tr(
+                                                app,
+                                                "discover.customRemoveSource",
+                                                "Remove source",
+                                            ))
+                                            .color(tokens.red),
+                                        )
+                                        .clicked()
+                                    {
+                                        state_lock().confirm_remove_source_id =
+                                            Some(saved.id.clone());
+                                    }
+                                });
+                            }
+
+                            // Spinners / status line
+                            if is_searching {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new());
+                                    ui.label(tr_fmt(
+                                        app,
+                                        "discover.wikiSearching",
+                                        "Searching {source}…",
+                                        &[("source", &active_source_label)],
+                                    ));
+                                });
+                            }
+                            if is_fetching_custom {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new());
+                                    ui.label(tr(app, "discover.downloading", "Downloading…"));
+                                });
+                            }
+                            if is_downloading {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new());
+                                    ui.label(tr(app, "discover.downloading", "Downloading…"));
+                                });
+                            }
+                            {
+                                let status = state_lock().status.clone();
+                                if !status.is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(status).small().color(tokens.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+
+                            // Bulk selection controls (MediaWiki results or RSS/Atom feed).
+                            let (sel_prefix, has_bulk_list) = if active_mw.is_some() {
+                                ("mw:", !results.is_empty())
+                            } else {
+                                ("web:", custom_is_feed && custom_results.len() > 1)
+                            };
+                            if has_bulk_list {
+                                let (sel_count, bulk_running) = {
+                                    let st = state_lock();
+                                    let cnt = st
+                                        .selected
+                                        .iter()
+                                        .filter(|k| k.starts_with(sel_prefix))
+                                        .count();
+                                    (cnt, st.bulk_total > 0)
+                                };
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                                    if ui
+                                        .add_enabled(
+                                            !bulk_running,
+                                            egui::Button::new(tr(
+                                                app,
+                                                "discover.selectAll",
+                                                "Select all",
+                                            )),
+                                        )
+                                        .clicked()
+                                    {
+                                        let mut st = state_lock();
+                                        if sel_prefix == "mw:" {
+                                            let ids: Vec<String> = st
+                                                .results
+                                                .iter()
+                                                .map(|b| bulk_selection_key_mw(&b.id))
+                                                .collect();
+                                            st.selected.extend(ids);
+                                        } else {
+                                            let ids: Vec<String> = st
+                                                .custom_results
+                                                .iter()
+                                                .map(|b| bulk_selection_key_web(&b.id))
+                                                .collect();
+                                            st.selected.extend(ids);
+                                        }
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !bulk_running && sel_count > 0,
+                                            egui::Button::new(tr(
+                                                app,
+                                                "discover.clearSelection",
+                                                "Clear",
+                                            )),
+                                        )
+                                        .clicked()
+                                    {
+                                        state_lock()
+                                            .selected
+                                            .retain(|k| !k.starts_with(sel_prefix));
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !bulk_running && sel_count > 0 && !is_downloading,
+                                            egui::Button::new(
+                                                egui::RichText::new(tr(
+                                                    app,
+                                                    "discover.addSelected",
+                                                    "Add selected",
+                                                ))
+                                                .strong()
+                                                .color(tokens.accent_ink),
+                                            )
+                                            .fill(tokens.accent),
+                                        )
+                                        .clicked()
+                                    {
+                                        start_bulk(app);
+                                    }
+                                    if sel_count == 0 {
+                                        ui.label(
+                                            egui::RichText::new(tr(
+                                                app,
+                                                "discover.wikiSelectionHint",
+                                                "Tick articles to add several at once.",
+                                            ))
+                                            .small()
+                                            .color(tokens.muted),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+
+                    ui.add_space(10.0);
+
+                    // --- Results ScrollArea (full remaining height, zero clipping) ---
+                    let results_h = ui.available_height().max(180.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("discover-results-scroll")
+                        .min_scrolled_height(results_h)
+                        .max_height(results_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let card_inner_w = (main_w - 44.0)
+                                .min((ui.available_width() - 32.0).max(200.0))
+                                .max(200.0);
+                            if let Some(current_mw) = active_mw {
+                                if !error_banner.is_empty() && !is_searching {
+                                    egui::Frame::new()
+                                        .fill(tokens.red.gamma_multiply(0.14))
+                                        .stroke(egui::Stroke::new(
+                                            1.0,
+                                            tokens.red.gamma_multiply(0.6),
+                                        ))
+                                        .corner_radius(egui::CornerRadius::same(8))
+                                        .inner_margin(egui::Margin::same(12))
+                                        .show(ui, |ui| {
+                                            ui.set_width(card_inner_w);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&error_banner)
+                                                            .color(tokens.ink),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                if edition_available
+                                                    && !offline_only
+                                                    && ui
+                                                        .button(tr(app, "discover.retry", "Retry"))
+                                                        .clicked()
+                                                {
+                                                    state_lock().retry_requested = true;
+                                                    ui.ctx().request_repaint();
+                                                }
+                                            });
+                                        });
+                                    ui.add_space(10.0);
+                                }
+
+                                if !edition_available {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "No Wikipedia or Wikinews edition is available for “{language}”."
+                                        ))
+                                        .color(tokens.muted),
+                                    );
+                                } else if results_source != Some(current_mw) || !searched {
+                                    if !is_searching && !offline_only {
+                                        let prompt = tr_fmt(
+                                            app,
+                                            "discover.wikiEmptyPrompt",
+                                            "Enter a phrase and click “Search” (or leave empty for random articles) to query {source}.",
+                                            &[("source", &active_source_label)],
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(prompt).color(tokens.muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                } else if results.is_empty() {
+                                    if !is_searching {
+                                        ui.label(tr(
+                                            app,
+                                            "discover.noResults",
+                                            "No results for the given phrase.",
+                                        ));
+                                    }
+                                } else {
+                                    for book in &results {
+                                        let stored_id = mediawiki_book_id(
+                                            book.source,
+                                            &book.api_lang,
+                                            &book.mw_id,
+                                            &learning_language_now,
+                                        );
+                                        let src_url = format!(
+                                            "https://{}.{}/?curid={}",
+                                            book.api_lang,
+                                            mediawiki_domain(book.source),
+                                            book.mw_id
+                                        );
+                                        let existing_doc_id = app
+                                            .data
+                                            .texts
+                                            .iter()
+                                            .find(|t| {
+                                                (t.language.trim().is_empty()
+                                                    || t.language.eq_ignore_ascii_case(
+                                                        &learning_language_now,
+                                                    ))
+                                                    && (t.id == stored_id
+                                                        || t.id == book.id
+                                                        || (!t.source_url.is_empty()
+                                                            && t.source_url == src_url))
+                                            })
+                                            .map(|t| t.id.clone());
+                                        let this_downloading =
+                                            downloading_id.as_deref() == Some(book.id.as_str());
+                                        let source_name = mediawiki_source_name(app, book.source);
+                                        let sel_key = bulk_selection_key_mw(&book.id);
+                                        let mut checked = selected_snapshot.contains(&sel_key);
+                                        let has_cover = app.data.prefs.show_covers
+                                            && !book.cover_url.trim().is_empty();
+                                        let cb_size = if cfg!(target_os = "android") {
+                                            42.0
+                                        } else {
+                                            26.0
+                                        };
+                                        let badge_text = format!("{source_name} · {}", book.api_lang);
+                                        egui::Frame::new()
+                                            .fill(tokens.panel)
+                                            .stroke(crate::app::glass_card_stroke(&tokens))
+                                            .corner_radius(egui::CornerRadius::same(
+                                                if tokens.glass { 10 } else { 8 },
+                                            ))
+                                            .inner_margin(egui::Margin::same(14))
+                                            .show(ui, |ui| {
+                                                ui.set_width(card_inner_w);
+                                                ui.set_max_width(card_inner_w);
+                                                ui.horizontal_top(|ui| {
+                                                    let item_gap = ui.spacing().item_spacing.x;
+                                                    let left_w = cb_size
+                                                        + item_gap
+                                                        + if has_cover {
+                                                            64.0 + 12.0 + item_gap
+                                                        } else {
+                                                            0.0
+                                                        }
+                                                        + 6.0;
+                                                    let text_w = (card_inner_w - left_w).max(140.0);
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(cb_size, cb_size),
+                                                        egui::Layout::centered_and_justified(
+                                                            egui::Direction::LeftToRight,
+                                                        ),
+                                                        |ui| {
+                                                            if ui.checkbox(&mut checked, "").changed()
+                                                            {
+                                                                let mut st = state_lock();
+                                                                if checked {
+                                                                    st.selected
+                                                                        .insert(sel_key.clone());
+                                                                } else {
+                                                                    st.selected.remove(&sel_key);
+                                                                }
+                                                            }
+                                                        },
+                                                    );
+                                                    draw_cover_tile(
+                                                        ui,
+                                                        &book.cover_url,
+                                                        app.data.prefs.show_covers,
+                                                    );
+                                                    ui.add_space(6.0);
+                                                    ui.vertical(|ui| {
+                                                        ui.set_width(text_w);
+                                                        ui.set_max_width(text_w);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(
+                                                                    if book.title.trim().is_empty() {
+                                                                        "—".to_string()
+                                                                    } else {
+                                                                        book.title.clone()
+                                                                    },
+                                                                )
+                                                                .strong()
+                                                                .font(crate::app::heading_font(
+                                                                    16.0,
+                                                                    &app.data.prefs.theme,
+                                                                ))
+                                                                .size(16.0)
+                                                                .color(tokens.ink),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                        ui.add_space(3.0);
+                                                        paint_meta_badge(ui, &tokens, &badge_text);
+                                                        if !book.summary.is_empty() {
+                                                            ui.add_space(5.0);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(
+                                                                        book.summary.clone(),
+                                                                    )
+                                                                    .small()
+                                                                    .color(tokens.muted),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                        }
+                                                        ui.add_space(8.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            if let Some(doc_id) = existing_doc_id {
+                                                                ui.add_enabled(
+                                                                    false,
+                                                                    egui::Button::new(tr(
+                                                                        app,
+                                                                        "discover.added",
+                                                                        "In library",
+                                                                    )),
+                                                                );
+                                                                if ui
+                                                                    .button(tr(
+                                                                        app,
+                                                                        "discover.open",
+                                                                        "Open",
+                                                                    ))
+                                                                    .clicked()
+                                                                {
+                                                                    open_added_id = Some(doc_id);
+                                                                }
+                                                            } else if this_downloading {
+                                                                ui.add_enabled(
+                                                                    false,
+                                                                    egui::Button::new(tr(
+                                                                        app,
+                                                                        "discover.downloading",
+                                                                        "Downloading…",
+                                                                    )),
+                                                                );
+                                                            } else if paint_add_button(
+                                                                ui,
+                                                                &tokens,
+                                                                app,
+                                                                !is_downloading && !offline_only,
+                                                            ) {
+                                                                download_mw_request = Some((
+                                                                    book.clone(),
+                                                                    learning_language_now.clone(),
+                                                                ));
+                                                            }
+                                                        });
+                                                    });
+                                                });
+                                            });
+                                        ui.add_space(10.0);
+                                    }
+                                    if has_more {
+                                        if ui
+                                            .add_enabled(
+                                                !is_searching && !offline_only,
+                                                egui::Button::new(tr(
+                                                    app,
+                                                    "discover.loadMore",
+                                                    "Load more",
+                                                )),
+                                            )
+                                            .clicked()
+                                        {
+                                            load_more_clicked = true;
+                                        }
+                                        ui.add_space(10.0);
                                     }
                                 }
-                            });
-                    });
-                };
-                // Progressive disclosure: hide Sort on Wikipedia (relevance-only)
-                // and hide Gutenberg-only CEFR topic Level on MediaWiki sources.
-                if inner_w >= 430.0 {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
-                        show_source_picker(ui, 126.0);
-                        if active_source != DiscoverSource::Wikipedia {
-                            show_sort_picker(ui, 116.0);
-                        }
-                        if active_source == DiscoverSource::Gutenberg {
-                            show_level_picker(ui, 136.0);
-                        }
-                    });
-                } else {
-                    let col_w = ((inner_w - 10.0) / 2.0).max(96.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        show_source_picker(
-                            ui,
-                            if active_source == DiscoverSource::Wikipedia {
-                                inner_w
                             } else {
-                                col_w
-                            },
-                        );
-                        if active_source != DiscoverSource::Wikipedia {
-                            show_sort_picker(ui, col_w);
-                        }
-                    });
-                    if active_source == DiscoverSource::Gutenberg {
-                        ui.add_space(6.0);
-                        show_level_picker(ui, col_w);
-                    }
-                }
-                if active_source == DiscoverSource::Gutenberg {
-                    ui.label(
-                        egui::RichText::new(tr(
-                            app,
-                            "discover.levelHint",
-                            "Heuristic: filters Project Gutenberg by topic",
-                        ))
-                        .small()
-                        .color(tokens.muted),
-                    );
-                }
-                // Production source/sort changes reset to page 1 and search.
-                if let Some(source) = clicked_source.take() {
-                    if source != active_source {
-                        {
-                            let mut st = state_lock();
-                            st.source = source;
-                            st.selected.clear();
-                            reset_paging(&mut st);
-                        }
-                        search_clicked = true;
-                    }
-                }
-                if let Some(sort) = picked_sort.take() {
-                    if sort != current_sort {
-                        {
-                            let mut st = state_lock();
-                            st.sort = sort;
-                            reset_paging(&mut st);
-                        }
-                        search_clicked = true;
-                    }
-                }
-                if let Some(level) = picked_level.take() {
-                    if level != current_level {
-                        {
-                            let mut st = state_lock();
-                            st.level = level;
-                            reset_paging(&mut st);
-                        }
-                        search_clicked = true;
-                    }
-                }
-            }
-            match active_source {
-                DiscoverSource::Gutenberg => {
-                    let level_suffix = {
-                        let level = state_lock().level.clone();
-                        if level.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" · level {level}")
-                        }
-                    };
-                    if language.is_empty() {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "Searching Project Gutenberg (gutendex.com) — no language filter{level_suffix}."
-                                ))
-                                .small()
-                                .color(tokens.muted),
-                            )
-                            .wrap(),
-                        );
-                    } else {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "Searching Project Gutenberg (gutendex.com) · language filter: {language}{level_suffix}"
-                                ))
-                                .small()
-                                .color(tokens.muted),
-                            )
-                            .wrap(),
-                        );
-                    }
-                }
-                DiscoverSource::Wikipedia | DiscoverSource::Wikinews => {
-                    let source = if active_source == DiscoverSource::Wikipedia {
-                        MediaWikiSource::Wikipedia
-                    } else {
-                        MediaWikiSource::Wikinews
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!(
-                                "Searching {} · language filter: {}",
-                                mediawiki_source_name(app, source),
-                                wiki_api_lang
-                            ))
-                            .small()
-                            .color(tokens.muted),
-                        )
-                        .wrap(),
-                    );
-                }
-            }
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(tr(
-                    app,
-                    "discover.queryLabel",
-                    "Search by author, title, topic",
-                ))
-                .small()
-                .color(tokens.muted),
-            );
-            ui.add_space(4.0);
-            {
-                let mut st = state_lock();
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let search_label = tr(app, "discover.submit", "Search");
-                    let sfont = egui::FontId::proportional(14.5);
-                    let stw = ui
-                        .painter()
-                        .layout_no_wrap(search_label.clone(), sfont.clone(), tokens.accent_ink)
-                        .size()
-                        .x;
-                    let btn_w = (stw + 46.0).max(96.0);
-                    let input_width = (inner_w - btn_w - 8.0).max(100.0);
-                    let search_id = ui.make_persistent_id("discover-search-input");
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut st.query)
-                            .id(search_id)
-                            .hint_text(tr(
-                                app,
-                                "discover.queryPlaceholder",
-                                "e.g. Goethe, Märchen, Schiller...",
-                            ))
-                            .margin(egui::Margin {
-                                left: 8,
-                                right: 24,
-                                top: 5,
-                                bottom: 5,
-                            })
-                            .desired_width(input_width),
-                    );
-                    if !ui.ctx().egui_wants_keyboard_input()
-                        && ui.input(|i| {
-                            i.key_pressed(egui::Key::Slash)
-                                && !i.modifiers.ctrl
-                                && !i.modifiers.command
-                                && !i.modifiers.alt
-                        })
-                    {
-                        resp.request_focus();
-                    }
-                    crate::app::paint_search_slash_badge(ui, resp.rect, &tokens);
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        search_clicked = true;
-                    }
-                    let sresp = ui.add_enabled(
-                        !is_searching,
-                        egui::Button::new("")
-                            .fill(tokens.accent)
-                            .min_size(egui::vec2(btn_w, 34.0)),
-                    );
-                    let sstart = sresp.rect.center().x - (15.0 + 6.0 + stw) * 0.5;
-                    crate::svg_assets::paint_icon_at(
-                        ui.ctx(),
-                        ui.painter(),
-                        egui::pos2(sstart + 7.5, sresp.rect.center().y),
-                        15.0,
-                        crate::svg_assets::UiIcon::Search,
-                        tokens.accent_ink,
-                    );
-                    ui.painter().text(
-                        egui::pos2(sstart + 21.0, sresp.rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        search_label,
-                        sfont,
-                        tokens.accent_ink,
-                    );
-                    if sresp.clicked() {
-                        search_clicked = true;
-                    }
-                });
-            }
+                                // Custom URL / RSS feed / Saved custom source results.
+                                if !custom_error.is_empty() && !is_fetching_custom {
+                                    egui::Frame::new()
+                                        .fill(tokens.red.gamma_multiply(0.14))
+                                        .stroke(egui::Stroke::new(
+                                            1.0,
+                                            tokens.red.gamma_multiply(0.6),
+                                        ))
+                                        .corner_radius(egui::CornerRadius::same(8))
+                                        .inner_margin(egui::Margin::same(12))
+                                        .show(ui, |ui| {
+                                            ui.set_width(card_inner_w);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&custom_error)
+                                                            .color(tokens.ink),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                let retry_url = match &active_saved {
+                                                    Some(s) => s.url.clone(),
+                                                    None if active_source
+                                                        == ActiveSource::YouTube =>
+                                                    {
+                                                        state_lock().youtube_query.clone()
+                                                    }
+                                                    None => state_lock().custom_url.clone(),
+                                                };
+                                                if !offline_only
+                                                    && !retry_url.trim().is_empty()
+                                                    && ui
+                                                        .button(tr(app, "discover.retry", "Retry"))
+                                                        .clicked()
+                                                {
+                                                    custom_fetch_url =
+                                                        Some((retry_url, active_source.clone()));
+                                                }
+                                            });
+                                        });
+                                    ui.add_space(10.0);
+                                }
+                                let loaded_matches =
+                                    state_lock().custom_loaded_for.as_ref() == Some(&active_source);
+                                if !loaded_matches || !custom_searched {
+                                    if !is_fetching_custom {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(tr(
+                                                    app,
+                                                    "discover.customDescription",
+                                                    "Paste any web article, plain-text, or RSS/Atom feed URL to read offline, or save favorite sites as reusable sources.",
+                                                ))
+                                                .color(tokens.muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                } else if custom_results.is_empty() {
+                                    if !is_fetching_custom && custom_error.is_empty() {
+                                        ui.label(tr(
+                                            app,
+                                            "discover.noResults",
+                                            "No results for the given phrase.",
+                                        ));
+                                    }
+                                } else {
+                                    let filter_q = custom_filter_val.trim().to_lowercase();
+                                    let filtered: Vec<&WebArticleItem> = custom_results
+                                        .iter()
+                                        .filter(|it| {
+                                            filter_q.is_empty()
+                                                || it.title.to_lowercase().contains(&filter_q)
+                                                || it.summary.to_lowercase().contains(&filter_q)
+                                        })
+                                        .collect();
+                                    if filtered.is_empty() {
+                                        ui.label(tr(
+                                            app,
+                                            "discover.noResults",
+                                            "No results for the given phrase.",
+                                        ));
+                                    }
+                                    let show_checkbox = custom_is_feed && custom_results.len() > 1;
+                                    for item in filtered {
+                                        let book_id = web_article_book_id(
+                                            &item.url,
+                                            &learning_language_now,
+                                        );
+                                        let existing_doc_id = app
+                                            .data
+                                            .texts
+                                            .iter()
+                                            .find(|t| {
+                                                (t.language.trim().is_empty()
+                                                    || t.language.eq_ignore_ascii_case(
+                                                        &learning_language_now,
+                                                    ))
+                                                    && (t.id == book_id
+                                                        || (!item.url.is_empty()
+                                                            && !t.source_url.is_empty()
+                                                            && t.source_url == item.url))
+                                            })
+                                            .map(|t| t.id.clone());
+                                        let this_downloading =
+                                            downloading_id.as_deref() == Some(item.id.as_str());
+                                        let sel_key = bulk_selection_key_web(&item.id);
+                                        let mut checked = selected_snapshot.contains(&sel_key);
+                                        let has_cover = app.data.prefs.show_covers
+                                            && !item.cover_url.trim().is_empty();
+                                        let cb_size = if cfg!(target_os = "android") {
+                                            42.0
+                                        } else {
+                                            26.0
+                                        };
+                                        egui::Frame::new()
+                                            .fill(tokens.panel)
+                                            .stroke(crate::app::glass_card_stroke(&tokens))
+                                            .corner_radius(egui::CornerRadius::same(
+                                                if tokens.glass { 10 } else { 8 },
+                                            ))
+                                            .inner_margin(egui::Margin::same(14))
+                                            .show(ui, |ui| {
+                                                ui.set_width(card_inner_w);
+                                                ui.set_max_width(card_inner_w);
+                                                ui.horizontal_top(|ui| {
+                                                    let item_gap = ui.spacing().item_spacing.x;
+                                                    let cover_w = if item.is_youtube {
+                                                        108.0
+                                                    } else {
+                                                        64.0
+                                                    };
+                                                    let left_w = if show_checkbox {
+                                                        cb_size + item_gap
+                                                    } else {
+                                                        0.0
+                                                    } + if has_cover {
+                                                        cover_w + 12.0 + item_gap
+                                                    } else {
+                                                        0.0
+                                                    } + 6.0;
+                                                    let text_w = (card_inner_w - left_w).max(140.0);
+                                                    if show_checkbox {
+                                                        ui.allocate_ui_with_layout(
+                                                            egui::vec2(cb_size, cb_size),
+                                                            egui::Layout::centered_and_justified(
+                                                                egui::Direction::LeftToRight,
+                                                            ),
+                                                            |ui| {
+                                                                if ui
+                                                                    .checkbox(&mut checked, "")
+                                                                    .changed()
+                                                                {
+                                                                    let mut st = state_lock();
+                                                                    if checked {
+                                                                        st.selected.insert(
+                                                                            sel_key.clone(),
+                                                                        );
+                                                                    } else {
+                                                                        st.selected
+                                                                            .remove(&sel_key);
+                                                                    }
+                                                                }
+                                                            },
+                                                        );
+                                                    }
+                                                    if item.is_youtube
+                                                        && app.data.prefs.show_covers
+                                                        && !item.cover_url.trim().is_empty()
+                                                    {
+                                                        let (rect, _) = ui.allocate_exact_size(
+                                                            egui::vec2(108.0, 62.0),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            rect,
+                                                            egui::CornerRadius::same(6),
+                                                            egui::Color32::from_white_alpha(12),
+                                                        );
+                                                        crate::views::flashcards::paint_cover_image(
+                                                            ui,
+                                                            &item.cover_url,
+                                                            rect,
+                                                        );
+                                                        ui.add_space(12.0);
+                                                    } else {
+                                                        draw_cover_tile(
+                                                            ui,
+                                                            &item.cover_url,
+                                                            app.data.prefs.show_covers,
+                                                        );
+                                                    }
+                                                    ui.add_space(6.0);
+                                                    ui.vertical(|ui| {
+                                                        ui.set_width(text_w);
+                                                        ui.set_max_width(text_w);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&item.title)
+                                                                    .strong()
+                                                                    .font(crate::app::heading_font(
+                                                                        16.0,
+                                                                        &app.data.prefs.theme,
+                                                                    ))
+                                                                    .size(16.0)
+                                                                    .color(tokens.ink),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                        ui.add_space(3.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                                            if item.is_youtube {
+                                                                paint_meta_badge(
+                                                                    ui, &tokens, "YouTube",
+                                                                );
+                                                            }
+                                                            paint_meta_badge(
+                                                                ui,
+                                                                &tokens,
+                                                                &item.source_label,
+                                                            );
+                                                            if let Some(dur) = item.duration_secs {
+                                                                paint_meta_badge(
+                                                                    ui,
+                                                                    &tokens,
+                                                                    &format_yt_duration(dur),
+                                                                );
+                                                            }
+                                                            if item.word_count > 0 {
+                                                                let wc_txt = tr_fmt(
+                                                                    app,
+                                                                    "discover.customWords",
+                                                                    "{n} words",
+                                                                    &[(
+                                                                        "n",
+                                                                        &item.word_count.to_string(),
+                                                                    )],
+                                                                );
+                                                                paint_meta_badge(
+                                                                    ui, &tokens, &wc_txt,
+                                                                );
+                                                            }
+                                                        });
+                                                        if !item.summary.is_empty() {
+                                                            ui.add_space(5.0);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(
+                                                                        &item.summary,
+                                                                    )
+                                                                    .small()
+                                                                    .color(tokens.muted),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                        }
+                                                        ui.add_space(8.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            if let Some(doc_id) = existing_doc_id {
+                                                                ui.add_enabled(
+                                                                    false,
+                                                                    egui::Button::new(tr(
+                                                                        app,
+                                                                        "discover.added",
+                                                                        "In library",
+                                                                    )),
+                                                                );
+                                                                if ui
+                                                                    .button(tr(
+                                                                        app,
+                                                                        "discover.open",
+                                                                        "Open",
+                                                                    ))
+                                                                    .clicked()
+                                                                {
+                                                                    open_added_id = Some(doc_id);
+                                                                }
+                                                            } else if this_downloading {
+                                                                ui.add_enabled(
+                                                                    false,
+                                                                    egui::Button::new(tr(
+                                                                        app,
+                                                                        "discover.downloading",
+                                                                        "Downloading…",
+                                                                    )),
+                                                                );
+                                                            } else if !item.is_feed_item {
+                                                                if let Some(full) =
+                                                                    item.full_text.clone()
+                                                                {
+                                                                    if paint_add_button(
+                                                                        ui, &tokens, app, true,
+                                                                    ) {
+                                                                        add_inline_web = Some((
+                                                                            item.clone(),
+                                                                            full,
+                                                                            learning_language_now
+                                                                                .clone(),
+                                                                        ));
+                                                                    }
+                                                                }
+                                                            } else if paint_add_button(
+                                                                ui,
+                                                                &tokens,
+                                                                app,
+                                                                !is_downloading && !offline_only,
+                                                            ) {
+                                                                download_web_request = Some((
+                                                                    item.clone(),
+                                                                    learning_language_now.clone(),
+                                                                ));
+                                                            }
+                                                        });
+                                                    });
+                                                });
+                                            });
+                                        ui.add_space(10.0);
+                                    }
+                                }
+                            }
 
-            if is_searching {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new());
-                    let loading_text = match active_source {
-                        DiscoverSource::Gutenberg => tr(
-                            app,
-                            "discover.loading",
-                            "Searching the Project Gutenberg catalog…",
-                        ),
-                        DiscoverSource::Wikipedia => format!(
-                            "Searching {}…",
-                            mediawiki_source_name(app, MediaWikiSource::Wikipedia)
-                        ),
-                        DiscoverSource::Wikinews => format!(
-                            "Searching {}…",
-                            mediawiki_source_name(app, MediaWikiSource::Wikinews)
-                        ),
-                    };
-                    ui.label(loading_text);
-                });
-            }
-            if is_downloading {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new());
-                    ui.label("Downloading…");
-                });
-            }
-            {
-                let status = state_lock().status.clone();
-                if !status.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new(status).small().color(tokens.muted));
-                }
-            }
-            // Bulk-add toolbar (production discover-select-all /
-            // -clear / -add-selected): select-all covers the current
-            // results page only, like production toggleAll.
-            let (sel_count, bulk_running, has_any_results) = {
-                let st = state_lock();
-                let prefix = if active_source == DiscoverSource::Gutenberg {
-                    "gut:"
-                } else {
-                    "mw:"
-                };
-                let scoped_sel = st.selected.iter().filter(|k| k.starts_with(prefix)).count();
-                let has_res = if active_source == DiscoverSource::Gutenberg {
-                    !st.results.is_empty()
-                } else {
-                    !st.mw_results.is_empty()
-                };
-                (scoped_sel, st.bulk_total > 0, has_res)
-            };
-            if has_any_results {
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            !bulk_running,
-                            egui::Button::new(tr(app, "discover.selectAll", "Select all")),
-                        )
-                        .clicked()
-                    {
-                        let mut st = state_lock();
-                        if st.source == DiscoverSource::Gutenberg {
-                            for book in &st.results.clone() {
-                                st.selected.insert(bulk_selection_key_gut(book.id));
-                            }
-                        } else {
-                            for book in &st.mw_results.clone() {
-                                st.selected.insert(bulk_selection_key_mw(&book.id));
-                            }
-                        }
-                    }
-                    if ui
-                        .add_enabled(
-                            !bulk_running && sel_count > 0,
-                            egui::Button::new(tr(app, "discover.clearSelection", "Clear")),
-                        )
-                        .clicked()
-                    {
-                        state_lock().selected.clear();
-                    }
-                    if ui
-                        .add_enabled(
-                            !bulk_running && sel_count > 0 && !is_downloading,
-                            egui::Button::new(
-                                egui::RichText::new(tr(
+                            if !show_added_sidebar {
+                                ui.add_space(12.0);
+                                let narrow_w = (ui.available_width() - 12.0).max(200.0);
+                                show_added_books_sidebar(
                                     app,
-                                    "discover.addSelected",
-                                    "Add selected",
-                                ))
-                                .strong()
-                                .color(tokens.accent_ink),
-                            )
-                            .fill(tokens.accent),
-                        )
-                        .clicked()
-                    {
-                        start_bulk(app);
-                    }
-                    if sel_count == 0 {
-                        ui.label(
-                            egui::RichText::new(tr(
-                                app,
-                                "discover.selectionHint",
-                                "Tick books to add several at once.",
-                            ))
-                            .small()
-                            .color(tokens.muted),
+                                    ui,
+                                    &tokens,
+                                    narrow_w,
+                                    0.0,
+                                    false,
+                                    &learning_language_now,
+                                    &mut open_added_id,
+                                    &mut remove_added_id,
+                                );
+                            }
+                        });
+                },
+            );
+
+            if show_added_sidebar {
+                ui.add_space(sidebar_gap);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(sidebar_w, avail_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        show_added_books_sidebar(
+                            app,
+                            ui,
+                            &tokens,
+                            sidebar_w,
+                            avail_h,
+                            true,
+                            &learning_language_now,
+                            &mut open_added_id,
+                            &mut remove_added_id,
                         );
-                    }
-                });
+                    },
+                );
             }
-        });
+        },
+    );
+
+    // --- Deferred actions outside UI closures ------------------------------
     let retry_append = {
         let mut st = state_lock();
         if st.retry_requested {
@@ -2192,541 +4156,175 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             None
         }
     };
-    if let Some(append) = retry_append {
-        let (query, source, sort, gut_page, mw_page, mw_token, level) = {
-            let st = state_lock();
-            (
-                st.query.clone(),
-                st.source,
-                st.sort,
-                if append { st.gut_page } else { 1 },
-                if append { st.mw_page } else { 1 },
-                if append { st.mw_continue_token.clone() } else { None },
-                st.level.clone(),
-            )
-        };
-        match source {
-            DiscoverSource::Gutenberg => {
-                start_search(query, language.clone(), sort, level, gut_page, append)
-            }
-            DiscoverSource::Wikipedia => start_mediawiki_search(
+    if let Some(mw_source) = active_mw.filter(|_| !offline_only && edition_available) {
+        if let Some(append) = retry_append {
+            let (query, sort, page, token) = {
+                let st = state_lock();
+                (
+                    st.query.clone(),
+                    if mw_source == MediaWikiSource::Wikipedia {
+                        DiscoverSort::Relevance
+                    } else {
+                        st.sort
+                    },
+                    if append { st.page } else { 1 },
+                    if append {
+                        st.continue_token.clone()
+                    } else {
+                        None
+                    },
+                )
+            };
+            start_mediawiki_search(
                 query,
                 wiki_api_lang.clone(),
-                MediaWikiSource::Wikipedia,
-                DiscoverSort::Popular,
-                mw_page,
-                mw_token,
-                append,
-            ),
-            DiscoverSource::Wikinews => start_mediawiki_search(
-                query,
-                wiki_api_lang.clone(),
-                MediaWikiSource::Wikinews,
+                mw_source,
                 sort,
-                mw_page,
-                mw_token,
+                page,
+                token,
                 append,
-            ),
-        }
-    } else if search_clicked {
-        let (query, source, sort, level) = {
-            let st = state_lock();
-            (st.query.clone(), st.source, st.sort, st.level.clone())
-        };
-        match source {
-            DiscoverSource::Gutenberg => {
-                start_search(query, language.clone(), sort, level, 1, false)
-            }
-            DiscoverSource::Wikipedia => start_mediawiki_search(
+            );
+        } else if search_clicked {
+            let (query, sort) = {
+                let st = state_lock();
+                (
+                    st.query.clone(),
+                    if mw_source == MediaWikiSource::Wikipedia {
+                        DiscoverSort::Relevance
+                    } else {
+                        st.sort
+                    },
+                )
+            };
+            start_mediawiki_search(query, wiki_api_lang.clone(), mw_source, sort, 1, None, false);
+        } else if load_more_clicked {
+            let (query, sort, page, token) = {
+                let st = state_lock();
+                (
+                    st.query.clone(),
+                    if mw_source == MediaWikiSource::Wikipedia {
+                        DiscoverSort::Relevance
+                    } else {
+                        st.sort
+                    },
+                    st.page,
+                    st.continue_token.clone(),
+                )
+            };
+            start_mediawiki_search(
                 query,
                 wiki_api_lang.clone(),
-                MediaWikiSource::Wikipedia,
-                DiscoverSort::Popular,
-                1,
-                None,
-                false,
-            ),
-            DiscoverSource::Wikinews => start_mediawiki_search(
-                query,
-                wiki_api_lang.clone(),
-                MediaWikiSource::Wikinews,
+                mw_source,
                 sort,
-                1,
-                None,
-                false,
-            ),
+                page.saturating_add(1),
+                token,
+                true,
+            );
         }
     }
-    ui.add_space(10.0);
 
-    // --- Results -------------------------------------------------------------
-    let (
-        current_source,
-        results,
-        searched,
-        mw_results,
-        mw_searched,
-        mw_results_source,
-        has_more,
-        selected_snapshot,
-    ) = {
-        let st = state_lock();
-        (
-            st.source,
-            st.results.clone(),
-            st.searched,
-            st.mw_results.clone(),
-            st.mw_searched,
-            st.mw_results_source,
-            st.has_more,
-            st.selected.clone(),
-        )
-    };
-    let downloading_id = state_lock().downloading_id;
-    let mw_downloading_id = state_lock().mw_downloading_id.clone();
-
-    egui::ScrollArea::vertical()
-        .id_salt("discover-results-scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if !error_banner.is_empty() && !is_searching {
-                egui::Frame::new()
-                    .fill(tokens.red.gamma_multiply(0.14))
-                    .stroke(egui::Stroke::new(1.0, tokens.red.gamma_multiply(0.6)))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(&error_banner).color(tokens.ink));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button(tr(app, "discover.retry", "Retry")).clicked() {
-                                    state_lock().retry_requested = true;
-                                    ui.ctx().request_repaint();
-                                }
-                            });
-                        });
-                    });
-                ui.add_space(10.0);
-            }
-            if current_source != DiscoverSource::Gutenberg {
-                let source = if current_source == DiscoverSource::Wikipedia {
-                    MediaWikiSource::Wikipedia
+    if let Some((raw_url, name)) = save_custom_source {
+        match normalize_custom_url(&raw_url) {
+            Ok(norm_url) => {
+                let id = custom_source_id(&norm_url);
+                let final_name = if name.trim().is_empty() {
+                    host_display_label(&norm_url)
                 } else {
-                    MediaWikiSource::Wikinews
+                    name.trim().to_string()
                 };
-                if mw_results_source != Some(source) || !mw_searched {
-                    if !is_searching {
-                        ui.label(tr(
-                            app,
-                            "discover.emptyPromptMediaWiki",
-                            &format!(
-                                "Enter a phrase and click “Search” to query {}.",
-                                mediawiki_source_name(app, source)
-                            ),
-                        ));
-                    }
-                    return;
-                }
-                if mw_results.is_empty() {
-                    if !is_searching {
-                        ui.label(tr(app, "discover.noResults", "No results for the given phrase."));
-                    }
-                    return;
-                }
-                for book in &mw_results {
-                    // Native TextDoc has no source_url, so id equality is the
-                    // proxy for production's id-or-sourceUrl library check;
-                    // accept both the stored profiled id and the
-                    // profile-less search-result id (`book.id`).
-                    let stored_id = mediawiki_book_id(
-                        book.source,
-                        &book.api_lang,
-                        &book.mw_id,
-                        &learning_language_now,
-                    );
-                    let src_url = format!(
-                        "https://{}.{}/?curid={}",
-                        book.api_lang,
-                        mediawiki_domain(book.source),
-                        book.mw_id
-                    );
-                    let in_library = app.data.texts.iter().any(|t| {
-                        (t.language.trim().is_empty()
-                            || t.language.eq_ignore_ascii_case(&learning_language_now))
-                            && (t.id == stored_id
-                                || t.id == book.id
-                                || (!t.source_url.is_empty() && t.source_url == src_url))
-                    });
-                    let this_downloading =
-                        mw_downloading_id.as_deref() == Some(book.id.as_str());
-                    let source_name = mediawiki_source_name(app, book.source);
-                    let sel_key = bulk_selection_key_mw(&book.id);
-                    let mut checked = selected_snapshot.contains(&sel_key);
-
-                    let card_inner_w = (ui.available_width() - 32.0).max(220.0);
-                    let cb_size = if cfg!(target_os = "android") {
-                        42.0
-                    } else {
-                        30.0
-                    };
-                    egui::Frame::new()
-                        .fill(tokens.panel)
-                        .stroke(crate::app::glass_card_stroke(&tokens))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same(14))
-                        .show(ui, |ui| {
-                            ui.set_width(card_inner_w);
-                            ui.horizontal(|ui| {
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(cb_size, cb_size),
-                                    egui::Layout::centered_and_justified(
-                                        egui::Direction::LeftToRight,
-                                    ),
-                                    |ui| {
-                                        if ui.checkbox(&mut checked, "").changed() {
-                                            let mut st = state_lock();
-                                            if checked {
-                                                st.selected.insert(sel_key.clone());
-                                            } else {
-                                                st.selected.remove(&sel_key);
-                                            }
-                                        }
-                                    },
-                                );
-                                draw_cover_tile(
-                                    ui,
-                                    &book.id,
-                                    &book.title,
-                                    &book.cover_url,
-                                    app.data.prefs.show_covers,
-                                );
-                                ui.add_space(6.0);
-                                ui.vertical(|ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(if book.title.trim().is_empty() {
-                                                "—".to_string()
-                                            } else {
-                                                book.title.clone()
-                                            })
-                                            .strong()
-                                            .font(crate::app::heading_font(
-                                                16.0,
-                                                &app.data.prefs.theme,
-                                            ))
-                                            .size(16.0)
-                                            .color(tokens.ink),
-                                        )
-                                        .wrap(),
-                                    );
-                                    let meta = format!("{source_name} · {}", book.api_lang);
-                                    ui.label(
-                                        egui::RichText::new(meta).small().color(tokens.muted),
-                                    );
-                                    if !book.summary.is_empty() {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(book.summary.clone())
-                                                    .small()
-                                                    .color(tokens.muted),
-                                            )
-                                            .wrap(),
-                                        );
-                                    }
-                                    ui.add_space(6.0);
-                                    if in_library {
-                                        ui.add_enabled(
-                                            false,
-                                            egui::Button::new(tr(
-                                                app,
-                                                "discover.added",
-                                                "In library",
-                                            )),
-                                        );
-                                    } else if this_downloading {
-                                        ui.add_enabled(
-                                            false,
-                                            egui::Button::new("Downloading…"),
-                                        );
-                                    } else {
-                                        let add_label = tr(app, "discover.add", "Add");
-                                        let afont = egui::FontId::proportional(14.0);
-                                        let atw = ui
-                                            .painter()
-                                            .layout_no_wrap(
-                                                add_label.clone(),
-                                                afont.clone(),
-                                                tokens.accent_ink,
-                                            )
-                                            .size()
-                                            .x;
-                                        let aresp = ui.add_enabled(
-                                            !is_downloading,
-                                            egui::Button::new("")
-                                                .fill(tokens.accent)
-                                                .min_size(egui::vec2(96.0, 34.0)),
-                                        );
-                                        let astart =
-                                            aresp.rect.center().x - (14.0 + 6.0 + atw) * 0.5;
-                                        crate::svg_assets::paint_icon_at(
-                                            ui.ctx(),
-                                            ui.painter(),
-                                            egui::pos2(astart + 7.0, aresp.rect.center().y),
-                                            14.0,
-                                            crate::svg_assets::UiIcon::Plus,
-                                            tokens.accent_ink,
-                                        );
-                                        ui.painter().text(
-                                            egui::pos2(astart + 20.0, aresp.rect.center().y),
-                                            egui::Align2::LEFT_CENTER,
-                                            add_label,
-                                            afont,
-                                            tokens.accent_ink,
-                                        );
-                                        if aresp.clicked() {
-                                            mw_download_request = Some((
-                                                book.clone(),
-                                                learning_language_now.clone(),
-                                            ));
-                                        }
-                                    }
-                                });
-                            });
-                        });
-                    ui.add_space(10.0);
-                }
-                if has_more {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                !is_searching,
-                                egui::Button::new(tr(app, "discover.loadMore", "Load more")),
-                            )
-                            .clicked()
-                        {
-                            load_more_clicked = true;
-                        }
-                    });
-                }
-                return;
-            }
-            if results.is_empty() {
-                if !is_searching {
-                    if searched {
-                        ui.label(tr(app, "discover.noResults", "No results for the given phrase."));
-                    } else {
-                        ui.label(tr(
-                            app,
-                            "discover.emptyPrompt",
-                            "Enter a phrase and click “Search” to query the Project Gutenberg catalog.",
-                        ));
-                    }
-                }
-                return;
-            }
-            for book in &results {
-                let user_id = format!("user-{}", book.id);
-                let gutendex_id = format!("gutendex-{}", book.id);
-                let sel_key = bulk_selection_key_gut(book.id);
-                let mut checked = selected_snapshot.contains(&sel_key);
-                let in_library = app.data.texts.iter().any(|t| {
-                    (t.language.trim().is_empty()
-                        || t.language.eq_ignore_ascii_case(&learning_language_now))
-                        && (t.id == user_id
-                            || t.id == gutendex_id
-                            || t.gutenberg_id == Some(book.id.max(0) as u64))
-                });
-                let this_downloading = downloading_id == Some(book.id);
-                let authors = author_display_with_years(book);
-                let blurb = book_blurb(book);
-                let display_title = clean_catalog_title(&book.title);
-                let downloads_text = tr(app, "discover.downloads", "{n} downloads")
-                    .replace("{n}", &book.download_count.to_string());
-                let languages = book.languages.join(", ");
-
-                let card_inner_w = (ui.available_width() - 32.0).max(220.0);
-                let cb_size = if cfg!(target_os = "android") {
-                    42.0
+                if let Some(existing) = app
+                    .ui_state
+                    .custom_discover_sources
+                    .iter_mut()
+                    .find(|s| s.id == id)
+                {
+                    existing.name = final_name;
+                    existing.url = norm_url.clone();
                 } else {
-                    30.0
-                };
-                egui::Frame::new()
-                    .fill(tokens.panel)
-                    .stroke(crate::app::glass_card_stroke(&tokens))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.set_width(card_inner_w);
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(cb_size, cb_size),
-                                egui::Layout::centered_and_justified(
-                                    egui::Direction::LeftToRight,
-                                ),
-                                |ui| {
-                                    if ui.checkbox(&mut checked, "").changed() {
-                                        let mut st = state_lock();
-                                        if checked {
-                                            st.selected.insert(sel_key.clone());
-                                        } else {
-                                            st.selected.remove(&sel_key);
-                                        }
-                                    }
-                                },
-                            );
-                            draw_cover_tile(
-                                ui,
-                                &gutendex_id,
-                                &book.title,
-                                &gutendex_cover_url(book),
-                                app.data.prefs.show_covers,
-                            );
-                            ui.add_space(6.0);
-                            ui.vertical(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(if display_title.is_empty() {
-                                            "—".to_string()
-                                        } else {
-                                            display_title.clone()
-                                        })
-                                        .strong()
-                                        .font(crate::app::heading_font(16.0, &app.data.prefs.theme))
-                                        .size(16.0)
-                                        .color(tokens.ink),
-                                    )
-                                    .wrap(),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(if authors.is_empty() {
-                                            "—".to_string()
-                                        } else {
-                                            authors
-                                        })
-                                        .size(13.0)
-                                        .color(tokens.muted),
-                                    )
-                                    .wrap(),
-                                );
-                                let gutenberg_tag = format!("Gutenberg #{}", book.id);
-                                let mut meta = format!("{downloads_text} · {gutenberg_tag}");
-                                if !languages.is_empty() {
-                                    meta = format!("{meta} · {languages}");
-                                }
-                                ui.label(
-                                    egui::RichText::new(meta).small().color(tokens.muted),
-                                );
-                                if !blurb.is_empty() {
-                                    ui.add_space(2.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&blurb)
-                                                .small()
-                                                .color(tokens.muted),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                                ui.add_space(6.0);
-                                if in_library {
-                                    ui.add_enabled(
-                                        false,
-                                        egui::Button::new(tr(
-                                            app,
-                                            "discover.added",
-                                            "In library",
-                                        )),
-                                    );
-                                } else if this_downloading {
-                                    ui.add_enabled(
-                                        false,
-                                        egui::Button::new("Downloading…"),
-                                    );
-                                } else {
-                                    let dl_label = "Download".to_string();
-                                    let dfont = egui::FontId::proportional(14.0);
-                                    let dtw = ui
-                                        .painter()
-                                        .layout_no_wrap(
-                                            dl_label.clone(),
-                                            dfont.clone(),
-                                            tokens.accent_ink,
-                                        )
-                                        .size()
-                                        .x;
-                                    let dresp = ui.add_enabled(
-                                        !is_downloading,
-                                        egui::Button::new("")
-                                            .fill(tokens.accent)
-                                            .min_size(egui::vec2((dtw + 40.0).max(96.0), 34.0)),
-                                    );
-                                    let dstart = dresp.rect.center().x - (14.0 + 6.0 + dtw) * 0.5;
-                                    crate::svg_assets::paint_icon_at(
-                                        ui.ctx(),
-                                        ui.painter(),
-                                        egui::pos2(dstart + 7.0, dresp.rect.center().y),
-                                        14.0,
-                                        crate::svg_assets::UiIcon::Plus,
-                                        tokens.accent_ink,
-                                    );
-                                    ui.painter().text(
-                                        egui::pos2(dstart + 20.0, dresp.rect.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        dl_label,
-                                        dfont,
-                                        tokens.accent_ink,
-                                    );
-                                    if dresp.clicked() {
-                                        download_request = Some(book.clone());
-                                    }
-                                }
-                            });
-                        });
+                    app.ui_state.custom_discover_sources.push(CustomDiscoverSource {
+                        id: id.clone(),
+                        name: final_name,
+                        url: norm_url.clone(),
+                        language: language.clone(),
                     });
-                ui.add_space(10.0);
-            }
-            if has_more {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !is_searching,
-                            egui::Button::new(tr(app, "discover.loadMore", "Load more")),
-                        )
-                        .clicked()
-                    {
-                        load_more_clicked = true;
+                }
+                app.store.save_ui_state(&app.ui_state);
+                let target = ActiveSource::SavedCustom(id);
+                {
+                    let mut st = state_lock();
+                    st.active_source = target.clone();
+                    if st.custom_loaded_for == Some(ActiveSource::CustomUrl) {
+                        st.custom_loaded_for = Some(target.clone());
                     }
-                });
+                    st.custom_name.clear();
+                }
+                app.set_status(tr(app, "discover.customSourceSaved", "Custom source saved."));
+                if !offline_only && state_lock().custom_loaded_for.as_ref() != Some(&target) {
+                    custom_fetch_url = Some((norm_url, target));
+                }
             }
-            if !show_added_sidebar {
-                ui.add_space(12.0);
-                show_added_books_sidebar(
-                    app,
-                    ui,
-                    &tokens,
-                    &learning_language_now,
-                    &mut open_added_id,
-                    &mut remove_added_id,
-                );
+            Err(e) => {
+                state_lock().custom_error = e;
             }
-        });
-        });
-        if show_added_sidebar {
-            ui.add_space(14.0);
-            ui.vertical(|ui| {
-                ui.set_width(sidebar_w);
-                show_added_books_sidebar(
-                    app,
-                    ui,
-                    &tokens,
-                    &learning_language_now,
-                    &mut open_added_id,
-                    &mut remove_added_id,
-                );
-            });
         }
-    });
+    }
+
+    if let Some(rem_id) = remove_custom_source_id {
+        app.ui_state
+            .custom_discover_sources
+            .retain(|s| s.id != rem_id);
+        app.store.save_ui_state(&app.ui_state);
+        {
+            let mut st = state_lock();
+            st.confirm_remove_source_id = None;
+            st.active_source = ActiveSource::Wikipedia;
+            st.custom_results.clear();
+            st.custom_loaded_for = None;
+            st.custom_searched = false;
+            st.custom_error.clear();
+            st.selected.retain(|k| !k.starts_with("web:"));
+        }
+        app.set_status(tr(
+            app,
+            "discover.customSourceRemoved",
+            "Custom source removed.",
+        ));
+    }
+
+    if let Some((raw_url, target)) = custom_fetch_url {
+        if !offline_only {
+            if target == ActiveSource::YouTube {
+                let q = raw_url.trim().to_string();
+                if !q.is_empty() {
+                    start_custom_fetch(q, target, learning_language_now.clone());
+                }
+            } else {
+                match normalize_custom_url(&raw_url) {
+                    Ok(norm_url) => {
+                        start_custom_fetch(norm_url, target, learning_language_now.clone())
+                    }
+                    Err(e) => {
+                        let mut st = state_lock();
+                        st.custom_loaded_for = Some(target);
+                        st.custom_searched = true;
+                        st.custom_results.clear();
+                        st.custom_error = e;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((item, content, learning_language)) = add_inline_web {
+        if let Some(title) = insert_web_article(app, &item, content, &learning_language) {
+            app.set_status(format!(
+                "{}: {}",
+                tr(app, "toast.textAdded", "Text added to library").trim_end_matches('.'),
+                title
+            ));
+        }
+    }
+
     if let Some(id) = open_added_id {
         app.selected_text_id = Some(id);
         app.goto(View::Reader);
@@ -2737,6 +4335,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         app.store.remove_book_images(&id);
         crate::views::reader::invalidate_book_images(&id);
         app.data.remove_text(&id);
+        let removed_cues = app.ui_state.video_cues.remove(&id).is_some();
+        let removed_pos = app.ui_state.video_positions.remove(&id).is_some();
+        if removed_cues || removed_pos {
+            app.store.save_ui_state(&app.ui_state);
+        }
         if app.selected_text_id.as_deref() == Some(id.as_str()) {
             app.selected_text_id = None;
         }
@@ -2744,61 +4347,74 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         app.save();
         app.set_status(tr(app, "toast.userBookRemoved", "Book removed."));
     }
-
-    if load_more_clicked {
-        let (query, source, sort, gut_page, mw_page, mw_token, level) = {
-            let st = state_lock();
-            (
-                st.query.clone(),
-                st.source,
-                st.sort,
-                st.gut_page,
-                st.mw_page,
-                st.mw_continue_token.clone(),
-                st.level.clone(),
-            )
-        };
-        match source {
-            DiscoverSource::Gutenberg => start_search(
-                query,
-                language.clone(),
-                sort,
-                level,
-                gut_page.saturating_add(1),
-                true,
-            ),
-            DiscoverSource::Wikipedia => start_mediawiki_search(
-                query,
-                wiki_api_lang.clone(),
-                MediaWikiSource::Wikipedia,
-                sort,
-                mw_page.saturating_add(1),
-                mw_token,
-                true,
-            ),
-            DiscoverSource::Wikinews => start_mediawiki_search(
-                query,
-                wiki_api_lang.clone(),
-                MediaWikiSource::Wikinews,
-                sort,
-                mw_page.saturating_add(1),
-                mw_token,
-                true,
-            ),
-        }
+    if let Some((book, learning_language)) = download_mw_request {
+        let downloading_label = tr(app, "discover.downloading", "Downloading…");
+        start_mediawiki_download(book, learning_language, downloading_label);
     }
-    if let Some(book) = download_request {
-        start_download(book, learning_language_now.clone());
-    }
-    if let Some((book, learning_language)) = mw_download_request {
-        start_mediawiki_download(book, learning_language);
+    if let Some((item, learning_language)) = download_web_request {
+        let downloading_label = tr(app, "discover.downloading", "Downloading…");
+        start_web_download(item, learning_language, downloading_label);
     }
 }
 
+fn paint_meta_badge(ui: &mut egui::Ui, tokens: &crate::app::ThemeTokens, text: &str) {
+    egui::Frame::new()
+        .fill(tokens.accent.gamma_multiply(0.14))
+        .stroke(egui::Stroke::new(1.0, tokens.accent.gamma_multiply(0.35)))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(11.0).color(tokens.accent));
+        });
+}
+
+fn paint_add_button(
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+    app: &WordHunterApp,
+    enabled: bool,
+) -> bool {
+    let add_label = tr(app, "discover.add", "Add");
+    let afont = egui::FontId::proportional(14.0);
+    let atw = ui
+        .painter()
+        .layout_no_wrap(add_label.clone(), afont.clone(), tokens.accent_ink)
+        .size()
+        .x;
+    let btn_w = (atw + 40.0).max(96.0);
+    let aresp = ui.add_enabled(
+        enabled,
+        egui::Button::new("")
+            .fill(tokens.accent)
+            .min_size(egui::vec2(btn_w, 34.0)),
+    );
+    let astart = aresp.rect.center().x - (14.0 + 6.0 + atw) * 0.5;
+    crate::svg_assets::paint_icon_at(
+        ui.ctx(),
+        ui.painter(),
+        egui::pos2(astart + 7.0, aresp.rect.center().y),
+        14.0,
+        crate::svg_assets::UiIcon::Plus,
+        tokens.accent_ink,
+    );
+    ui.painter().text(
+        egui::pos2(astart + 20.0, aresp.rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        add_label,
+        afont,
+        tokens.accent_ink,
+    );
+    aresp.clicked()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn show_added_books_sidebar(
     app: &WordHunterApp,
     ui: &mut egui::Ui,
     tokens: &crate::app::ThemeTokens,
+    container_w: f32,
+    max_h: f32,
+    scrollable: bool,
     learning_language: &str,
     open_id: &mut Option<String>,
     remove_id: &mut Option<String>,
@@ -2813,27 +4429,29 @@ fn show_added_books_sidebar(
             let is_discover = t.gutenberg_id.is_some()
                 || matches!(
                     t.kind.to_ascii_lowercase().as_str(),
-                    "gutenberg" | "wikipedia" | "wikinews"
+                    "gutenberg" | "wikipedia" | "wikinews" | "web" | "youtube"
                 );
             lang_ok && is_discover
         })
         .collect();
     let confirm_id = state_lock().confirm_remove_id.clone();
+    let inner_w = (container_w - 30.0).max(160.0);
     egui::Frame::new()
         .fill(tokens.panel)
-        .stroke(crate::app::glass_card_stroke(&tokens))
-        .corner_radius(egui::CornerRadius::same(8))
+        .stroke(crate::app::glass_card_stroke(tokens))
+        .corner_radius(egui::CornerRadius::same(if tokens.glass { 10 } else { 8 }))
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.label(
-                egui::RichText::new(tr(app, "discover.infoHeading", "HOW IT WORKS"))
+                egui::RichText::new(tr(app, "discover.infoEyebrow", "How it works").to_uppercase())
                     .size(10.5)
                     .strong()
                     .color(tokens.muted),
             );
             ui.label(
-                egui::RichText::new(tr(app, "discover.addedHeading", "Your added books"))
+                egui::RichText::new(tr(app, "discover.infoHeading", "Your added books"))
                     .size(16.0)
                     .strong()
                     .font(crate::app::heading_font(16.0, &app.data.prefs.theme))
@@ -2841,96 +4459,132 @@ fn show_added_books_sidebar(
             );
             ui.add_space(6.0);
             if added.is_empty() {
-                ui.label(
-                    egui::RichText::new(tr(
-                        app,
-                        "discover.addedEmpty",
-                        "Books and articles you add appear here.",
-                    ))
-                    .small()
-                    .color(tokens.muted),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(tr(
+                            app,
+                            "discover.addedEmpty",
+                            "Articles and books you add appear here.",
+                        ))
+                        .small()
+                        .color(tokens.muted),
+                    )
+                    .wrap(),
                 );
                 return;
             }
-            egui::ScrollArea::vertical()
-                .id_salt("discover-added-sidebar-scroll")
-                .max_height(460.0)
-                .show(ui, |ui| {
-                    for doc in &added {
-                        let armed = confirm_id.as_deref() == Some(doc.id.as_str());
-                        egui::Frame::new()
-                            .fill(tokens.panel_strong)
-                            .stroke(crate::app::glass_card_stroke(&tokens))
-                            .corner_radius(egui::CornerRadius::same(6))
-                            .inner_margin(egui::Margin::same(8))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    if app.data.prefs.show_covers
-                                        && !doc.cover_url.trim().is_empty()
-                                    {
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(34.0, 48.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        crate::views::flashcards::paint_cover_image(
-                                            ui,
-                                            &doc.cover_url,
-                                            rect,
-                                        );
-                                        ui.add_space(6.0);
-                                    }
-                                    ui.vertical(|ui| {
+            let item_outer_w = if scrollable {
+                (inner_w - 12.0).max(140.0)
+            } else {
+                inner_w
+            };
+            let item_inner_w = (item_outer_w - 18.0).max(120.0);
+            let mut render_items = |ui: &mut egui::Ui| {
+                for doc in &added {
+                    let armed = confirm_id.as_deref() == Some(doc.id.as_str());
+                    let has_cover =
+                        app.data.prefs.show_covers && !doc.cover_url.trim().is_empty();
+                    egui::Frame::new()
+                        .fill(tokens.panel_strong)
+                        .stroke(crate::app::glass_card_stroke(tokens))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(item_inner_w);
+                            ui.set_max_width(item_inner_w);
+                            ui.horizontal_top(|ui| {
+                                let gap = ui.spacing().item_spacing.x;
+                                let cover_space = if has_cover {
+                                    34.0 + 6.0 + gap
+                                } else {
+                                    0.0
+                                };
+                                let text_w = (item_inner_w - cover_space).max(80.0);
+                                if has_cover {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(34.0, 48.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    crate::views::flashcards::paint_cover_image(
+                                        ui,
+                                        &doc.cover_url,
+                                        rect,
+                                    );
+                                    ui.add_space(6.0);
+                                }
+                                ui.vertical(|ui| {
+                                    ui.set_width(text_w);
+                                    ui.set_max_width(text_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&doc.title)
+                                                .strong()
+                                                .small()
+                                                .color(tokens.ink),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if !doc.author.trim().is_empty() {
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(&doc.title)
-                                                    .strong()
-                                                    .small()
-                                                    .color(tokens.ink),
-                                            )
-                                            .truncate(),
-                                        );
-                                        if !doc.author.trim().is_empty() {
-                                            ui.label(
                                                 egui::RichText::new(&doc.author)
                                                     .size(11.0)
                                                     .color(tokens.muted),
-                                            );
-                                        }
-                                        ui.horizontal(|ui| {
-                                            if armed {
-                                                if ui
-                                                    .small_button(
-                                                        egui::RichText::new("Confirm")
-                                                            .color(tokens.red),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    *remove_id = Some(doc.id.clone());
-                                                }
-                                                if ui.small_button("Cancel").clicked() {
-                                                    state_lock().confirm_remove_id = None;
-                                                }
-                                            } else {
-                                                if ui.small_button("Open").clicked() {
-                                                    *open_id = Some(doc.id.clone());
-                                                }
-                                                if ui
-                                                    .small_button(
-                                                        egui::RichText::new("Remove")
-                                                            .color(tokens.red),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    state_lock().confirm_remove_id =
-                                                        Some(doc.id.clone());
-                                                }
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if armed {
+                                            if ui
+                                                .small_button(
+                                                    egui::RichText::new(tr_confirm(app))
+                                                        .color(tokens.red),
+                                                )
+                                                .clicked()
+                                            {
+                                                *remove_id = Some(doc.id.clone());
                                             }
-                                        });
+                                            if ui.small_button(tr_cancel(app)).clicked() {
+                                                state_lock().confirm_remove_id = None;
+                                            }
+                                        } else {
+                                            if ui
+                                                .small_button(tr(app, "discover.open", "Open"))
+                                                .clicked()
+                                            {
+                                                *open_id = Some(doc.id.clone());
+                                            }
+                                            if ui
+                                                .small_button(
+                                                    egui::RichText::new(tr(
+                                                        app,
+                                                        "discover.remove",
+                                                        "Remove",
+                                                    ))
+                                                    .color(tokens.red),
+                                                )
+                                                .clicked()
+                                            {
+                                                state_lock().confirm_remove_id =
+                                                    Some(doc.id.clone());
+                                            }
+                                        }
                                     });
                                 });
                             });
-                        ui.add_space(6.0);
-                    }
-                });
+                        });
+                    ui.add_space(6.0);
+                }
+            };
+            if scrollable {
+                egui::ScrollArea::vertical()
+                    .id_salt("discover-added-sidebar-scroll")
+                    .max_height((max_h - 110.0).max(160.0))
+                    .show(ui, render_items);
+            } else {
+                render_items(ui);
+            }
         });
 }

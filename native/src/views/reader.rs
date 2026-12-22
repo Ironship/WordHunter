@@ -199,6 +199,8 @@ pub struct ReaderState {
     last_viewport_height: f32,
     /// Whether the desktop right-column keyboard shortcuts card is expanded.
     pub shortcuts_expanded: bool,
+    /// User explicitly collapsed the Keyboard Shortcuts card while no word was selected.
+    pub shortcuts_collapsed_empty: bool,
     /// Guard for optional `WORDHUNTER_NATIVE_SELECT_FIRST_WORD=1` screenshot helper.
     auto_selected_initial: bool,
     /// Bookmarks modal dialog (classic `#reader-bookmarks-dialog` parity).
@@ -261,6 +263,19 @@ pub struct ReaderState {
     pub long_press_fired: bool,
     /// Smoothly animated Pocket Word Sheet height fraction.
     pub pocket_sheet_frac_anim: crate::anim::Tween,
+    /// Synchronized YouTube video player UI state.
+    pub video_auto_follow: bool,
+    pub video_size_mode: u8,
+    pub video_last_follow_para: Option<usize>,
+    pub video_last_saved_pos: f64,
+    pub video_scrub_draft: Option<f64>,
+    pub video_last_id: Option<String>,
+    video_sub_fetch_rx: Option<
+        mpsc::Receiver<(
+            String,
+            Result<crate::import_formats::YtFetchedVideo, String>,
+        )>,
+    >,
 }
 
 impl ReaderState {
@@ -445,6 +460,7 @@ impl Default for ReaderState {
             scroll_compensation_dy: 0.0,
             last_viewport_height: 500.0,
             shortcuts_expanded: false,
+            shortcuts_collapsed_empty: false,
             auto_selected_initial: false,
             bookmarks_modal_open: false,
             bookmark_pending_pos: None,
@@ -489,6 +505,13 @@ impl Default for ReaderState {
             last_scrolled_sub_frac: 0.0,
             long_press_fired: false,
             pocket_sheet_frac_anim: crate::anim::Tween::new(0.44),
+            video_auto_follow: true,
+            video_size_mode: 0,
+            video_last_follow_para: None,
+            video_last_saved_pos: -1.0,
+            video_scrub_draft: None,
+            video_last_id: None,
+            video_sub_fetch_rx: None,
         }
     }
 }
@@ -560,6 +583,7 @@ struct ParaLayoutKey {
     wrap_width_q: i32,
     font_size_bits: u32,
     font_family_id: u8,
+    text_smoothing_id: u8,
     line_height_bits: u32,
     justify: bool,
     pdf_segment_range: Option<(usize, usize)>,
@@ -3523,6 +3547,146 @@ fn paint_pdf_icon_btn(
     resp.on_hover_text(hover)
 }
 
+fn measure_pager_metrics(
+    ui: &egui::Ui,
+    total_pages: u32,
+    btn_w: f32,
+    input_w: f32,
+    label_size: f32,
+    gap: f32,
+) -> (String, egui::FontId, f32, f32) {
+    let total_text = format!("/ {total_pages}");
+    let label_font = egui::FontId::proportional(label_size);
+    let total_text_w = ui
+        .painter()
+        .layout_no_wrap(total_text.clone(), label_font.clone(), egui::Color32::WHITE)
+        .size()
+        .x
+        .ceil();
+    let total_w = btn_w + gap + input_w + gap + total_text_w + gap + btn_w;
+    (total_text, label_font, total_text_w, total_w)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pager_controls(
+    ui: &mut egui::Ui,
+    current_page: u32,
+    total_pages: u32,
+    tokens: &crate::app::ThemeTokens,
+    prev_tip: &str,
+    next_tip: &str,
+    page_input_focus_pending: &mut bool,
+    row_h: f32,
+    btn_w: f32,
+    input_w: f32,
+    icon_size: f32,
+    label_size: f32,
+    gap: f32,
+    corner_radius: egui::CornerRadius,
+) -> Option<u32> {
+    if total_pages <= 1 {
+        return None;
+    }
+    let mut goto_page: Option<u32> = None;
+    let mut page_num = current_page as i64;
+    let (total_text, label_font, total_text_w, total_w) =
+        measure_pager_metrics(ui, total_pages, btn_w, input_w, label_size, gap);
+    ui.allocate_ui_with_layout(
+        egui::vec2(total_w, row_h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(gap, 0.0);
+            ui.spacing_mut().button_padding = egui::vec2(4.0, 0.0);
+            ui.spacing_mut().interact_size.y = row_h;
+            ui.visuals_mut().widgets.inactive.corner_radius = corner_radius;
+            ui.visuals_mut().widgets.hovered.corner_radius = corner_radius;
+            ui.visuals_mut().widgets.active.corner_radius = corner_radius;
+
+            let prev_enabled = current_page > 1;
+            let prev_btn = ui
+                .add_enabled(
+                    prev_enabled,
+                    egui::Button::new("")
+                        .min_size(egui::vec2(btn_w, row_h))
+                        .corner_radius(corner_radius)
+                        .fill(crate::app::glass_control_fill(tokens, false, false))
+                        .stroke(crate::app::glass_control_stroke(tokens, false, false)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(prev_tip);
+            crate::svg_assets::paint_icon_at(
+                ui.ctx(),
+                ui.painter(),
+                prev_btn.rect.center(),
+                icon_size,
+                crate::svg_assets::UiIcon::ChevronLeft,
+                if prev_enabled {
+                    tokens.ink
+                } else {
+                    tokens.muted.gamma_multiply(0.45)
+                },
+            );
+            if prev_btn.clicked() {
+                goto_page = Some(current_page.saturating_sub(1).max(1));
+            }
+
+            let focus_pending = std::mem::take(page_input_focus_pending);
+            let drag_resp = ui.add_sized(
+                egui::vec2(input_w, row_h),
+                egui::DragValue::new(&mut page_num)
+                    .range(1..=total_pages as i64)
+                    .speed(0.0),
+            );
+            if focus_pending {
+                drag_resp.request_focus();
+            }
+            if drag_resp.changed() {
+                goto_page = Some((page_num.clamp(1, total_pages as i64)) as u32);
+            }
+
+            let (lbl_rect, _) =
+                ui.allocate_exact_size(egui::vec2(total_text_w, row_h), egui::Sense::hover());
+            ui.painter().text(
+                lbl_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                total_text,
+                label_font,
+                tokens.muted,
+            );
+
+            let next_enabled = current_page < total_pages;
+            let next_btn = ui
+                .add_enabled(
+                    next_enabled,
+                    egui::Button::new("")
+                        .min_size(egui::vec2(btn_w, row_h))
+                        .corner_radius(corner_radius)
+                        .fill(crate::app::glass_control_fill(tokens, false, false))
+                        .stroke(crate::app::glass_control_stroke(tokens, false, false)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(next_tip);
+            crate::svg_assets::paint_icon_at(
+                ui.ctx(),
+                ui.painter(),
+                next_btn.rect.center(),
+                icon_size,
+                crate::svg_assets::UiIcon::ChevronRight,
+                if next_enabled {
+                    tokens.ink
+                } else {
+                    tokens.muted.gamma_multiply(0.45)
+                },
+            );
+            if next_btn.clicked() {
+                goto_page = Some((current_page + 1).min(total_pages));
+            }
+        },
+    );
+    goto_page
+}
+
+
 /// Shared centered PDF page pagination footer (`‹ [1] / 260 ›`) used by both
 /// PDF OCR overlay mode and PDF text-only mode.
 fn show_pdf_pagination_footer(
@@ -3537,66 +3701,627 @@ fn show_pdf_pagination_footer(
     if total_pages <= 1 {
         return None;
     }
+    let row_h = 28.0;
+    let btn_w = 32.0;
+    let input_w = if total_pages >= 1000 { 54.0 } else { 46.0 };
+    let icon_size = 13.5;
+    let label_size = 12.5;
+    let gap = 6.0;
+    let radius = egui::CornerRadius::same(if tokens.glass { 8 } else { 7 });
+    let (_, _, _, ctrl_w) =
+        measure_pager_metrics(ui, total_pages, btn_w, input_w, label_size, gap);
     let mut goto_page: Option<u32> = None;
-    let mut page_num = current_page as i64;
     ui.add_space(4.0);
     ui.separator();
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        let ctrl_w = 158.0_f32;
         let pad = ((ui.available_width() - ctrl_w) * 0.5).max(0.0);
         if pad > 0.0 {
             ui.add_space(pad);
         }
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let prev_btn = ui
-            .add_enabled(
-                current_page > 1,
-                egui::Button::new(egui::RichText::new("‹").size(15.0).color(tokens.ink))
-                    .min_size(egui::vec2(32.0, 28.0))
-                    .corner_radius(egui::CornerRadius::same(if tokens.glass { 8 } else { 7 }))
-                    .fill(crate::app::glass_control_fill(tokens, false, false))
-                    .stroke(crate::app::glass_control_stroke(tokens, false, false)),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(prev_tip);
-        if prev_btn.clicked() {
-            goto_page = Some(current_page.saturating_sub(1).max(1));
-        }
-        let focus_pending = std::mem::take(page_input_focus_pending);
-        let drag_resp = ui.add_sized(
-            egui::vec2(46.0, 28.0),
-            egui::DragValue::new(&mut page_num)
-                .range(1..=total_pages as i64)
-                .speed(0.0),
+        goto_page = render_pager_controls(
+            ui,
+            current_page,
+            total_pages,
+            tokens,
+            prev_tip,
+            next_tip,
+            page_input_focus_pending,
+            row_h,
+            btn_w,
+            input_w,
+            icon_size,
+            label_size,
+            gap,
+            radius,
         );
-        if focus_pending {
-            drag_resp.request_focus();
-        }
-        if drag_resp.changed() {
-            goto_page = Some((page_num.clamp(1, total_pages as i64)) as u32);
-        }
-        ui.label(
-            egui::RichText::new(format!("/ {total_pages}"))
-                .small()
-                .color(tokens.muted),
-        );
-        let next_btn = ui
-            .add_enabled(
-                current_page < total_pages,
-                egui::Button::new(egui::RichText::new("›").size(15.0).color(tokens.ink))
-                    .min_size(egui::vec2(32.0, 28.0))
-                    .corner_radius(egui::CornerRadius::same(if tokens.glass { 8 } else { 7 }))
-                    .fill(crate::app::glass_control_fill(tokens, false, false))
-                    .stroke(crate::app::glass_control_stroke(tokens, false, false)),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(next_tip);
-        if next_btn.clicked() {
-            goto_page = Some((current_page + 1).min(total_pages));
-        }
     });
     goto_page
+}
+
+
+/// Ultra-compact right-aligned pager (`‹ [6] / 260 ›`) placed inside the
+/// existing `Text [Ctrl+B]` top row so it adds 0 px of vertical height.
+fn show_compact_top_pager(
+    ui: &mut egui::Ui,
+    current_page: u32,
+    total_pages: u32,
+    tokens: &crate::app::ThemeTokens,
+    prev_tip: &str,
+    next_tip: &str,
+    page_input_focus_pending: &mut bool,
+) -> Option<u32> {
+    if total_pages <= 1 {
+        return None;
+    }
+    let row_h = 24.0;
+    let btn_w = 24.0;
+    let input_w = if total_pages >= 1000 { 48.0 } else { 40.0 };
+    let icon_size = 12.0;
+    let label_size = 12.0;
+    let gap = 5.0;
+    let radius = egui::CornerRadius::same(if tokens.glass { 6 } else { 5 });
+    let mut goto_page: Option<u32> = None;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        goto_page = render_pager_controls(
+            ui,
+            current_page,
+            total_pages,
+            tokens,
+            prev_tip,
+            next_tip,
+            page_input_focus_pending,
+            row_h,
+            btn_w,
+            input_w,
+            icon_size,
+            label_size,
+            gap,
+            radius,
+        );
+    });
+    goto_page
+}
+
+fn reader_tr(app: &WordHunterApp, key: &str, fallback: &str) -> String {
+    let s = app.t(key);
+    if s == key {
+        fallback.to_string()
+    } else {
+        s
+    }
+}
+
+fn format_video_time(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_embedded_video_panel(
+    app: &mut WordHunterApp,
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+    video_id: &str,
+    text_id: &str,
+    thumb_url: &str,
+    saved_pos: f64,
+    fallback_dur: f64,
+    avail_h: f32,
+    needs_subs: bool,
+    lang: &str,
+) -> crate::video_player::VideoSnapshot {
+    let tex_id = crate::video_player::poll_and_update_texture(ui.ctx(), video_id);
+    let snap = crate::video_player::snapshot(video_id, saved_pos);
+    let effective_dur = snap.duration_secs.max(fallback_dur);
+    let collapsed = app.ui_state.video_player_collapsed;
+    let fetching_subs = app.reader.video_sub_fetch_rx.is_some();
+
+    let radius = egui::CornerRadius::same(if tokens.glass { 10 } else { 8 });
+    let frame_fill = crate::app::glass_subpanel_fill(tokens);
+    let frame_stroke = crate::app::glass_card_stroke(tokens);
+
+    let mut toggle_collapse = false;
+    let mut cycle_size = false;
+    let mut fetch_subs_clicked = false;
+    let mut open_external = false;
+    let mut toggle_play = false;
+    let mut seek_to: Option<f64> = None;
+    let mut next_speed: Option<f32> = None;
+    let mut toggle_mute = false;
+    let mut toggle_follow = false;
+
+    let size_label = match app.reader.video_size_mode {
+        1 => "L",
+        2 => "S",
+        _ => "M",
+    };
+    let mode_cap_h = match app.reader.video_size_mode {
+        1 => 360.0_f32,
+        2 => 175.0_f32,
+        _ => 250.0_f32,
+    };
+    let max_stage_h = (avail_h * 0.44).clamp(140.0, 380.0).min(mode_cap_h);
+    let avail_w = ui.available_width().max(220.0);
+
+    egui::Frame::new()
+        .fill(frame_fill)
+        .stroke(frame_stroke)
+        .corner_radius(radius)
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width((avail_w - 22.0).max(200.0));
+            ui.set_max_width((avail_w - 22.0).max(200.0));
+
+            // Compact header bar
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                egui::Frame::new()
+                    .fill(tokens.accent.gamma_multiply(0.18))
+                    .stroke(egui::Stroke::new(1.0, tokens.accent.gamma_multiply(0.55)))
+                    .corner_radius(egui::CornerRadius::same(5))
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("YouTube")
+                                .size(11.0)
+                                .strong()
+                                .color(tokens.accent),
+                        );
+                    });
+                let toggle_lbl = if collapsed {
+                    reader_tr(app, "reader.videoShow", "Show video")
+                } else {
+                    reader_tr(app, "reader.videoHide", "Hide video")
+                };
+                if ui
+                    .small_button(format!(
+                        "{} {toggle_lbl}",
+                        if collapsed { "▾" } else { "▴" }
+                    ))
+                    .clicked()
+                {
+                    toggle_collapse = true;
+                }
+                if snap.playing {
+                    ui.label(
+                        egui::RichText::new(format_video_time(snap.position_secs))
+                            .size(11.5)
+                            .color(tokens.muted),
+                    );
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui
+                        .small_button(format!(
+                            "{} ↗",
+                            reader_tr(app, "reader.videoOpenExternal", "Open on YouTube")
+                        ))
+                        .clicked()
+                    {
+                        open_external = true;
+                    }
+                    if needs_subs || fetching_subs {
+                        let sub_lbl = if fetching_subs {
+                            reader_tr(app, "reader.videoFetchingSubs", "Fetching subtitles…")
+                        } else {
+                            reader_tr(app, "reader.videoFetchSubs", "Fetch subtitles")
+                        };
+                        if ui
+                            .add_enabled(
+                                !fetching_subs,
+                                egui::Button::new(
+                                    egui::RichText::new(sub_lbl)
+                                        .size(11.5)
+                                        .color(tokens.accent_ink),
+                                )
+                                .fill(tokens.accent)
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .min_size(egui::vec2(0.0, 22.0)),
+                            )
+                            .clicked()
+                        {
+                            fetch_subs_clicked = true;
+                        }
+                    }
+                    if !collapsed && !snap.ffmpeg_missing {
+                        if ui
+                            .small_button(format!("{size_label}"))
+                            .on_hover_text("S / M / L")
+                            .clicked()
+                        {
+                            cycle_size = true;
+                        }
+                    }
+                });
+            });
+
+            if !collapsed {
+                ui.add_space(6.0);
+                let aspect = snap.aspect.clamp(0.5, 3.0);
+                let stage_max_w = (ui.available_width() - 4.0).max(180.0);
+                let mut stage_h = max_stage_h;
+                let mut stage_w = stage_h * aspect;
+                if stage_w > stage_max_w {
+                    stage_w = stage_max_w;
+                    stage_h = (stage_w / aspect).max(120.0);
+                }
+                let pad_x = ((stage_max_w - stage_w) * 0.5).max(0.0);
+                ui.horizontal(|ui| {
+                    if pad_x > 0.0 {
+                        ui.add_space(pad_x);
+                    }
+                    let (stage_rect, stage_resp) = ui.allocate_exact_size(
+                        egui::vec2(stage_w, stage_h),
+                        egui::Sense::click(),
+                    );
+                    let stage_rad = egui::CornerRadius::same(8);
+                    ui.painter()
+                        .rect_filled(stage_rect, stage_rad, egui::Color32::from_rgb(10, 14, 20));
+                    if let Some(tid) = tex_id {
+                        ui.painter().image(
+                            tid,
+                            stage_rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                    } else {
+                        crate::views::flashcards::paint_cover_image(ui, thumb_url, stage_rect);
+                        ui.painter().rect_filled(
+                            stage_rect,
+                            stage_rad,
+                            egui::Color32::from_black_alpha(96),
+                        );
+                    }
+                    ui.painter().rect_stroke(
+                        stage_rect,
+                        stage_rad,
+                        crate::app::glass_card_stroke(tokens),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    // Centered play / loading overlay when not actively rendering live video.
+                    if snap.loading {
+                        let pill_rect = egui::Rect::from_center_size(
+                            stage_rect.center(),
+                            egui::vec2(180.0, 34.0),
+                        );
+                        ui.painter().rect_filled(
+                            pill_rect,
+                            egui::CornerRadius::same(17),
+                            egui::Color32::from_black_alpha(180),
+                        );
+                        ui.painter().text(
+                            pill_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            reader_tr(app, "reader.videoLoading", "Loading video stream…"),
+                            egui::FontId::proportional(12.5),
+                            egui::Color32::WHITE,
+                        );
+                    } else if !snap.playing {
+                        let center = stage_rect.center();
+                        let circle_r = if stage_resp.hovered() { 29.0 } else { 26.0 };
+                        ui.painter().circle_filled(
+                            center,
+                            circle_r,
+                            if stage_resp.hovered() {
+                                tokens.accent
+                            } else {
+                                egui::Color32::from_black_alpha(175)
+                            },
+                        );
+                        ui.painter().circle_stroke(
+                            center,
+                            circle_r,
+                            egui::Stroke::new(1.5, egui::Color32::from_white_alpha(190)),
+                        );
+                        crate::svg_assets::paint_icon_at(
+                            ui.ctx(),
+                            ui.painter(),
+                            center + egui::vec2(1.5, 0.0),
+                            20.0,
+                            crate::svg_assets::UiIcon::Play,
+                            if stage_resp.hovered() {
+                                tokens.accent_ink
+                            } else {
+                                egui::Color32::WHITE
+                            },
+                        );
+                    }
+
+                    // Bottom status pill for errors or missing ffmpeg.
+                    let notice = if snap.ffmpeg_missing {
+                        Some(reader_tr(
+                            app,
+                            "reader.videoFfmpegMissing",
+                            "Install ffmpeg to play YouTube video inline.",
+                        ))
+                    } else {
+                        snap.error.clone()
+                    };
+                    if let Some(msg) = notice {
+                        let bar_rect = egui::Rect::from_min_max(
+                            egui::pos2(stage_rect.min.x + 8.0, stage_rect.max.y - 30.0),
+                            egui::pos2(stage_rect.max.x - 8.0, stage_rect.max.y - 6.0),
+                        );
+                        ui.painter().rect_filled(
+                            bar_rect,
+                            egui::CornerRadius::same(6),
+                            egui::Color32::from_black_alpha(200),
+                        );
+                        ui.painter().text(
+                            bar_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            msg,
+                            egui::FontId::proportional(11.0),
+                            egui::Color32::from_rgb(255, 210, 160),
+                        );
+                    }
+
+                    if stage_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        if snap.ffmpeg_missing {
+                            open_external = true;
+                        } else {
+                            toggle_play = true;
+                        }
+                    }
+                });
+
+                // Transport controls bar (desktop with ffmpeg)
+                if !snap.ffmpeg_missing {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let play_tip = if snap.playing {
+                            reader_tr(app, "reader.videoPause", "Pause")
+                        } else {
+                            reader_tr(app, "reader.videoPlay", "Play")
+                        };
+                        let play_btn = ui
+                            .add(
+                                egui::Button::new("")
+                                    .min_size(egui::vec2(28.0, 24.0))
+                                    .fill(tokens.accent)
+                                    .corner_radius(egui::CornerRadius::same(6)),
+                            )
+                            .on_hover_text(play_tip);
+                        crate::svg_assets::paint_icon_at(
+                            ui.ctx(),
+                            ui.painter(),
+                            play_btn.rect.center(),
+                            13.0,
+                            if snap.playing {
+                                crate::svg_assets::UiIcon::Pause
+                            } else {
+                                crate::svg_assets::UiIcon::Play
+                            },
+                            tokens.accent_ink,
+                        );
+                        if play_btn.clicked() {
+                            toggle_play = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("−5s").size(11.0))
+                                    .min_size(egui::vec2(34.0, 24.0)),
+                            )
+                            .on_hover_text(reader_tr(app, "reader.videoBack5s", "Back 5s"))
+                            .clicked()
+                        {
+                            seek_to = Some((snap.position_secs - 5.0).max(0.0));
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("+5s").size(11.0))
+                                    .min_size(egui::vec2(34.0, 24.0)),
+                            )
+                            .on_hover_text(reader_tr(app, "reader.videoFwd5s", "Forward 5s"))
+                            .clicked()
+                        {
+                            let cap = if effective_dur > 0.0 {
+                                effective_dur
+                            } else {
+                                snap.position_secs + 5.0
+                            };
+                            seek_to = Some((snap.position_secs + 5.0).min(cap));
+                        }
+
+                        let time_text = if effective_dur > 0.0 {
+                            format!(
+                                "{} / {}",
+                                format_video_time(
+                                    app.reader.video_scrub_draft.unwrap_or(snap.position_secs)
+                                ),
+                                format_video_time(effective_dur)
+                            )
+                        } else {
+                            format_video_time(
+                                app.reader.video_scrub_draft.unwrap_or(snap.position_secs),
+                            )
+                        };
+                        ui.label(
+                            egui::RichText::new(time_text)
+                                .size(11.5)
+                                .color(tokens.muted),
+                        );
+
+                        let speed_lbl = format!("{:.2}×", snap.speed)
+                            .replace(".00×", "×")
+                            .replace(".50×", ".5×");
+                        let right_reserve = 190.0_f32;
+                        let slider_w = (ui.available_width() - right_reserve).max(70.0);
+                        let dur_max = effective_dur.max(1.0);
+                        let mut draft_pos = app
+                            .reader
+                            .video_scrub_draft
+                            .unwrap_or(snap.position_secs)
+                            .clamp(0.0, dur_max);
+                        let slider_resp = ui.add_sized(
+                            egui::vec2(slider_w, 22.0),
+                            egui::Slider::new(&mut draft_pos, 0.0..=dur_max).show_value(false),
+                        );
+                        if slider_resp.dragged() {
+                            app.reader.video_scrub_draft = Some(draft_pos);
+                        }
+                        if slider_resp.drag_stopped()
+                            || (slider_resp.clicked() && !slider_resp.dragged())
+                        {
+                            seek_to = Some(draft_pos);
+                            app.reader.video_scrub_draft = None;
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let follow = app.reader.video_auto_follow;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(reader_tr(
+                                            app,
+                                            "reader.videoAutoFollow",
+                                            "Auto-follow",
+                                        ))
+                                        .size(11.0)
+                                        .color(if follow {
+                                            tokens.accent
+                                        } else {
+                                            tokens.muted
+                                        }),
+                                    )
+                                    .fill(if follow {
+                                        tokens.accent.gamma_multiply(0.16)
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    })
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        if follow {
+                                            tokens.accent.gamma_multiply(0.55)
+                                        } else {
+                                            tokens.line
+                                        },
+                                    ))
+                                    .corner_radius(egui::CornerRadius::same(10))
+                                    .min_size(egui::vec2(0.0, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                toggle_follow = true;
+                            }
+                            let mute_btn = ui
+                                .add(
+                                    egui::Button::new("")
+                                        .min_size(egui::vec2(26.0, 22.0))
+                                        .corner_radius(egui::CornerRadius::same(6)),
+                                )
+                                .on_hover_text(if snap.muted { "Unmute" } else { "Mute" });
+                            crate::svg_assets::paint_icon_at(
+                                ui.ctx(),
+                                ui.painter(),
+                                mute_btn.rect.center(),
+                                13.5,
+                                if snap.muted {
+                                    crate::svg_assets::UiIcon::VolumeOff
+                                } else {
+                                    crate::svg_assets::UiIcon::Speaker
+                                },
+                                if snap.muted { tokens.red } else { tokens.ink },
+                            );
+                            if mute_btn.clicked() {
+                                toggle_mute = true;
+                            }
+                            if ui
+                                .small_button(speed_lbl)
+                                .on_hover_text(reader_tr(
+                                    app,
+                                    "reader.videoSpeed",
+                                    "Playback speed",
+                                ))
+                                .clicked()
+                            {
+                                let next = if snap.speed < 0.9 {
+                                    1.0
+                                } else if snap.speed < 1.15 {
+                                    1.25
+                                } else if snap.speed < 1.4 {
+                                    1.5
+                                } else {
+                                    0.75
+                                };
+                                next_speed = Some(next);
+                            }
+                        });
+                    });
+                }
+            }
+        });
+
+    if toggle_collapse {
+        app.ui_state.video_player_collapsed = !collapsed;
+        app.store.save_ui_state(&app.ui_state);
+    }
+    if cycle_size {
+        app.reader.video_size_mode = (app.reader.video_size_mode + 1) % 3;
+    }
+    if toggle_follow {
+        app.reader.video_auto_follow = !app.reader.video_auto_follow;
+    }
+    if toggle_mute {
+        crate::video_player::toggle_mute();
+    }
+    if let Some(sp) = next_speed {
+        crate::video_player::set_speed(ui.ctx(), video_id, sp);
+    }
+    if let Some(target) = seek_to {
+        crate::video_player::seek(ui.ctx(), video_id, target);
+        app.ui_state
+            .video_positions
+            .insert(text_id.to_string(), target);
+        app.store.save_ui_state(&app.ui_state);
+        app.reader.video_last_saved_pos = target;
+    }
+    if toggle_play {
+        crate::video_player::toggle_play_pause(ui.ctx(), video_id, saved_pos);
+    }
+    if open_external {
+        let t_secs = snap.position_secs.floor() as u64;
+        let url = if t_secs > 2 {
+            format!("https://www.youtube.com/watch?v={video_id}&t={t_secs}s")
+        } else {
+            crate::import_formats::canonical_youtube_watch_url(video_id)
+        };
+        open_url(&url);
+    }
+    if fetch_subs_clicked && app.reader.video_sub_fetch_rx.is_none() {
+        let watch_url = crate::import_formats::canonical_youtube_watch_url(video_id);
+        let pref_lang = lang.to_string();
+        let tid = text_id.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.reader.video_sub_fetch_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res =
+                crate::import_formats::fetch_youtube_video_with_captions(&watch_url, &pref_lang);
+            let _ = tx.send((tid, res));
+        });
+        app.set_status(reader_tr(
+            app,
+            "reader.videoFetchingSubs",
+            "Fetching subtitles…",
+        ));
+    }
+
+    snap
 }
 
 enum PdfToolbarAction {
@@ -3643,7 +4368,11 @@ fn show_pdf_ocr_viewer(
     zoom_reset_label: &str,
     show_text_label: &str,
     playback_follow_changed: bool,
-) -> (Option<egui::Rect>, Option<PdfToolbarAction>, bool) {
+    pdf_page_total: u32,
+    prev_page_tip: &str,
+    next_page_tip: &str,
+    page_input_focus_pending: &mut bool,
+) -> (Option<egui::Rect>, Option<PdfToolbarAction>, bool, Option<u32>) {
     let stage_w = (ui.available_width() - 24.0).max(240.0);
     let zoom = (*pdf_zoom as f32).clamp(PDF_ZOOM_MIN as f32, PDF_ZOOM_MAX as f32);
     let ppp = ui.ctx().pixels_per_point();
@@ -3700,6 +4429,7 @@ fn show_pdf_ocr_viewer(
         scroll_area = scroll_area.vertical_scroll_offset(off.max(0.0));
     }
     let mut playback_followed = false;
+    let mut pdf_footer_goto: Option<u32> = None;
     let out = scroll_area.show(ui, |ui| {
         ui.add_space(10.0);
         if let Some(texture) = &texture {
@@ -3911,6 +4641,17 @@ fn show_pdf_ocr_viewer(
                 ui.spinner();
             });
         }
+        if pdf_page_total > 1 {
+            pdf_footer_goto = show_pdf_pagination_footer(
+                ui,
+                current,
+                pdf_page_total,
+                tokens,
+                prev_page_tip,
+                next_page_tip,
+                page_input_focus_pending,
+            );
+        }
         ui.add_space(16.0);
     });
     let viewport_rect = out.inner_rect;
@@ -4052,7 +4793,7 @@ fn show_pdf_ocr_viewer(
                     });
                 });
         });
-    (Some(viewport_rect), action, playback_followed)
+    (Some(viewport_rect), action, playback_followed, pdf_footer_goto)
 }
 
 /// Reset the OCR correction dialog state (save / cancel / window ×);
@@ -7125,8 +7866,199 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 let mut pdf_segment_range: Option<
                                     (usize, usize),
                                 > = None;
-                                // Desktop grouped 1-row toolbar + Find bar + 2-line .reader-meta
+                                let pdf_page_total = pdf_total_pages(&content);
+                                let mut current_pdf_page = self::current_pdf_page(
+                                    app,
+                                    &text_id,
+                                    &content,
+                                    pdf_page_total,
+                                );
+                                let page_prev_tip = app.t("reader.prevPageTitle");
+                                let page_next_tip = app.t("reader.nextPageTitle");
+                                let is_youtube_doc = !is_pdf_source
+                                    && (crate::import_formats::extract_youtube_video_id(
+                                        &source_url,
+                                    )
+                                    .is_some()
+                                        || crate::import_formats::extract_youtube_video_id(
+                                            &page_url,
+                                        )
+                                        .is_some()
+                                        || crate::import_formats::extract_youtube_video_id(
+                                            content,
+                                        )
+                                        .is_some());
+                                // Desktop collapsible grouped 1-row toolbar + Find bar + compact .reader-meta
                                 if !compact_reader {
+                                    let header_collapsed =
+                                        app.ui_state.reader_header_collapsed && !focus_mode;
+                                    let mut top_goto_pdf: Option<u32> = None;
+                                    let mut top_goto_word: Option<usize> = None;
+                                    if header_collapsed {
+                                        let show_bar_tip = reader_tr(
+                                            app,
+                                            "reader.showHeader",
+                                            "Show reader bar",
+                                        );
+                                        let mut expand_header = false;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let exp_btn = ui
+                                                .add(
+                                                    egui::Button::new("")
+                                                        .min_size(egui::vec2(22.0, 20.0))
+                                                        .corner_radius(egui::CornerRadius::same(5)),
+                                                )
+                                                .on_hover_text(&show_bar_tip);
+                                            crate::svg_assets::paint_icon_at(
+                                                ui.ctx(),
+                                                ui.painter(),
+                                                exp_btn.rect.center(),
+                                                12.0,
+                                                crate::svg_assets::UiIcon::ChevronDown,
+                                                theme_tokens.muted,
+                                            );
+                                            if exp_btn.clicked() {
+                                                expand_header = true;
+                                            }
+                                            let right_reserve =
+                                                if (is_pdf_source && pdf_page_total > 1)
+                                                    || (!continuous_mode && total_pages > 1)
+                                                {
+                                                    155.0
+                                                } else {
+                                                    48.0
+                                                };
+                                            let title_max_w =
+                                                (ui.available_width() - right_reserve).max(80.0);
+                                            ui.add_sized(
+                                                egui::vec2(title_max_w, 20.0),
+                                                egui::Label::new(
+                                                    egui::RichText::new(current_title.clone())
+                                                        .size(12.0)
+                                                        .color(theme_tokens.muted),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    if occurrence_total > 0 {
+                                                        let kp = ((known_ignored_count as f32
+                                                            / occurrence_total as f32)
+                                                            * 100.0)
+                                                            .round()
+                                                            as i32;
+                                                        let lp = ((learning_count as f32
+                                                            / occurrence_total as f32)
+                                                            * 100.0)
+                                                            .round()
+                                                            as i32;
+                                                        let np = ((new_count as f32
+                                                            / occurrence_total as f32)
+                                                            * 100.0)
+                                                            .round()
+                                                            as i32;
+                                                        let stats_tip = format!(
+                                                            "{kp}% {} · {lp}% {} · {np}% {} · {}",
+                                                            app.t("reader.statsKnownIgnored"),
+                                                            app.t("reader.statsLearning"),
+                                                            app.t("reader.statsNew"),
+                                                            app.t("reader.uniqueSummary").replace(
+                                                                "{n}",
+                                                                &unique_total.to_string(),
+                                                            ),
+                                                        );
+                                                        ui.label(
+                                                            egui::RichText::new(format!("{kp}%"))
+                                                                .font(crate::app::semibold_font(
+                                                                    11.5,
+                                                                    &app.data.prefs.theme,
+                                                                ))
+                                                                .color(theme_tokens.green),
+                                                        )
+                                                        .on_hover_text(stats_tip);
+                                                    }
+                                                    if is_pdf_source && pdf_page_total > 1 {
+                                                        top_goto_pdf = show_compact_top_pager(
+                                                            ui,
+                                                            current_pdf_page,
+                                                            pdf_page_total,
+                                                            &theme_tokens,
+                                                            &page_prev_tip,
+                                                            &page_next_tip,
+                                                            &mut app
+                                                                .reader
+                                                                .page_input_focus_pending,
+                                                        );
+                                                    } else if !continuous_mode && total_pages > 1 {
+                                                        top_goto_word = show_compact_top_pager(
+                                                            ui,
+                                                            current_page as u32,
+                                                            total_pages as u32,
+                                                            &theme_tokens,
+                                                            &page_prev_tip,
+                                                            &page_next_tip,
+                                                            &mut app
+                                                                .reader
+                                                                .page_input_focus_pending,
+                                                        )
+                                                        .map(|p| p as usize);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        if expand_header {
+                                            app.ui_state.reader_header_collapsed = false;
+                                            app.store.save_ui_state(&app.ui_state);
+                                        }
+                                        if app.reader.find_open {
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                let find_hint = app.t("reader.findPlaceholder");
+                                                ui.label(
+                                                    egui::RichText::new(find_hint.clone())
+                                                        .small()
+                                                        .color(theme_tokens.muted),
+                                                );
+                                                let focus_pending = app.reader.find_focus_pending;
+                                                app.reader.find_focus_pending = false;
+                                                let input_w =
+                                                    (ui.available_width() - 180.0).max(120.0);
+                                                let response = ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut app.reader.find_query,
+                                                    )
+                                                    .id(find_edit_id())
+                                                    .desired_width(input_w)
+                                                    .hint_text(find_hint),
+                                                );
+                                                if focus_pending {
+                                                    response.request_focus();
+                                                }
+                                                let total = app.reader.find_matches.len();
+                                                let shown = if total > 0 {
+                                                    app.reader.find_current.min(total - 1) + 1
+                                                } else {
+                                                    0
+                                                };
+                                                ui.label(format!("{shown}/{total}"));
+                                                if ui.small_button("Prev").clicked() {
+                                                    find_toolbar_action.set(Some(FindAction::Prev));
+                                                }
+                                                if ui.small_button("Next").clicked() {
+                                                    find_toolbar_action.set(Some(FindAction::Next));
+                                                }
+                                                if ui.small_button("×").clicked() {
+                                                    find_toolbar_action
+                                                        .set(Some(FindAction::Close));
+                                                }
+                                            });
+                                        }
+                                        ui.separator();
+                                        ui.add_space(4.0);
+                                    } else {
                                     let text_label = {
                                         let s = app.t("reader.textLabel");
                                         if s == "reader.textLabel" {
@@ -7151,6 +8083,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             format!("{s} (→)")
                                         }
                                     };
+                                    let hide_bar_tip = reader_tr(
+                                        app,
+                                        "reader.hideHeader",
+                                        "Hide reader bar",
+                                    );
+                                    let mut collapse_header = false;
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         ui.label(
@@ -7161,7 +8099,61 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         if !focus_mode {
                                             paint_keycap(ui, &theme_tokens, "Ctrl+B");
                                         }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                if !focus_mode {
+                                                    let col_btn = ui
+                                                        .add(
+                                                            egui::Button::new("")
+                                                                .min_size(egui::vec2(22.0, 20.0))
+                                                                .corner_radius(
+                                                                    egui::CornerRadius::same(5),
+                                                                ),
+                                                        )
+                                                        .on_hover_text(&hide_bar_tip);
+                                                    crate::svg_assets::paint_icon_at(
+                                                        ui.ctx(),
+                                                        ui.painter(),
+                                                        col_btn.rect.center(),
+                                                        12.0,
+                                                        crate::svg_assets::UiIcon::ChevronUp,
+                                                        theme_tokens.muted,
+                                                    );
+                                                    if col_btn.clicked() {
+                                                        collapse_header = true;
+                                                    }
+                                                }
+                                                if is_pdf_source && pdf_page_total > 1 {
+                                                    top_goto_pdf = show_compact_top_pager(
+                                                        ui,
+                                                        current_pdf_page,
+                                                        pdf_page_total,
+                                                        &theme_tokens,
+                                                        &page_prev_tip,
+                                                        &page_next_tip,
+                                                        &mut app.reader.page_input_focus_pending,
+                                                    );
+                                                } else if !continuous_mode && total_pages > 1 {
+                                                    top_goto_word = show_compact_top_pager(
+                                                        ui,
+                                                        current_page as u32,
+                                                        total_pages as u32,
+                                                        &theme_tokens,
+                                                        &page_prev_tip,
+                                                        &page_next_tip,
+                                                        &mut app.reader.page_input_focus_pending,
+                                                    )
+                                                    .map(|p| p as usize);
+                                                }
+                                            },
+                                        );
                                     });
+                                    if collapse_header {
+                                        app.ui_state.reader_header_collapsed = true;
+                                        app.store.save_ui_state(&app.ui_state);
+                                    }
                                     ui.add_space(3.0);
                                     let pdf_overlay_ui =
                                         is_pdf_source && app.reader.pdf_view_mode != "text";
@@ -7634,6 +8626,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 &app.data.prefs.reader_underline_style,
                                             );
                                             let ul_opts = [
+                                                ("boat", tr_ul_boat(app)),
                                                 ("pill", app.t("settings.underlineStylePill")),
                                                 ("thin", app.t("settings.underlineStyleThin")),
                                                 ("thick", app.t("settings.underlineStyleThick")),
@@ -7657,6 +8650,42 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 if val != app.data.prefs.reader_underline_style {
                                                     app.data.prefs.reader_underline_style =
                                                         val.to_string();
+                                                    app.save_without_vocab_rev();
+                                                }
+                                            }
+                                            {
+                                                let mut ul_off =
+                                                    crate::model::clamp_reader_underline_offset(
+                                                        app.data.prefs.reader_underline_offset,
+                                                    );
+                                                let off_txt = if ul_off.abs() < 0.05 {
+                                                    "0 px".to_string()
+                                                } else {
+                                                    format!("{ul_off:+.1} px")
+                                                };
+                                                let off_lbl = {
+                                                    let raw = app.t("settings.underlineOffset");
+                                                    if raw == "settings.underlineOffset" {
+                                                        format!("Underline vertical offset ({off_txt})")
+                                                    } else {
+                                                        raw.replace("{n}", &off_txt)
+                                                    }
+                                                };
+                                                ui.label(egui::RichText::new(off_lbl).small());
+                                                let sl = ui.add(
+                                                    egui::Slider::new(&mut ul_off, -2.0..=8.0)
+                                                        .step_by(0.5)
+                                                        .show_value(false),
+                                                );
+                                                if sl.changed() {
+                                                    app.data.prefs.reader_underline_offset =
+                                                        crate::model::clamp_reader_underline_offset(
+                                                            ul_off,
+                                                        );
+                                                }
+                                                if sl.drag_stopped()
+                                                    || (sl.changed() && !sl.dragged())
+                                                {
                                                     app.save_without_vocab_rev();
                                                 }
                                             }
@@ -7736,7 +8765,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     if !focus_mode && occurrence_total > 0 {
                                         ui.add_space(4.0);
                                         ui.separator();
-                                        ui.add_space(4.0);
+                                        ui.add_space(3.0);
                                         let total = occurrence_total as f32;
                                         let known_frac = known_ignored_count as f32 / total;
                                         let learning_frac = learning_count as f32 / total;
@@ -7751,7 +8780,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         } else {
                                             "TEXT".to_string()
                                         };
-                                        let ext_url = if !page_url.trim().is_empty() {
+                                        let ext_url = if is_youtube_doc {
+                                            None
+                                        } else if !page_url.trim().is_empty() {
                                             Some(page_url.as_str())
                                         } else if !source_url.trim().is_empty() {
                                             Some(source_url.as_str())
@@ -7761,13 +8792,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         let meta_avail_w = ui.available_width();
                                         let paint_progress_bar = |ui: &mut egui::Ui, bar_w: f32| {
                                             let (rect, _) = ui.allocate_exact_size(
-                                                egui::vec2(bar_w.max(80.0), 5.5),
+                                                egui::vec2(bar_w.max(80.0), 4.0),
                                                 egui::Sense::hover(),
                                             );
                                             let painter = ui.painter();
                                             painter.rect_filled(
                                                 rect,
-                                                egui::CornerRadius::same(3),
+                                                egui::CornerRadius::same(2),
                                                 theme_tokens.panel_strong,
                                             );
                                             let mut sx = rect.min.x;
@@ -7785,135 +8816,26 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                 rect.max.y,
                                                             ),
                                                         ),
-                                                        egui::CornerRadius::same(3),
+                                                        egui::CornerRadius::same(2),
                                                         color,
                                                     );
                                                 }
                                                 sx += sw;
                                             }
                                         };
+                                        let unique_txt = app
+                                            .t("reader.uniqueSummary")
+                                            .replace("{n}", &unique_total.to_string());
+                                        let eyebrow_hover =
+                                            if !eyebrow.eq_ignore_ascii_case(current_title.trim()) {
+                                                Some(current_title.as_str())
+                                            } else {
+                                                None
+                                            };
                                         if meta_avail_w >= 540.0 {
                                             ui.horizontal(|ui| {
-                                                let stats_budget =
-                                                    340.0_f32.min(meta_avail_w * 0.46);
-                                                let title_w = (meta_avail_w - stats_budget - 8.0)
-                                                    .max(120.0);
-                                                ui.allocate_ui_with_layout(
-                                                    egui::vec2(title_w, 42.0),
-                                                    egui::Layout::top_down(egui::Align::Min),
-                                                    |ui| {
-                                                        ui.set_max_width(title_w);
-                                                        ui.horizontal(|ui| {
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(&eyebrow)
-                                                                        .size(10.5)
-                                                                        .strong()
-                                                                        .color(theme_tokens.muted),
-                                                                )
-                                                                .truncate(),
-                                                            );
-                                                            if let Some(u) = ext_url {
-                                                                if ui
-                                                                    .small_button("↗")
-                                                                    .on_hover_text(u)
-                                                                    .clicked()
-                                                                {
-                                                                    open_url(u);
-                                                                }
-                                                            }
-                                                        });
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(
-                                                                    current_title.clone(),
-                                                                )
-                                                                .size(18.5)
-                                                                .strong()
-                                                                .font(crate::app::heading_font(
-                                                                    18.5,
-                                                                    &app.data.prefs.theme,
-                                                                ))
-                                                                .color(theme_tokens.ink),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    },
-                                                );
-                                                ui.allocate_ui_with_layout(
-                                                    egui::vec2(stats_budget, 42.0),
-                                                    egui::Layout::top_down(egui::Align::Max),
-                                                    |ui| {
-                                                        ui.set_max_width(stats_budget);
-                                                        ui.horizontal(|ui| {
-                                                            ui.spacing_mut().item_spacing.x = 12.0;
-                                                            // Enclosing layout is top_down(Align::Max), which lays out child
-                                                            // horizontals right-to-left: emit new, learning, known/ignored so
-                                                            // they read left-to-right matching the green -> blue progress bar.
-                                                            ui.label(
-                                                                egui::RichText::new(format!(
-                                                                    "{}% {}",
-                                                                    pct(new_frac),
-                                                                    app.t("reader.statsNew")
-                                                                ))
-                                                                .font(crate::app::semibold_font(
-                                                                    13.0,
-                                                                    &app.data.prefs.theme,
-                                                                ))
-                                                                .color(theme_tokens.amber),
-                                                            );
-                                                            ui.label(
-                                                                egui::RichText::new(format!(
-                                                                    "{}% {}",
-                                                                    pct(learning_frac),
-                                                                    app.t("reader.statsLearning")
-                                                                ))
-                                                                .font(crate::app::semibold_font(
-                                                                    13.0,
-                                                                    &app.data.prefs.theme,
-                                                                ))
-                                                                .color(theme_tokens.blue),
-                                                            );
-                                                            ui.label(
-                                                                egui::RichText::new(format!(
-                                                                    "{}% {}",
-                                                                    pct(known_frac),
-                                                                    app.t(
-                                                                        "reader.statsKnownIgnored"
-                                                                    )
-                                                                ))
-                                                                .font(crate::app::semibold_font(
-                                                                    13.0,
-                                                                    &app.data.prefs.theme,
-                                                                ))
-                                                                .color(theme_tokens.green),
-                                                            );
-                                                        });
-                                                        ui.horizontal(|ui| {
-                                                            ui.label(
-                                                                egui::RichText::new(
-                                                                    app.t("reader.uniqueSummary")
-                                                                        .replace(
-                                                                            "{n}",
-                                                                            &unique_total
-                                                                                .to_string(),
-                                                                        ),
-                                                                )
-                                                                .size(12.0)
-                                                                .color(theme_tokens.muted),
-                                                            );
-                                                        });
-                                                        // 2-segment progress bar matching classic: green known + blue learning only.
-                                                        paint_progress_bar(
-                                                            ui,
-                                                            stats_budget.max(120.0),
-                                                        );
-                                                    },
-                                                );
-                                            });
-                                        } else {
-                                            ui.horizontal(|ui| {
-                                                ui.add(
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                let lbl_resp = ui.add(
                                                     egui::Label::new(
                                                         egui::RichText::new(&eyebrow)
                                                             .size(10.5)
@@ -7922,6 +8844,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     )
                                                     .truncate(),
                                                 );
+                                                if let Some(ht) = eyebrow_hover {
+                                                    lbl_resp.on_hover_text(ht);
+                                                }
                                                 if let Some(u) = ext_url {
                                                     if ui
                                                         .small_button("↗")
@@ -7931,24 +8856,79 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         open_url(u);
                                                     }
                                                 }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                                        ui.label(
+                                                            egui::RichText::new(&unique_txt)
+                                                                .size(11.5)
+                                                                .color(theme_tokens.muted),
+                                                        );
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{}% {}",
+                                                                pct(new_frac),
+                                                                app.t("reader.statsNew")
+                                                            ))
+                                                            .font(crate::app::semibold_font(
+                                                                12.0,
+                                                                &app.data.prefs.theme,
+                                                            ))
+                                                            .color(theme_tokens.amber),
+                                                        );
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{}% {}",
+                                                                pct(learning_frac),
+                                                                app.t("reader.statsLearning")
+                                                            ))
+                                                            .font(crate::app::semibold_font(
+                                                                12.0,
+                                                                &app.data.prefs.theme,
+                                                            ))
+                                                            .color(theme_tokens.blue),
+                                                        );
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{}% {}",
+                                                                pct(known_frac),
+                                                                app.t("reader.statsKnownIgnored")
+                                                            ))
+                                                            .font(crate::app::semibold_font(
+                                                                12.0,
+                                                                &app.data.prefs.theme,
+                                                            ))
+                                                            .color(theme_tokens.green),
+                                                        );
+                                                    },
+                                                );
                                             });
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(current_title.clone())
-                                                        .size(17.5)
-                                                        .strong()
-                                                        .font(crate::app::heading_font(
-                                                            17.5,
-                                                            &app.data.prefs.theme,
-                                                        ))
-                                                        .color(theme_tokens.ink),
-                                                )
-                                                .truncate(),
-                                            );
-                                            ui.add_space(2.0);
+                                        } else {
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing =
                                                     egui::vec2(10.0, 2.0);
+                                                let lbl_resp = ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&eyebrow)
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .color(theme_tokens.muted),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                if let Some(ht) = eyebrow_hover {
+                                                    lbl_resp.on_hover_text(ht);
+                                                }
+                                                if let Some(u) = ext_url {
+                                                    if ui
+                                                        .small_button("↗")
+                                                        .on_hover_text(u)
+                                                        .clicked()
+                                                    {
+                                                        open_url(u);
+                                                    }
+                                                }
                                                 ui.label(
                                                     egui::RichText::new(format!(
                                                         "{}% {}",
@@ -7956,7 +8936,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         app.t("reader.statsKnownIgnored")
                                                     ))
                                                     .font(crate::app::semibold_font(
-                                                        12.5,
+                                                        11.5,
                                                         &app.data.prefs.theme,
                                                     ))
                                                     .color(theme_tokens.green),
@@ -7968,7 +8948,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         app.t("reader.statsLearning")
                                                     ))
                                                     .font(crate::app::semibold_font(
-                                                        12.5,
+                                                        11.5,
                                                         &app.data.prefs.theme,
                                                     ))
                                                     .color(theme_tokens.blue),
@@ -7980,29 +8960,46 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         app.t("reader.statsNew")
                                                     ))
                                                     .font(crate::app::semibold_font(
-                                                        12.5,
+                                                        11.5,
                                                         &app.data.prefs.theme,
                                                     ))
                                                     .color(theme_tokens.amber),
                                                 );
                                                 ui.label(
-                                                    egui::RichText::new(
-                                                        app.t("reader.uniqueSummary").replace(
-                                                            "{n}",
-                                                            &unique_total.to_string(),
-                                                        ),
-                                                    )
-                                                    .size(11.5)
-                                                    .color(theme_tokens.muted),
+                                                    egui::RichText::new(&unique_txt)
+                                                        .size(11.0)
+                                                        .color(theme_tokens.muted),
                                                 );
                                             });
-                                            ui.add_space(3.0);
-                                            paint_progress_bar(ui, meta_avail_w);
                                         }
+                                        ui.add_space(3.0);
+                                        paint_progress_bar(ui, meta_avail_w);
                                     }
                                     ui.add_space(4.0);
                                     ui.separator();
                                     ui.add_space(4.0);
+                                    }
+                                    if let Some(target) = top_goto_pdf {
+                                        switch_pdf_page(
+                                            app,
+                                            &text_id,
+                                            &content,
+                                            pdf_page_total,
+                                            target,
+                                        );
+                                        current_pdf_page = target;
+                                        ui.ctx().request_repaint();
+                                    } else if let Some(target) = top_goto_word {
+                                        apply_reader_page(
+                                            app,
+                                            &text_id,
+                                            &word_positions,
+                                            &tokenized,
+                                            &paragraph_char_offsets,
+                                            target,
+                                        );
+                                        ui.ctx().request_repaint();
+                                    }
                                 }
                                 // Bookmark tabs strip inside left reading column.
                                 if !bookmark_tabs.is_empty() {
@@ -8060,13 +9057,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     std::mem::take(&mut app.reader.nav_scroll_para);
                                 let mut pdf_image_rect: Option<egui::Rect> = None;
                                 let mut text_scroll_inner_rect: Option<egui::Rect> = None;
-                                let pdf_page_total = pdf_total_pages(&content);
-                                let current_pdf_page = current_pdf_page(
-                                    app,
-                                    &text_id,
-                                    &content,
-                                    pdf_page_total,
-                                );
                                 header_page = current_pdf_page;
                                 let pdf_has_image_source = stored_pdf_image_name.is_some()
                                     || (!source_path.trim().is_empty()
@@ -8074,8 +9064,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 let pdf_overlay_renders_body = is_pdf_source
                                     && app.reader.pdf_view_mode != "text"
                                     && pdf_has_image_source;
-                                let pdf_prev_tip = app.t("reader.prevPageTitle");
-                                let pdf_next_tip = app.t("reader.nextPageTitle");
                                 let open_ocr_page_dialog = |app: &mut WordHunterApp, page: u32| {
                                     if app.reader.ocr_correction_text_id.as_deref()
                                         != Some(text_id.as_str())
@@ -8138,7 +9126,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         )
                                     });
                                     if pdf_overlay_renders_body {
-                                        let pdf_footer_h = if pdf_page_total > 1 { 54.0 } else { 4.0 };
+                                        let pdf_footer_h = 4.0;
                                         let pdf_scroll_h =
                                             (doc_inner_bottom - ui.cursor().min.y - pdf_footer_h)
                                                 .max(120.0);
@@ -8146,7 +9134,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             app.reader.playback_ordinal.is_some()
                                                 && app.reader.playback_ordinal
                                                     != app.reader.playback_follow_ordinal;
-                                        let (img_rect, tb_action, playback_followed) =
+                                        let mut pdf_scroll_focus_pending = if compact_reader {
+                                            std::mem::take(&mut app.reader.page_input_focus_pending)
+                                        } else {
+                                            false
+                                        };
+                                        let (img_rect, tb_action, playback_followed, pdf_footer_goto) =
                                             show_pdf_ocr_viewer(
                                             ui,
                                             &text_id,
@@ -8177,6 +9170,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             &zoom_reset_label,
                                             &show_text_label,
                                             playback_follow_changed,
+                                            pdf_page_total,
+                                            &page_prev_tip,
+                                            &page_next_tip,
+                                            &mut pdf_scroll_focus_pending,
                                         );
                                         if playback_followed && playback_follow_changed {
                                             app.reader.playback_follow_ordinal =
@@ -8235,15 +9232,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             }
                                             None => {}
                                         }
-                                        if let Some(target) = show_pdf_pagination_footer(
-                                            ui,
-                                            current_pdf_page,
-                                            pdf_page_total,
-                                            &theme_tokens,
-                                            &pdf_prev_tip,
-                                            &pdf_next_tip,
-                                            &mut app.reader.page_input_focus_pending,
-                                        ) {
+                                        if let Some(target) = pdf_footer_goto {
                                             switch_pdf_page(
                                                 app,
                                                 &text_id,
@@ -8328,6 +9317,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         &app.data.prefs.reader_underline_style,
                                     )
                                     .to_string();
+                                let underline_offset =
+                                    crate::model::clamp_reader_underline_offset(
+                                        app.data.prefs.reader_underline_offset,
+                                    );
                                 let layout_key = ParaLayoutKey {
                                     text_id: text_id.clone(),
                                     doc_rev: doc_arc.doc_rev,
@@ -8341,6 +9334,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     wrap_width_q: (content_col_w * 2.0).round() as i32,
                                     font_size_bits: font_size.to_bits(),
                                     font_family_id: reader_font_family_id,
+                                    text_smoothing_id: match app.ui_state.text_smoothing_mode() {
+                                        "soft" => 1,
+                                        "sharp" => 2,
+                                        _ => 0,
+                                    },
                                     line_height_bits: line_height_factor.to_bits(),
                                     justify: justify_text,
                                     pdf_segment_range,
@@ -8573,14 +9571,219 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     }
                                 }
 
-                                let reserve_footer_h = if total_pages > 1
-                                    || continuous_mode
-                                    || (is_pdf_source && pdf_page_total > 1)
-                                {
-                                    44.0
+                                let video_panel_max_h = (doc_inner_bottom - ui.cursor().min.y).max(160.0);
+                                let yt_video_id = if !is_pdf_source {
+                                    crate::import_formats::extract_youtube_video_id(&source_url)
+                                        .or_else(|| {
+                                            crate::import_formats::extract_youtube_video_id(
+                                                &page_url,
+                                            )
+                                        })
+                                        .or_else(|| {
+                                            crate::import_formats::extract_youtube_video_id(content)
+                                        })
                                 } else {
-                                    0.0
+                                    None
                                 };
+                                if yt_video_id.is_none() && app.reader.video_last_id.is_some() {
+                                    crate::video_player::stop();
+                                    app.reader.video_last_id = None;
+                                    app.reader.video_last_follow_para = None;
+                                    app.reader.video_scrub_draft = None;
+                                } else if let (Some(prev), Some(cur)) =
+                                    (&app.reader.video_last_id, &yt_video_id)
+                                {
+                                    if prev != cur {
+                                        crate::video_player::stop();
+                                        app.reader.video_last_follow_para = None;
+                                        app.reader.video_scrub_draft = None;
+                                        app.reader.video_last_saved_pos = -1.0;
+                                    }
+                                }
+                                if let Some(vid) = yt_video_id.clone() {
+                                    app.reader.video_last_id = Some(vid);
+                                }
+                                // Poll one-click subtitle recovery worker if running.
+                                let sub_fetch_outcome = {
+                                    let rx = app.reader.video_sub_fetch_rx.take();
+                                    if let Some(rx) = rx {
+                                        match rx.try_recv() {
+                                            Ok(res) => Some(res),
+                                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                                app.reader.video_sub_fetch_rx = Some(rx);
+                                                ui.ctx().request_repaint_after_secs(0.15);
+                                                None
+                                            }
+                                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                                None
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some((target_id, res)) = sub_fetch_outcome {
+                                    match res {
+                                        Ok(fetched) => {
+                                            let cues_saved: Vec<crate::store::PersistedVideoCue> =
+                                                fetched
+                                                    .cues
+                                                    .iter()
+                                                    .map(|c| crate::store::PersistedVideoCue {
+                                                        start_ms: c.start_ms,
+                                                        end_ms: c.end_ms,
+                                                    })
+                                                    .collect();
+                                            if let Some(doc) = app.data.text_mut(&target_id) {
+                                                doc.content = fetched.content;
+                                                doc.kind = "youtube".to_string();
+                                                doc.source = "youtube".to_string();
+                                                doc.source_url = fetched.watch_url.clone();
+                                                doc.page_url = fetched.watch_url;
+                                                if doc.cover_url.trim().is_empty()
+                                                    && !fetched.thumbnail_url.trim().is_empty()
+                                                {
+                                                    doc.cover_url = fetched.thumbnail_url;
+                                                }
+                                                doc.updated_at = crate::model::now_iso();
+                                            }
+                                            app.ui_state.video_cues.insert(target_id.clone(), cues_saved);
+                                            app.store.save_ui_state(&app.ui_state);
+                                            app.save();
+                                            if target_id == text_id {
+                                                app.reader.clear_selection_and_caches();
+                                                app.set_status(reader_tr(
+                                                    app,
+                                                    "reader.videoSubsUpdated",
+                                                    "YouTube subtitles fetched and synced.",
+                                                ));
+                                                ui.ctx().request_repaint();
+                                                return (None, None, header_page, None);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            app.set_status(e);
+                                        }
+                                    }
+                                }
+                                let mut active_video_para: Option<usize> = None;
+                                let mut video_follow_goto_page: Option<usize> = None;
+                                let mut video_seek_req: Option<f64> = None;
+                                let jump_to_cue_tpl = reader_tr(
+                                    app,
+                                    "reader.videoJumpToCue",
+                                    "Jump video to {time}",
+                                );
+                                let video_cues_snapshot: Vec<crate::store::PersistedVideoCue> =
+                                    if yt_video_id.is_some() {
+                                        app.ui_state
+                                            .video_cues
+                                            .get(&text_id)
+                                            .cloned()
+                                            .unwrap_or_default()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                if let Some(vid) = yt_video_id.as_deref() {
+                                    let saved_pos = app
+                                        .ui_state
+                                        .video_positions
+                                        .get(&text_id)
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                    let thumb_url = app
+                                        .data
+                                        .text(&text_id)
+                                        .map(|d| d.cover_url.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| {
+                                            format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
+                                        });
+                                    let needs_subs = video_cues_snapshot.is_empty()
+                                        || content.chars().count() < 240;
+                                    let fallback_dur = video_cues_snapshot
+                                        .last()
+                                        .map(|c| c.end_ms as f64 / 1000.0)
+                                        .unwrap_or(0.0);
+                                    let snap = show_embedded_video_panel(
+                                        app,
+                                        ui,
+                                        &theme_tokens,
+                                        vid,
+                                        &text_id,
+                                        &thumb_url,
+                                        saved_pos,
+                                        fallback_dur,
+                                        video_panel_max_h,
+                                        needs_subs,
+                                        &lang,
+                                    );
+                                    if snap.playing
+                                        || (snap.paused && snap.position_secs > 0.0)
+                                    {
+                                        if (snap.position_secs - app.reader.video_last_saved_pos)
+                                            .abs()
+                                            >= 5.0
+                                            || (snap.paused
+                                                && (snap.position_secs
+                                                    - app.reader.video_last_saved_pos)
+                                                    .abs()
+                                                    >= 0.5)
+                                        {
+                                            app.ui_state
+                                                .video_positions
+                                                .insert(text_id.clone(), snap.position_secs);
+                                            app.store.save_ui_state(&app.ui_state);
+                                            app.reader.video_last_saved_pos = snap.position_secs;
+                                        }
+                                    }
+                                    if !video_cues_snapshot.is_empty() {
+                                        let cur_ms = (snap.position_secs * 1000.0).round() as u64;
+                                        active_video_para = video_cues_snapshot
+                                            .iter()
+                                            .rposition(|c| c.start_ms <= cur_ms);
+                                        if snap.playing
+                                            && app.reader.video_auto_follow
+                                            && active_video_para
+                                                != app.reader.video_last_follow_para
+                                        {
+                                            if let Some(p) = active_video_para {
+                                                let on_page = app
+                                                    .reader
+                                                    .para_layout_cache
+                                                    .as_ref()
+                                                    .is_some_and(|c| {
+                                                        c.para_to_slot.contains_key(&p)
+                                                    });
+                                                if on_page {
+                                                    app.reader.video_last_follow_para = Some(p);
+                                                    nav_scroll_para = Some(p);
+                                                } else if !continuous_mode
+                                                    && !is_pdf_source
+                                                    && total_pages > 1
+                                                {
+                                                    if let Some(ord) = tokenized
+                                                        .get(p)
+                                                        .and_then(|toks| {
+                                                            toks.iter().find_map(|t| t.ordinal)
+                                                        })
+                                                    {
+                                                        let target_page =
+                                                            (ord / wpp_usize.max(1) + 1)
+                                                                .clamp(1, total_pages);
+                                                        if target_page != current_page {
+                                                            video_follow_goto_page =
+                                                                Some(target_page);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ui.add_space(6.0);
+                                }
+
+                                let reserve_footer_h = if continuous_mode { 44.0 } else { 0.0 };
                                 let footer_reserve = if reserve_footer_h > 0.0 {
                                     reserve_footer_h + 10.0
                                 } else {
@@ -8763,6 +9966,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             .active()
                                             .is_none_or(|a| !sr.contains(a.start_pos))
                                     });
+                                let mut scroll_goto_pdf: Option<u32> = None;
+                                let mut scroll_goto_word: Option<usize> = None;
+                                let mut scroll_page_focus_pending = if compact_reader {
+                                    std::mem::take(&mut app.reader.page_input_focus_pending)
+                                } else {
+                                    false
+                                };
                                 let mut scroll_area = egui::ScrollArea::vertical()
                                     .id_salt("reader-text-scroll")
                                     .auto_shrink([false, false])
@@ -9293,6 +10503,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 };
                                                 let paragraph = paragraphs[p_idx];
                                                 let tokens = &tokenized[p_idx];
+                                                let para_start_y = ui.cursor().min.y;
+                                                let para_left_x = ui.cursor().min.x;
+                                                let is_active_video_para =
+                                                    active_video_para == Some(p_idx);
+                                                let cue_for_para = video_cues_snapshot
+                                                    .get(p_idx)
+                                                    .copied();
                                                 let mut rendered_slot_h = 0.0_f32;
                                                 for segment in &entry.segments {
                                                     match segment {
@@ -9548,7 +10765,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                 }
                                                                 if matches!(
                                                                     underline_style.as_str(),
-                                                                    "pill" | "highlight"
+                                                                    "boat" | "pill" | "highlight"
                                                                 ) {
                                                                     let painter = ui.painter();
                                                                     for d in decorations {
@@ -9565,6 +10782,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                             galley_pos.y
                                                                                 + d.row_bottom,
                                                                             font_size,
+                                                                            underline_offset,
                                                                             d.color,
                                                                             true,
                                                                         );
@@ -9594,7 +10812,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                 );
                                                                 if !matches!(
                                                                     underline_style.as_str(),
-                                                                    "pill" | "highlight"
+                                                                    "boat" | "pill" | "highlight"
                                                                 ) {
                                                                     let painter = ui.painter();
                                                                     for d in decorations {
@@ -9611,6 +10829,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                             galley_pos.y
                                                                                 + d.row_bottom,
                                                                             font_size,
+                                                                            underline_offset,
                                                                             d.color,
                                                                             false,
                                                                         );
@@ -9875,6 +11094,103 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         }
                                                     }
                                                 }
+                                                let para_end_y = ui.cursor().min.y;
+                                                if is_active_video_para && para_end_y > para_start_y {
+                                                    let hl_rect = egui::Rect::from_min_max(
+                                                        egui::pos2(para_left_x - 8.0, para_start_y - 2.0),
+                                                        egui::pos2(para_left_x + content_col_w + 8.0, para_end_y + 2.0),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        hl_rect,
+                                                        egui::CornerRadius::same(6),
+                                                        theme_tokens.accent.gamma_multiply(0.08),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        egui::Rect::from_min_max(
+                                                            egui::pos2(para_left_x - 8.0, para_start_y),
+                                                            egui::pos2(para_left_x - 5.0, para_end_y),
+                                                        ),
+                                                        egui::CornerRadius::same(2),
+                                                        theme_tokens.accent,
+                                                    );
+                                                }
+                                                if let Some(cue) = cue_for_para {
+                                                    let ts_label = format_video_time(
+                                                        cue.start_ms as f64 / 1000.0,
+                                                    );
+                                                    let pill_w = if ts_label.len() > 5 {
+                                                        50.0
+                                                    } else {
+                                                        40.0
+                                                    };
+                                                    if para_end_y > para_start_y
+                                                        && side_pad >= pill_w + 10.0
+                                                    {
+                                                        let pill_rect = egui::Rect::from_min_size(
+                                                            egui::pos2(
+                                                                para_left_x - pill_w - 10.0,
+                                                                para_start_y + 1.0,
+                                                            ),
+                                                            egui::vec2(pill_w, 18.0),
+                                                        );
+                                                        let tip = jump_to_cue_tpl
+                                                            .replace("{time}", &ts_label);
+                                                        let pill_resp = ui
+                                                            .interact(
+                                                                pill_rect,
+                                                                ui.make_persistent_id((
+                                                                    "yt-cue-pill",
+                                                                    &text_id,
+                                                                    p_idx,
+                                                                )),
+                                                                egui::Sense::click(),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            )
+                                                            .on_hover_text(tip);
+                                                        let active_or_hov = is_active_video_para
+                                                            || pill_resp.hovered();
+                                                        ui.painter().rect(
+                                                            pill_rect,
+                                                            egui::CornerRadius::same(5),
+                                                            if active_or_hov {
+                                                                theme_tokens
+                                                                    .accent
+                                                                    .gamma_multiply(0.22)
+                                                            } else {
+                                                                theme_tokens.panel_strong
+                                                            },
+                                                            egui::Stroke::new(
+                                                                1.0,
+                                                                if active_or_hov {
+                                                                    theme_tokens
+                                                                        .accent
+                                                                        .gamma_multiply(0.7)
+                                                                } else {
+                                                                    theme_tokens.line
+                                                                },
+                                                            ),
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                        ui.painter().text(
+                                                            pill_rect.center(),
+                                                            egui::Align2::CENTER_CENTER,
+                                                            ts_label,
+                                                            egui::FontId::proportional(10.0),
+                                                            if active_or_hov {
+                                                                theme_tokens.accent
+                                                            } else {
+                                                                theme_tokens.muted
+                                                            },
+                                                        );
+                                                        if pill_resp.clicked() {
+                                                            video_seek_req = Some(
+                                                                cue.start_ms as f64 / 1000.0,
+                                                            );
+                                                        }
+                                                    }
+                                                }
                                                 ui.add_space(cache.para_gap);
                                                 if entry
                                                     .segments
@@ -9888,6 +11204,28 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             }
                                             if bottom_spacer > 0.0 {
                                                 ui.add_space(bottom_spacer);
+                                            }
+                                            if is_pdf_source && pdf_page_total > 1 {
+                                                scroll_goto_pdf = show_pdf_pagination_footer(
+                                                    ui,
+                                                    current_pdf_page,
+                                                    pdf_page_total,
+                                                    &theme_tokens,
+                                                    &page_prev_tip,
+                                                    &page_next_tip,
+                                                    &mut scroll_page_focus_pending,
+                                                );
+                                            } else if !continuous_mode && total_pages > 1 {
+                                                scroll_goto_word = show_pdf_pagination_footer(
+                                                    ui,
+                                                    current_page as u32,
+                                                    total_pages as u32,
+                                                    &theme_tokens,
+                                                    &page_prev_tip,
+                                                    &page_next_tip,
+                                                    &mut scroll_page_focus_pending,
+                                                )
+                                                .map(|p| p as usize);
                                             }
                                             if compact_reader {
                                                 if let Some(sr) = app.reader.pocket_sheet_rect {
@@ -9985,25 +11323,37 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         app.reader.arrival_pulse = None;
                                     }
                                 }
-                                if is_pdf_source && pdf_page_total > 1 {
-                                    if let Some(target) = show_pdf_pagination_footer(
-                                        ui,
-                                        current_pdf_page,
-                                        pdf_page_total,
-                                        &theme_tokens,
-                                        &pdf_prev_tip,
-                                        &pdf_next_tip,
-                                        &mut app.reader.page_input_focus_pending,
-                                    ) {
-                                        switch_pdf_page(
-                                            app,
-                                            &text_id,
-                                            &content,
-                                            pdf_page_total,
-                                            target,
-                                        );
+                                if let Some(target_secs) = video_seek_req {
+                                    if let Some(vid) = yt_video_id.as_deref() {
+                                        crate::video_player::seek(ui.ctx(), vid, target_secs);
+                                        app.ui_state
+                                            .video_positions
+                                            .insert(text_id.clone(), target_secs);
+                                        app.store.save_ui_state(&app.ui_state);
+                                        app.reader.video_last_saved_pos = target_secs;
                                     }
-                                } else if continuous_mode {
+                                }
+                                if let Some(target) = scroll_goto_pdf {
+                                    switch_pdf_page(
+                                        app,
+                                        &text_id,
+                                        &content,
+                                        pdf_page_total,
+                                        target,
+                                    );
+                                } else if let Some(target) =
+                                    scroll_goto_word.or(video_follow_goto_page)
+                                {
+                                    apply_reader_page(
+                                        app,
+                                        &text_id,
+                                        &word_positions,
+                                        &tokenized,
+                                        &paragraph_char_offsets,
+                                        target,
+                                    );
+                                }
+                                if continuous_mode {
                                     ui.add_space(4.0);
                                     ui.separator();
                                     ui.add_space(2.0);
@@ -10099,70 +11449,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             app.reader.pending_scroll_offset = Some(0.0);
                                         }
                                     });
-                                } else if total_pages > 1 {
-                                    ui.add_space(10.0);
-                                    let mut page_num = current_page as i64;
-                                    let mut goto_page: Option<usize> = None;
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add_enabled(
-                                                current_page > 1,
-                                                egui::Button::new("‹")
-                                                    .fill(crate::app::glass_control_fill(
-                                                        &theme_tokens,
-                                                        false,
-                                                        false,
-                                                    ))
-                                                    .stroke(crate::app::glass_control_stroke(
-                                                        &theme_tokens,
-                                                        false,
-                                                        false,
-                                                    ))
-                                                    .corner_radius(egui::CornerRadius::same(
-                                                        if theme_tokens.glass { 8 } else { 6 },
-                                                    )),
-                                            )
-                                            .on_hover_text(app.t("reader.prevPageTitle"))
-                                            .clicked()
-                                        {
-                                            goto_page = Some(current_page - 1);
-                                        }
-                                        let page_focus_pending =
-                                            app.reader.page_input_focus_pending;
-                                        app.reader.page_input_focus_pending = false;
-                                        let jump_resp = ui.add(
-                                            egui::DragValue::new(&mut page_num)
-                                                .range(1..=total_pages as i64)
-                                                .speed(0.0),
-                                        );
-                                        if page_focus_pending {
-                                            jump_resp.request_focus();
-                                        }
-                                        if jump_resp.changed() {
-                                            goto_page = Some(page_num.max(1) as usize);
-                                        }
-                                        ui.label(format!("/ {total_pages}"));
-                                        if ui
-                                            .add_enabled(
-                                                current_page < total_pages,
-                                                egui::Button::new("›"),
-                                            )
-                                            .on_hover_text(app.t("reader.nextPageTitle"))
-                                            .clicked()
-                                        {
-                                            goto_page = Some(current_page + 1);
-                                        }
-                                    });
-                                    if let Some(target) = goto_page {
-                                        apply_reader_page(
-                                            app,
-                                            &text_id,
-                                            &word_positions,
-                                            &tokenized,
-                                            &paragraph_char_offsets,
-                                            target,
-                                        );
-                                    }
                                 }
                                 }
                                 if let Some(due) = app.reader.scroll_save_due {
@@ -10333,154 +11619,126 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     |ui| {
                         ui.set_clip_rect(col_clip_rect);
                         ui.multiply_opacity(panel_t.powf(0.55));
+                        let has_word_or_phrase =
+                            app.selected_word_key.is_some() || app.reader.transient_range.is_some();
+                        let shortcuts_open = if has_word_or_phrase {
+                            app.reader.shortcuts_expanded
+                        } else {
+                            !app.reader.shortcuts_collapsed_empty
+                        };
                         let sc_t = crate::anim::bool_t(
                             ui.ctx(),
                             egui::Id::unique("anim-reader-shortcuts"),
-                            app.reader.shortcuts_expanded,
+                            shortcuts_open,
                             crate::anim::MED_DUR,
                         );
-                        let shortcuts_card_h = if focus_mode || row_height <= 420.0 {
+                        let show_shortcuts = if has_word_or_phrase {
+                            !focus_mode && row_height > 420.0
+                        } else {
+                            !focus_mode && row_height > 260.0
+                        };
+                        let shortcuts_card_h = if !show_shortcuts {
                             0.0
                         } else {
-                            crate::anim::lerp(38.0, 150.0, sc_t).round()
+                            crate::anim::lerp(38.0, 176.0, sc_t).round()
                         };
                         let gap_h = if shortcuts_card_h > 0.0 { 8.0 } else { 0.0 };
                         let panel_h = (row_height - shortcuts_card_h - gap_h).max(200.0);
                         // Inner margin: 14 top + 14 bottom + 2 border = 30 px.
                         let inner_panel_h = (panel_h - 30.0).max(120.0);
                         let panel_inner_w = (target_panel_w - 30.0).max(220.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(target_panel_w, panel_h),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                let panel_resp = word_panel_frame(false).show(ui, |ui| {
-                                    ui.set_width(panel_inner_w);
-                                    ui.set_max_width(panel_inner_w);
-                                    ui.set_min_height(inner_panel_h);
-                                    ui.set_max_height(inner_panel_h);
-                                    show_word_panel_with_sticky_header(
-                                        app,
-                                        ui,
-                                        &lang,
-                                        &title,
-                                        &paragraphs,
-                                        word_positions,
-                                        tokenized,
-                                        inner_panel_h,
-                                        "reader-word-panel-scroll-right",
-                                        false,
-                                        compact_word_mode,
+                        if has_word_or_phrase {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(target_panel_w, panel_h),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    let panel_resp = word_panel_frame(false).show(ui, |ui| {
+                                        ui.set_width(panel_inner_w);
+                                        ui.set_max_width(panel_inner_w);
+                                        ui.set_min_height(inner_panel_h);
+                                        ui.set_max_height(inner_panel_h);
+                                        show_word_panel_with_sticky_header(
+                                            app,
+                                            ui,
+                                            &lang,
+                                            &title,
+                                            &paragraphs,
+                                            word_positions,
+                                            tokenized,
+                                            inner_panel_h,
+                                            "reader-word-panel-scroll-right",
+                                            false,
+                                            compact_word_mode,
+                                        );
+                                    });
+                                    let panel_rect = panel_resp.response.rect;
+                                    actual_panel_rect = panel_rect;
+                                    crate::app::paint_glass_sheen(
+                                        ui.painter(),
+                                        panel_rect,
+                                        12,
+                                        &theme_tokens,
                                     );
-                                });
-                                let panel_rect = panel_resp.response.rect;
-                                actual_panel_rect = panel_rect;
-                                crate::app::paint_glass_sheen(
-                                    ui.painter(),
-                                    panel_rect,
-                                    12,
-                                    &theme_tokens,
-                                );
-                                app.reader.desktop_word_panel_rect = Some(panel_rect);
-                                if !reader_modal_open
-                                    && !ui.ctx().egui_wants_keyboard_input()
-                                    && app.selected_word_key.is_some()
-                                {
-                                    if let Some(dir) = app
-                                        .gestures
-                                        .horizontal_swipe_dir(panel_rect, 56.0, 1.2, 90.0)
+                                    app.reader.desktop_word_panel_rect = Some(panel_rect);
+                                    if !reader_modal_open
+                                        && !ui.ctx().egui_wants_keyboard_input()
+                                        && app.selected_word_key.is_some()
                                     {
-                                        app.gestures.take_completed();
-                                        app.gestures.suppress_clicks(0.35);
-                                        nav_step_action.set(Some(dir));
+                                        if let Some(dir) = app
+                                            .gestures
+                                            .horizontal_swipe_dir(panel_rect, 56.0, 1.2, 90.0)
+                                        {
+                                            app.gestures.take_completed();
+                                            app.gestures.suppress_clicks(0.35);
+                                            nav_step_action.set(Some(dir));
+                                        }
                                     }
-                                }
-                            },
-                        );
-                        if shortcuts_card_h > 0.0 {
-                            ui.add_space(gap_h);
-                            let sc_resp = crate::app::card_frame(
-                                &theme_tokens,
-                                8,
-                                egui::Margin::symmetric(14, 7),
-                            )
-                            .outer_margin(egui::Margin::ZERO)
-                            .show(ui, |ui| {
-                                    ui.set_width(panel_inner_w);
-                                    ui.set_max_width(panel_inner_w);
-                                    let toggle_resp = ui
-                                        .horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new("KEYBOARD SHORTCUTS")
-                                                    .size(10.5)
-                                                    .strong()
-                                                    .color(theme_tokens.muted),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    crate::svg_assets::inline_icon(
-                                                        ui,
-                                                        14.0,
-                                                        if app.reader.shortcuts_expanded {
-                                                            crate::svg_assets::UiIcon::ChevronDown
-                                                        } else {
-                                                            crate::svg_assets::UiIcon::ChevronRight
-                                                        },
-                                                        theme_tokens.muted,
-                                                    );
-                                                },
-                                            );
-                                        })
-                                        .response
-                                        .interact(egui::Sense::click())
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    if toggle_resp.clicked() {
-                                        app.reader.shortcuts_expanded =
-                                            !app.reader.shortcuts_expanded;
-                                    }
-                                    if app.reader.shortcuts_expanded {
-                                        ui.add_space(6.0);
-                                        let hint_cell =
-                                            |ui: &mut egui::Ui, keys: &[&str], desc: &str| {
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 3.0;
-                                                    for (i, k) in keys.iter().enumerate() {
-                                                        if i > 0 {
-                                                            ui.label(
-                                                                egui::RichText::new("+")
-                                                                    .size(9.0)
-                                                                    .color(theme_tokens.muted),
-                                                            );
-                                                        }
-                                                        paint_keycap(ui, &theme_tokens, k);
-                                                    }
-                                                    ui.label(
-                                                        egui::RichText::new(desc)
-                                                            .size(10.5)
-                                                            .color(theme_tokens.muted),
-                                                    );
-                                                });
-                                            };
-                                        ui.columns(2, |cols| {
-                                            cols[0].spacing_mut().item_spacing.y = 3.0;
-                                            cols[1].spacing_mut().item_spacing.y = 3.0;
-                                            hint_cell(&mut cols[0], &["←/→"], "navigate");
-                                            hint_cell(&mut cols[1], &["1–4"], "set status");
-                                            hint_cell(&mut cols[0], &["Space"], "speak word");
-                                            hint_cell(&mut cols[1], &["Ctrl+Space"], "sentence");
-                                            hint_cell(&mut cols[0], &["B"], "bookmark");
-                                            hint_cell(&mut cols[1], &["I"], "add image");
-                                            hint_cell(&mut cols[0], &["Ctrl+C"], "copy");
-                                            hint_cell(&mut cols[1], &["F6"], "switch panel");
-                                        });
-                                    }
-                                });
+                                },
+                            );
+                        } else {
+                            let panel_resp = word_panel_frame(false).show(ui, |ui| {
+                                ui.set_width(panel_inner_w);
+                                ui.set_max_width(panel_inner_w);
+                                ui.set_max_height(inner_panel_h);
+                                show_word_panel_with_sticky_header(
+                                    app,
+                                    ui,
+                                    &lang,
+                                    &title,
+                                    &paragraphs,
+                                    word_positions,
+                                    tokenized,
+                                    inner_panel_h,
+                                    "reader-word-panel-scroll-right",
+                                    false,
+                                    compact_word_mode,
+                                );
+                            });
+                            let panel_rect = panel_resp.response.rect;
+                            actual_panel_rect = panel_rect;
                             crate::app::paint_glass_sheen(
                                 ui.painter(),
-                                sc_resp.response.rect,
-                                10,
+                                panel_rect,
+                                12,
                                 &theme_tokens,
                             );
+                            app.reader.desktop_word_panel_rect = Some(panel_rect);
+                        }
+                        if shortcuts_card_h > 0.0 {
+                            ui.add_space(gap_h);
+                            if render_shortcuts_card(
+                                ui,
+                                &theme_tokens,
+                                panel_inner_w,
+                                shortcuts_open,
+                            ) {
+                                if has_word_or_phrase {
+                                    app.reader.shortcuts_expanded = !app.reader.shortcuts_expanded;
+                                } else {
+                                    app.reader.shortcuts_collapsed_empty =
+                                        !app.reader.shortcuts_collapsed_empty;
+                                }
+                            }
                         }
                     },
                 );
@@ -10537,10 +11795,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .show(ui.ctx(), |ui| {
                         ui.set_clip_rect(scrim_rect);
                         ui.multiply_opacity(panel_t.powf(0.55));
+                        let has_word_or_phrase =
+                            app.selected_word_key.is_some() || app.reader.transient_range.is_some();
                         let panel_resp = word_panel_frame(true).show(ui, |ui| {
                             ui.set_width(panel_inner_w);
                             ui.set_max_width(panel_inner_w);
-                            ui.set_min_height(inner_panel_h);
+                            if has_word_or_phrase {
+                                ui.set_min_height(inner_panel_h);
+                            }
                             ui.set_max_height(inner_panel_h);
                             show_word_panel_with_sticky_header(
                                 app,
@@ -10564,6 +11826,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             &theme_tokens,
                         );
                         app.reader.desktop_word_panel_rect = Some(actual_panel_rect);
+                        if !has_word_or_phrase && !focus_mode && row_height > 260.0 {
+                            ui.add_space(8.0);
+                            if render_shortcuts_card(
+                                ui,
+                                &theme_tokens,
+                                panel_inner_w,
+                                !app.reader.shortcuts_collapsed_empty,
+                            ) {
+                                app.reader.shortcuts_collapsed_empty =
+                                    !app.reader.shortcuts_collapsed_empty;
+                            }
+                        }
                     });
                 if scrim.inner && desktop_panel && !reader_modal_open {
                     app.reader.show_word_panel = false;
@@ -11111,6 +12385,15 @@ fn token_highlight_accent(
     .unwrap_or(tokens.accent)
 }
 
+fn tr_ul_boat(app: &WordHunterApp) -> String {
+    let raw = app.t("settings.underlineStyleBoat");
+    if raw == "settings.underlineStyleBoat" {
+        "Boat / cradle (classic)".to_string()
+    } else {
+        raw
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_underline_decoration(
     painter: &egui::Painter,
@@ -11122,19 +12405,73 @@ pub(crate) fn paint_underline_decoration(
     row_top: f32,
     row_bottom: f32,
     font_size: f32,
+    underline_offset: f32,
     color: egui::Color32,
     before_text: bool,
 ) {
     if x1 <= x0 + 0.5 {
         return;
     }
+    let offset = crate::model::clamp_reader_underline_offset(underline_offset);
+    let max_bot = row_bottom + offset.clamp(0.0, 4.0);
     match style {
+        "boat" => {
+            if !before_text {
+                return;
+            }
+            let pad_x = (font_size * 0.08).clamp(1.2, 2.5);
+            let left = x0 - pad_x;
+            let right = x1 + pad_x;
+            let width = right - left;
+            let h = (font_size * 0.24).clamp(3.4, 6.0);
+            let y_bot =
+                (baseline_y + font_size * 0.28 + offset).clamp(row_top + h + 0.5, max_bot - 0.5);
+            let y_top = y_bot - h;
+            let r = (font_size * 0.44).clamp(6.0, 11.0).min(width * 0.48);
+            let fill = color.gamma_multiply(0.95);
+            if r > h + 0.05 {
+                let cx_l = left + r;
+                let cx_r = right - r;
+                let cy = y_bot - r;
+                let theta_top = ((r - h) / r).clamp(0.0, 0.999).asin();
+                const SEGMENTS: usize = 8;
+                let mut pts = Vec::with_capacity((SEGMENTS + 1) * 2);
+                for i in 0..=SEGMENTS {
+                    let t = i as f32 / SEGMENTS as f32;
+                    let theta = theta_top + (std::f32::consts::FRAC_PI_2 - theta_top) * t;
+                    pts.push(egui::pos2(cx_r + r * theta.cos(), cy + r * theta.sin()));
+                }
+                for i in 0..=SEGMENTS {
+                    let t = i as f32 / SEGMENTS as f32;
+                    let theta = std::f32::consts::FRAC_PI_2
+                        + (std::f32::consts::FRAC_PI_2 - theta_top) * t;
+                    pts.push(egui::pos2(cx_l + r * theta.cos(), cy + r * theta.sin()));
+                }
+                painter.add(egui::Shape::convex_polygon(pts, fill, egui::Stroke::NONE));
+            } else {
+                let r_u8 = r.round().clamp(1.0, 255.0) as u8;
+                let rect = egui::Rect::from_min_max(
+                    egui::pos2(left, y_top),
+                    egui::pos2(right, y_bot),
+                );
+                painter.rect_filled(
+                    rect,
+                    egui::CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: r_u8,
+                        se: r_u8,
+                    },
+                    fill,
+                );
+            }
+        }
         "highlight" => {
             if !before_text {
                 return;
             }
             let top = (baseline_y - ascent - 1.5).max(row_top + 0.5);
-            let bot = (baseline_y + font_size * 0.25).min(row_bottom - 0.5);
+            let bot = (baseline_y + font_size * 0.25 + offset).clamp(top + 2.0, max_bot - 0.5);
             if bot <= top + 1.0 {
                 return;
             }
@@ -11155,7 +12492,7 @@ pub(crate) fn paint_underline_decoration(
             if before_text {
                 return;
             }
-            let y = (baseline_y + font_size * 0.17).min(row_bottom - 1.0);
+            let y = (baseline_y + font_size * 0.17 + offset).clamp(row_top + 1.0, max_bot - 1.0);
             painter.line_segment(
                 [egui::pos2(x0, y), egui::pos2(x1, y)],
                 egui::Stroke::new(1.6, color),
@@ -11166,7 +12503,8 @@ pub(crate) fn paint_underline_decoration(
                 return;
             }
             let h = (font_size * 0.17).clamp(2.8, 4.2);
-            let y_bot = (baseline_y + font_size * 0.24).min(row_bottom - 0.5);
+            let y_bot =
+                (baseline_y + font_size * 0.24 + offset).clamp(row_top + h + 0.5, max_bot - 0.5);
             let rect =
                 egui::Rect::from_min_max(egui::pos2(x0, y_bot - h), egui::pos2(x1, y_bot));
             painter.rect_filled(rect, egui::CornerRadius::ZERO, color);
@@ -11175,7 +12513,7 @@ pub(crate) fn paint_underline_decoration(
             if before_text {
                 return;
             }
-            let y = (baseline_y + font_size * 0.17).min(row_bottom - 1.0);
+            let y = (baseline_y + font_size * 0.17 + offset).clamp(row_top + 1.0, max_bot - 1.0);
             let dash = (font_size * 0.28).clamp(4.0, 7.0);
             let gap = (font_size * 0.17).clamp(2.5, 4.5);
             let mut x = x0;
@@ -11192,8 +12530,9 @@ pub(crate) fn paint_underline_decoration(
             if before_text {
                 return;
             }
-            let y_mid = (baseline_y + font_size * 0.18).min(row_bottom - 2.0);
             let amp = (font_size * 0.08).clamp(1.2, 2.2);
+            let y_mid = (baseline_y + font_size * 0.18 + offset)
+                .clamp(row_top + amp + 1.0, max_bot - amp - 0.5);
             let wl = (font_size * 0.42).clamp(6.0, 10.0);
             let mut pts = Vec::new();
             let mut x = x0;
@@ -11209,13 +12548,14 @@ pub(crate) fn paint_underline_decoration(
             }
         }
         _ => {
-            // "pill" (default): Tauri-style thick rounded bottom bar, painted before text so descenders stay crisp.
+            // "pill" (default): thick rounded bottom bar, painted before text so descenders stay crisp.
             if !before_text {
                 return;
             }
             let h = (font_size * 0.21).clamp(3.0, 5.5);
-            let y_bot = (baseline_y + font_size * 0.26).min(row_bottom - 0.5);
-            let y_top = (y_bot - h).max(baseline_y - 0.5);
+            let y_bot =
+                (baseline_y + font_size * 0.26 + offset).clamp(row_top + h + 0.5, max_bot - 0.5);
+            let y_top = y_bot - h;
             let pad_x = 1.0_f32;
             let rect = egui::Rect::from_min_max(
                 egui::pos2(x0 - pad_x, y_top),
@@ -12711,6 +14051,21 @@ fn show_word_panel_with_sticky_header(
         header_h = (ui.cursor().top() - top_y).max(0.0);
     }
     let body_max_h = (max_total_h - header_h).max(0.0);
+    let has_word_or_phrase =
+        app.selected_word_key.is_some() || app.reader.transient_range.is_some();
+    if !has_word_or_phrase && scroll_salt != "reader-word-panel-scroll" {
+        show_word_panel(
+            app,
+            ui,
+            lang,
+            text_title,
+            paragraphs,
+            word_positions,
+            tokenized,
+            compact_mode,
+        );
+        return;
+    }
     if body_max_h <= 1.0 {
         if scroll_salt == "reader-word-panel-scroll" {
             app.reader.pocket_sheet_scroll_y = 0.0;
@@ -12749,6 +14104,85 @@ fn show_word_panel_with_sticky_header(
         app.reader.pocket_sheet_scroll_max_y =
             (out.content_size.y - out.inner_rect.height()).max(0.0);
     }
+}
+
+fn render_shortcuts_card(
+    ui: &mut egui::Ui,
+    theme_tokens: &crate::app::ThemeTokens,
+    panel_inner_w: f32,
+    expanded: bool,
+) -> bool {
+    let mut toggled = false;
+    let sc_resp = crate::app::card_frame(theme_tokens, 8, egui::Margin::symmetric(14, 7))
+        .outer_margin(egui::Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_width(panel_inner_w);
+            ui.set_max_width(panel_inner_w);
+            let toggle_resp = ui
+                .horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("KEYBOARD SHORTCUTS")
+                            .size(10.5)
+                            .strong()
+                            .color(theme_tokens.muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        crate::svg_assets::inline_icon(
+                            ui,
+                            14.0,
+                            if expanded {
+                                crate::svg_assets::UiIcon::ChevronDown
+                            } else {
+                                crate::svg_assets::UiIcon::ChevronRight
+                            },
+                            theme_tokens.muted,
+                        );
+                    });
+                })
+                .response
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if toggle_resp.clicked() {
+                toggled = true;
+            }
+            if expanded {
+                ui.add_space(6.0);
+                let hint_cell = |ui: &mut egui::Ui, keys: &[&str], desc: &str| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for (i, k) in keys.iter().enumerate() {
+                            if i > 0 {
+                                ui.label(
+                                    egui::RichText::new("+")
+                                        .size(9.0)
+                                        .color(theme_tokens.muted),
+                                );
+                            }
+                            paint_keycap(ui, theme_tokens, k);
+                        }
+                        ui.label(
+                            egui::RichText::new(desc)
+                                .size(10.5)
+                                .color(theme_tokens.muted),
+                        );
+                    });
+                };
+                ui.columns(2, |cols| {
+                    cols[0].spacing_mut().item_spacing.y = 3.0;
+                    cols[1].spacing_mut().item_spacing.y = 3.0;
+                    hint_cell(&mut cols[0], &["←/→"], "navigate");
+                    hint_cell(&mut cols[1], &["1–4"], "set status");
+                    hint_cell(&mut cols[0], &["Space"], "speak word");
+                    hint_cell(&mut cols[1], &["Ctrl+Space"], "sentence");
+                    hint_cell(&mut cols[0], &["B"], "bookmark");
+                    hint_cell(&mut cols[1], &["I"], "add image");
+                    hint_cell(&mut cols[0], &["Ctrl+C"], "copy");
+                    hint_cell(&mut cols[1], &["F6"], "switch panel");
+                });
+            }
+        });
+    crate::app::paint_glass_sheen(ui.painter(), sc_resp.response.rect, 10, theme_tokens);
+    toggled
 }
 
 fn show_word_panel(

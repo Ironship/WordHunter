@@ -1389,6 +1389,21 @@ pub struct ReaderScrollAnchor {
     pub page: usize,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CustomDiscoverSource {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub language: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct PersistedVideoCue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct PersistedUiState {
     #[serde(default)]
@@ -1424,6 +1439,8 @@ pub struct PersistedUiState {
     #[serde(default)]
     pub discover_source: String,
     #[serde(default)]
+    pub custom_discover_sources: Vec<CustomDiscoverSource>,
+    #[serde(default)]
     pub discover_sort: String,
     #[serde(default)]
     pub discover_level: String,
@@ -1438,12 +1455,184 @@ pub struct PersistedUiState {
     #[serde(default)]
     pub sidebar_collapsed: bool,
     #[serde(default)]
+    pub topbar_collapsed: bool,
+    #[serde(default)]
     pub smooth_animations: Option<bool>,
+    #[serde(default)]
+    pub ui_antialiasing: Option<bool>,
+    #[serde(default)]
+    pub text_smoothing: String,
+    #[serde(default)]
+    pub library_categories: Vec<String>,
+    #[serde(default)]
+    pub library_book_categories: BTreeMap<String, String>,
+    #[serde(default)]
+    pub library_group_by_category: bool,
+    #[serde(default)]
+    pub library_category_filter: String,
+    #[serde(default)]
+    pub library_collapsed_categories: Vec<String>,
+    #[serde(default)]
+    pub video_cues: BTreeMap<String, Vec<PersistedVideoCue>>,
+    #[serde(default)]
+    pub video_positions: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub video_player_collapsed: bool,
+    #[serde(default)]
+    pub reader_header_collapsed: bool,
 }
+
+pub const UNCATEGORIZED_FILTER: &str = "__uncategorized__";
 
 impl PersistedUiState {
     pub fn animations_enabled(&self) -> bool {
         self.smooth_animations.unwrap_or(true)
+    }
+
+    pub fn ui_antialiasing_enabled(&self) -> bool {
+        self.ui_antialiasing.unwrap_or(true)
+    }
+
+    pub fn text_smoothing_mode(&self) -> &'static str {
+        match self.text_smoothing.trim().to_ascii_lowercase().as_str() {
+            "soft" => "soft",
+            "sharp" => "sharp",
+            _ => "smooth",
+        }
+    }
+
+    pub fn add_library_category(&mut self, raw_name: &str) -> Result<String, &'static str> {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() || trimmed == UNCATEGORIZED_FILTER {
+            return Err("empty");
+        }
+        let lower = trimmed.to_lowercase();
+        if self
+            .library_categories
+            .iter()
+            .any(|c| c.to_lowercase() == lower)
+        {
+            return Err("duplicate");
+        }
+        if self.library_categories.is_empty() {
+            self.library_group_by_category = true;
+        }
+        let name = trimmed.to_string();
+        self.library_categories.push(name.clone());
+        Ok(name)
+    }
+
+    pub fn rename_library_category(
+        &mut self,
+        old_name: &str,
+        new_raw: &str,
+    ) -> Result<String, &'static str> {
+        let trimmed = new_raw.trim();
+        if trimmed.is_empty() || trimmed == UNCATEGORIZED_FILTER {
+            return Err("empty");
+        }
+        let Some(idx) = self.library_categories.iter().position(|c| c == old_name) else {
+            return Err("missing");
+        };
+        let lower = trimmed.to_lowercase();
+        if self
+            .library_categories
+            .iter()
+            .enumerate()
+            .any(|(i, c)| i != idx && c.to_lowercase() == lower)
+        {
+            return Err("duplicate");
+        }
+        let new_name = trimmed.to_string();
+        self.library_categories[idx] = new_name.clone();
+        for v in self.library_book_categories.values_mut() {
+            if v == old_name {
+                *v = new_name.clone();
+            }
+        }
+        if self.library_category_filter == old_name {
+            self.library_category_filter = new_name.clone();
+        }
+        for c in &mut self.library_collapsed_categories {
+            if c == old_name {
+                *c = new_name.clone();
+            }
+        }
+        Ok(new_name)
+    }
+
+    pub fn delete_library_category(&mut self, name: &str) -> bool {
+        let before = self.library_categories.len();
+        self.library_categories.retain(|c| c != name);
+        if self.library_categories.len() == before {
+            return false;
+        }
+        self.library_book_categories.retain(|_, v| v != name);
+        if self.library_category_filter == name {
+            self.library_category_filter.clear();
+        }
+        self.library_collapsed_categories.retain(|c| c != name);
+        true
+    }
+
+    pub fn move_library_category(&mut self, name: &str, delta: isize) -> bool {
+        let Some(idx) = self.library_categories.iter().position(|c| c == name) else {
+            return false;
+        };
+        let target = idx as isize + delta;
+        if target < 0 || target as usize >= self.library_categories.len() {
+            return false;
+        }
+        let target = target as usize;
+        if target == idx {
+            return false;
+        }
+        self.library_categories.swap(idx, target);
+        true
+    }
+
+    pub fn set_book_category(&mut self, book_id: &str, category: Option<&str>) {
+        if let Some(cat) = category {
+            let trimmed = cat.trim();
+            if !trimmed.is_empty() {
+                let lower = trimmed.to_lowercase();
+                if let Some(canonical) = self
+                    .library_categories
+                    .iter()
+                    .find(|c| c.to_lowercase() == lower)
+                    .cloned()
+                {
+                    self.library_book_categories
+                        .insert(book_id.to_string(), canonical);
+                    return;
+                }
+            }
+        }
+        self.library_book_categories.remove(book_id);
+    }
+
+    pub fn book_category(&self, book_id: &str) -> Option<&str> {
+        let cat = self.library_book_categories.get(book_id)?;
+        self.library_categories
+            .iter()
+            .any(|c| c == cat)
+            .then_some(cat.as_str())
+    }
+
+    pub fn is_category_collapsed(&self, key: &str) -> bool {
+        self.library_collapsed_categories.iter().any(|c| c == key)
+    }
+
+    pub fn toggle_category_collapsed(&mut self, key: &str) {
+        if let Some(pos) = self
+            .library_collapsed_categories
+            .iter()
+            .position(|c| c == key)
+        {
+            self.library_collapsed_categories.remove(pos);
+        } else {
+            self.library_collapsed_categories.push(key.to_string());
+        }
     }
 }
 
@@ -1830,6 +2019,7 @@ fn hash_prefs(prefs: &crate::model::Prefs) -> u64 {
     prefs.highlight_new.hash(&mut h);
     prefs.highlight_tokens.hash(&mut h);
     prefs.reader_underline_style.hash(&mut h);
+    prefs.reader_underline_offset.to_bits().hash(&mut h);
     prefs.glass_opacity.to_bits().hash(&mut h);
     prefs.glass_window_opacity.to_bits().hash(&mut h);
     prefs.glass_backdrop.hash(&mut h);
@@ -2484,6 +2674,14 @@ fn parse_records_dir_full(
                     true
                 }
                 None => false,
+            },
+            "readerUnderlineOffset" => match yf64(value) {
+                Some(v) if v.is_finite() => {
+                    data.prefs.reader_underline_offset =
+                        crate::model::clamp_reader_underline_offset(v as f32);
+                    true
+                }
+                _ => false,
             },
             "glassOpacity" => match yf64(value) {
                 Some(v) if v.is_finite() => {
@@ -4475,6 +4673,11 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
         (
             "readerUnderlineStyle",
             crate::model::normalize_reader_underline_style(&prefs.reader_underline_style)
+                .into(),
+        ),
+        (
+            "readerUnderlineOffset",
+            (crate::model::clamp_reader_underline_offset(prefs.reader_underline_offset) as f64)
                 .into(),
         ),
         (

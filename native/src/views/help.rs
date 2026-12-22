@@ -367,7 +367,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 &tokens,
                                 app,
                                 &[
-                                    "help.creditGutenberg",
                                     "help.creditWikipedia",
                                     "help.creditYouglish",
                                     "help.creditSrs",

@@ -1040,10 +1040,14 @@ pub struct Prefs {
     #[serde(default = "default_true")]
     pub highlight_tokens: bool,
     /// Word status underline style in the reader:
-    /// `"pill"` (default, Tauri-style thick rounded bottom bar), `"thin"`, `"thick"`,
-    /// `"dashed"`, `"wavy"`, or `"highlight"` (soft word background pill).
+    /// `"boat"` (classic curved cradle), `"pill"` (default, thick rounded bottom bar),
+    /// `"thin"`, `"thick"`, `"dashed"`, `"wavy"`, or `"highlight"` (soft word background pill).
     #[serde(default = "default_reader_underline_style")]
     pub reader_underline_style: String,
+    /// Vertical offset (in logical px, -2.0..=8.0, default 0.0) shifting
+    /// reader word underlines up (negative) or down below descenders (positive).
+    #[serde(default = "default_reader_underline_offset")]
+    pub reader_underline_offset: f32,
     /// KDE Glass theme panel opacity (`0.35..=0.90`, default `0.62`).
     #[serde(default = "default_glass_opacity")]
     pub glass_opacity: f32,
@@ -1459,12 +1463,23 @@ fn default_reader_underline_style() -> String {
 }
 pub fn normalize_reader_underline_style(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "boat" => "boat",
         "thin" => "thin",
         "thick" => "thick",
         "dashed" => "dashed",
         "wavy" => "wavy",
         "highlight" => "highlight",
         _ => "pill",
+    }
+}
+fn default_reader_underline_offset() -> f32 {
+    0.0
+}
+pub fn clamp_reader_underline_offset(val: f32) -> f32 {
+    if !val.is_finite() {
+        0.0
+    } else {
+        val.clamp(-2.0, 8.0)
     }
 }
 fn default_glass_opacity() -> f32 {
@@ -1675,6 +1690,7 @@ impl Default for Prefs {
             highlight_new: default_highlight_new(),
             highlight_tokens: true,
             reader_underline_style: default_reader_underline_style(),
+            reader_underline_offset: default_reader_underline_offset(),
             glass_opacity: default_glass_opacity(),
             glass_window_opacity: default_glass_window_opacity(),
             glass_backdrop: default_glass_backdrop(),
