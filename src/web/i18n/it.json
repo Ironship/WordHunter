@@ -61,7 +61,8 @@
     "totalTooltip": "Tutte le parole nel database",
     "hideTopbar": "Nascondi barra superiore (Ctrl+Shift+H)",
     "showTopbar": "Mostra barra superiore (Ctrl+Shift+H)",
-    "exitFocusShowTopbar": "Esci dalla modalità focus e mostra la barra superiore (Ctrl+Shift+H / Esc)"
+    "exitFocusShowTopbar": "Esci dalla modalità focus e mostra la barra superiore (Ctrl+Shift+H / Esc)",
+    "quickTranslator": "Traduttore rapido"
   },
   "onboarding": {
     "languageEyebrow": "Word Hunter Pocket",
@@ -376,7 +377,18 @@
     "videoJumpToCue": "Vai a {time} nel video",
     "hideHeader": "Nascondi barra di lettura",
     "showHeader": "Mostra barra di lettura",
-    "copySelection": "Copia"
+    "copySelection": "Copia",
+    "pdfPanTool": "Sposta",
+    "copySentence": "Copia frase",
+    "optionsTitle": "Opzioni lettore",
+    "pageJumpGo": "Vai",
+    "pocketFocusMode": "Modalità focus (nascondi barre)",
+    "showBars": "Mostra barre",
+    "phraseExpandHint": "Tocca ← / → per estendere la frase",
+    "phraseUnsaved": "Frase selezionata (non salvata)",
+    "phraseSpeak": "Ascolta",
+    "phraseSaveLearning": "Salva (In corso)",
+    "phraseSaveTranslate": "Salva e traduci"
   },
   "vocab": {
     "eyebrow": "Le tue parole",
@@ -918,7 +930,13 @@
     "productionImportButton": "Importa dati di produzione",
     "productionImportDone": "Importati {texts} testi, {words} parole ({profiles} profili).",
     "productionImportFailed": "Importazione di produzione non riuscita: {error}",
-    "openHelpGuide": "Apri aiuto e guida"
+    "openHelpGuide": "Apri aiuto e guida",
+    "ttsAndroidVoice": "Voce ({lang})",
+    "ttsVoiceDefault": "Predefinita di sistema",
+    "ttsRefreshVoices": "Aggiorna",
+    "ttsVoicesEmpty": "Nessuna voce rilevata — tocca Aggiorna quando Android TTS è pronto.",
+    "lmStudioLanHint": "Inserisci l'IP LAN Wi-Fi del tuo PC (es. http://192.168.x.x:1234/v1 per LM Studio o http://192.168.x.x:11434/v1 per Ollama).",
+    "aiLanHintAndroid": "Suggerimento: per Ollama o LM Studio sul PC in Wi-Fi, inserisci il suo IP LAN (es. http://192.168.x.x:11434/v1 o http://192.168.x.x:1234/v1)."
   },
   "help": {
     "eyebrow": "Aiuto",
@@ -1206,7 +1224,9 @@
     "androidExportUnavailable": "Il bridge di esportazione Android non è disponibile.",
     "privacyOfflineApplied": "Preset privacy offline applicato: traduzione online, Edge TTS, voce automatica e aggiornamenti disattivati.",
     "privacyOnlineConfirmed": "Le funzioni online sono consentite; puoi disattivarle in qualsiasi momento nelle Impostazioni.",
-    "exitedFocusMode": "Modalità focus disattivata"
+    "exitedFocusMode": "Modalità focus disattivata",
+    "sharedUrlOpening": "Apertura link condiviso in Scopri…",
+    "privacyOfflineAppliedAndroid": "Profilo privacy offline applicato: traduzione online, sintesi automatica e controllo aggiornamenti disattivati."
   },
   "languages": {
     "pl": "Polacco",
@@ -1252,7 +1272,8 @@
     "levelLabel": "Livello",
     "formatBold": "Grassetto (**testo**)",
     "formatItalic": "Corsivo (*testo*)",
-    "formatHint": "**grassetto** · *corsivo* — i marcatori sono nascosti nel Reader"
+    "formatHint": "**grassetto** · *corsivo* — i marcatori sono nascosti nel Reader",
+    "insertImage": "Inserisci immagine…"
   },
   "moveBook": {
     "title": "Sposta libro",

@@ -108,6 +108,16 @@ if "android:allowBackup=" not in xml_text:
     xml_text = re.sub(r"<application(\s)", r'<application android:allowBackup="false"\1', xml_text, count=1)
 else:
     xml_text = re.sub(r'android:allowBackup="[^"]*"', 'android:allowBackup="false"', xml_text)
+if "android.intent.action.SEND" not in xml_text:
+    share_filter = (
+        '            <intent-filter>\n'
+        '                <action android:name="android.intent.action.SEND" />\n'
+        '                <category android:name="android.intent.category.DEFAULT" />\n'
+        '                <data android:mimeType="text/plain" />\n'
+        '            </intent-filter>\n'
+        '        </activity>'
+    )
+    xml_text = xml_text.replace("</activity>", share_filter, 1)
 with open(dst, "w", encoding="utf-8") as fh:
     fh.write(xml_text)
 PY
@@ -115,7 +125,7 @@ PY
   COMPILED_MANIFEST_BIN="$WORK_DIR/AndroidManifest.bin.xml"
   "$AAPT" package -f -F "$MANIFEST_APK" -M "$PATCHED_MANIFEST" -I "$ANDROID_JAR" -S "$NATIVE_DIR/android-res"
   python3 -c 'import sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); open(sys.argv[2],"wb").write(z.read("AndroidManifest.xml"))' "$MANIFEST_APK" "$COMPILED_MANIFEST_BIN"
-  echo "Patched binary AndroidManifest.xml with android:allowBackup=false"
+  echo "Patched binary AndroidManifest.xml with android:allowBackup=false and ACTION_SEND share intent-filter"
 fi
 
 UNSIGNED_APK="$WORK_DIR/unsigned.apk"
@@ -180,8 +190,10 @@ echo "$BADGING" | grep -q "uses-permission: name='android.permission.INTERNET'"
 echo "$BADGING" | grep -q "uses-permission: name='android.permission.POST_NOTIFICATIONS'"
 echo "$BADGING" | grep -q "application-icon-"
 if [[ -n "$COMPILED_MANIFEST_BIN" ]]; then
-  "$AAPT" dump xmltree "$OUT_APK" AndroidManifest.xml | grep -q 'allowBackup(0x01010280)=(type 0x12)0x0'
-  echo "Verified android:allowBackup=false in signed APK manifest."
+  XML_TREE="$("$AAPT" dump xmltree "$OUT_APK" AndroidManifest.xml)"
+  echo "$XML_TREE" | grep -q 'allowBackup(0x01010280)=(type 0x12)0x0'
+  echo "$XML_TREE" | grep -q 'android.intent.action.SEND'
+  echo "Verified android:allowBackup=false and ACTION_SEND in signed APK manifest."
 fi
 
 ZIP_LIST="$(unzip -l "$OUT_APK")"

@@ -61,7 +61,8 @@
     "totalTooltip": "All words in the database",
     "hideTopbar": "Hide top bar (Ctrl+Shift+H)",
     "showTopbar": "Show top bar (Ctrl+Shift+H)",
-    "exitFocusShowTopbar": "Exit focus mode & show top bar (Ctrl+Shift+H / Esc)"
+    "exitFocusShowTopbar": "Exit focus mode & show top bar (Ctrl+Shift+H / Esc)",
+    "quickTranslator": "Quick Translator"
   },
   "onboarding": {
     "languageEyebrow": "Word Hunter Pocket",
@@ -376,7 +377,18 @@
     "videoJumpToCue": "Jump video to {time}",
     "hideHeader": "Hide reader bar",
     "showHeader": "Show reader bar",
-    "copySelection": "Copy"
+    "copySelection": "Copy",
+    "pdfPanTool": "Pan",
+    "copySentence": "Copy sentence",
+    "optionsTitle": "Reader options",
+    "pageJumpGo": "Go",
+    "pocketFocusMode": "Focus mode (hide bars)",
+    "showBars": "Show reader bars",
+    "phraseExpandHint": "Tap ← / → to expand phrase",
+    "phraseUnsaved": "Selected phrase (not saved yet)",
+    "phraseSpeak": "Speak",
+    "phraseSaveLearning": "Save (Learning)",
+    "phraseSaveTranslate": "Save & Translate"
   },
   "vocab": {
     "eyebrow": "Your words",
@@ -918,7 +930,13 @@
     "productionImportButton": "Import production data",
     "productionImportDone": "Imported {texts} texts, {words} words ({profiles} profiles).",
     "productionImportFailed": "Production import failed: {error}",
-    "openHelpGuide": "Open Help & Guide"
+    "openHelpGuide": "Open Help & Guide",
+    "ttsAndroidVoice": "Voice ({lang})",
+    "ttsVoiceDefault": "System default",
+    "ttsRefreshVoices": "Refresh",
+    "ttsVoicesEmpty": "No installed voices reported yet — tap Refresh once Android TTS finishes loading.",
+    "lmStudioLanHint": "Enter your desktop PC's Wi-Fi LAN IP (e.g. http://192.168.x.x:1234/v1 for LM Studio or http://192.168.x.x:11434/v1 for Ollama).",
+    "aiLanHintAndroid": "Tip: for Ollama or LM Studio on your PC over Wi-Fi, enter its LAN IP (e.g. http://192.168.x.x:11434/v1 or http://192.168.x.x:1234/v1)."
   },
   "translator": {
     "swap": "Swap languages",
@@ -1295,7 +1313,9 @@
     "androidExportUnavailable": "Android export bridge is unavailable.",
     "privacyOfflineApplied": "Offline privacy preset applied: online translation, Edge TTS, automatic speech and update checks are off.",
     "privacyOnlineConfirmed": "Online features are allowed; you can switch them off at any time in Settings.",
-    "exitedFocusMode": "Exited focus mode"
+    "exitedFocusMode": "Exited focus mode",
+    "sharedUrlOpening": "Opening shared link in Discover…",
+    "privacyOfflineAppliedAndroid": "Offline privacy preset applied: online translation, automatic speech and update checks are off."
   },
   "languages": {
     "pl": "Polish",
@@ -1341,7 +1361,8 @@
     "coverPreviewAlt": "Cover preview",
     "formatBold": "Bold (**text**)",
     "formatItalic": "Italic (*text*)",
-    "formatHint": "**bold** · *italic* — markers are hidden in the Reader"
+    "formatHint": "**bold** · *italic* — markers are hidden in the Reader",
+    "insertImage": "Insert image…"
   },
   "moveBook": {
     "title": "Move Book",

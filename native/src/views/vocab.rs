@@ -312,6 +312,53 @@ fn icon_button(
     response
 }
 
+/// Touch-friendly pill button with a leading cached SVG icon and short label.
+fn icon_pill_button(
+    ui: &mut egui::Ui,
+    fill: egui::Color32,
+    stroke: egui::Color32,
+    fg: egui::Color32,
+    icon: crate::svg_assets::UiIcon,
+    label: &str,
+    height: f32,
+) -> egui::Response {
+    let font = egui::FontId::proportional(12.5);
+    let icon_sz = 15.0;
+    let gap = 5.0;
+    let pad_x = 10.0;
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), fg)
+        .size()
+        .x;
+    let width = (pad_x * 2.0 + icon_sz + gap + text_w).max(height);
+    let response = ui.add(
+        egui::Button::new("")
+            .min_size(egui::vec2(width, height))
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, stroke))
+            .corner_radius(egui::CornerRadius::same(8)),
+    );
+    let cy = response.rect.center().y;
+    let start_x = response.rect.center().x - (icon_sz + gap + text_w) * 0.5;
+    crate::svg_assets::paint_icon_at(
+        ui.ctx(),
+        ui.painter(),
+        egui::pos2(start_x + icon_sz * 0.5, cy),
+        icon_sz,
+        icon,
+        fg,
+    );
+    ui.painter().text(
+        egui::pos2(start_x + icon_sz + gap, cy),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
+    response
+}
+
 fn delete_icon_button(
     ui: &mut egui::Ui,
     tokens: &crate::app::ThemeTokens,
@@ -950,37 +997,87 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         ui.available_width(),
                     );
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    let export_txt_tip = tr_fallback(
+                        app,
+                        "vocab.exportTxt",
+                        "Export visible words to TXT",
+                    );
+                    let export_anki_tip = tr_fallback(
+                        app,
+                        "vocab.exportAnki",
+                        "Export visible words to Anki (TSV)",
+                    );
+                    let stack_export = ui.available_width() < 420.0;
+                    if stack_export {
                         vocab_source_field(ui, app, &tokens, &mut state, &source_titles);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::BOTTOM), |ui| {
-                            if icon_button(
-                                ui,
-                                tokens.panel_strong,
-                                tokens.line,
-                                tokens.ink,
-                                crate::svg_assets::UiIcon::Cards,
-                                32.0,
-                            )
-                            .on_hover_text("Export visible words to Anki (TSV)")
-                            .clicked()
-                            {
-                                export_anki_clicked = true;
-                            }
-                            if icon_button(
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if icon_pill_button(
                                 ui,
                                 tokens.panel_strong,
                                 tokens.line,
                                 tokens.ink,
                                 crate::svg_assets::UiIcon::FileText,
-                                32.0,
+                                "TXT",
+                                36.0,
                             )
-                            .on_hover_text("Export visible words to TXT")
+                            .on_hover_text(&export_txt_tip)
                             .clicked()
                             {
                                 export_txt_clicked = true;
                             }
+                            if icon_pill_button(
+                                ui,
+                                tokens.panel_strong,
+                                tokens.line,
+                                tokens.ink,
+                                crate::svg_assets::UiIcon::Cards,
+                                "Anki",
+                                36.0,
+                            )
+                            .on_hover_text(&export_anki_tip)
+                            .clicked()
+                            {
+                                export_anki_clicked = true;
+                            }
                         });
-                    });
+                    } else {
+                        ui.horizontal(|ui| {
+                            vocab_source_field(ui, app, &tokens, &mut state, &source_titles);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::BOTTOM), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if icon_pill_button(
+                                    ui,
+                                    tokens.panel_strong,
+                                    tokens.line,
+                                    tokens.ink,
+                                    crate::svg_assets::UiIcon::Cards,
+                                    "Anki",
+                                    36.0,
+                                )
+                                .on_hover_text(&export_anki_tip)
+                                .clicked()
+                                {
+                                    export_anki_clicked = true;
+                                }
+                                if icon_pill_button(
+                                    ui,
+                                    tokens.panel_strong,
+                                    tokens.line,
+                                    tokens.ink,
+                                    crate::svg_assets::UiIcon::FileText,
+                                    "TXT",
+                                    36.0,
+                                )
+                                .on_hover_text(&export_txt_tip)
+                                .clicked()
+                                {
+                                    export_txt_clicked = true;
+                                }
+                            });
+                        });
+                    }
                 });
             } else {
                 ui.horizontal(|ui| {
@@ -1298,7 +1395,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let mut cursor_y = 0.0_f32;
                     for (row_idx, row) in rows_slice.iter().enumerate() {
                         if mobile_cards {
-                            let btn_rows_extra = if inner_card_w < 368.0 { 46.0 } else { 0.0 };
+                            let btn_rows_extra = if inner_card_w < 404.0 { 46.0 } else { 0.0 };
                             let ex_extra = if row.example.is_empty() {
                                 0.0
                             } else {
@@ -1489,7 +1586,23 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                                         let btn_sz = 40.0;
                                         let calm_fg = tokens.ink.gamma_multiply(0.85);
-                                        if icon_button(ui, tokens.panel, tokens.line, calm_fg, crate::svg_assets::UiIcon::Edit, btn_sz).on_hover_text("Edit").clicked() {
+                                        let edit_label = tr_fallback(
+                                            app,
+                                            "settings.wordPanelItems.edit",
+                                            "Edit",
+                                        );
+                                        if icon_pill_button(
+                                            ui,
+                                            tokens.accent.gamma_multiply(0.12),
+                                            tokens.accent.gamma_multiply(0.55),
+                                            tokens.ink,
+                                            crate::svg_assets::UiIcon::Edit,
+                                            &edit_label,
+                                            btn_sz,
+                                        )
+                                        .on_hover_text(&edit_label)
+                                        .clicked()
+                                        {
                                             clicked_key = Some(row.key.clone());
                                         }
                                         if icon_button(ui, tokens.panel, tokens.line, calm_fg, crate::svg_assets::UiIcon::Speaker, btn_sz).on_hover_text("Speak").clicked() {
@@ -1525,7 +1638,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             if row.status == VocabStatus::Learning { tokens.blue } else { calm_fg },
                                             crate::svg_assets::UiIcon::Pencil,
                                             btn_sz,
-                                        ).on_hover_text("Learning").clicked() {
+                                        ).on_hover_text(app.t("vocab.btnLearning")).clicked() {
                                             quick_status_request = Some((row.key.clone(), VocabStatus::Learning));
                                         }
                                         if icon_button(
@@ -1535,17 +1648,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             if row.status == VocabStatus::Known { tokens.green } else { calm_fg },
                                             crate::svg_assets::UiIcon::Check,
                                             btn_sz,
-                                        ).on_hover_text("Known").clicked() {
+                                        ).on_hover_text(app.t("vocab.btnKnown")).clicked() {
                                             quick_status_request = Some((row.key.clone(), VocabStatus::Known));
                                         }
                                         if icon_button(
                                             ui,
                                             if row.status == VocabStatus::Ignored { tokens.muted.gamma_multiply(0.18) } else { tokens.panel },
-                                            tokens.line,
-                                            calm_fg,
+                                            if row.status == VocabStatus::Ignored { tokens.muted } else { tokens.line },
+                                            if row.status == VocabStatus::Ignored { tokens.ink } else { calm_fg },
                                             crate::svg_assets::UiIcon::EyeOff,
                                             btn_sz,
-                                        ).on_hover_text("Ignore").clicked() {
+                                        ).on_hover_text(app.t("vocab.btnIgnore")).clicked() {
                                             quick_status_request = Some((row.key.clone(), VocabStatus::Ignored));
                                         }
                                         if armed {
@@ -2088,18 +2201,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 "No words to export.",
             ));
         } else {
-            let txt = build_visible_txt(&state.cached_rows);
-            let export_count = state.cached_rows.len();
             let filename = format!("wordhunter-vocab-{}.txt", crate::model::today_iso());
             #[cfg(not(target_os = "android"))]
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name(&filename)
-                .add_filter("Text", &["txt"])
-                .save_file()
             {
-                match crate::store::write_bytes_atomic(&path, txt.as_bytes()) {
-                    Ok(()) => app.set_status(format!("Exported {export_count} words to TXT.")),
-                    Err(e) => app.set_status(format!("Export failed: {e}")),
+                let txt = build_visible_txt(&state.cached_rows);
+                let export_count = state.cached_rows.len();
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(&filename)
+                    .add_filter("Text", &["txt"])
+                    .save_file()
+                {
+                    match crate::store::write_bytes_atomic(&path, txt.as_bytes()) {
+                        Ok(()) => app.set_status(format!("Exported {export_count} words to TXT.")),
+                        Err(e) => app.set_status(format!("Export failed: {e}")),
+                    }
                 }
             }
             #[cfg(target_os = "android")]
@@ -2122,20 +2237,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 "No words to export.",
             ));
         } else {
-            let tsv = build_visible_anki_tsv(&state.cached_rows);
-            let export_count = state.cached_rows.len();
             let filename = format!("wordhunter-anki-{}.tsv", crate::model::today_iso());
             #[cfg(not(target_os = "android"))]
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name(&filename)
-                .add_filter("Anki TSV", &["tsv", "txt"])
-                .save_file()
             {
-                match crate::store::write_bytes_atomic(&path, tsv.as_bytes()) {
-                    Ok(()) => {
-                        app.set_status(format!("Exported {export_count} words to Anki TSV."))
+                let tsv = build_visible_anki_tsv(&state.cached_rows);
+                let export_count = state.cached_rows.len();
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(&filename)
+                    .add_filter("Anki TSV", &["tsv", "txt"])
+                    .save_file()
+                {
+                    match crate::store::write_bytes_atomic(&path, tsv.as_bytes()) {
+                        Ok(()) => {
+                            app.set_status(format!("Exported {export_count} words to Anki TSV."))
+                        }
+                        Err(e) => app.set_status(format!("Export failed: {e}")),
                     }
-                    Err(e) => app.set_status(format!("Export failed: {e}")),
                 }
             }
             #[cfg(target_os = "android")]
@@ -2436,16 +2553,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 );
                 ui.label("Image URL");
                 ui.horizontal_wrapped(|ui| {
-                    let reserve = if cfg!(target_os = "android") {
-                        96.0
-                    } else {
-                        176.0
-                    };
                     ui.add(
                         egui::TextEdit::singleline(&mut state.editor_image_url)
                             .id(egui::Id::unique("vocab-editor-image-url"))
                             .hint_text("https://…")
-                            .desired_width((ui.available_width() - reserve).max(120.0)),
+                            .desired_width((ui.available_width() - 176.0).max(120.0)),
                     );
                     if ui
                         .add_enabled(
@@ -2456,8 +2568,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     {
                         open_img_picker = true;
                     }
-                    #[cfg(not(target_os = "android"))]
                     if ui.button("Upload…").clicked() {
+                        #[cfg(not(target_os = "android"))]
                         if let Some(path) = rfd::FileDialog::new()
                             .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
                             .pick_file()
@@ -2465,6 +2577,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             match crate::views::flashcards::encode_uploaded_word_image(&path) {
                                 Ok(data_url) => state.editor_image_url = data_url,
                                 Err(e) => app.set_status(e),
+                            }
+                        }
+                        #[cfg(target_os = "android")]
+                        {
+                            if !crate::android_jni::open_document_picker_for(
+                                "vocab-word-image",
+                                "image/*",
+                            ) {
+                                app.set_status("Could not open the image picker.");
                             }
                         }
                     }

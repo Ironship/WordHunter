@@ -987,21 +987,16 @@ pub fn theme_display_name(app: &WordHunterApp, theme: &str) -> String {
         "glass" => "settings.themeGlass",
         _ => "settings.themeFamiliar",
     };
-    let label = app.t(key);
-    if label == key {
-        match theme {
-            "alt" | "alternative-familiar" => "Alternative Familiar",
-            "classic-auto" => "Classic (Auto)",
-            "classic-light" => "Classic Light",
-            "classic-dark" => "Classic Dark",
-            "pixel" => "Pixel Art",
-            "glass" => "KDE Glass",
-            _ => "Familiar",
-        }
-        .to_string()
-    } else {
-        label
-    }
+    let fallback = match theme {
+        "alt" | "alternative-familiar" => "Alternative Familiar",
+        "classic-auto" => "Classic (Auto)",
+        "classic-light" => "Classic Light",
+        "classic-dark" => "Classic Dark",
+        "pixel" => "Pixel Art",
+        "glass" => "KDE Glass",
+        _ => "Familiar",
+    };
+    app.t_or(key, fallback)
 }
 
 fn apply_theme(ctx: &egui::Context, theme: &str, touch_controls: bool, text_smoothing: &str) {
@@ -1256,6 +1251,8 @@ pub struct WordHunterApp {
     update_check_manual: bool,
     /// Latest release tag when the update dialog should be shown.
     pub update_available: Option<String>,
+    /// URL received via Android `ACTION_SEND` share intent, consumed by Discover view.
+    pub pending_shared_url: Option<String>,
     /// Quick Translator popup state (`Ctrl+Shift+M` globally; `M` in Reader when offline/Argos).
     pub quick_translator: QuickTranslatorState,
     /// KDE Breeze gliding sidebar active-row indicator position.
@@ -1639,6 +1636,14 @@ pub(crate) fn is_allowed_external_url(url: &str) -> bool {
     !host.is_empty()
 }
 
+pub(crate) fn max_ui_scale() -> f64 {
+    if cfg!(target_os = "android") {
+        130.0
+    } else {
+        150.0
+    }
+}
+
 pub(crate) fn is_loopback_http_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
     let Some(rest) = lower.strip_prefix("http://") else {
@@ -1648,11 +1653,61 @@ pub(crate) fn is_loopback_http_url(url: &str) -> bool {
     if authority.contains('@') {
         return false;
     }
-    if authority.starts_with("[::1]") {
+    if let Some(after) = authority.strip_prefix("[::1]") {
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    matches!(host, "localhost" | "127.0.0.1")
+}
+
+pub(crate) fn is_private_lan_http_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if is_loopback_http_url(&lower) {
         return true;
     }
-    let host = authority.split(':').next().unwrap_or("");
-    matches!(host, "localhost" | "127.0.0.1")
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
+        return false;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(p) = port {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    if let Ok(ip) = <std::net::Ipv4Addr as std::str::FromStr>::from_str(host) {
+        return ip.is_loopback() || ip.is_private();
+    }
+    if let Some(prefix) = host.strip_suffix(".local") {
+        return !prefix.is_empty()
+            && !prefix.starts_with('.')
+            && !prefix.ends_with('.')
+            && !prefix.contains("..")
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+    }
+    false
 }
 
 pub(crate) fn is_safe_ai_endpoint(url: &str) -> bool {
@@ -1660,7 +1715,52 @@ pub(crate) fn is_safe_ai_endpoint(url: &str) -> bool {
         return false;
     }
     let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("https://") || is_loopback_http_url(&lower)
+    lower.starts_with("https://") || is_private_lan_http_url(&lower)
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn extract_shared_url(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        let start_offset = if lower.starts_with("https://") || lower.starts_with("http://") {
+            Some(0)
+        } else {
+            let stripped =
+                token.trim_start_matches(|c: char| matches!(c, '(' | '[' | '<' | '"' | '\''));
+            let sl = stripped.to_ascii_lowercase();
+            if sl.starts_with("https://") || sl.starts_with("http://") {
+                Some(token.len() - stripped.len())
+            } else {
+                None
+            }
+        };
+        let Some(offset) = start_offset else {
+            continue;
+        };
+        let mut candidate = &token[offset..];
+        loop {
+            let next = candidate.trim_end_matches(|c: char| {
+                matches!(c, '.' | ',' | ';' | ']' | '>' | '"' | '\'' | '!' | '?')
+            });
+            if next.len() != candidate.len() {
+                candidate = next;
+                continue;
+            }
+            if candidate.ends_with(')') {
+                let opens = candidate.bytes().filter(|&b| b == b'(').count();
+                let closes = candidate.bytes().filter(|&b| b == b')').count();
+                if closes > opens {
+                    candidate = &candidate[..candidate.len() - 1];
+                    continue;
+                }
+            }
+            break;
+        }
+        if is_allowed_external_url(candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
 }
 
 pub(crate) fn ai_explain_worker(
@@ -1781,7 +1881,7 @@ pub(crate) fn ai_explain_worker_with_image(
     let run = || -> Result<String, String> {
         let normalized = normalize_ai_chat_endpoint(endpoint);
         if !is_safe_ai_endpoint(&normalized) {
-            return Err("AI endpoint must use https:// (or http:// on localhost/127.0.0.1/[::1]).".to_string());
+            return Err("AI endpoint must use https:// (or http:// on localhost, private LAN, or .local).".to_string());
         }
         let agent = ureq::AgentBuilder::new()
             .timeout(std::time::Duration::from_secs(180))
@@ -2131,6 +2231,7 @@ impl WordHunterApp {
             pending_update_check: None,
             update_check_manual: false,
             update_available: None,
+            pending_shared_url: None,
             quick_translator: QuickTranslatorState::default(),
             nav_indicator_y: crate::anim::Tween::new(0.0),
             last_animated_view: restored_view,
@@ -2187,6 +2288,29 @@ impl WordHunterApp {
             .get(key)
             .cloned()
             .unwrap_or_else(|| key.to_string())
+    }
+
+    /// Localized string by dotted key; returns `fallback` when the key is missing.
+    pub fn t_or(&self, key: &str, fallback: &str) -> String {
+        self.strings
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| fallback.to_string())
+    }
+
+    /// Localized toast message when the offline privacy preset/mode is applied.
+    pub fn privacy_offline_applied_msg(&self) -> String {
+        if cfg!(target_os = "android") {
+            self.t_or(
+                "toast.privacyOfflineAppliedAndroid",
+                "Offline privacy preset applied: online translation, automatic speech and update checks are off.",
+            )
+        } else {
+            self.t_or(
+                "toast.privacyOfflineApplied",
+                "Offline privacy preset applied: online translation, Edge TTS, automatic speech and update checks are off.",
+            )
+        }
     }
 
     pub fn reload_locale(&mut self) {
@@ -2933,12 +3057,8 @@ impl WordHunterApp {
                 self.reload_locale();
                 self.initial_vocab_keys = snapshot_vocab_keys(&self.data);
                 self.notify_data_replaced();
-                let msg = self.t("toast.reloaded");
-                self.set_status(if msg == "toast.reloaded" {
-                    "Data reloaded".to_string()
-                } else {
-                    msg
-                });
+                let msg = self.t_or("toast.reloaded", "Data reloaded");
+                self.set_status(msg);
             }
             Err(e) => {
                 self.set_status(format!("Reload failed: {e}"));
@@ -3004,12 +3124,10 @@ impl WordHunterApp {
         self.last_applied_theme = None;
         self.save();
         let label = theme_display_name(self, next);
-        let msg = self.t("toast.themeChanged").replace("{name}", &label);
-        self.set_status(if msg == "toast.themeChanged" {
-            format!("Theme: {label}")
-        } else {
-            msg
-        });
+        let msg = self
+            .t_or("toast.themeChanged", "Theme: {name}")
+            .replace("{name}", &label);
+        self.set_status(msg);
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -3178,10 +3296,11 @@ impl WordHunterApp {
             return;
         }
         if let Some(delta) = scale_delta {
+            let max_scale = max_ui_scale();
             let next = if delta == 0.0 {
                 100.0
             } else {
-                (self.data.prefs.ui_scale + delta).clamp(80.0, 150.0)
+                (self.data.prefs.ui_scale + delta).clamp(80.0, max_scale)
             };
             if (next - self.data.prefs.ui_scale).abs() > 0.01 {
                 self.data.prefs.ui_scale = next;
@@ -3278,24 +3397,19 @@ impl WordHunterApp {
 
     fn view_eyebrow_text(&self) -> String {
         let key = self.view.eyebrow_key();
-        let s = self.t(key);
-        if s == key {
-            match self.view {
-                View::Library => "CATALOGUE",
-                View::Reader => "READING",
-                View::Translator => "TRANSLATOR",
-                View::Discover => "DISCOVER",
-                View::Vocabulary => "VOCABULARY",
-                View::Flashcards => "REVIEW",
-                View::Graphs => "PROGRESS",
-                View::Export => "EXPORT",
-                View::Settings => "SETTINGS",
-                View::Help => "HELP",
-            }
-            .to_string()
-        } else {
-            s.to_uppercase()
-        }
+        let fallback = match self.view {
+            View::Library => "CATALOGUE",
+            View::Reader => "READING",
+            View::Translator => "TRANSLATOR",
+            View::Discover => "DISCOVER",
+            View::Vocabulary => "VOCABULARY",
+            View::Flashcards => "REVIEW",
+            View::Graphs => "PROGRESS",
+            View::Export => "EXPORT",
+            View::Settings => "SETTINGS",
+            View::Help => "HELP",
+        };
+        self.t_or(key, fallback).to_uppercase()
     }
 
     /// Sidebar content shared by the desktop panel and the compact
@@ -3596,37 +3710,87 @@ impl WordHunterApp {
                     ),
                 );
             }
+            ui.add_space(4.0);
+            // Quick Translator popup action button (reachable from drawer on phones and sidebar on tablets/desktop).
+            {
+                let qt_label = self.t_or("topbar.quickTranslator", "Quick Translator");
+                let (qt_rect, qt_resp) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 38.0),
+                    egui::Sense::click(),
+                );
+                let qt_resp = qt_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                let qt_resp = if !cfg!(target_os = "android") {
+                    qt_resp.on_hover_text(format!("{qt_label} (Ctrl+Shift+M)"))
+                } else {
+                    qt_resp
+                };
+                let qt_h = crate::anim::hover_t(
+                    ui.ctx(),
+                    ui.scope_id().with("nav-quick-translator-hover"),
+                    qt_resp.hovered(),
+                );
+                let qt_fill = crate::anim::lerp_color(
+                    if tokens.glass {
+                        glass_subpanel_fill(tokens)
+                    } else {
+                        egui::Color32::from_white_alpha(14)
+                    },
+                    tokens.sidebar_active.gamma_multiply(0.65),
+                    qt_h,
+                );
+                let qt_stroke = if tokens.glass {
+                    glass_card_stroke(tokens)
+                } else {
+                    egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28))
+                };
+                let painter = ui.painter();
+                painter.rect_filled(
+                    qt_rect,
+                    egui::CornerRadius::same(if tokens.glass { 8 } else { 6 }),
+                    qt_fill,
+                );
+                painter.rect_stroke(
+                    qt_rect,
+                    egui::CornerRadius::same(if tokens.glass { 8 } else { 6 }),
+                    qt_stroke,
+                    egui::StrokeKind::Inside,
+                );
+                crate::svg_assets::paint_icon_at(
+                    ui.ctx(),
+                    painter,
+                    qt_rect.min + egui::vec2(22.0, qt_rect.height() * 0.5),
+                    16.0,
+                    crate::svg_assets::UiIcon::NavTranslator,
+                    tokens.sidebar_ink,
+                );
+                let text_clip = painter.with_clip_rect(
+                    painter.clip_rect().intersect(egui::Rect::from_min_max(
+                        egui::pos2(qt_rect.min.x + 42.0, qt_rect.min.y),
+                        egui::pos2(qt_rect.max.x - 8.0, qt_rect.max.y),
+                    )),
+                );
+                text_clip.text(
+                    qt_rect.min + egui::vec2(44.0, qt_rect.height() * 0.5),
+                    egui::Align2::LEFT_CENTER,
+                    &qt_label,
+                    crate::app::semibold_font(13.5, &self.data.prefs.theme),
+                    tokens.sidebar_ink,
+                );
+                if qt_resp.clicked() {
+                    self.sidebar_open = false;
+                    self.open_quick_translator(None);
+                }
+            }
             if !compact && footer_t > 0.002 {
                 let (words, known, learning, new_words) = self.topbar_vocab_counts();
                 let theme_name = self.data.prefs.theme.clone();
                 let active_theme_icon = crate::svg_assets::theme_icon(&theme_name);
-                let total_label = {
-                    let s = self
-                        .t("topbar.total")
-                        .replace("{count}", &words.to_string())
-                        .replace("{n}", &words.to_string());
-                    if s == "topbar.total" {
-                        format!("{words} in vocab")
-                    } else {
-                        s
-                    }
-                };
-                let reload_tip = {
-                    let s = self.t("topbar.reload");
-                    if s == "topbar.reload" {
-                        "Reload data (F5)".to_string()
-                    } else {
-                        s
-                    }
-                };
-                let theme_tip = {
-                    let s = self.t("topbar.themeToggle");
-                    if s == "topbar.themeToggle" {
-                        "Switch theme (Ctrl+Shift+T)".to_string()
-                    } else {
-                        s
-                    }
-                };
+                let total_label = self
+                    .t_or("topbar.total", "{count} in vocab")
+                    .replace("{count}", &words.to_string())
+                    .replace("{n}", &words.to_string());
+                let reload_tip = self.t_or("topbar.reload", "Reload data (F5)");
+                let theme_tip = self.t_or("topbar.themeToggle", "Switch theme (Ctrl+Shift+T)");
                 let known_tip = self.t("topbar.knownTooltip");
                 let learning_tip = self.t("topbar.learningTooltip");
                 let new_tip = self.t("topbar.newTooltip");
@@ -4017,17 +4181,13 @@ impl eframe::App for WordHunterApp {
                 self.data.prefs.glass_window_opacity,
             );
         }
-        // Interface scale (production `uiScale`, percent): pinned to 100% on Android
-        // so it never double-scales on top of OS density.
-        let ui_scale = if cfg!(target_os = "android") {
+        // Interface scale (production `uiScale`, percent): 80-130% on Android, 80-150% on desktop.
+        let max_scale = max_ui_scale();
+        let raw_scale = self.data.prefs.ui_scale;
+        let ui_scale = if !raw_scale.is_finite() || raw_scale <= 0.0 {
             100.0
         } else {
-            let raw_scale = self.data.prefs.ui_scale;
-            if !raw_scale.is_finite() || raw_scale <= 0.0 {
-                100.0
-            } else {
-                raw_scale.clamp(80.0, 150.0)
-            }
+            raw_scale.clamp(80.0, max_scale)
         };
         if (ui_scale - self.last_ui_scale).abs() > 0.01 {
             ctx.set_zoom_factor((ui_scale / 100.0) as f32);
@@ -4075,6 +4235,24 @@ impl eframe::App for WordHunterApp {
                 }
             }
 
+            // Handle text or URLs shared from other Android apps via ACTION_SEND.
+            if let Some(shared) = crate::android_jni::consume_shared_text() {
+                let trimmed = shared.trim();
+                if !trimmed.is_empty() {
+                    self.sidebar_open = false;
+                    if let Some(url) = extract_shared_url(trimmed) {
+                        self.close_quick_translator();
+                        self.pending_shared_url = Some(url);
+                        self.goto(View::Discover);
+                        let msg =
+                            self.t_or("toast.sharedUrlOpening", "Opening shared link in Discover…");
+                        self.set_status(msg);
+                    } else {
+                        self.open_quick_translator(Some(trimmed.to_string()));
+                    }
+                }
+            }
+
             self.ui_state.active_view = self.view.as_str().to_string();
             self.ui_state.current_text_id = self.selected_text_id.clone();
             self.ui_state.pdf_zoom = self.reader.pdf_zoom;
@@ -4094,35 +4272,45 @@ impl eframe::App for WordHunterApp {
                     self.update_available = None;
                 } else if self.view == View::Library && crate::views::library::try_close_modal_on_back() {
                 } else if self.view == View::Vocabulary && crate::views::vocab::try_close_modal_on_back() {
-                } else if self.flashcards.image_picker_open {
+                } else if self.view == View::Flashcards && self.flashcards.image_picker_open {
                     crate::views::flashcards::clear_flashcard_image_picker(self);
-                } else if self.flashcards.ai_note_choice.is_some() {
+                } else if self.view == View::Flashcards && self.flashcards.ai_note_choice.is_some() {
                     self.flashcards.ai_note_choice = None;
-                } else if self.reader.bookmarks_modal_open {
+                } else if self.view == View::Reader && self.reader.bookmarks_modal_open {
                     self.reader.bookmarks_modal_open = false;
-                } else if self.reader.ocr_correction_open {
+                } else if self.view == View::Reader && self.reader.ocr_correction_open {
                     self.reader.ocr_correction_open = false;
-                } else if let Some(ed) = self.reader.ocr_box_editor.as_mut() {
-                    if ed.dirty {
-                        ed.confirm_discard = true;
-                    } else {
-                        self.reader.ocr_box_editor = None;
+                } else if self.view == View::Reader && self.reader.ocr_box_editor.is_some() {
+                    if let Some(ed) = self.reader.ocr_box_editor.as_mut() {
+                        if ed.dirty {
+                            ed.confirm_discard = true;
+                        } else {
+                            self.reader.ocr_box_editor = None;
+                        }
                     }
-                } else if self.reader.image_picker_open {
+                } else if self.view == View::Reader && self.reader.image_picker_open {
                     self.reader.image_picker_open = false;
-                } else if self.reader.ai_note_choice.is_some() {
+                } else if self.view == View::Reader && self.reader.ai_note_choice.is_some() {
                     self.reader.ai_note_choice = None;
-                } else if self.reader.edit_modal_open {
+                } else if self.view == View::Reader && self.reader.edit_modal_open {
                     self.reader.edit_modal_open = false;
-                } else if self.reader.delete_confirm_open {
+                } else if self.view == View::Reader && self.reader.delete_confirm_open {
                     self.reader.delete_confirm_open = false;
-                } else if self.reader.find_open {
+                } else if self.view == View::Reader && self.reader.pocket_options_open {
+                    self.reader.pocket_options_open = false;
+                } else if self.view == View::Reader && self.reader.find_open {
                     self.reader.find_open = false;
                 } else if self.view == View::Reader
                     && (self.selected_word_key.is_some() || self.reader.transient_range.is_some())
                 {
                     self.selected_word_key = None;
                     self.reader.transient_range = None;
+                    self.reader.phrase_anchor = None;
+                } else if self.view == View::Reader
+                    && self.compact_layout
+                    && self.reader.pocket_chrome_hidden
+                {
+                    self.reader.pocket_chrome_hidden = false;
                 } else if self.view != View::Library {
                     self.goto(View::Library);
                 } else {
@@ -4153,9 +4341,11 @@ impl eframe::App for WordHunterApp {
         } else {
             self.ui_state.sidebar_collapsed
         };
-        // Reader owns the full viewport on both desktop focus mode and compact/Pocket widths.
-        let focus_reader = (self.view == View::Reader)
-            && (compact || (!cfg!(target_os = "android") && self.data.prefs.reader_focus_mode));
+        // Reader owns the full viewport on both focus mode and compact/Pocket widths.
+        let focus_reader =
+            (self.view == View::Reader) && (compact || self.data.prefs.reader_focus_mode);
+
+        let (safe_top, safe_bot, safe_left, safe_right, ime_bot) = self.safe_insets;
 
         // ---- Left sidebar (desktop animated column + Breeze edge chevron; Pocket drawer when compact) ----
         let sidebar_target_open = !compact && !effective_sidebar_collapsed && !focus_reader;
@@ -4169,7 +4359,7 @@ impl eframe::App for WordHunterApp {
                 crate::anim::LONG_DUR,
             )
         };
-        let sidebar_full_w = 240.0_f32;
+        let sidebar_full_w = 240.0_f32 + if compact { 0.0 } else { safe_left };
         let sidebar_visible_w = (sidebar_full_w * sidebar_t).round();
         let topbar_target_open = !focus_reader && (compact || !self.ui_state.topbar_collapsed);
         let topbar_t = if compact {
@@ -4208,7 +4398,14 @@ impl eframe::App for WordHunterApp {
                         egui::pos2(panel_rect.min.x - (sidebar_full_w - sidebar_visible_w), panel_rect.min.y),
                         egui::vec2(sidebar_full_w, panel_rect.height()),
                     );
-                    let inner_rect = slide_rect.shrink(20.0);
+                    let inner_min_y = slide_rect.min.y + 20.0 + safe_top;
+                    let inner_rect = egui::Rect::from_min_max(
+                        egui::pos2(slide_rect.min.x + 20.0 + safe_left, inner_min_y),
+                        egui::pos2(
+                            slide_rect.max.x - 20.0,
+                            (slide_rect.max.y - 20.0 - safe_bot).max(inner_min_y),
+                        ),
+                    );
                     ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
                         ui.set_clip_rect(panel_rect);
                         ui.multiply_opacity(sidebar_t.powf(0.55));
@@ -4254,7 +4451,10 @@ impl eframe::App for WordHunterApp {
             };
             let handle_area = egui::Area::new(egui::Id::unique("desktop-sidebar-toggle"))
                 .order(egui::Order::Foreground)
-                .fixed_pos(egui::pos2(sidebar_visible_w, screen.min.y + 24.0))
+                .fixed_pos(egui::pos2(
+                    screen.min.x + sidebar_visible_w.max(safe_left),
+                    screen.min.y + safe_top + 24.0,
+                ))
                 .movable(false)
                 .constrain(false)
                 .show(&ctx, |ui| {
@@ -4345,14 +4545,15 @@ impl eframe::App for WordHunterApp {
                 self.t("topbar.showTopbar")
             };
             let tb_tab_w = 44.0_f32;
-            let main_left = screen.min.x + sidebar_visible_w;
-            let main_w = (screen.max.x - main_left).max(0.0);
-            let max_x = (screen.max.x - tb_tab_w - 8.0).max(main_left);
+            let main_left = screen.min.x + sidebar_visible_w.max(safe_left);
+            let main_right = (screen.max.x - safe_right).max(main_left);
+            let main_w = (main_right - main_left).max(0.0);
+            let max_x = (main_right - tb_tab_w - 8.0).max(main_left);
             let min_x = (main_left + 26.0).min(max_x);
             let handle_x = (main_left + (main_w - tb_tab_w) * 0.5).clamp(min_x, max_x);
             let tb_handle_area = egui::Area::new(egui::Id::unique("desktop-topbar-toggle"))
                 .order(egui::Order::Foreground)
-                .fixed_pos(egui::pos2(handle_x, screen.min.y))
+                .fixed_pos(egui::pos2(handle_x, screen.min.y + safe_top))
                 .movable(false)
                 .constrain(false)
                 .show(&ctx, |ui| {
@@ -4539,9 +4740,13 @@ impl eframe::App for WordHunterApp {
         // bottom tab bar.
 
         // ---- Main column: page header + active view ----
-        let (safe_top, safe_bot, safe_left, safe_right, ime_bot) = self.safe_insets;
         let base_pad = if compact && focus_reader { 6.0 } else { 18.0 };
         let desktop_left_pad = if compact { base_pad } else { 28.0 };
+        let central_safe_left = if compact {
+            safe_left
+        } else {
+            (safe_left - sidebar_visible_w).max(0.0)
+        };
         // Reserve full Android soft-keyboard height without egui::Margin's i8 (127pt) cap!
         if ime_bot > 0.0 {
             egui::Panel::bottom("ime-spacer")
@@ -4625,14 +4830,7 @@ impl eframe::App for WordHunterApp {
                                 "zh" => ("粘贴", "全选", "剪切"),
                                 _ => ("Paste", "All", "Cut"),
                             };
-                            let copy_lbl = {
-                                let s = self.t("reader.copySelection");
-                                if s == "reader.copySelection" {
-                                    "Copy".to_string()
-                                } else {
-                                    s
-                                }
-                            };
+                            let copy_lbl = self.t_or("reader.copySelection", "Copy");
                             if pill(ui, paste_lbl, true) {
                                 paste_clicked = true;
                             }
@@ -4711,7 +4909,7 @@ impl eframe::App for WordHunterApp {
                         tokens.bg
                     })
                     .inner_margin(egui::Margin {
-                        left: (desktop_left_pad + safe_left).round().clamp(0.0, 127.0) as i8,
+                        left: (desktop_left_pad + central_safe_left).round().clamp(0.0, 127.0) as i8,
                         right: (base_pad + safe_right).round().clamp(0.0, 127.0) as i8,
                         top: (base_pad + safe_top).round().clamp(0.0, 127.0) as i8,
                         bottom: (if compact && focus_reader { 0.0 } else { base_pad }
@@ -4724,22 +4922,20 @@ impl eframe::App for WordHunterApp {
                 if (!compact && topbar_t > 0.002) || (compact && !focus_reader) {
                     let (words, known, learning, new_words) = self.topbar_vocab_counts();
                     let active_theme_icon = crate::svg_assets::theme_icon(&theme);
-                    let total_label = {
-                        let s = self.t("topbar.total").replace("{count}", &words.to_string()).replace("{n}", &words.to_string());
-                        if s == "topbar.total" {
-                            format!("{words} in vocab")
+                    let total_label = self
+                        .t_or("topbar.total", "{count} in vocab")
+                        .replace("{count}", &words.to_string())
+                        .replace("{n}", &words.to_string());
+                    let reload_tip = self.t_or("topbar.reload", "Reload data (F5)");
+                    let theme_tip = self.t_or("topbar.themeToggle", "Switch theme (Ctrl+Shift+T)");
+                    let quick_tx_tip = self.t_or(
+                        "topbar.quickTranslator",
+                        if cfg!(target_os = "android") {
+                            "Quick Translator"
                         } else {
-                            s
-                        }
-                    };
-                    let reload_tip = {
-                        let s = self.t("topbar.reload");
-                        if s == "topbar.reload" { "Reload data (F5)".to_string() } else { s }
-                    };
-                    let theme_tip = {
-                        let s = self.t("topbar.themeToggle");
-                        if s == "topbar.themeToggle" { "Switch theme (Ctrl+Shift+T)".to_string() } else { s }
-                    };
+                            "Quick Translator (Ctrl+Shift+M)"
+                        },
+                    );
                     let known_tip = self.t("topbar.knownTooltip");
                     let learning_tip = self.t("topbar.learningTooltip");
                     let new_tip = self.t("topbar.newTooltip");
@@ -4811,10 +5007,25 @@ impl eframe::App for WordHunterApp {
                             if paint_circle_icon_btn(
                                 ui,
                                 &tokens,
+                                (
+                                    "topbar-circle-hover",
+                                    crate::svg_assets::UiIcon::NavTranslator as u8,
+                                ),
+                                crate::svg_assets::UiIcon::NavTranslator,
+                                17.0,
+                                36.0,
+                                false,
+                                &quick_tx_tip,
+                            ) {
+                                self.open_quick_translator(None);
+                            }
+                            if paint_circle_icon_btn(
+                                ui,
+                                &tokens,
                                 ("topbar-circle-hover", crate::svg_assets::UiIcon::Reload as u8),
                                 crate::svg_assets::UiIcon::Reload,
                                 16.0,
-                                32.0,
+                                36.0,
                                 false,
                                 &reload_tip,
                             ) {
@@ -4826,7 +5037,7 @@ impl eframe::App for WordHunterApp {
                                 ("topbar-circle-hover", active_theme_icon as u8),
                                 active_theme_icon,
                                 17.0,
-                                32.0,
+                                36.0,
                                 false,
                                 &theme_tip,
                             ) {
@@ -5265,7 +5476,7 @@ impl eframe::App for WordHunterApp {
                             self.data.prefs.disable_update_check = true;
                             self.data.prefs.privacy_choice_made = true;
                             self.save();
-                            let msg = self.t("toast.privacyOfflineApplied");
+                            let msg = self.privacy_offline_applied_msg();
                             self.set_status(msg);
                         }
                         Some(2) => {
@@ -5368,9 +5579,18 @@ impl eframe::App for WordHunterApp {
                         egui::vec2(0.0, self.safe_insets.0 + 70.0 - slide_y),
                     )
                 } else if compact {
-                    (egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -64.0 + slide_y))
+                    (
+                        egui::Align2::CENTER_BOTTOM,
+                        egui::vec2(0.0, -(64.0 + self.safe_insets.1) + slide_y),
+                    )
                 } else {
-                    (egui::Align2::RIGHT_BOTTOM, egui::vec2(-20.0, -20.0 + slide_y))
+                    (
+                        egui::Align2::RIGHT_BOTTOM,
+                        egui::vec2(
+                            -(20.0 + self.safe_insets.3),
+                            -(20.0 + self.safe_insets.1) + slide_y,
+                        ),
+                    )
                 };
                 let toast_area = egui::Area::new(egui::Id::unique("toast-overlay"))
                     .order(egui::Order::Foreground)

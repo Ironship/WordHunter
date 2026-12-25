@@ -3762,12 +3762,7 @@ fn yt_thumbnail_url(player: &serde_json::Value) -> Option<String> {
         .map(|(_, url)| url)
 }
 
-/// Video details + caption tracks from the watch page (production
-/// `fetch_video_info` + `page_tracks`): tracks with a direct
-/// `baseUrl`, in page order.
-fn yt_scrape_video_info(id: &str) -> Result<YtVideoInfo, String> {
-    let html = yt_fetch_text(&yt_watch_url(id), YT_MAX_WATCH_BODY)?;
-    let player = yt_player_response_from_html(&html)?;
+fn yt_video_info_from_player_json(id: &str, player: &serde_json::Value) -> YtVideoInfo {
     let title = player
         .pointer("/videoDetails/title")
         .and_then(|v| v.as_str())
@@ -3779,11 +3774,15 @@ fn yt_scrape_video_info(id: &str) -> Result<YtVideoInfo, String> {
         .and_then(|v| v.as_str())
         .map(yt_clean_text)
         .unwrap_or_default();
-    let thumbnail_url = yt_thumbnail_url(&player)
+    let thumbnail_url = yt_thumbnail_url(player)
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
     let duration_secs = player
         .pointer("/videoDetails/lengthSeconds")
-        .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()));
+        .and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| v.as_u64())
+        });
     let tracks = player
         .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
         .and_then(|v| v.as_array())
@@ -3807,13 +3806,91 @@ fn yt_scrape_video_info(id: &str) -> Result<YtVideoInfo, String> {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    Ok(YtVideoInfo {
+    YtVideoInfo {
         title,
         author,
         thumbnail_url,
         duration_secs,
         tracks,
+    }
+}
+
+/// Video details + caption tracks from the watch page (production
+/// `fetch_video_info` + `page_tracks`): tracks with a direct
+/// `baseUrl`, in page order.
+fn yt_scrape_video_info(id: &str) -> Result<YtVideoInfo, String> {
+    let html = yt_fetch_text(&yt_watch_url(id), YT_MAX_WATCH_BODY)?;
+    let player = yt_player_response_from_html(&html)?;
+    Ok(yt_video_info_from_player_json(id, &player))
+}
+
+/// Pure-Rust Innertube `/youtubei/v1/player` fallback using the `ANDROID`
+/// client context when the desktop watch page omits caption tracks.
+fn yt_innertube_android_video_info(id: &str) -> Result<YtVideoInfo, String> {
+    use std::io::Read as _;
+    let payload = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "ANDROID",
+                "clientVersion": "19.09.37",
+                "androidSdkVersion": 30,
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "videoId": id
     })
+    .to_string();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(30))
+        .build();
+    let response = agent
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .set("Content-Type", "application/json")
+        .set(
+            "User-Agent",
+            "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip",
+        )
+        .set("Accept-Language", "en-US,en;q=0.8")
+        .set("X-YouTube-Client-Name", "3")
+        .set("X-YouTube-Client-Version", "19.09.37")
+        .send_string(&payload)
+        .map_err(|e| e.to_string())?;
+    let mut text = String::new();
+    response
+        .into_reader()
+        .take(YT_MAX_WATCH_BODY + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > YT_MAX_WATCH_BODY {
+        return Err("YouTube Innertube response is too large".to_string());
+    }
+    let player: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let info = yt_video_info_from_player_json(id, &player);
+    let has_video_id = player
+        .pointer("/videoDetails/videoId")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let playability_status = player
+        .pointer("/playabilityStatus/status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !has_video_id || (playability_status != "OK" && info.tracks.is_empty()) {
+        let reason = player
+            .pointer("/playabilityStatus/reason")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                player
+                    .pointer("/playabilityStatus/messages/0")
+                    .and_then(|v| v.as_str())
+            })
+            .or_else(|| player.pointer("/error/message").and_then(|v| v.as_str()))
+            .map(yt_clean_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Video is unavailable".to_string());
+        return Err(reason);
+    }
+    Ok(info)
 }
 
 /// Caption URL with `fmt=vtt` (production `format_caption_url`):
@@ -3853,10 +3930,78 @@ fn yt_xml_caption_to_text(raw: &str) -> String {
     parse_subtitle_text(&lines.join("\n"))
 }
 
+/// Parse YouTube timedtext XML (`<transcript><text start dur>` or srv3
+/// `<timedtext><p t d>`) with `roxmltree`, preserving timestamps as cues.
+fn yt_xml_caption_to_text_and_cues(raw: &str) -> (String, Vec<SubtitleCue>) {
+    let Ok(doc) = roxmltree::Document::parse(raw) else {
+        return (yt_xml_caption_to_text(raw), Vec::new());
+    };
+    let mut cues: Vec<SubtitleCue> = Vec::new();
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        let tag = node.tag_name().name();
+        let (start_ms, end_ms, raw_text) = if tag == "text" {
+            let start = node
+                .attribute("start")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| (f * 1000.0).round() as u64)
+                .unwrap_or(0);
+            let dur = node
+                .attribute("dur")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| (f * 1000.0).round() as u64)
+                .unwrap_or(2000);
+            let txt: String = node
+                .descendants()
+                .filter(|n| n.is_text())
+                .filter_map(|n| n.text())
+                .collect();
+            (start, start.saturating_add(dur), txt)
+        } else if tag == "p" && (node.attribute("t").is_some() || node.attribute("d").is_some()) {
+            let start = node
+                .attribute("t")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let dur = node
+                .attribute("d")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(2000);
+            let txt: String = node
+                .descendants()
+                .filter(|n| n.is_text())
+                .filter_map(|n| n.text())
+                .collect();
+            (start, start.saturating_add(dur), txt)
+        } else {
+            continue;
+        };
+        let cleaned = normalize_subtitle_line(&raw_text);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cues.last().is_some_and(|c| c.text == cleaned) {
+            continue;
+        }
+        cues.push(SubtitleCue {
+            start_ms,
+            end_ms: end_ms.max(start_ms),
+            text: cleaned,
+        });
+    }
+    if !cues.is_empty() {
+        return group_subtitle_cues_into_paragraphs(cues);
+    }
+    (yt_xml_caption_to_text(raw), Vec::new())
+}
+
 fn yt_caption_body_to_text_and_cues(raw: &str) -> (String, Vec<SubtitleCue>) {
     let trimmed = raw.trim_start();
-    if trimmed.starts_with("<?xml") || trimmed.starts_with("<transcript") {
-        return (yt_xml_caption_to_text(raw), Vec::new());
+    if trimmed.starts_with("<?xml")
+        || trimmed.starts_with("<transcript")
+        || trimmed.starts_with("<timedtext")
+    {
+        return yt_xml_caption_to_text_and_cues(raw);
     }
     let cues = parse_subtitle_cues(raw);
     if !cues.is_empty() {
@@ -3907,9 +4052,8 @@ fn yt_download_caption_direct(base_url: &str) -> Result<(String, Vec<SubtitleCue
 }
 
 /// List the caption tracks for a YouTube URL (production
-/// `video_tracks`): the watch page first (60s listing budget shared
-/// with the fallback), and `yt-dlp -J` when the page lists no
-/// captions (desktop only).
+/// `video_tracks`): the watch page first, then pure-Rust Innertube
+/// `ANDROID` player fallback, and finally `yt-dlp -J` on desktop.
 pub fn youtube_video_tracks(url: &str) -> Result<YtVideoInfo, String> {
     let url = url.trim();
     if url.is_empty() {
@@ -3917,11 +4061,43 @@ pub fn youtube_video_tracks(url: &str) -> Result<YtVideoInfo, String> {
     }
     let video_id = yt_video_id_strict(url)
         .map_err(|_| "Enter a valid YouTube video URL or 11-character video ID.".to_string())?;
-    let (page, page_error): (Option<YtVideoInfo>, String) = match yt_scrape_video_info(&video_id) {
-        Ok(info) if !info.tracks.is_empty() => return Ok(info),
-        Ok(info) => (Some(info), "the watch page lists no captions".to_string()),
-        Err(error) => (None, error),
-    };
+    let (mut page, mut page_error): (Option<YtVideoInfo>, String) =
+        match yt_scrape_video_info(&video_id) {
+            Ok(info) if !info.tracks.is_empty() => return Ok(info),
+            Ok(info) => (Some(info), "the watch page lists no captions".to_string()),
+            Err(error) => (None, error),
+        };
+    let using_watch_override = std::env::var_os("WORDHUNTER_YOUTUBE_WATCH_BASE")
+        .is_some_and(|v| !v.is_empty());
+    if !using_watch_override {
+        match yt_innertube_android_video_info(&video_id) {
+            Ok(mut it_info) if !it_info.tracks.is_empty() => {
+                if let Some(p) = &page {
+                    if it_info.title == "YouTube video" && p.title != "YouTube video" {
+                        it_info.title = p.title.clone();
+                    }
+                    if it_info.author.is_empty() && !p.author.is_empty() {
+                        it_info.author = p.author.clone();
+                    }
+                    if it_info.duration_secs.is_none() {
+                        it_info.duration_secs = p.duration_secs;
+                    }
+                }
+                return Ok(it_info);
+            }
+            Ok(it_info) => {
+                if page.is_none() {
+                    page = Some(it_info);
+                    page_error = "no captions listed for this video".to_string();
+                }
+            }
+            Err(it_err) => {
+                if page.is_none() {
+                    page_error = format!("{page_error}; innertube: {it_err}");
+                }
+            }
+        }
+    }
     #[cfg(not(target_os = "android"))]
     {
         let canonical_url = yt_watch_url(&video_id);
@@ -4074,12 +4250,619 @@ pub fn fetch_youtube_video_with_captions(
     })
 }
 
+fn yt_percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn yt_extract_query_param(url: &str, key: &str) -> Option<String> {
+    let (_, query_and_frag) = url.split_once('?')?;
+    let query = query_and_frag.split('#').next().unwrap_or(query_and_frag);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key && !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn yt_is_channel_id(value: &str) -> bool {
+    value.len() == 24
+        && value.starts_with("UC")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn yt_is_playlist_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn yt_initial_data_from_html(html: &str) -> Result<serde_json::Value, String> {
+    let markers = [
+        "var ytInitialData",
+        "window[\"ytInitialData\"]",
+        "window['ytInitialData']",
+        "ytInitialData",
+    ];
+    for marker in markers {
+        let mut search_from = 0usize;
+        while let Some(rel) = html[search_from..].find(marker) {
+            let after_marker = search_from + rel + marker.len();
+            let rest = html[after_marker..].trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let after_eq = after_eq.trim_start();
+                if after_eq.starts_with('{') {
+                    if let Ok(json_text) = yt_extract_json_object(after_eq) {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_text) {
+                            return Ok(val);
+                        }
+                    }
+                }
+            }
+            search_from = after_marker;
+        }
+    }
+    Err("YouTube initial page data not found.".to_string())
+}
+
+fn yt_json_text(val: Option<&serde_json::Value>) -> String {
+    let Some(val) = val else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return collapse_whitespace(&yt_clean_text(s));
+    }
+    if let Some(s) = val.get("simpleText").and_then(|v| v.as_str()) {
+        return collapse_whitespace(&yt_clean_text(s));
+    }
+    if let Some(runs) = val.get("runs").and_then(|v| v.as_array()) {
+        let joined: String = runs
+            .iter()
+            .filter_map(|r| r.get("text").and_then(|v| v.as_str()))
+            .collect();
+        return collapse_whitespace(&yt_clean_text(&joined));
+    }
+    String::new()
+}
+
+fn yt_parse_duration_secs(raw: &str) -> Option<u64> {
+    let token = raw.trim();
+    if token.is_empty() || !token.contains(':') {
+        return None;
+    }
+    let parts: Vec<u64> = token
+        .split(':')
+        .map(|p| {
+            let p = p.trim();
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            p.parse::<u64>().ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    match parts.as_slice() {
+        [m, s] => Some(m.saturating_mul(60).saturating_add(*s)),
+        [h, m, s] => Some(
+            h.saturating_mul(3600)
+                .saturating_add(m.saturating_mul(60))
+                .saturating_add(*s),
+        ),
+        _ => None,
+    }
+}
+
+fn yt_best_thumbnail(val: Option<&serde_json::Value>, video_id: &str) -> String {
+    let picked = val
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|thumb| {
+                    let url = thumb.get("url").and_then(|v| v.as_str())?.trim();
+                    if url.is_empty() {
+                        return None;
+                    }
+                    let width = thumb.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let height = thumb.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+                    Some((width.saturating_mul(height), url.to_string()))
+                })
+                .max_by_key(|(area, _)| *area)
+                .map(|(_, url)| url)
+        });
+    match picked {
+        Some(url) if url.starts_with("//") => format!("https:{url}"),
+        Some(url) if url.starts_with("https://") || url.starts_with("http://") => url,
+        _ => format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
+    }
+}
+
+fn yt_entry_from_renderer(obj: &serde_json::Value, default_author: &str) -> Option<YtSearchEntry> {
+    let video_id = obj
+        .get("videoId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| yt_is_video_id(s))?
+        .to_string();
+    let title = {
+        let primary = yt_json_text(obj.get("title"));
+        if !primary.is_empty() {
+            primary
+        } else {
+            let fallback = yt_json_text(obj.get("headline"));
+            if !fallback.is_empty() {
+                fallback
+            } else {
+                video_id.clone()
+            }
+        }
+    };
+    let author = ["ownerText", "shortBylineText", "longBylineText"]
+        .iter()
+        .map(|k| yt_json_text(obj.get(*k)))
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| default_author.to_string());
+    let duration_secs = obj
+        .get("lengthSeconds")
+        .and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| v.as_u64())
+        })
+        .or_else(|| yt_parse_duration_secs(&yt_json_text(obj.get("lengthText"))))
+        .or_else(|| {
+            obj.get("thumbnailOverlays")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    arr.iter().find_map(|ov| {
+                        let txt = yt_json_text(
+                            ov.pointer("/thumbnailOverlayTimeStatusRenderer/text"),
+                        );
+                        yt_parse_duration_secs(&txt)
+                    })
+                })
+        });
+    let thumbnail_url = yt_best_thumbnail(obj.pointer("/thumbnail/thumbnails"), &video_id);
+    Some(YtSearchEntry {
+        watch_url: canonical_youtube_watch_url(&video_id),
+        video_id,
+        title,
+        author,
+        duration_secs,
+        thumbnail_url,
+    })
+}
+
+fn yt_walk_initial_data(
+    val: &serde_json::Value,
+    default_author: &str,
+    limit: usize,
+    depth: usize,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<YtSearchEntry>,
+) {
+    if out.len() >= limit || depth > 64 {
+        return;
+    }
+    match val {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                yt_walk_initial_data(item, default_author, limit, depth + 1, seen, out);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for renderer_key in [
+                "videoRenderer",
+                "playlistVideoRenderer",
+                "gridVideoRenderer",
+            ] {
+                if let Some(renderer) = map.get(renderer_key) {
+                    if let Some(entry) = yt_entry_from_renderer(renderer, default_author) {
+                        if seen.insert(entry.video_id.clone()) {
+                            out.push(entry);
+                        }
+                    }
+                    return;
+                }
+            }
+            if let Some(primary) = map.get("primaryContents") {
+                yt_walk_initial_data(primary, default_author, limit, depth + 1, seen, out);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "primaryContents"
+                        | "secondaryContents"
+                        | "adSlotRenderer"
+                        | "promotedSparklesWebRenderer"
+                        | "promotedVideoRenderer"
+                ) {
+                    continue;
+                }
+                yt_walk_initial_data(v, default_author, limit, depth + 1, seen, out);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn yt_collect_entries_from_initial_data(
+    root: &serde_json::Value,
+    default_author: &str,
+    limit: usize,
+) -> Vec<YtSearchEntry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    yt_walk_initial_data(root, default_author, limit, 0, &mut seen, &mut out);
+    out
+}
+
+fn yt_channel_author_from_initial_data(root: &serde_json::Value) -> String {
+    for ptr in [
+        "/metadata/channelMetadataRenderer/title",
+        "/header/pageHeaderRenderer/pageTitle",
+        "/header/c4TabbedHeaderRenderer/title",
+        "/header/playlistHeaderRenderer/ownerText",
+        "/metadata/playlistMetadataRenderer/title",
+    ] {
+        let txt = yt_json_text(root.pointer(ptr));
+        if !txt.is_empty() {
+            return txt;
+        }
+    }
+    String::new()
+}
+
+fn yt_extract_channel_id_from_html(
+    html: &str,
+    initial_data: Option<&serde_json::Value>,
+) -> Option<String> {
+    if let Some(data) = initial_data {
+        for ptr in [
+            "/metadata/channelMetadataRenderer/externalId",
+            "/header/c4TabbedHeaderRenderer/channelId",
+            "/microformat/microformatDataRenderer/urlCanonical",
+        ] {
+            if let Some(raw) = data.pointer(ptr).and_then(|v| v.as_str()) {
+                let candidate = raw.rsplit('/').next().unwrap_or(raw).trim();
+                if yt_is_channel_id(candidate) {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    for prefix in [
+        "rel=\"canonical\" href=\"https://www.youtube.com/channel/",
+        "itemprop=\"channelId\" content=\"",
+        "\"externalId\":\"",
+        "\"channelId\":\"",
+        "youtube.com/channel/",
+    ] {
+        let mut from = 0usize;
+        while let Some(rel) = html[from..].find(prefix) {
+            let start = from + rel + prefix.len();
+            let candidate: String = html[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if yt_is_channel_id(&candidate) {
+                return Some(candidate);
+            }
+            from = start;
+        }
+    }
+    None
+}
+
+fn yt_list_channel_atom_feed(channel_id: &str, limit: usize) -> Result<Vec<YtSearchEntry>, String> {
+    let feed_url = format!("https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}");
+    let xml = yt_fetch_text(&feed_url, YT_MAX_WATCH_BODY)?;
+    let doc = roxmltree::Document::parse(&xml)
+        .map_err(|e| format!("Invalid YouTube Atom feed XML: {e}"))?;
+    let root = doc.root_element();
+    let feed_author = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "author")
+        .and_then(|a| {
+            a.children()
+                .find(|n| n.is_element() && n.tag_name().name() == "name")
+                .and_then(|n| n.text())
+        })
+        .or_else(|| {
+            root.children()
+                .find(|n| n.is_element() && n.tag_name().name() == "title")
+                .and_then(|n| n.text())
+        })
+        .map(|s| collapse_whitespace(&yt_clean_text(s)))
+        .unwrap_or_default();
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for entry in root
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "entry")
+    {
+        if out.len() >= limit {
+            break;
+        }
+        let video_id = entry
+            .descendants()
+            .find(|n| n.is_element() && n.tag_name().name() == "videoId")
+            .and_then(|n| n.text())
+            .map(str::trim)
+            .filter(|s| yt_is_video_id(s))
+            .map(str::to_string)
+            .or_else(|| {
+                entry
+                    .children()
+                    .find(|n| n.is_element() && n.tag_name().name() == "id")
+                    .and_then(|n| n.text())
+                    .and_then(|s| s.trim().strip_prefix("yt:video:"))
+                    .filter(|s| yt_is_video_id(s))
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                entry
+                    .children()
+                    .find(|n| n.is_element() && n.tag_name().name() == "link")
+                    .and_then(|n| n.attribute("href"))
+                    .and_then(extract_youtube_video_id)
+            });
+        let Some(video_id) = video_id else {
+            continue;
+        };
+        if !seen.insert(video_id.clone()) {
+            continue;
+        }
+        let title = entry
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "title")
+            .and_then(|n| n.text())
+            .map(|s| collapse_whitespace(&yt_clean_text(s)))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| video_id.clone());
+        let author = entry
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "author")
+            .and_then(|a| {
+                a.children()
+                    .find(|n| n.is_element() && n.tag_name().name() == "name")
+                    .and_then(|n| n.text())
+            })
+            .map(|s| collapse_whitespace(&yt_clean_text(s)))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| feed_author.clone());
+        let thumbnail_url = entry
+            .descendants()
+            .find(|n| n.is_element() && n.tag_name().name() == "thumbnail")
+            .and_then(|n| n.attribute("url"))
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
+        out.push(YtSearchEntry {
+            watch_url: canonical_youtube_watch_url(&video_id),
+            video_id,
+            title,
+            author,
+            duration_secs: None,
+            thumbnail_url,
+        });
+    }
+    Ok(out)
+}
+
+fn yt_list_search(query: &str, limit: usize) -> Result<Vec<YtSearchEntry>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("Enter a search phrase first.".to_string());
+    }
+    let url = format!(
+        "https://www.youtube.com/results?search_query={}&hl=en",
+        yt_percent_encode(q)
+    );
+    let html = yt_fetch_text(&url, YT_MAX_WATCH_BODY)?;
+    let data = yt_initial_data_from_html(&html)?;
+    Ok(yt_collect_entries_from_initial_data(&data, "", limit))
+}
+
+fn yt_list_playlist(list_id: &str, limit: usize) -> Result<Vec<YtSearchEntry>, String> {
+    let url = format!("https://www.youtube.com/playlist?list={list_id}&hl=en");
+    let html = yt_fetch_text(&url, YT_MAX_WATCH_BODY)?;
+    let data = yt_initial_data_from_html(&html)?;
+    let author = yt_channel_author_from_initial_data(&data);
+    Ok(yt_collect_entries_from_initial_data(&data, &author, limit))
+}
+
+fn yt_list_channel_from_url(url: &str, limit: usize) -> Result<Vec<YtSearchEntry>, String> {
+    let without_scheme = url.split("://").nth(1).unwrap_or(url);
+    let path_and_query = without_scheme
+        .split_once('/')
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let raw_path = path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_matches('/');
+
+    // Direct `/channel/UC...` or `channel_id=UC...` -> try fast Atom RSS first,
+    // then fall back to `/channel/UC.../videos` ytInitialData.
+    let direct_channel_id = yt_extract_query_param(url, "channel_id")
+        .filter(|id| yt_is_channel_id(id))
+        .or_else(|| {
+            let mut segs = raw_path.split('/');
+            if segs.next().is_some_and(|s| s.eq_ignore_ascii_case("channel")) {
+                segs.next()
+                    .filter(|id| yt_is_channel_id(id))
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        });
+    if let Some(channel_id) = direct_channel_id {
+        if let Ok(entries) = yt_list_channel_atom_feed(&channel_id, limit) {
+            if !entries.is_empty() {
+                return Ok(entries);
+            }
+        }
+        let videos_url = format!("https://www.youtube.com/channel/{channel_id}/videos?hl=en");
+        let html = yt_fetch_text(&videos_url, YT_MAX_WATCH_BODY)?;
+        let data = yt_initial_data_from_html(&html)?;
+        let author = yt_channel_author_from_initial_data(&data);
+        return Ok(yt_collect_entries_from_initial_data(&data, &author, limit));
+    }
+
+    if raw_path.is_empty()
+        || raw_path.contains(['\\', '\r', '\n', '\0'])
+        || raw_path.chars().any(char::is_whitespace)
+    {
+        return Err("Enter a valid YouTube channel, playlist, or video URL.".to_string());
+    }
+    let encoded_path: String = {
+        let mut out = String::with_capacity(raw_path.len());
+        for byte in raw_path.bytes() {
+            if byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/' | b'@' | b'%')
+            {
+                out.push(byte as char);
+            } else {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+        out
+    };
+    let last_seg = encoded_path.rsplit('/').next().unwrap_or("");
+    let has_tab = matches!(
+        last_seg.to_ascii_lowercase().as_str(),
+        "videos" | "shorts" | "streams" | "playlists" | "featured"
+    );
+    let primary_url = if has_tab {
+        format!("https://www.youtube.com/{encoded_path}?hl=en")
+    } else {
+        format!("https://www.youtube.com/{encoded_path}/videos?hl=en")
+    };
+    let html = match yt_fetch_text(&primary_url, YT_MAX_WATCH_BODY) {
+        Ok(h) => h,
+        Err(first_err) if !has_tab => {
+            let fallback_url = format!("https://www.youtube.com/{encoded_path}?hl=en");
+            yt_fetch_text(&fallback_url, YT_MAX_WATCH_BODY).map_err(|_| first_err)?
+        }
+        Err(err) => return Err(err),
+    };
+    match yt_initial_data_from_html(&html) {
+        Ok(data) => {
+            let author = yt_channel_author_from_initial_data(&data);
+            let entries = yt_collect_entries_from_initial_data(&data, &author, limit);
+            if !entries.is_empty() {
+                return Ok(entries);
+            }
+            if let Some(channel_id) = yt_extract_channel_id_from_html(&html, Some(&data)) {
+                return yt_list_channel_atom_feed(&channel_id, limit);
+            }
+            Ok(Vec::new())
+        }
+        Err(data_err) => {
+            if let Some(channel_id) = yt_extract_channel_id_from_html(&html, None) {
+                yt_list_channel_atom_feed(&channel_id, limit)
+            } else {
+                Err(data_err)
+            }
+        }
+    }
+}
+
+/// Pure-Rust YouTube search, playlist, and channel video lister over `ureq`
+/// (used directly on Android and as a desktop fallback when `yt-dlp` is absent).
+fn yt_list_videos_pure_rust(target: &str, limit: usize) -> Result<Vec<YtSearchEntry>, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a YouTube link, channel, playlist, or search phrase.".to_string());
+    }
+    let cap = limit.clamp(1, 50);
+
+    // `ytsearchN:<query>` form (used by Discover).
+    if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("ytsearch"))
+    {
+        if let Some((prefix, query)) = trimmed.split_once(':') {
+            let n_str = &prefix[8..];
+            let search_cap = n_str
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .map_or(cap, |n| n.clamp(1, 50).min(cap));
+            return yt_list_search(query, search_cap);
+        }
+    }
+
+    let looks_like_url = trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || is_youtube_url(trimmed);
+    if !looks_like_url {
+        if trimmed.starts_with('@') && !trimmed.chars().any(char::is_whitespace) {
+            if let Ok(entries) =
+                yt_list_channel_from_url(&format!("https://www.youtube.com/{trimmed}"), cap)
+            {
+                if !entries.is_empty() {
+                    return Ok(entries);
+                }
+            }
+        }
+        return yt_list_search(trimmed, cap);
+    }
+
+    if !is_youtube_url(trimmed) {
+        return Err("URL is not a supported YouTube link.".to_string());
+    }
+    if let Some(list_id) = yt_extract_query_param(trimmed, "list").filter(|id| yt_is_playlist_id(id))
+    {
+        return yt_list_playlist(&list_id, cap);
+    }
+    if let Some(video_id) = extract_youtube_video_id(trimmed) {
+        let info = yt_scrape_video_info(&video_id)
+            .or_else(|_| yt_innertube_android_video_info(&video_id))?;
+        return Ok(vec![YtSearchEntry {
+            watch_url: canonical_youtube_watch_url(&video_id),
+            video_id,
+            title: info.title,
+            author: info.author,
+            duration_secs: info.duration_secs,
+            thumbnail_url: info.thumbnail_url,
+        }]);
+    }
+    yt_list_channel_from_url(trimmed, cap)
+}
+
 /// List videos from a YouTube channel URL, playlist URL, or `ytsearchN:` query.
 pub fn ytdlp_list_videos(target: &str, limit: usize) -> Result<Vec<YtSearchEntry>, String> {
     #[cfg(target_os = "android")]
     {
-        let _ = (target, limit);
-        Err("YouTube channel/search listing requires desktop yt-dlp; paste a direct video link instead.".to_string())
+        yt_list_videos_pure_rust(target, limit)
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -4097,7 +4880,13 @@ pub fn ytdlp_list_videos(target: &str, limit: usize) -> Result<Vec<YtSearchEntry
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let (stdout, stderr, code) = run_ytdlp(&bin, &args, 60)?;
+        let (stdout, stderr, code) = match run_ytdlp(&bin, &args, 60) {
+            Ok(out) => out,
+            Err(e) if e.starts_with("yt-dlp not found") => {
+                return yt_list_videos_pure_rust(target, limit);
+            }
+            Err(e) => return Err(e),
+        };
         if code != 0 {
             return Err(ytdlp_error_message(&stderr, code));
         }

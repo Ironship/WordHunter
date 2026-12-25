@@ -91,6 +91,39 @@ impl TtsConfig {
         }
         voice_for(lang).to_string()
     }
+
+    pub fn android_voice_for(&self, lang: &str) -> String {
+        lookup_android_voice(&self.voice_overrides, lang)
+    }
+}
+
+fn lookup_android_voice(overrides: &BTreeMap<String, String>, lang: &str) -> String {
+    let lower = lang.trim().to_ascii_lowercase();
+    let exact_key = format!("android:{lower}");
+    if let Some(ov) = overrides
+        .get(&exact_key)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return ov.to_string();
+    }
+    let prefix = lower.split(['-', '_']).next().unwrap_or("");
+    if !prefix.is_empty() && prefix != lower {
+        let prefix_key = format!("android:{prefix}");
+        if let Some(ov) = overrides
+            .get(&prefix_key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return ov.to_string();
+        }
+    }
+    String::new()
+}
+
+/// Resolve the saved Android TTS voice override for `lang` (empty = system default).
+pub fn android_voice_for_prefs(prefs: &Prefs, lang: &str) -> String {
+    lookup_android_voice(&prefs.tts_voice_overrides, lang)
 }
 
 fn is_local_tts_url(url: &str) -> bool {
@@ -841,6 +874,38 @@ pub fn speak_android(text: &str, lang: &str, rate_preset: &str) -> Result<(), St
 }
 
 #[cfg(target_os = "android")]
+pub fn speak_android_with_voice(
+    text: &str,
+    lang: &str,
+    rate_preset: &str,
+    voice: &str,
+) -> Result<(), String> {
+    crate::android_jni::speak_tts_android_with_voice(
+        text,
+        lang,
+        tts_rate_factor(rate_preset),
+        voice,
+    )
+}
+
+#[cfg(target_os = "android")]
+pub fn speak_android_queue(
+    sentences: &[String],
+    start_index: usize,
+    lang: &str,
+    rate_preset: &str,
+    voice: &str,
+) -> Result<(), String> {
+    crate::android_jni::speak_tts_queue_android(
+        sentences,
+        start_index,
+        lang,
+        tts_rate_factor(rate_preset),
+        voice,
+    )
+}
+
+#[cfg(target_os = "android")]
 pub fn stop_android() {
     crate::android_jni::stop_tts_android();
 }
@@ -1408,7 +1473,8 @@ pub fn speak_word_with_config(text: String, lang: String, config: TtsConfig) {
 
 #[cfg(target_os = "android")]
 pub fn speak_word_with_config(text: String, lang: String, config: TtsConfig) {
-    let _ = speak_android(&text, &lang, &config.rate_preset);
+    let voice = config.android_voice_for(&lang);
+    let _ = speak_android_with_voice(&text, &lang, &config.rate_preset, &voice);
 }
 
 #[cfg(target_os = "android")]

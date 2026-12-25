@@ -61,7 +61,8 @@
     "totalTooltip": "Wszystkie słowa w bazie",
     "hideTopbar": "Ukryj górny pasek (Ctrl+Shift+H)",
     "showTopbar": "Pokaż górny pasek (Ctrl+Shift+H)",
-    "exitFocusShowTopbar": "Wyjdź z trybu skupienia i pokaż górny pasek (Ctrl+Shift+H / Esc)"
+    "exitFocusShowTopbar": "Wyjdź z trybu skupienia i pokaż górny pasek (Ctrl+Shift+H / Esc)",
+    "quickTranslator": "Szybki tłumacz"
   },
   "onboarding": {
     "languageEyebrow": "Word Hunter Pocket",
@@ -376,7 +377,18 @@
     "videoJumpToCue": "Skocz w wideo do {time}",
     "hideHeader": "Ukryj pasek czytnika",
     "showHeader": "Pokaż pasek czytnika",
-    "copySelection": "Kopiuj"
+    "copySelection": "Kopiuj",
+    "pdfPanTool": "Przesuń",
+    "copySentence": "Kopiuj zdanie",
+    "optionsTitle": "Opcje czytnika",
+    "pageJumpGo": "Idź",
+    "pocketFocusMode": "Tryb skupienia (ukryj paski)",
+    "showBars": "Pokaż paski czytnika",
+    "phraseExpandHint": "Stuknij ← / → aby rozszerzyć frazę",
+    "phraseUnsaved": "Zaznaczona fraza (niezapisana)",
+    "phraseSpeak": "Wymów",
+    "phraseSaveLearning": "Zapisz (Uczę się)",
+    "phraseSaveTranslate": "Zapisz i przetłumacz"
   },
   "vocab": {
     "eyebrow": "Twoje słowa",
@@ -918,7 +930,13 @@
     "productionImportButton": "Importuj dane wersji głównej",
     "productionImportDone": "Zaimportowano: {texts} tekstów, {words} słów (profile: {profiles}).",
     "productionImportFailed": "Import danych nie powiódł się: {error}",
-    "openHelpGuide": "Otwórz Pomoc i przewodnik"
+    "openHelpGuide": "Otwórz Pomoc i przewodnik",
+    "ttsAndroidVoice": "Głos ({lang})",
+    "ttsVoiceDefault": "Domyślny systemowy",
+    "ttsRefreshVoices": "Odśwież",
+    "ttsVoicesEmpty": "Brak wykrytych głosów — stuknij Odśwież po załadowaniu Android TTS.",
+    "lmStudioLanHint": "Podaj adres IP komputera w sieci Wi-Fi LAN (np. http://192.168.x.x:1234/v1 dla LM Studio lub http://192.168.x.x:11434/v1 dla Ollama).",
+    "aiLanHintAndroid": "Wskazówka: dla Ollama lub LM Studio na komputerze w Wi-Fi wpisz jego adres IP LAN (np. http://192.168.x.x:11434/v1 lub http://192.168.x.x:1234/v1)."
   },
   "translator": {
     "swap": "Zamień języki miejscami",
@@ -1295,7 +1313,9 @@
     "androidExportUnavailable": "Mostek eksportu Androida jest niedostępny.",
     "privacyOfflineApplied": "Włączono preset prywatności offline: tłumaczenie online, Edge TTS, automatyczna mowa i sprawdzanie aktualizacji są wyłączone.",
     "privacyOnlineConfirmed": "Funkcje online są dozwolone; możesz je w każdej chwili wyłączyć w Ustawieniach.",
-    "exitedFocusMode": "Wyłączono tryb skupienia"
+    "exitedFocusMode": "Wyłączono tryb skupienia",
+    "sharedUrlOpening": "Otwieranie udostępnionego linku w Odkrywaj…",
+    "privacyOfflineAppliedAndroid": "Zastosowano profil prywatności offline: tłumaczenie online, automatyczne czytanie i sprawdzanie aktualizacji są wyłączone."
   },
   "languages": {
     "pl": "Polski",
@@ -1341,7 +1361,8 @@
     "coverPreviewAlt": "Podgląd okładki",
     "formatBold": "Pogrubienie (**tekst**)",
     "formatItalic": "Kursywa (*tekst*)",
-    "formatHint": "**pogrubienie** · *kursywa* — znaczniki są ukryte w Czytniku"
+    "formatHint": "**pogrubienie** · *kursywa* — znaczniki są ukryte w Czytniku",
+    "insertImage": "Wstaw obrazek…"
   },
   "moveBook": {
     "title": "Przenieś książkę",

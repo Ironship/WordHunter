@@ -61,7 +61,8 @@
     "totalTooltip": "データベース内の全単語",
     "hideTopbar": "上部バーを隠す (Ctrl+Shift+H)",
     "showTopbar": "上部バーを表示 (Ctrl+Shift+H)",
-    "exitFocusShowTopbar": "フォーカスモードを終了して上部バーを表示 (Ctrl+Shift+H / Esc)"
+    "exitFocusShowTopbar": "フォーカスモードを終了して上部バーを表示 (Ctrl+Shift+H / Esc)",
+    "quickTranslator": "クイック翻訳"
   },
   "onboarding": {
     "languageEyebrow": "Word Hunter Pocket",
@@ -376,7 +377,18 @@
     "videoJumpToCue": "動画の {time} へ移動",
     "hideHeader": "リーダーバーを隠す",
     "showHeader": "リーダーバーを表示",
-    "copySelection": "コピー"
+    "copySelection": "コピー",
+    "pdfPanTool": "移動",
+    "copySentence": "文をコピー",
+    "optionsTitle": "リーダー設定",
+    "pageJumpGo": "移動",
+    "pocketFocusMode": "集中モード（バーを隠す）",
+    "showBars": "バーを表示",
+    "phraseExpandHint": "← / → をタップしてフレーズを拡張",
+    "phraseUnsaved": "選択中のフレーズ（未保存）",
+    "phraseSpeak": "読み上げ",
+    "phraseSaveLearning": "保存（学習中）",
+    "phraseSaveTranslate": "保存して翻訳"
   },
   "vocab": {
     "eyebrow": "あなたの単語",
@@ -918,7 +930,13 @@
     "productionImportButton": "通常版データをインポート",
     "productionImportDone": "{texts} 件のテキスト、{words} 語（{profiles} プロファイル）をインポートしました。",
     "productionImportFailed": "通常版データのインポートに失敗しました: {error}",
-    "openHelpGuide": "ヘルプとガイドを開く"
+    "openHelpGuide": "ヘルプとガイドを開く",
+    "ttsAndroidVoice": "音声 ({lang})",
+    "ttsVoiceDefault": "システム既定",
+    "ttsRefreshVoices": "更新",
+    "ttsVoicesEmpty": "利用可能な音声がまだありません。Android TTS の読み込み後に「更新」をタップしてください。",
+    "lmStudioLanHint": "Wi-Fi LAN 上の PC の IP を入力してください（例: LM Studio は http://192.168.x.x:1234/v1、Ollama は http://192.168.x.x:11434/v1）。",
+    "aiLanHintAndroid": "ヒント：Wi-Fi 上の PC の Ollama / LM Studio を使うには、LAN IP（例: http://192.168.x.x:11434/v1 や http://192.168.x.x:1234/v1）を入力してください。"
   },
   "translator": {
     "sizeMb": "~{size}MB",
@@ -1238,7 +1256,9 @@
     "androidExportUnavailable": "Android エクスポートブリッジを利用できません。",
     "privacyOfflineApplied": "オフラインプライバシー設定を適用しました：オンライン翻訳、Edge TTS、自動読み上げ、更新確認をオフにしました。",
     "privacyOnlineConfirmed": "オンライン機能を許可しました。設定でいつでもオフにできます。",
-    "exitedFocusMode": "集中モードを終了しました"
+    "exitedFocusMode": "集中モードを終了しました",
+    "sharedUrlOpening": "共有リンクを「探す」で開いています…",
+    "privacyOfflineAppliedAndroid": "オフラインプライバシー設定を適用しました：オンライン翻訳、自動読み上げ、更新確認をオフにしました。"
   },
   "languages": {
     "pl": "ポーランド語",
@@ -1284,7 +1304,8 @@
     "levelLabel": "レベル",
     "formatBold": "太字 (**テキスト**)",
     "formatItalic": "斜体 (*テキスト*)",
-    "formatHint": "**太字** · *斜体* — 記号はリーダーで非表示になります"
+    "formatHint": "**太字** · *斜体* — 記号はリーダーで非表示になります",
+    "insertImage": "画像を挿入…"
   },
   "moveBook": {
     "title": "本の移動",

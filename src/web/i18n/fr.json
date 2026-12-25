@@ -61,7 +61,8 @@
     "totalTooltip": "Tous les mots de la base de données",
     "hideTopbar": "Masquer la barre supérieure (Ctrl+Shift+H)",
     "showTopbar": "Afficher la barre supérieure (Ctrl+Shift+H)",
-    "exitFocusShowTopbar": "Quitter le mode focus et afficher la barre supérieure (Ctrl+Shift+H / Esc)"
+    "exitFocusShowTopbar": "Quitter le mode focus et afficher la barre supérieure (Ctrl+Shift+H / Esc)",
+    "quickTranslator": "Traducteur rapide"
   },
   "onboarding": {
     "languageEyebrow": "Word Hunter Pocket",
@@ -376,7 +377,18 @@
     "videoJumpToCue": "Aller à {time} dans la vidéo",
     "hideHeader": "Masquer la barre de lecture",
     "showHeader": "Afficher la barre de lecture",
-    "copySelection": "Copier"
+    "copySelection": "Copier",
+    "pdfPanTool": "Déplacer",
+    "copySentence": "Copier la phrase",
+    "optionsTitle": "Options de lecture",
+    "pageJumpGo": "Aller",
+    "pocketFocusMode": "Mode focus (masquer les barres)",
+    "showBars": "Afficher les barres",
+    "phraseExpandHint": "Touchez ← / → pour étendre l'expression",
+    "phraseUnsaved": "Expression sélectionnée (non enregistrée)",
+    "phraseSpeak": "Lire",
+    "phraseSaveLearning": "Enregistrer (En cours)",
+    "phraseSaveTranslate": "Enregistrer et traduire"
   },
   "vocab": {
     "eyebrow": "Tes mots",
@@ -918,7 +930,13 @@
     "productionImportButton": "Importer les données de production",
     "productionImportDone": "{texts} textes, {words} mots ({profiles} profils) importés.",
     "productionImportFailed": "Échec de l'import de production : {error}",
-    "openHelpGuide": "Ouvrir l'aide et le guide"
+    "openHelpGuide": "Ouvrir l'aide et le guide",
+    "ttsAndroidVoice": "Voix ({lang})",
+    "ttsVoiceDefault": "Par défaut du système",
+    "ttsRefreshVoices": "Actualiser",
+    "ttsVoicesEmpty": "Aucune voix détectée — touchez Actualiser une fois Android TTS prêt.",
+    "lmStudioLanHint": "Saisissez l'IP LAN Wi-Fi de votre PC (ex. http://192.168.x.x:1234/v1 pour LM Studio ou http://192.168.x.x:11434/v1 pour Ollama).",
+    "aiLanHintAndroid": "Astuce : pour Ollama ou LM Studio sur votre PC en Wi-Fi, saisissez son IP LAN (ex. http://192.168.x.x:11434/v1 ou http://192.168.x.x:1234/v1)."
   },
   "help": {
     "eyebrow": "Aide",
@@ -1206,7 +1224,9 @@
     "androidExportUnavailable": "La passerelle d'export Android n'est pas disponible.",
     "privacyOfflineApplied": "Préréglage confidentialité hors ligne appliqué : traduction en ligne, Edge TTS, parole automatique et mises à jour désactivés.",
     "privacyOnlineConfirmed": "Les fonctions en ligne sont autorisées ; vous pouvez les désactiver à tout moment dans les Paramètres.",
-    "exitedFocusMode": "Mode concentration quitté"
+    "exitedFocusMode": "Mode concentration quitté",
+    "sharedUrlOpening": "Ouverture du lien partagé dans Découvrir…",
+    "privacyOfflineAppliedAndroid": "Profil confidentialité hors ligne appliqué : traduction en ligne, lecture vocale automatique et vérification des mises à jour désactivées."
   },
   "languages": {
     "pl": "Polonais",
@@ -1252,7 +1272,8 @@
     "levelLabel": "Niveau",
     "formatBold": "Gras (**texte**)",
     "formatItalic": "Italique (*texte*)",
-    "formatHint": "**gras** · *italique* — les marqueurs sont masqués dans le Lecteur"
+    "formatHint": "**gras** · *italique* — les marqueurs sont masqués dans le Lecteur",
+    "insertImage": "Insérer une image…"
   },
   "moveBook": {
     "title": "Déplacer le livre",

@@ -295,7 +295,10 @@ fn show_panels_inner(
                     let is_other_profile = app.data.prefs.learning_language == "other";
                     let effective_src = crate::model::effective_learning_language(&app.data.prefs);
                     let auto_allowed = app.data.prefs.online_auto_allowed()
-                        || app.data.prefs.translation_provider == "lmstudio"
+                        || (app.data.prefs.translation_provider == "lmstudio"
+                            && crate::app::is_private_lan_http_url(
+                                &app.data.prefs.lmstudio_endpoint,
+                            ))
                         || app.data.prefs.translation_provider == "offline"
                         || app.data.prefs.translation_provider == "argos";
                     let (mut from_lang, mut to_lang, mut from_draft, mut to_draft, loading) = {
@@ -573,28 +576,20 @@ fn show_panels_inner(
                                  speak_flag: &mut bool| {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
+                                ui.set_min_height(34.0);
                                 ui.label(
                                     egui::RichText::new(label)
                                         .small()
                                         .strong()
                                         .color(tokens.muted),
                                 );
-                                if !value.trim().is_empty() {
-                                    let (srect, sresp) = ui.allocate_exact_size(
-                                        egui::vec2(18.0, 18.0),
-                                        egui::Sense::click(),
-                                    );
-                                    crate::svg_assets::paint_icon_at(
-                                        ui.ctx(),
-                                        ui.painter(),
-                                        srect.center(),
-                                        14.0,
-                                        crate::svg_assets::UiIcon::Speaker,
-                                        if sresp.hovered() { tokens.ink } else { tokens.muted },
-                                    );
-                                    if sresp.on_hover_text("Speak").clicked() {
-                                        *speak_flag = true;
-                                    }
+                                if !value.trim().is_empty()
+                                    && crate::views::flashcards::speaker_circle_button(
+                                        ui, tokens, "Speak",
+                                    )
+                                    .clicked()
+                                {
+                                    *speak_flag = true;
                                 }
                             });
                             let edit = egui::TextEdit::multiline(value)
@@ -620,28 +615,20 @@ fn show_panels_inner(
                     let output_ro = |ui: &mut egui::Ui, value: &str, speak_flag: &mut bool| {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
+                                ui.set_min_height(34.0);
                                 ui.label(
                                     egui::RichText::new(target_heading.clone())
                                         .small()
                                         .strong()
                                         .color(tokens.muted),
                                 );
-                                if !value.trim().is_empty() {
-                                    let (srect, sresp) = ui.allocate_exact_size(
-                                        egui::vec2(18.0, 18.0),
-                                        egui::Sense::click(),
-                                    );
-                                    crate::svg_assets::paint_icon_at(
-                                        ui.ctx(),
-                                        ui.painter(),
-                                        srect.center(),
-                                        14.0,
-                                        crate::svg_assets::UiIcon::Speaker,
-                                        if sresp.hovered() { tokens.ink } else { tokens.muted },
-                                    );
-                                    if sresp.on_hover_text("Speak").clicked() {
-                                        *speak_flag = true;
-                                    }
+                                if !value.trim().is_empty()
+                                    && crate::views::flashcards::speaker_circle_button(
+                                        ui, tokens, "Speak",
+                                    )
+                                    .clicked()
+                                {
+                                    *speak_flag = true;
                                 }
                             });
                             let mut read_only = value;
@@ -671,7 +658,7 @@ fn show_panels_inner(
                         output_ro(ui, &output_text, &mut speak_dst_req);
                     } else {
                         // Single 16px horizontal gap (no double item_spacing + add_space overflow).
-                        let field_h = (rows as f32 * 22.0 + 44.0).max(220.0);
+                        let field_h = (rows as f32 * 22.0 + 58.0).max(236.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 16.0;
                             ui.allocate_ui_with_layout(
@@ -762,6 +749,7 @@ fn show_panels_inner(
                     };
                     let ai_shortcut = std::mem::take(&mut app.global_ai_explain_requested);
                     let mut ai_explain_clicked = false;
+                    let mut ai_disabled_status: Option<String> = None;
                     let mut manual_translate_clicked = false;
                     ui.horizontal_wrapped(|ui| {
                         if ui
@@ -790,15 +778,45 @@ fn show_panels_inner(
                         let ai_btn = ui.add_enabled(
                             ai_configured && !ai_loading && !trimmed.is_empty(),
                             egui::Button::new(ai_btn_label)
-                            .fill(tokens.panel_strong)
-                            .min_size(egui::vec2(0.0, 34.0)),
+                                .fill(tokens.panel_strong)
+                                .min_size(egui::vec2(0.0, 34.0)),
                         );
+                        let ai_tap_blocked = app.sidebar_open
+                            || app.gestures.clicks_suppressed()
+                            || app.quick_translator.open
+                            || app.update_available.is_some();
                         if !ai_configured {
-                            ai_btn.on_hover_text(tr(
+                            let reason = tr(
                                 app,
                                 "graphs.aiExplainNotConfigured",
                                 "AI is not configured. Add your API settings first.",
-                            ));
+                            );
+                            let rect = ai_btn.rect;
+                            ai_btn.on_disabled_hover_text(&reason);
+                            if ai_shortcut
+                                || crate::views::graphs::disabled_button_tapped(
+                                    ui,
+                                    ai_tap_blocked,
+                                    rect,
+                                )
+                            {
+                                ai_disabled_status = Some(reason);
+                            }
+                        } else if trimmed.is_empty() && !ai_loading {
+                            let reason = tr(
+                                app,
+                                "translator.sourcePlaceholder",
+                                "Type a word or a full sentence...",
+                            );
+                            let rect = ai_btn.rect;
+                            ai_btn.on_disabled_hover_text(&reason);
+                            if crate::views::graphs::disabled_button_tapped(
+                                ui,
+                                ai_tap_blocked,
+                                rect,
+                            ) {
+                                ai_disabled_status = Some(reason);
+                            }
                         } else if ai_btn.clicked() {
                             ai_explain_clicked = true;
                         }
@@ -818,6 +836,9 @@ fn show_panels_inner(
                                 .color(tokens.muted),
                         );
                     });
+                    if let Some(msg) = ai_disabled_status {
+                        app.set_status(msg);
+                    }
                     if manual_translate_clicked
                         || fire_debounced
                         || (trigger_immediate && auto_allowed && !trimmed.is_empty())

@@ -61,7 +61,8 @@
     "totalTooltip": "Alle Wörter in der Datenbank",
     "hideTopbar": "Obere Leiste ausblenden (Ctrl+Shift+H)",
     "showTopbar": "Obere Leiste einblenden (Ctrl+Shift+H)",
-    "exitFocusShowTopbar": "Fokusmodus beenden & obere Leiste anzeigen (Ctrl+Shift+H / Esc)"
+    "exitFocusShowTopbar": "Fokusmodus beenden & obere Leiste anzeigen (Ctrl+Shift+H / Esc)",
+    "quickTranslator": "Schnellübersetzer"
   },
   "onboarding": {
     "languageEyebrow": "Word Hunter Pocket",
@@ -376,7 +377,18 @@
     "videoJumpToCue": "Video zu {time} springen",
     "hideHeader": "Leseleiste ausblenden",
     "showHeader": "Leseleiste anzeigen",
-    "copySelection": "Kopieren"
+    "copySelection": "Kopieren",
+    "pdfPanTool": "Verschieben",
+    "copySentence": "Satz kopieren",
+    "optionsTitle": "Leseeinstellungen",
+    "pageJumpGo": "Los",
+    "pocketFocusMode": "Fokusmodus (Leisten ausblenden)",
+    "showBars": "Leisten anzeigen",
+    "phraseExpandHint": "← / → tippen, um die Phrase zu erweitern",
+    "phraseUnsaved": "Ausgewählte Phrase (noch nicht gespeichert)",
+    "phraseSpeak": "Vorlesen",
+    "phraseSaveLearning": "Speichern (Lernen)",
+    "phraseSaveTranslate": "Speichern & Übersetzen"
   },
   "vocab": {
     "eyebrow": "Deine Worte",
@@ -918,7 +930,13 @@
     "productionImportButton": "Produktionsdaten importieren",
     "productionImportDone": "{texts} Texte, {words} Wörter ({profiles} Profile) importiert.",
     "productionImportFailed": "Produktionsimport fehlgeschlagen: {error}",
-    "openHelpGuide": "Hilfe & Anleitung öffnen"
+    "openHelpGuide": "Hilfe & Anleitung öffnen",
+    "ttsAndroidVoice": "Stimme ({lang})",
+    "ttsVoiceDefault": "Systemstandard",
+    "ttsRefreshVoices": "Aktualisieren",
+    "ttsVoicesEmpty": "Noch keine Stimmen gemeldet — tippe auf Aktualisieren, sobald Android TTS bereit ist.",
+    "lmStudioLanHint": "Gib die WLAN-LAN-IP deines PCs ein (z. B. http://192.168.x.x:1234/v1 für LM Studio oder http://192.168.x.x:11434/v1 für Ollama).",
+    "aiLanHintAndroid": "Tipp: Für Ollama oder LM Studio auf deinem PC im WLAN gib dessen LAN-IP ein (z. B. http://192.168.x.x:11434/v1 oder http://192.168.x.x:1234/v1)."
   },
   "help": {
     "eyebrow": "Helfen",
@@ -1206,7 +1224,9 @@
     "androidExportUnavailable": "Die Android-Export-Bridge ist nicht verfügbar.",
     "privacyOfflineApplied": "Offline-Datenschutzprofil aktiv: Online-Übersetzung, Edge TTS, automatische Sprache und Updateprüfungen sind aus.",
     "privacyOnlineConfirmed": "Online-Funktionen sind erlaubt; du kannst sie jederzeit in den Einstellungen ausschalten.",
-    "exitedFocusMode": "Fokusmodus beendet"
+    "exitedFocusMode": "Fokusmodus beendet",
+    "sharedUrlOpening": "Geteilter Link wird in Entdecken geöffnet…",
+    "privacyOfflineAppliedAndroid": "Offline-Datenschutzprofil aktiv: Online-Übersetzung, automatische Sprachausgabe und Update-Prüfung sind aus."
   },
   "languages": {
     "pl": "Polnisch",
@@ -1252,7 +1272,8 @@
     "levelLabel": "Niveau",
     "formatBold": "Fett (**Text**)",
     "formatItalic": "Kursiv (*Text*)",
-    "formatHint": "**fett** · *kursiv* — Markierungen sind im Reader unsichtbar"
+    "formatHint": "**fett** · *kursiv* — Markierungen sind im Reader unsichtbar",
+    "insertImage": "Bild einfügen…"
   },
   "moveBook": {
     "title": "Buch verschieben",

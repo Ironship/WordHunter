@@ -90,6 +90,17 @@ if (Test-Path $origManifest) {
     } else {
         $xmlText = $xmlText -replace 'android:allowBackup="[^"]*"', 'android:allowBackup="false"'
     }
+    if ($xmlText -notmatch 'android\.intent\.action\.SEND') {
+        $shareFilter = @(
+            '            <intent-filter>',
+            '                <action android:name="android.intent.action.SEND" />',
+            '                <category android:name="android.intent.category.DEFAULT" />',
+            '                <data android:mimeType="text/plain" />',
+            '            </intent-filter>',
+            '        </activity>'
+        ) -join "`n"
+        $xmlText = ([regex]'</activity>').Replace($xmlText, $shareFilter, 1)
+    }
     [System.IO.File]::WriteAllText($patchedManifest, $xmlText, (New-Object System.Text.UTF8Encoding($false)))
     $resDir = Join-Path $nativeDir "android-res"
     & $aapt package -f -F $manifestApk -M $patchedManifest -I $androidJar -S $resDir
@@ -97,7 +108,7 @@ if (Test-Path $origManifest) {
     python -c "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); open(sys.argv[2],'wb').write(z.read('AndroidManifest.xml'))" $manifestApk $compiledManifestBin
     if ($LASTEXITCODE -ne 0) { throw "extract compiled manifest failed" }
     $useCompiledManifest = $compiledManifestBin
-    Write-Host "Patched binary AndroidManifest.xml with android:allowBackup=false"
+    Write-Host "Patched binary AndroidManifest.xml with android:allowBackup=false and ACTION_SEND share intent-filter"
 }
 
 # Rewrite the APK without its signature, adding classes.dex (and patched AndroidManifest.xml).
@@ -152,6 +163,9 @@ if ($useCompiledManifest) {
     if ($dump -notmatch 'allowBackup\(0x01010280\)=\(type 0x12\)0x0') {
         throw "Verification failed: android:allowBackup=false missing from signed APK manifest!"
     }
-    Write-Host "Verified android:allowBackup=false in signed APK manifest."
+    if ($dump -notmatch 'android\.intent\.action\.SEND') {
+        throw "Verification failed: android.intent.action.SEND intent-filter missing from signed APK manifest!"
+    }
+    Write-Host "Verified android:allowBackup=false and ACTION_SEND in signed APK manifest."
 }
 Write-Host "Injected picker dex + signed: $ApkPath"

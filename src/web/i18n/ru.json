@@ -61,7 +61,8 @@
     "totalTooltip": "Все слова в базе данных",
     "hideTopbar": "Скрыть верхнюю панель (Ctrl+Shift+H)",
     "showTopbar": "Показать верхнюю панель (Ctrl+Shift+H)",
-    "exitFocusShowTopbar": "Выйти из режима фокусировки и показать верхнюю панель (Ctrl+Shift+H / Esc)"
+    "exitFocusShowTopbar": "Выйти из режима фокусировки и показать верхнюю панель (Ctrl+Shift+H / Esc)",
+    "quickTranslator": "Быстрый переводчик"
   },
   "onboarding": {
     "languageEyebrow": "Word Hunter Pocket",
@@ -376,7 +377,18 @@
     "videoJumpToCue": "Перейти к {time} в видео",
     "hideHeader": "Скрыть панель чтения",
     "showHeader": "Показать панель чтения",
-    "copySelection": "Копировать"
+    "copySelection": "Копировать",
+    "pdfPanTool": "Рука",
+    "copySentence": "Копировать предложение",
+    "optionsTitle": "Настройки читалки",
+    "pageJumpGo": "Перейти",
+    "pocketFocusMode": "Режим фокуса (скрыть панели)",
+    "showBars": "Показать панели",
+    "phraseExpandHint": "Нажмите ← / → для расширения фразы",
+    "phraseUnsaved": "Выбранная фраза (не сохранена)",
+    "phraseSpeak": "Озвучить",
+    "phraseSaveLearning": "Сохранить (Изучаю)",
+    "phraseSaveTranslate": "Сохранить и перевести"
   },
   "vocab": {
     "eyebrow": "Ваши слова",
@@ -918,7 +930,13 @@
     "productionImportButton": "Импортировать данные основной версии",
     "productionImportDone": "Импортировано: {texts} текстов, {words} слов (профилей: {profiles}).",
     "productionImportFailed": "Не удалось импортировать данные: {error}",
-    "openHelpGuide": "Открыть справку и руководство"
+    "openHelpGuide": "Открыть справку и руководство",
+    "ttsAndroidVoice": "Голос ({lang})",
+    "ttsVoiceDefault": "Системный по умолчанию",
+    "ttsRefreshVoices": "Обновить",
+    "ttsVoicesEmpty": "Голоса ещё не загружены — нажмите «Обновить», когда Android TTS будет готов.",
+    "lmStudioLanHint": "Введите локальный IP-адрес ПК в сети Wi-Fi (например, http://192.168.x.x:1234/v1 для LM Studio или http://192.168.x.x:11434/v1 для Ollama).",
+    "aiLanHintAndroid": "Совет: для Ollama или LM Studio на ПК по Wi-Fi введите его LAN IP (например, http://192.168.x.x:11434/v1 или http://192.168.x.x:1234/v1)."
   },
   "translator": {
     "sizeMb": "~{size}МБ",
@@ -1238,7 +1256,9 @@
     "androidExportUnavailable": "Мост экспорта Android недоступен.",
     "privacyOfflineApplied": "Офлайн-профиль приватности включён: онлайн-перевод, Edge TTS, автоозвучивание и проверка обновлений отключены.",
     "privacyOnlineConfirmed": "Онлайн-функции разрешены; их можно в любой момент отключить в настройках.",
-    "exitedFocusMode": "Режим фокуса выключен"
+    "exitedFocusMode": "Режим фокуса выключен",
+    "sharedUrlOpening": "Открытие общей ссылки в Обзоре…",
+    "privacyOfflineAppliedAndroid": "Применён офлайн-профиль приватности: онлайн-перевод, автоозвучка и проверка обновлений отключены."
   },
   "languages": {
     "pl": "Польский",
@@ -1284,7 +1304,8 @@
     "levelLabel": "Уровень",
     "formatBold": "Полужирный (**текст**)",
     "formatItalic": "Курсив (*текст*)",
-    "formatHint": "**полужирный** · *курсив* — маркеры скрыты в Читалке"
+    "formatHint": "**полужирный** · *курсив* — маркеры скрыты в Читалке",
+    "insertImage": "Вставить изображение…"
   },
   "moveBook": {
     "title": "Переместить книгу",

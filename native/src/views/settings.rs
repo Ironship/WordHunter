@@ -65,7 +65,10 @@ fn ai_host(url: &str) -> Option<String> {
 fn fetch_ai_models(endpoint: &str, api_key: &str) -> Result<Vec<String>, String> {
     let url = ai_models_url(endpoint);
     if !crate::app::is_safe_ai_endpoint(&url) {
-        return Err("Rejected unsafe AI endpoint URL (use https:// or localhost).".to_string());
+        return Err(
+            "Rejected unsafe AI endpoint URL (use https://, localhost, or private LAN http://)."
+                .to_string(),
+        );
     }
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(15))
@@ -623,9 +626,16 @@ fn default_production_dir() -> std::path::PathBuf {
     crate::store::default_production_dir()
 }
 
+#[cfg(not(target_os = "android"))]
 fn edge_voice_draft() -> &'static Mutex<Option<(String, String)>> {
     static DRAFT: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
     DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(target_os = "android")]
+fn android_tts_voices_cache() -> &'static Mutex<Option<(String, Vec<(String, String, bool)>)>> {
+    static CACHE: OnceLock<Mutex<Option<(String, Vec<(String, String, bool)>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
 }
 
 pub(crate) fn clear_all_drafts() {
@@ -634,7 +644,16 @@ pub(crate) fn clear_all_drafts() {
     clear_ai_profile_drafts();
     *ai_models_state().lock().unwrap_or_else(|e| e.into_inner()) =
         AiModelsDiscoveryState::default();
-    *edge_voice_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    #[cfg(not(target_os = "android"))]
+    {
+        *edge_voice_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    #[cfg(target_os = "android")]
+    {
+        *android_tts_voices_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
     *production_dir_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
     *deepl_api_key_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
     *lmstudio_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -931,14 +950,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         ui.add_space(4.0);
                     }
 
-                    // Interface scale (desktop only; pinned to 100% on Android).
-                    #[cfg(not(target_os = "android"))]
+                    // Interface scale (80-130% on Android, 80-150% on desktop).
                     {
+                        let max_scale = crate::app::max_ui_scale();
                         let draft_id = egui::Id::unique("settings-ui-scale-draft");
                         let mut scale = ui
                             .ctx()
                             .data(|d| d.get_temp::<f64>(draft_id))
-                            .unwrap_or(app.data.prefs.ui_scale);
+                            .unwrap_or(app.data.prefs.ui_scale)
+                            .clamp(80.0, max_scale);
                         label_row(
                             ui,
                             tokens,
@@ -946,7 +966,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .replace("{n}", &format!("{}", scale.round() as i32)),
                             |ui| {
                                 let response = ui.add(
-                                    egui::Slider::new(&mut scale, 80.0..=150.0)
+                                    egui::Slider::new(&mut scale, 80.0..=max_scale)
                                         .step_by(5.0)
                                         .show_value(false),
                                 );
@@ -1723,35 +1743,33 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
-                // Reader focus mode (desktop only; compact/Pocket always owns the viewport).
+                // Reader focus mode (hides sidebar/topbar on desktop & Android tablets).
+                label_row(ui, tokens, &app.t("settings.readerFocusMode"), |ui| {
+                    let mut enabled = app.data.prefs.reader_focus_mode;
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        app.data.prefs.reader_focus_mode = enabled;
+                        app.save();
+                    }
+                });
+                muted_note(ui, tokens, app.t("settings.readerFocusModeHint"));
+                // Word panel visibility (desktop side panel only; Android uses bottom sheet).
                 #[cfg(not(target_os = "android"))]
                 {
-                    label_row(ui, tokens, &app.t("settings.readerFocusMode"), |ui| {
-                        let mut enabled = app.data.prefs.reader_focus_mode;
-                        if ui.checkbox(&mut enabled, "").changed() {
-                            app.data.prefs.reader_focus_mode = enabled;
-                            app.save();
-                        }
-                    });
-                    muted_note(ui, tokens, app.t("settings.readerFocusModeHint"));
+                    label_row(
+                        ui,
+                        tokens,
+                        &app.t("settings.readerWordPanelVisible"),
+                        |ui| {
+                            let mut visible = app.data.prefs.reader_word_panel_visible;
+                            if ui.checkbox(&mut visible, "").changed() {
+                                app.data.prefs.reader_word_panel_visible = visible;
+                                app.reader.show_word_panel = visible;
+                                app.save();
+                            }
+                        },
+                    );
+                    muted_note(ui, tokens, app.t("settings.readerWordPanelVisibleHint"));
                 }
-                // Word panel visibility (production
-                // `readerWordPanelVisible`): syncs the reader session
-                // toggle (the toolbar checkbox writes the same pref).
-                label_row(
-                    ui,
-                    tokens,
-                    &app.t("settings.readerWordPanelVisible"),
-                    |ui| {
-                        let mut visible = app.data.prefs.reader_word_panel_visible;
-                        if ui.checkbox(&mut visible, "").changed() {
-                            app.data.prefs.reader_word_panel_visible = visible;
-                            app.reader.show_word_panel = visible;
-                            app.save();
-                        }
-                    },
-                );
-                muted_note(ui, tokens, app.t("settings.readerWordPanelVisibleHint"));
                 // Larger touch targets (desktop only; Android always uses touch sizing).
                 #[cfg(not(target_os = "android"))]
                 {
@@ -2450,6 +2468,158 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             );
                         }
                     }
+                    // Android platform TTS voice selector (cached per active learning language).
+                    #[cfg(target_os = "android")]
+                    {
+                        let active_lang =
+                            crate::model::effective_learning_language(&app.data.prefs);
+                        let lang_key = active_lang.trim().to_ascii_lowercase();
+                        let override_key = format!("android:{lang_key}");
+                        let mut voices: Vec<(String, String, bool)> = {
+                            let mut cache = android_tts_voices_cache()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let needs_fetch = cache
+                                .as_ref()
+                                .is_none_or(|(cached_lang, _)| cached_lang != &lang_key);
+                            if needs_fetch {
+                                let fetched =
+                                    crate::android_jni::list_tts_voices_android(&active_lang);
+                                *cache = Some((lang_key.clone(), fetched));
+                            }
+                            cache
+                                .as_ref()
+                                .map(|(_, list)| list.clone())
+                                .unwrap_or_default()
+                        };
+                        let current_voice = app
+                            .data
+                            .prefs
+                            .tts_voice_overrides
+                            .get(&override_key)
+                            .cloned()
+                            .unwrap_or_default();
+                        let default_lbl = tr(app, "settings.ttsVoiceDefault", "System default");
+                        let format_voice = |name: &str, locale: &str, is_net: bool| -> String {
+                            if is_net {
+                                if locale.is_empty() {
+                                    format!("{name} (network)")
+                                } else {
+                                    format!("{name} ({locale}, network)")
+                                }
+                            } else if locale.is_empty() {
+                                name.to_string()
+                            } else {
+                                format!("{name} ({locale})")
+                            }
+                        };
+                        let selected_lbl = if current_voice.is_empty() {
+                            default_lbl.clone()
+                        } else if let Some((name, locale, is_net)) =
+                            voices.iter().find(|(n, _, _)| n == &current_voice)
+                        {
+                            format_voice(name, locale, *is_net)
+                        } else {
+                            current_voice.clone()
+                        };
+                        let voice_row_lbl = tr(app, "settings.ttsAndroidVoice", "Voice ({lang})")
+                            .replace("{lang}", &lang_key);
+                        let mut chosen_voice: Option<String> = None;
+                        let mut do_refresh = false;
+                        label_row(ui, tokens, &voice_row_lbl, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                egui::ComboBox::from_id_salt((
+                                    "settings-android-tts-voice",
+                                    lang_key.as_str(),
+                                ))
+                                .selected_text(selected_lbl)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(current_voice.is_empty(), &default_lbl)
+                                        .clicked()
+                                    {
+                                        chosen_voice = Some(String::new());
+                                    }
+                                    for (name, locale, is_net) in &voices {
+                                        let label = format_voice(name, locale, *is_net);
+                                        if ui
+                                            .selectable_label(&current_voice == name, label)
+                                            .clicked()
+                                        {
+                                            chosen_voice = Some(name.clone());
+                                        }
+                                    }
+                                });
+                                if ui
+                                    .small_button(tr(app, "settings.ttsRefreshVoices", "Refresh"))
+                                    .clicked()
+                                {
+                                    do_refresh = true;
+                                }
+                            });
+                        });
+                        if do_refresh {
+                            let fetched =
+                                crate::android_jni::list_tts_voices_android(&active_lang);
+                            voices = fetched.clone();
+                            *android_tts_voices_cache()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) =
+                                Some((lang_key.clone(), fetched));
+                        }
+                        if let Some(next_voice) = chosen_voice {
+                            if next_voice != current_voice {
+                                if next_voice.is_empty() {
+                                    app.data.prefs.tts_voice_overrides.remove(&override_key);
+                                } else {
+                                    app.data
+                                        .prefs
+                                        .tts_voice_overrides
+                                        .insert(override_key.clone(), next_voice);
+                                }
+                                app.save();
+                            }
+                        }
+                        if voices.is_empty() {
+                            muted_note(
+                                ui,
+                                tokens,
+                                tr(
+                                    app,
+                                    "settings.ttsVoicesEmpty",
+                                    "No installed voices reported yet — tap Refresh once Android TTS finishes loading.",
+                                ),
+                            );
+                        }
+                        if ui.small_button(app.t("settings.ttsTestVoice")).clicked() {
+                            let sample = match active_lang.split(['-', '_']).next().unwrap_or("en")
+                            {
+                                "de" => "Guten Tag! Diese Stimme funktioniert wunderbar.",
+                                "pl" => "Dzień dobry! Ten głos działa znakomicie.",
+                                "fr" => "Bonjour ! Cette voix fonctionne très bien.",
+                                "es" => "¡Hola! Esta voz funciona muy bien.",
+                                "it" => "Buongiorno! Questa voce funziona molto bene.",
+                                "uk" => "Добрий день! Цей голос працює чудово.",
+                                "ru" => "Добрый день! Этот голос отлично работает.",
+                                "ja" => "こんにちは！この音声は正常に動作します。",
+                                "zh" => "你好！这个语音可以正常工作。",
+                                "pt" => "Olá! Esta voz funciona muito bem.",
+                                _ => "Hello! This voice is ready for Word Hunter.",
+                            };
+                            let voice = crate::tts::android_voice_for_prefs(
+                                &app.data.prefs,
+                                &active_lang,
+                            );
+                            if let Err(err) = crate::tts::speak_android_with_voice(
+                                sample,
+                                &active_lang,
+                                &app.data.prefs.tts_rate,
+                                &voice,
+                            ) {
+                                app.set_status(err);
+                            }
+                        }
+                    }
                     // Auto-read focused word (production
                     // `autoTtsOnWordFocus`).
                     label_row(ui, tokens, &app.t("settings.autoTtsOnWordFocus"), |ui| {
@@ -3002,9 +3172,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 egui::TextEdit::singleline(buf)
                                                     .id(egui::Id::unique(("settings-ai-endpoint", active_id.as_str())))
                                                     .desired_width(field_w)
-                                                    .hint_text(
-                                                        "https://api.openai.com/v1/chat/completions",
-                                                    ),
+                                                    .hint_text(if cfg!(target_os = "android") {
+                                                        "https://api.openai.com/v1 or http://192.168.x.x:11434/v1"
+                                                    } else {
+                                                        "https://api.openai.com/v1/chat/completions"
+                                                    }),
                                             );
                                             if er.lost_focus()
                                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -3120,7 +3292,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             start_local_endpoints_scan(ui.ctx());
                                         }
                                         ui.add_space(3.0);
-                                        muted_note(ui, tokens, app.t("settings.aiOllamaHint"));
+                                        if cfg!(target_os = "android") {
+                                            muted_note(
+                                                ui,
+                                                tokens,
+                                                tr(
+                                                    app,
+                                                    "settings.aiLanHintAndroid",
+                                                    "Tip: for Ollama or LM Studio on your PC over Wi-Fi, enter its LAN IP (e.g. http://192.168.x.x:11434/v1 or http://192.168.x.x:1234/v1).",
+                                                ),
+                                            );
+                                        } else {
+                                            muted_note(ui, tokens, app.t("settings.aiOllamaHint"));
+                                        }
                                         if !profile_mutated && local_scanned && !local_scanning {
                                             ui.add_space(4.0);
                                             if local_found.is_empty() {
@@ -3785,6 +3969,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 vec![
                                     ("google", google_lbl.as_str()),
                                     ("deepl", deepl_lbl.as_str()),
+                                    ("lmstudio", lm_lbl.as_str()),
                                 ]
                             } else {
                                 vec![
@@ -3972,8 +4157,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
                 // Show provider-specific fields only for the active provider.
                 let is_deepl = app.data.prefs.translation_provider == "deepl";
-                let is_lmstudio =
-                    !cfg!(target_os = "android") && app.data.prefs.translation_provider == "lmstudio";
+                let is_lmstudio = app.data.prefs.translation_provider == "lmstudio";
                 let mut deepl_key_typed = String::new();
                 let mut lm_endpoint_typed = String::new();
                 let mut lm_model_typed = String::new();
@@ -4011,13 +4195,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
                 if is_lmstudio {
                     stacked_row(ui, tokens, &app.t("settings.lmStudioEndpoint"), |ui| {
+                        #[cfg(not(target_os = "android"))]
                         let (local_scanning, local_scanned, local_found) =
                             poll_local_endpoints_scan(ui.ctx());
+                        #[cfg(not(target_os = "android"))]
                         let detect_lbl = if local_scanning {
                             tr(app, "settings.aiDetectLocalScanning", "Scanning…")
                         } else {
                             tr(app, "settings.aiDetectLocal", "Detect local")
                         };
+                        #[cfg(not(target_os = "android"))]
                         let detect_tip = tr(
                             app,
                             "settings.aiDetectLocalTooltip",
@@ -4028,18 +4215,29 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             .unwrap_or_else(|e| e.into_inner());
                         let buf =
                             draft.get_or_insert_with(|| app.data.prefs.lmstudio_endpoint.clone());
+                        #[cfg(not(target_os = "android"))]
                         let mut trigger_scan = false;
                         ui.horizontal_wrapped(|ui| {
-                            let field_w = (ui.available_width() - 140.0).clamp(140.0, 500.0);
+                            let reserve = if cfg!(target_os = "android") {
+                                0.0
+                            } else {
+                                140.0
+                            };
+                            let field_w = (ui.available_width() - reserve).clamp(140.0, 500.0);
                             let r = ui.add(
                                 egui::TextEdit::singleline(buf)
                                     .id(egui::Id::unique("settings-lmstudio-endpoint"))
                                     .desired_width(field_w)
-                                    .hint_text("http://127.0.0.1:1234/v1/chat/completions"),
+                                    .hint_text(if cfg!(target_os = "android") {
+                                        "http://192.168.x.x:1234/v1"
+                                    } else {
+                                        "http://127.0.0.1:1234/v1/chat/completions"
+                                    }),
                             );
                             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 tx_save_enter = true;
                             }
+                            #[cfg(not(target_os = "android"))]
                             if ui
                                 .add_enabled(!local_scanning, egui::Button::new(detect_lbl))
                                 .on_hover_text(detect_tip)
@@ -4051,61 +4249,79 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         });
                         lm_endpoint_typed = buf.clone();
                         drop(draft);
-                        if trigger_scan {
-                            start_local_endpoints_scan(ui.ctx());
-                        }
-                        if local_scanned && !local_scanning {
-                            ui.add_space(4.0);
-                            if local_found.is_empty() {
-                                muted_note(
-                                    ui,
-                                    tokens,
-                                    tr(
-                                        app,
-                                        "settings.aiDetectLocalNone",
-                                        "No local OpenAI-compatible servers detected on 127.0.0.1 (checked Ollama, LM Studio, llama-server, Unsloth Studio, vLLM, KoboldCpp, Jan, GPT4All).",
-                                    ),
-                                );
-                            } else {
-                                let needs_key_lbl = tr(
+                        #[cfg(target_os = "android")]
+                        {
+                            ui.add_space(3.0);
+                            muted_note(
+                                ui,
+                                tokens,
+                                tr(
                                     app,
-                                    "settings.aiDetectLocalNeedsKey",
-                                    "API key required",
-                                );
-                                let mut picked_local: Option<DetectedLocalEndpoint> = None;
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                                    for item in &local_found {
-                                        let chip = format_local_endpoint_chip(item, &needs_key_lbl);
-                                        let tip = local_endpoint_hover_text(item, &needs_key_lbl);
-                                        if ui
-                                            .button(chip)
-                                            .on_hover_text(tip)
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked()
-                                        {
-                                            picked_local = Some(item.clone());
+                                    "settings.lmStudioLanHint",
+                                    "Enter your desktop PC's Wi-Fi LAN IP (e.g. http://192.168.x.x:1234/v1 for LM Studio or http://192.168.x.x:11434/v1 for Ollama).",
+                                ),
+                            );
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            if trigger_scan {
+                                start_local_endpoints_scan(ui.ctx());
+                            }
+                            if local_scanned && !local_scanning {
+                                ui.add_space(4.0);
+                                if local_found.is_empty() {
+                                    muted_note(
+                                        ui,
+                                        tokens,
+                                        tr(
+                                            app,
+                                            "settings.aiDetectLocalNone",
+                                            "No local OpenAI-compatible servers detected on 127.0.0.1 (checked Ollama, LM Studio, llama-server, Unsloth Studio, vLLM, KoboldCpp, Jan, GPT4All).",
+                                        ),
+                                    );
+                                } else {
+                                    let needs_key_lbl = tr(
+                                        app,
+                                        "settings.aiDetectLocalNeedsKey",
+                                        "API key required",
+                                    );
+                                    let mut picked_local: Option<DetectedLocalEndpoint> = None;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                        for item in &local_found {
+                                            let chip =
+                                                format_local_endpoint_chip(item, &needs_key_lbl);
+                                            let tip =
+                                                local_endpoint_hover_text(item, &needs_key_lbl);
+                                            if ui
+                                                .button(chip)
+                                                .on_hover_text(tip)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                picked_local = Some(item.clone());
+                                            }
                                         }
-                                    }
-                                });
-                                if let Some(picked) = picked_local {
-                                    *lmstudio_endpoint_draft()
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner()) =
-                                        Some(picked.endpoint.clone());
-                                    lm_endpoint_typed = picked.endpoint.clone();
-                                    app.data.prefs.lmstudio_endpoint = picked.endpoint;
-                                    if !picked.models.is_empty() {
-                                        let first_model = picked.models[0].clone();
-                                        *lmstudio_model_draft()
+                                    });
+                                    if let Some(picked) = picked_local {
+                                        *lmstudio_endpoint_draft()
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner()) =
-                                            Some(first_model.clone());
-                                        lm_model_typed = first_model.clone();
-                                        app.data.prefs.lmstudio_model = first_model;
+                                            Some(picked.endpoint.clone());
+                                        lm_endpoint_typed = picked.endpoint.clone();
+                                        app.data.prefs.lmstudio_endpoint = picked.endpoint;
+                                        if !picked.models.is_empty() {
+                                            let first_model = picked.models[0].clone();
+                                            *lmstudio_model_draft()
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner()) =
+                                                Some(first_model.clone());
+                                            lm_model_typed = first_model.clone();
+                                            app.data.prefs.lmstudio_model = first_model;
+                                        }
+                                        app.save();
+                                        app.set_status(app.t("settings.translatorSaved"));
                                     }
-                                    app.save();
-                                    app.set_status(app.t("settings.translatorSaved"));
                                 }
                             }
                         }
@@ -4177,11 +4393,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 app.data.prefs.privacy_choice_made = true;
                                 app.save();
                                 app.set_status(if off {
-                                    tr(
-                                        app,
-                                        "toast.privacyOfflineApplied",
-                                        "Offline-only mode enabled.",
-                                    )
+                                    app.privacy_offline_applied_msg()
                                 } else {
                                     tr(
                                         app,
@@ -4211,11 +4423,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         app.data.prefs.disable_update_check = true;
                         app.data.prefs.privacy_choice_made = true;
                         app.save();
-                        app.set_status(tr(
-                            app,
-                            "toast.privacyOfflineApplied",
-                            "Offline privacy preset applied: online translation, Edge TTS, automatic speech and update checks are off.",
-                        ));
+                        app.set_status(app.privacy_offline_applied_msg());
                     }
                 },
             );

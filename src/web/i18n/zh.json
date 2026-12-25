@@ -61,7 +61,8 @@
     "totalTooltip": "数据库中的全部单词",
     "hideTopbar": "隐藏顶部栏 (Ctrl+Shift+H)",
     "showTopbar": "显示顶部栏 (Ctrl+Shift+H)",
-    "exitFocusShowTopbar": "退出专注模式并显示顶部栏 (Ctrl+Shift+H / Esc)"
+    "exitFocusShowTopbar": "退出专注模式并显示顶部栏 (Ctrl+Shift+H / Esc)",
+    "quickTranslator": "快捷翻译"
   },
   "onboarding": {
     "languageEyebrow": "Word Hunter Pocket",
@@ -376,7 +377,18 @@
     "videoJumpToCue": "跳转到视频 {time}",
     "hideHeader": "隐藏阅读栏",
     "showHeader": "显示阅读栏",
-    "copySelection": "复制"
+    "copySelection": "复制",
+    "pdfPanTool": "平移",
+    "copySentence": "复制句子",
+    "optionsTitle": "阅读器选项",
+    "pageJumpGo": "跳转",
+    "pocketFocusMode": "专注模式（隐藏工具栏）",
+    "showBars": "显示工具栏",
+    "phraseExpandHint": "点击 ← / → 扩展短语",
+    "phraseUnsaved": "已选短语（尚未保存）",
+    "phraseSpeak": "朗读",
+    "phraseSaveLearning": "保存（学习中）",
+    "phraseSaveTranslate": "保存并翻译"
   },
   "vocab": {
     "eyebrow": "你的单词",
@@ -918,7 +930,13 @@
     "productionImportButton": "导入正式版数据",
     "productionImportDone": "已导入 {texts} 篇文本、{words} 个单词（{profiles} 个配置文件）。",
     "productionImportFailed": "正式版数据导入失败：{error}",
-    "openHelpGuide": "打开帮助与指南"
+    "openHelpGuide": "打开帮助与指南",
+    "ttsAndroidVoice": "语音 ({lang})",
+    "ttsVoiceDefault": "系统默认",
+    "ttsRefreshVoices": "刷新",
+    "ttsVoicesEmpty": "尚未检测到可用语音 — 请等待 Android TTS 加载完成后点击刷新。",
+    "lmStudioLanHint": "输入电脑的 Wi-Fi 局域网 IP（例如 LM Studio 为 http://192.168.x.x:1234/v1，Ollama 为 http://192.168.x.x:11434/v1）。",
+    "aiLanHintAndroid": "提示：要通过 Wi-Fi 连接电脑上的 Ollama 或 LM Studio，请输入其局域网 IP（如 http://192.168.x.x:11434/v1 或 http://192.168.x.x:1234/v1）。"
   },
   "translator": {
     "swap": "交换语言",
@@ -1295,7 +1313,9 @@
     "androidExportUnavailable": "Android 导出桥不可用。",
     "privacyOfflineApplied": "已应用离线隐私预设：在线翻译、Edge TTS、自动朗读和更新检查均已关闭。",
     "privacyOnlineConfirmed": "已允许在线功能；你可以随时在设置中关闭。",
-    "exitedFocusMode": "已退出专注模式"
+    "exitedFocusMode": "已退出专注模式",
+    "sharedUrlOpening": "正在“发现”中打开分享的链接…",
+    "privacyOfflineAppliedAndroid": "已应用离线隐私预设：在线翻译、自动朗读和更新检查已关闭。"
   },
   "languages": {
     "pl": "波兰语",
@@ -1341,7 +1361,8 @@
     "coverPreviewAlt": "封面预览",
     "formatBold": "加粗 (**文本**)",
     "formatItalic": "斜体 (*文本*)",
-    "formatHint": "**加粗** · *斜体* — 标记在阅读器中隐藏"
+    "formatHint": "**加粗** · *斜体* — 标记在阅读器中隐藏",
+    "insertImage": "插入图片…"
   },
   "moveBook": {
     "title": "移动书籍",

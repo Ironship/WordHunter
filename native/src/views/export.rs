@@ -466,10 +466,14 @@ fn clear_library_data(app: &mut WordHunterApp) {
     }
     let lang = app.current_lang();
     let mut removed_ids: Vec<String> = Vec::new();
+    let mut removed_source_paths: Vec<String> = Vec::new();
     app.data.texts.retain(|t| {
         let belongs = t.language.trim().is_empty() || t.language.eq_ignore_ascii_case(&lang);
         if belongs {
             removed_ids.push(t.id.clone());
+            if !t.source_path.trim().is_empty() {
+                removed_source_paths.push(t.source_path.clone());
+            }
             false
         } else {
             true
@@ -479,6 +483,9 @@ fn clear_library_data(app: &mut WordHunterApp) {
         app.store.remove_book_images(id);
         crate::views::reader::invalidate_book_images(id);
         app.data.prefs.reader_bookmarks.remove(id);
+    }
+    for src in &removed_source_paths {
+        crate::views::library::cleanup_managed_android_pdf(src, &app.data.texts);
     }
     let starter_ids: std::collections::HashSet<String> = crate::starter_books::for_lang(&lang)
         .into_iter()
@@ -499,7 +506,17 @@ fn clear_everything_data(app: &mut WordHunterApp) {
         app.set_status("Recovery mode is active — clearing data is disabled.");
         return;
     }
+    let removed_source_paths: Vec<String> = app
+        .data
+        .texts
+        .iter()
+        .filter(|t| !t.source_path.trim().is_empty())
+        .map(|t| t.source_path.clone())
+        .collect();
     let _ = app.store.wipe_all_local_data();
+    for src in &removed_source_paths {
+        crate::views::library::cleanup_managed_android_pdf(src, &[]);
+    }
     let mut fresh = crate::model::seed_data();
     let lang = app.data.prefs.learning_language.clone();
     fresh.prefs.locale = app.data.prefs.locale.clone();
@@ -1259,10 +1276,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     summary.books_updated
                 ));
             } else {
+                let old_source_paths: Vec<String> = app
+                    .data
+                    .texts
+                    .iter()
+                    .filter(|t| !t.source_path.trim().is_empty())
+                    .map(|t| t.source_path.clone())
+                    .collect();
                 let texts = data.texts.len();
                 let words = total_words(&data);
                 let profiles = data.profiles.len();
                 app.data = data;
+                for src in &old_source_paths {
+                    crate::views::library::cleanup_managed_android_pdf(src, &app.data.texts);
+                }
                 app.reload_locale();
                 app.last_applied_theme = None;
                 app.reader.show_word_panel = app.data.prefs.reader_word_panel_visible;

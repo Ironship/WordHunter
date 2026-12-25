@@ -5,9 +5,12 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Color;
@@ -21,6 +24,7 @@ import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
+import android.speech.tts.Voice;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
@@ -28,7 +32,12 @@ import android.view.WindowInsets;
 import android.view.WindowManager;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -53,6 +62,7 @@ public class MainActivity extends NativeActivity {
     private static final String TTS_CHANNEL_ID = "wordhunter_tts";
     private static final int TTS_NOTIFICATION_ID = 0x5748;
     private static final String ACTION_STOP_TTS = "stop_tts";
+    private static final String ACTION_STOP_TTS_BROADCAST = "com.wordhunter.native.ACTION_STOP_TTS";
 
     private static native void nativeFlushOnPause();
     private static native void nativeRequestRepaint();
@@ -68,6 +78,11 @@ public class MainActivity extends NativeActivity {
     // Packed atomically as ((long) start << 32) | (end & 0xffffffffL) to prevent torn reads.
     private volatile long ttsRangePacked = -1L;
     private volatile boolean ttsStopNotificationRequested = false;
+    private String[] ttsQueue = null;
+    private volatile int ttsQueueIndex = -1;
+    private volatile int ttsQueueGen = 0;
+    private BroadcastReceiver ttsStopReceiver = null;
+    private final AtomicReference<String> pendingSharedText = new AtomicReference<>(null);
 
     private volatile int insetTop = 0;
     private volatile int insetBottom = 0;
@@ -173,6 +188,34 @@ public class MainActivity extends NativeActivity {
             }
             return false;
         }
+
+        static void registerReceiverNotExported(MainActivity a, BroadcastReceiver rx, IntentFilter filter) {
+            a.registerReceiver(rx, filter, Context.RECEIVER_NOT_EXPORTED);
+        }
+    }
+
+    private void handleTtsAbort(String utteranceId) {
+        if (utteranceId == null) return;
+        boolean shouldDismiss = false;
+        boolean shouldRepaint = false;
+        synchronized (ttsLock) {
+            if (utteranceId.equals(activeUtteranceId)) {
+                boolean wasQueue = ttsQueue != null;
+                ttsQueue = null;
+                ttsQueueIndex = -1;
+                activeUtteranceId = null;
+                ttsSpeaking = false;
+                ttsRangePacked = -1L;
+                shouldDismiss = wasQueue;
+                shouldRepaint = true;
+            }
+        }
+        if (shouldDismiss) {
+            dismissTtsNotification();
+        }
+        if (shouldRepaint) {
+            try { nativeRequestRepaint(); } catch (UnsatisfiedLinkError ignored) {}
+        }
     }
 
     @Override
@@ -180,7 +223,27 @@ public class MainActivity extends NativeActivity {
         super.onCreate(savedInstanceState);
         installWindowInsetsListener();
         installBackCallback();
-        handleNotificationIntent(getIntent());
+        ttsStopReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                stopTts();
+                dismissTtsNotification();
+                ttsStopNotificationRequested = true;
+                try { nativeRequestRepaint(); } catch (UnsatisfiedLinkError ignored) {}
+            }
+        };
+        IntentFilter stopFilter = new IntentFilter(ACTION_STOP_TTS_BROADCAST);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                Api33.registerReceiverNotExported(this, ttsStopReceiver, stopFilter);
+            } else {
+                registerReceiver(ttsStopReceiver, stopFilter);
+            }
+        } catch (Throwable t) {
+            Log.w("WHJNI", "TTS stop receiver registration failed", t);
+            ttsStopReceiver = null;
+        }
+        handleIncomingIntent(getIntent());
         try {
             synchronized (ttsLock) {
                 tts = new TextToSpeech(this, new TextToSpeech.OnInitListener() {
@@ -193,9 +256,17 @@ public class MainActivity extends NativeActivity {
                 tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                     @Override
                     public void onStart(String utteranceId) {
-                        if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
-                            ttsSpeaking = true;
-                            ttsRangePacked = -1L;
+                        if (utteranceId == null) return;
+                        boolean repaint = false;
+                        synchronized (ttsLock) {
+                            if (utteranceId.equals(activeUtteranceId)) {
+                                ttsSpeaking = true;
+                                ttsRangePacked = -1L;
+                                repaint = true;
+                            }
+                        }
+                        if (repaint) {
+                            try { nativeRequestRepaint(); } catch (UnsatisfiedLinkError ignored) {}
                         }
                     }
 
@@ -208,35 +279,81 @@ public class MainActivity extends NativeActivity {
 
                     @Override
                     public void onDone(String utteranceId) {
-                        if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
-                            ttsSpeaking = false;
-                            ttsRangePacked = -1L;
+                        if (utteranceId == null) return;
+                        boolean shouldDismiss = false;
+                        boolean shouldRepaint = false;
+                        synchronized (ttsLock) {
+                            if (!utteranceId.equals(activeUtteranceId)) {
+                                return;
+                            }
+                            if (ttsQueue != null && ttsQueueIndex >= 0
+                                    && utteranceId.equals("whq-" + ttsQueueGen + "-" + ttsQueueIndex)) {
+                                int nextIdx = ttsQueueIndex + 1;
+                                while (nextIdx < ttsQueue.length
+                                        && (ttsQueue[nextIdx] == null || ttsQueue[nextIdx].trim().isEmpty())) {
+                                    nextIdx++;
+                                }
+                                TextToSpeech engine = tts;
+                                if (nextIdx < ttsQueue.length && engine != null && ttsReady) {
+                                    ttsQueueIndex = nextIdx;
+                                    String nextId = "whq-" + ttsQueueGen + "-" + nextIdx;
+                                    activeUtteranceId = nextId;
+                                    ttsRangePacked = -1L;
+                                    ttsSpeaking = true;
+                                    int rc = engine.speak(
+                                        ttsQueue[nextIdx],
+                                        TextToSpeech.QUEUE_FLUSH,
+                                        null,
+                                        nextId
+                                    );
+                                    if (rc == TextToSpeech.SUCCESS) {
+                                        shouldRepaint = true;
+                                    } else {
+                                        ttsQueue = null;
+                                        ttsQueueIndex = -1;
+                                        activeUtteranceId = null;
+                                        ttsSpeaking = false;
+                                        ttsRangePacked = -1L;
+                                        shouldDismiss = true;
+                                        shouldRepaint = true;
+                                    }
+                                } else {
+                                    ttsQueue = null;
+                                    ttsQueueIndex = -1;
+                                    activeUtteranceId = null;
+                                    ttsSpeaking = false;
+                                    ttsRangePacked = -1L;
+                                    shouldDismiss = true;
+                                    shouldRepaint = true;
+                                }
+                            } else {
+                                ttsSpeaking = false;
+                                ttsRangePacked = -1L;
+                                shouldRepaint = true;
+                            }
+                        }
+                        if (shouldDismiss) {
+                            dismissTtsNotification();
+                        }
+                        if (shouldRepaint) {
+                            try { nativeRequestRepaint(); } catch (UnsatisfiedLinkError ignored) {}
                         }
                     }
 
                     @Override
                     @SuppressWarnings("deprecation")
                     public void onError(String utteranceId) {
-                        if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
-                            ttsSpeaking = false;
-                            ttsRangePacked = -1L;
-                        }
+                        handleTtsAbort(utteranceId);
                     }
 
                     @Override
                     public void onError(String utteranceId, int errorCode) {
-                        if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
-                            ttsSpeaking = false;
-                            ttsRangePacked = -1L;
-                        }
+                        handleTtsAbort(utteranceId);
                     }
 
                     @Override
                     public void onStop(String utteranceId, boolean interrupted) {
-                        if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
-                            ttsSpeaking = false;
-                            ttsRangePacked = -1L;
-                        }
+                        handleTtsAbort(utteranceId);
                     }
                 });
             }
@@ -360,10 +477,10 @@ public class MainActivity extends NativeActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        handleNotificationIntent(intent);
+        handleIncomingIntent(intent);
     }
 
-    private void handleNotificationIntent(Intent intent) {
+    private void handleIncomingIntent(Intent intent) {
         if (intent == null) return;
         String action = intent.getStringExtra("wh_action");
         if (ACTION_STOP_TTS.equals(action)) {
@@ -373,6 +490,31 @@ public class MainActivity extends NativeActivity {
             intent.removeExtra("wh_action");
             try { nativeRequestRepaint(); } catch (UnsatisfiedLinkError ignored) {}
         }
+        if (Intent.ACTION_SEND.equals(intent.getAction())
+                && (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            String type = intent.getType();
+            if (type != null && type.toLowerCase(Locale.ROOT).startsWith("text/plain")) {
+                String shared = intent.getStringExtra(Intent.EXTRA_TEXT);
+                if (shared == null) {
+                    CharSequence cs = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+                    if (cs != null) shared = cs.toString();
+                }
+                intent.removeExtra(Intent.EXTRA_TEXT);
+                intent.setAction(Intent.ACTION_MAIN);
+                if (shared != null) {
+                    String trimmed = shared.trim();
+                    if (!trimmed.isEmpty()) {
+                        pendingSharedText.set(trimmed);
+                        try { nativeRequestRepaint(); } catch (UnsatisfiedLinkError ignored) {}
+                    }
+                }
+            }
+        }
+    }
+
+    public String consumeSharedText() {
+        String s = pendingSharedText.getAndSet(null);
+        return s != null ? s : "";
     }
 
     @Override
@@ -382,6 +524,12 @@ public class MainActivity extends NativeActivity {
                 Api33.unregisterBack(this, backCallback);
             } catch (Throwable ignored) {}
             backCallback = null;
+        }
+        if (ttsStopReceiver != null) {
+            try {
+                unregisterReceiver(ttsStopReceiver);
+            } catch (Throwable ignored) {}
+            ttsStopReceiver = null;
         }
         dismissTtsNotification();
         closeCachedPdf();
@@ -396,6 +544,8 @@ public class MainActivity extends NativeActivity {
             } catch (Throwable t) {
                 Log.w("WHJNI", "Android TextToSpeech shutdown warning", t);
             }
+            ttsQueue = null;
+            ttsQueueIndex = -1;
             activeUtteranceId = null;
             ttsReady = false;
             ttsSpeaking = false;
@@ -491,10 +641,9 @@ public class MainActivity extends NativeActivity {
             }
             PendingIntent openPi = PendingIntent.getActivity(this, 1, openIntent, flags);
 
-            Intent stopIntent = new Intent(this, MainActivity.class);
-            stopIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            stopIntent.putExtra("wh_action", ACTION_STOP_TTS);
-            PendingIntent stopPi = PendingIntent.getActivity(this, 2, stopIntent, flags);
+            Intent stopIntent = new Intent(ACTION_STOP_TTS_BROADCAST);
+            stopIntent.setPackage(getPackageName());
+            PendingIntent stopPi = PendingIntent.getBroadcast(this, 2, stopIntent, flags);
 
             String label = (title == null || title.trim().isEmpty()) ? "Word Hunter" : title.trim();
             b.setContentTitle(label)
@@ -703,45 +852,211 @@ public class MainActivity extends NativeActivity {
         return trimmed.replace('_', '-');
     }
 
-    public boolean speakTts(String text, String lang, float rate) {
-        synchronized (ttsLock) {
-            TextToSpeech engine = tts;
-            if (engine == null || !ttsReady || text == null || text.trim().isEmpty()) {
-                Log.w("WHJNI", "speakTts unavailable ready=" + ttsReady + " hasEngine=" + (engine != null));
-                return false;
+    private boolean applyTtsVoiceAndRate(TextToSpeech engine, String lang, float rate, String voiceName) {
+        boolean voiceSet = false;
+        if (voiceName != null && !voiceName.trim().isEmpty()) {
+            String wanted = voiceName.trim();
+            try {
+                Set<Voice> voices = engine.getVoices();
+                if (voices != null) {
+                    for (Voice v : voices) {
+                        if (v != null && wanted.equals(v.getName())) {
+                            if (engine.setVoice(v) == TextToSpeech.SUCCESS) {
+                                voiceSet = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w("WHJNI", "applyTtsVoiceAndRate setVoice failed", t);
             }
+        }
+        if (!voiceSet) {
             String tag = mapTtsLanguageTag(lang);
             Locale locale = Locale.forLanguageTag(tag);
             int langRes = engine.setLanguage(locale);
             if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-                Log.w("WHJNI", "speakTts language unsupported: " + tag + " code=" + langRes);
+                Log.w("WHJNI", "applyTtsVoiceAndRate language unsupported: " + tag + " code=" + langRes);
                 return false;
             }
-            float clamped = Math.max(0.5f, Math.min(2.0f, rate));
-            engine.setSpeechRate(clamped);
-            String utteranceId = "wh-" + System.nanoTime();
+        }
+        float clamped = Math.max(0.5f, Math.min(2.0f, rate));
+        engine.setSpeechRate(clamped);
+        return true;
+    }
+
+    public boolean speakTts(String text, String lang, float rate) {
+        return speakTtsWithVoice(text, lang, rate, "");
+    }
+
+    public boolean speakTtsWithVoice(String text, String lang, float rate, String voiceName) {
+        ttsStopNotificationRequested = false;
+        boolean wasQueue = false;
+        boolean started = false;
+        synchronized (ttsLock) {
+            TextToSpeech engine = tts;
+            if (engine == null || !ttsReady || text == null || text.trim().isEmpty()) {
+                Log.w("WHJNI", "speakTtsWithVoice unavailable ready=" + ttsReady + " hasEngine=" + (engine != null));
+                return false;
+            }
+            wasQueue = (ttsQueue != null);
+            ttsQueue = null;
+            ttsQueueIndex = -1;
+            ttsQueueGen++;
+            if (!applyTtsVoiceAndRate(engine, lang, rate, voiceName)) {
+                activeUtteranceId = null;
+                ttsSpeaking = false;
+                ttsRangePacked = -1L;
+            } else {
+                String utteranceId = "wh-" + System.nanoTime();
+                activeUtteranceId = utteranceId;
+                ttsSpeaking = true;
+                ttsRangePacked = -1L;
+                int rc = engine.speak(
+                    text,
+                    TextToSpeech.QUEUE_FLUSH,
+                    null,
+                    utteranceId
+                );
+                if (rc != TextToSpeech.SUCCESS) {
+                    activeUtteranceId = null;
+                    ttsSpeaking = false;
+                    ttsRangePacked = -1L;
+                    Log.w("WHJNI", "speakTtsWithVoice failed rc=" + rc);
+                } else {
+                    started = true;
+                }
+            }
+        }
+        if (wasQueue) {
+            dismissTtsNotification();
+        }
+        return started;
+    }
+
+    public boolean speakTtsQueue(String[] sentences, int startIndex, String lang, float rate, String voiceName) {
+        ttsStopNotificationRequested = false;
+        synchronized (ttsLock) {
+            TextToSpeech engine = tts;
+            if (engine == null || !ttsReady || sentences == null || sentences.length == 0
+                    || startIndex < 0 || startIndex >= sentences.length) {
+                Log.w("WHJNI", "speakTtsQueue unavailable/invalid ready=" + ttsReady
+                        + " hasEngine=" + (engine != null));
+                return false;
+            }
+            int idx = startIndex;
+            while (idx < sentences.length && (sentences[idx] == null || sentences[idx].trim().isEmpty())) {
+                idx++;
+            }
+            if (idx >= sentences.length) {
+                return false;
+            }
+            if (!applyTtsVoiceAndRate(engine, lang, rate, voiceName)) {
+                return false;
+            }
+            int gen = ttsQueueGen + 1;
+            ttsQueueGen = gen;
+            ttsQueue = sentences;
+            ttsQueueIndex = idx;
+            String utteranceId = "whq-" + gen + "-" + idx;
             activeUtteranceId = utteranceId;
             ttsSpeaking = true;
             ttsRangePacked = -1L;
             int rc = engine.speak(
-                text,
+                sentences[idx],
                 TextToSpeech.QUEUE_FLUSH,
                 null,
                 utteranceId
             );
             if (rc != TextToSpeech.SUCCESS) {
-                if (utteranceId.equals(activeUtteranceId)) {
-                    ttsSpeaking = false;
-                }
-                Log.w("WHJNI", "speakTts failed rc=" + rc);
+                activeUtteranceId = null;
+                ttsQueue = null;
+                ttsQueueIndex = -1;
+                ttsSpeaking = false;
+                ttsRangePacked = -1L;
+                Log.w("WHJNI", "speakTtsQueue failed rc=" + rc);
                 return false;
             }
             return true;
         }
     }
 
+    public int[] getTtsQueueState() {
+        synchronized (ttsLock) {
+            return new int[] { ttsQueueIndex, ttsQueueGen };
+        }
+    }
+
+    public String getTtsVoices(String langPrefix) {
+        Set<Voice> voices;
+        synchronized (ttsLock) {
+            TextToSpeech engine = tts;
+            if (engine == null || !ttsReady) {
+                return "";
+            }
+            try {
+                voices = engine.getVoices();
+            } catch (Throwable t) {
+                Log.w("WHJNI", "getTtsVoices failed", t);
+                return "";
+            }
+        }
+        if (voices == null || voices.isEmpty()) {
+            return "";
+        }
+        String mapped = mapTtsLanguageTag(langPrefix);
+        String targetLang = Locale.forLanguageTag(mapped).getLanguage().toLowerCase(Locale.ROOT);
+        List<Voice> matched = new ArrayList<>();
+        for (Voice v : voices) {
+            if (v == null) continue;
+            Set<String> features = v.getFeatures();
+            if (features != null && features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) {
+                continue;
+            }
+            Locale vl = v.getLocale();
+            if (vl == null) continue;
+            String vLang = vl.getLanguage();
+            if (vLang == null || !vLang.toLowerCase(Locale.ROOT).equals(targetLang)) {
+                continue;
+            }
+            matched.add(v);
+        }
+        Collections.sort(matched, new Comparator<Voice>() {
+            @Override
+            public int compare(Voice a, Voice b) {
+                boolean netA = a.isNetworkConnectionRequired();
+                boolean netB = b.isNetworkConnectionRequired();
+                if (netA != netB) return netA ? 1 : -1;
+                int qCmp = Integer.compare(b.getQuality(), a.getQuality());
+                if (qCmp != 0) return qCmp;
+                String na = a.getName() != null ? a.getName() : "";
+                String nb = b.getName() != null ? b.getName() : "";
+                return na.compareToIgnoreCase(nb);
+            }
+        });
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < matched.size(); i++) {
+            Voice v = matched.get(i);
+            String name = v.getName();
+            if (name == null || name.isEmpty()) continue;
+            String cleanName = name.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ');
+            String locTag = v.getLocale() != null ? v.getLocale().toLanguageTag() : mapped;
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(cleanName)
+                .append('\t')
+                .append(locTag)
+                .append('\t')
+                .append(v.isNetworkConnectionRequired() ? '1' : '0');
+        }
+        return sb.toString();
+    }
+
     public void stopTts() {
         synchronized (ttsLock) {
+            ttsQueue = null;
+            ttsQueueIndex = -1;
+            ttsQueueGen++;
             activeUtteranceId = null;
             ttsSpeaking = false;
             ttsRangePacked = -1L;

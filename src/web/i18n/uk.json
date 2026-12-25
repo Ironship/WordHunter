@@ -61,7 +61,8 @@
     "totalTooltip": "Усі слова в базі",
     "hideTopbar": "Сховати верхню панель (Ctrl+Shift+H)",
     "showTopbar": "Показати верхню панель (Ctrl+Shift+H)",
-    "exitFocusShowTopbar": "Вийти з режиму фокусування та показати верхню панель (Ctrl+Shift+H / Esc)"
+    "exitFocusShowTopbar": "Вийти з режиму фокусування та показати верхню панель (Ctrl+Shift+H / Esc)",
+    "quickTranslator": "Швидкий перекладач"
   },
   "onboarding": {
     "languageEyebrow": "Word Hunter Pocket",
@@ -376,7 +377,18 @@
     "videoJumpToCue": "Перейти до {time} у відео",
     "hideHeader": "Сховати панель читання",
     "showHeader": "Показати панель читання",
-    "copySelection": "Копіювати"
+    "copySelection": "Копіювати",
+    "pdfPanTool": "Рука",
+    "copySentence": "Копіювати речення",
+    "optionsTitle": "Налаштування читача",
+    "pageJumpGo": "Перейти",
+    "pocketFocusMode": "Режим фокусу (сховати панелі)",
+    "showBars": "Показати панелі",
+    "phraseExpandHint": "Торкніться ← / → щоб розширити фразу",
+    "phraseUnsaved": "Вибрана фраза (не збережена)",
+    "phraseSpeak": "Озвучити",
+    "phraseSaveLearning": "Зберегти (Вивчаю)",
+    "phraseSaveTranslate": "Зберегти й перекласти"
   },
   "vocab": {
     "eyebrow": "Ваші слова",
@@ -918,7 +930,13 @@
     "productionImportButton": "Імпортувати дані основної версії",
     "productionImportDone": "Імпортовано: {texts} текстів, {words} слів (профілів: {profiles}).",
     "productionImportFailed": "Не вдалося імпортувати дані: {error}",
-    "openHelpGuide": "Відкрити довідку та посібник"
+    "openHelpGuide": "Відкрити довідку та посібник",
+    "ttsAndroidVoice": "Голос ({lang})",
+    "ttsVoiceDefault": "Системний за замовчуванням",
+    "ttsRefreshVoices": "Оновити",
+    "ttsVoicesEmpty": "Голоси ще не завантажені — торкніться «Оновити», коли Android TTS буде готовий.",
+    "lmStudioLanHint": "Введіть локальну IP-адресу ПК у Wi-Fi LAN (напр. http://192.168.x.x:1234/v1 для LM Studio або http://192.168.x.x:11434/v1 для Ollama).",
+    "aiLanHintAndroid": "Порада: для Ollama або LM Studio на ПК через Wi-Fi введіть його LAN IP (напр. http://192.168.x.x:11434/v1 або http://192.168.x.x:1234/v1)."
   },
   "translator": {
     "sizeMb": "≈{size} МБ",
@@ -1238,7 +1256,9 @@
     "androidExportUnavailable": "Міст експорту Android недоступний.",
     "privacyOfflineApplied": "Офлайн-профіль приватності увімкнено: онлайн-переклад, Edge TTS, автоозвучення та перевірку оновлень вимкнено.",
     "privacyOnlineConfirmed": "Онлайн-функції дозволено; їх можна будь-коли вимкнути в налаштуваннях.",
-    "exitedFocusMode": "Режим фокусу вимкнено"
+    "exitedFocusMode": "Режим фокусу вимкнено",
+    "sharedUrlOpening": "Відкриття спільного посилання в Огляді…",
+    "privacyOfflineAppliedAndroid": "Застосовано офлайн-профіль приватності: онлайн-переклад, автоозвучення та перевірка оновлень вимкнені."
   },
   "languages": {
     "pl": "Польська",
@@ -1284,7 +1304,8 @@
     "levelLabel": "Рівень",
     "formatBold": "Напівжирний (**текст**)",
     "formatItalic": "Курсив (*текст*)",
-    "formatHint": "**напівжирний** · *курсив* — маркери приховані в Читачі"
+    "formatHint": "**напівжирний** · *курсив* — маркери приховані в Читачі",
+    "insertImage": "Вставити зображення…"
   },
   "moveBook": {
     "title": "Перемістити книгу",

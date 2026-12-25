@@ -792,6 +792,85 @@ fn build_ai_stats_text(
     .join("\n")
 }
 
+/// Detect a primary tap/click on a disabled widget rect (e.g. disabled AI buttons)
+/// so touchscreens can show the disabled reason via `app.set_status(...)` while
+/// desktop keeps native `.on_disabled_hover_text(...)` tooltips.
+pub(crate) fn disabled_button_tapped(ui: &egui::Ui, blocked: bool, rect: egui::Rect) -> bool {
+    if blocked || egui::Popup::is_any_open(ui.ctx()) {
+        return false;
+    }
+    let clicked_pos = ui.input(|i| {
+        if i.pointer.primary_clicked() {
+            i.pointer.interact_pos()
+        } else {
+            None
+        }
+    });
+    clicked_pos.is_some_and(|pos| {
+        rect.intersect(ui.clip_rect()).contains(pos)
+            && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+    })
+}
+
+/// Resolve active pointer position for chart tooltips: desktop instant hover,
+/// plus persistent tap/click/drag selection stored relative to `chart_rect.min`
+/// so tooltips stay pinned through scrolling until another point or outside is tapped.
+fn chart_pointer_pos(
+    ui: &egui::Ui,
+    chart_id: egui::Id,
+    resp: &egui::Response,
+    chart_rect: egui::Rect,
+) -> Option<egui::Pos2> {
+    let visible_rect = chart_rect.intersect(ui.clip_rect());
+    if let Some(pos) = resp.interact_pointer_pos() {
+        if visible_rect.contains(pos) {
+            if resp.sense.senses_drag() || resp.clicked() {
+                let rel = pos - chart_rect.min;
+                ui.ctx().data_mut(|d| d.insert_temp(chart_id, Some(rel)));
+            }
+            return Some(pos);
+        }
+    }
+    let pressed_outside = ui.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|p| !visible_rect.contains(p))
+    });
+    if pressed_outside {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp::<Option<egui::Vec2>>(chart_id, None));
+    }
+    if let Some(pos) = resp.hover_pos() {
+        if visible_rect.contains(pos) {
+            return Some(pos);
+        }
+    }
+    ui.ctx()
+        .data(|d| d.get_temp::<Option<egui::Vec2>>(chart_id))
+        .flatten()
+        .map(|rel| chart_rect.min + rel)
+        .filter(|pos| visible_rect.contains(*pos))
+}
+
+/// Clamp a painted tooltip rectangle within `bounds` on all four edges so narrow
+/// mobile viewports never clip readout text off-screen.
+fn clamp_tooltip_rect(mut tip: egui::Rect, bounds: egui::Rect) -> egui::Rect {
+    if tip.max.x > bounds.max.x {
+        tip = tip.translate(egui::vec2(bounds.max.x - tip.max.x, 0.0));
+    }
+    if tip.min.x < bounds.min.x {
+        tip = tip.translate(egui::vec2(bounds.min.x - tip.min.x, 0.0));
+    }
+    if tip.max.y > bounds.max.y {
+        tip = tip.translate(egui::vec2(0.0, bounds.max.y - tip.max.y));
+    }
+    if tip.min.y < bounds.min.y {
+        tip = tip.translate(egui::vec2(0.0, bounds.min.y - tip.min.y));
+    }
+    tip
+}
+
 /// "Explain with AI" button + summary output (production
 /// `runGraphsAiExplain`): stats-mode prompt sent to the configured
 /// chat-completions endpoint via the shared SSE worker, so partial
@@ -821,12 +900,22 @@ fn ai_summary_section(
                 .strong()
                 .color(tokens.ink),
         )
+        .min_size(egui::vec2(0.0, 34.0))
         .fill(tokens.panel_strong)
         .stroke(egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line)),
     );
     let clicked = button.clicked();
     if !configured {
-        button.on_disabled_hover_text(app.t("graphs.aiExplainNotConfigured"));
+        let reason = app.t("graphs.aiExplainNotConfigured");
+        let btn_rect = button.rect;
+        button.on_disabled_hover_text(&reason);
+        let tap_blocked = app.sidebar_open
+            || app.gestures.clicks_suppressed()
+            || app.quick_translator.open
+            || app.update_available.is_some();
+        if ai_shortcut || disabled_button_tapped(ui, tap_blocked, btn_rect) {
+            app.set_status(reason);
+        }
     }
 
     if (clicked || ai_shortcut) && configured && !loading {
@@ -1103,7 +1192,8 @@ fn cefr_chart(
     const PAD_BOTTOM: f32 = 34.0;
     let width = ui.available_width().max(160.0);
     let height: f32 = 230.0;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     let painter = ui.painter().clone();
 
     let plot = egui::Rect::from_min_max(
@@ -1338,65 +1428,63 @@ fn cefr_chart(
         );
     }
 
-    // Interactive hover tooltip: vertical cursor line + counts at hovered day.
-    if let Some(pos) = response.hover_pos() {
-        if plot.contains(pos) {
-            let ratio = ((pos.x - plot.min.x) / plot.width()).clamp(0.0, 1.0);
-            let hover_day = start_day + (ratio * span_days).round() as i64;
-            let sample_at = |series: &[(i64, i64)]| -> i64 {
-                let mut val = 0i64;
-                for &(d, v) in series {
-                    if d <= hover_day {
-                        val = v;
-                    } else {
-                        break;
-                    }
+    // Interactive hover/touch tooltip: vertical cursor line + counts at selected day.
+    let pointer = chart_pointer_pos(ui, response.id.with("cefr-tip"), &response, plot);
+    if let Some(pos) = pointer {
+        let ratio = ((pos.x - plot.min.x) / plot.width()).clamp(0.0, 1.0);
+        let hover_day = start_day + (ratio * span_days).round() as i64;
+        let sample_at = |series: &[(i64, i64)]| -> i64 {
+            let mut val = 0i64;
+            for &(d, v) in series {
+                if d <= hover_day {
+                    val = v;
+                } else {
+                    break;
                 }
-                val
-            };
-            let k_val = sample_at(known_series);
-            let p_val = sample_at(potential_series);
-            let cx = x_for(hover_day).clamp(plot.min.x, plot.max.x);
-            painter.line_segment(
-                [egui::pos2(cx, plot.min.y), egui::pos2(cx, plot.max.y)],
-                egui::Stroke::new(1.0, tokens.accent.gamma_multiply(0.75)),
-            );
-            let tip_text = format!(
-                "{}\n{}: {}\n{} + {}: {}",
-                days_to_iso(hover_day),
-                app.t("vocab.statusKnown"),
-                format_thousands(k_val),
-                app.t("vocab.statusKnown"),
-                app.t("vocab.statusLearning"),
-                format_thousands(p_val),
-            );
-            let galley = painter.layout_no_wrap(
-                tip_text.clone(),
-                egui::FontId::proportional(11.0),
-                tokens.ink,
-            );
-            let mut tip_rect = egui::Rect::from_min_size(
-                egui::pos2(cx + 10.0, pos.y.clamp(plot.min.y, plot.max.y - 54.0)),
-                galley.size() + egui::vec2(14.0, 10.0),
-            );
-            if tip_rect.max.x > rect.max.x {
-                tip_rect = tip_rect.translate(egui::vec2(rect.max.x - tip_rect.max.x, 0.0));
             }
-            painter.rect_filled(tip_rect, 4.0, tokens.panel_strong);
-            painter.rect_stroke(
-                tip_rect,
-                4.0,
-                egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                tip_rect.left_center() + egui::vec2(7.0, 0.0),
-                egui::Align2::LEFT_CENTER,
-                tip_text,
-                egui::FontId::proportional(11.0),
-                tokens.ink,
-            );
-        }
+            val
+        };
+        let k_val = sample_at(known_series);
+        let p_val = sample_at(potential_series);
+        let cx = x_for(hover_day).clamp(plot.min.x, plot.max.x);
+        painter.line_segment(
+            [egui::pos2(cx, plot.min.y), egui::pos2(cx, plot.max.y)],
+            egui::Stroke::new(1.0, tokens.accent.gamma_multiply(0.75)),
+        );
+        let tip_text = format!(
+            "{}\n{}: {}\n{} + {}: {}",
+            days_to_iso(hover_day),
+            app.t("vocab.statusKnown"),
+            format_thousands(k_val),
+            app.t("vocab.statusKnown"),
+            app.t("vocab.statusLearning"),
+            format_thousands(p_val),
+        );
+        let galley = painter.layout_no_wrap(
+            tip_text,
+            egui::FontId::proportional(11.0),
+            tokens.ink,
+        );
+        let tip_size = galley.size() + egui::vec2(14.0, 10.0);
+        let bounds = rect.intersect(ui.clip_rect());
+        let tip_x = if cx + 10.0 + tip_size.x > bounds.max.x {
+            cx - 10.0 - tip_size.x
+        } else {
+            cx + 10.0
+        };
+        let tip_y = (pos.y - tip_size.y - 8.0).max(bounds.min.y);
+        let tip_rect = clamp_tooltip_rect(
+            egui::Rect::from_min_size(egui::pos2(tip_x, tip_y), tip_size),
+            bounds,
+        );
+        painter.rect_filled(tip_rect, 4.0, tokens.panel_strong);
+        painter.rect_stroke(
+            tip_rect,
+            4.0,
+            egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(tip_rect.min + egui::vec2(7.0, 5.0), galley, tokens.ink);
     }
 }
 
@@ -1479,7 +1567,8 @@ pub(crate) fn paint_bar_chart(
     height: f32,
 ) {
     let width = ui.available_width().max(160.0);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     let painter = ui.painter().clone();
     let pad_left = 44.0;
     let pad_right = 14.0;
@@ -1527,7 +1616,8 @@ pub(crate) fn paint_bar_chart(
     let label_step = ((bins.len() as f32 * 52.0) / plot.width().max(1.0))
         .ceil()
         .max(1.0) as usize;
-    let mut hovered: Option<usize> = None;
+    let pointer = chart_pointer_pos(ui, response.id.with("bar-tip"), &response, plot);
+    let mut hovered: Option<(usize, egui::Rect)> = None;
     for (i, bin) in bins.iter().enumerate() {
         let h = (bin.val as f32 / axis_max as f32) * plot.height();
         let x = plot.min.x + i as f32 * slot + ((slot - bar_w) * 0.5).max(0.0);
@@ -1570,45 +1660,39 @@ pub(crate) fn paint_bar_chart(
             egui::pos2(plot.min.x + i as f32 * slot, plot.min.y),
             egui::pos2(plot.min.x + (i + 1) as f32 * slot, plot.max.y),
         );
-        if let Some(pos) = response.hover_pos() {
+        if let Some(pos) = pointer {
             if slot_rect.contains(pos) {
-                hovered = Some(i);
+                hovered = Some((i, slot_rect));
             }
         }
     }
-    if let Some(i) = hovered {
+    if let (Some((i, slot_rect)), Some(pos)) = (hovered, pointer) {
         let bin = &bins[i];
-        if let Some(pos) = response.hover_pos() {
-            // Manual painted tooltip (like the heatmap's): egui 0.38
-            // has no free show_tooltip_at_pointer helper.
-            let text = format!("{}: {}", bin.label, bin.val);
-            let galley =
-                painter.layout_no_wrap(text.clone(), egui::FontId::proportional(12.0), tokens.ink);
-            let mut tip = egui::Rect::from_min_size(
-                pos + egui::vec2(12.0, 14.0),
-                galley.size() + egui::vec2(16.0, 10.0),
-            );
-            if tip.max.x > rect.max.x {
-                tip = tip.translate(egui::vec2(rect.max.x - tip.max.x, 0.0));
-            }
-            if tip.max.y > rect.max.y {
-                tip = tip.translate(egui::vec2(0.0, rect.max.y - tip.max.y));
-            }
-            painter.rect_filled(tip, 4.0, tokens.panel_strong);
-            painter.rect_stroke(
-                tip,
-                4.0,
-                egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                tip.center(),
-                egui::Align2::CENTER_CENTER,
-                text,
-                egui::FontId::proportional(12.0),
-                tokens.ink,
-            );
-        }
+        painter.rect_filled(slot_rect, 2.0, tokens.accent.gamma_multiply(0.10));
+        // Manual painted tooltip (like the heatmap's): egui 0.38
+        // has no free show_tooltip_at_pointer helper.
+        let text = format!("{}: {}", bin.label, bin.val);
+        let galley = painter.layout_no_wrap(text, egui::FontId::proportional(12.0), tokens.ink);
+        let tip_size = galley.size() + egui::vec2(16.0, 10.0);
+        let bounds = rect.intersect(ui.clip_rect());
+        let tip_x = if pos.x + 10.0 + tip_size.x > bounds.max.x {
+            pos.x - 10.0 - tip_size.x
+        } else {
+            pos.x + 10.0
+        };
+        let tip_y = pos.y - tip_size.y - 10.0;
+        let tip = clamp_tooltip_rect(
+            egui::Rect::from_min_size(egui::pos2(tip_x, tip_y), tip_size),
+            bounds,
+        );
+        painter.rect_filled(tip, 4.0, tokens.panel_strong);
+        painter.rect_stroke(
+            tip,
+            4.0,
+            egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(tip.min + egui::vec2(8.0, 5.0), galley, tokens.ink);
     }
 }
 
@@ -2173,7 +2257,8 @@ fn paint_scatter(
     height: f32,
 ) {
     let width = ui.available_width().max(160.0);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     let painter = ui.painter().clone();
     let pad_left = 52.0;
     let pad_right = 20.0;
@@ -2220,7 +2305,12 @@ fn paint_scatter(
         egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line),
         egui::StrokeKind::Inside,
     );
-    let hover_pos = response.hover_pos();
+    let pointer = chart_pointer_pos(ui, response.id.with("scatter-tip"), &response, plot);
+    let hit_radius = if cfg!(target_os = "android") || ui.ctx().input(|i| i.any_touches()) {
+        24.0
+    } else {
+        14.0
+    };
     let mut nearest: Option<(f32, egui::Pos2, f64, f64)> = None;
     for &(s, d) in points {
         let x = plot.min.x + (d / 10.0) as f32 * plot.width();
@@ -2231,26 +2321,23 @@ fn paint_scatter(
         );
         painter.circle_filled(pos, 4.0, tokens.blue);
         painter.circle_filled(pos, 2.5, tokens.panel_strong);
-        if let Some(hp) = hover_pos {
+        if let Some(hp) = pointer {
             let dist = hp.distance(pos);
-            if dist <= 12.0 && nearest.is_none_or(|(best, _, _, _)| dist < best) {
+            if dist <= hit_radius && nearest.is_none_or(|(best, _, _, _)| dist < best) {
                 nearest = Some((dist, pos, s, d));
             }
         }
     }
     if let Some((_, pos, s, d)) = nearest {
+        painter.circle_stroke(pos, 6.0, egui::Stroke::new(1.5, tokens.accent));
         let text = format!("S: {s:.1}d · D: {d:.1}");
         let galley = painter.layout_no_wrap(text, egui::FontId::proportional(11.0), tokens.ink);
-        let mut tip = egui::Rect::from_min_size(
-            pos + egui::vec2(10.0, -24.0),
-            galley.size() + egui::vec2(12.0, 8.0),
+        let tip_size = galley.size() + egui::vec2(12.0, 8.0);
+        let bounds = rect.intersect(ui.clip_rect());
+        let tip = clamp_tooltip_rect(
+            egui::Rect::from_min_size(pos + egui::vec2(10.0, -tip_size.y - 8.0), tip_size),
+            bounds,
         );
-        if tip.max.x > rect.max.x {
-            tip = tip.translate(egui::vec2(rect.max.x - tip.max.x, 0.0));
-        }
-        if tip.min.y < rect.min.y {
-            tip = tip.translate(egui::vec2(0.0, rect.min.y - tip.min.y));
-        }
         painter.rect_filled(tip, 4.0, tokens.panel_strong);
         painter.rect_stroke(
             tip,
@@ -2660,16 +2747,15 @@ pub(crate) fn heatmap(
         ui.ctx().data_mut(|d| d.insert_temp(scroll_id, days));
     }
     scroll.show(ui, |ui| {
-        let (_, outer) = ui.allocate_space(size);
+        // Use Sense::click() so horizontal touch-dragging still scrolls the 52-week
+        // ScrollArea while tapping any day cell pins its tooltip via chart_pointer_pos.
+        let (outer, response) = ui.allocate_exact_size(size, egui::Sense::click());
         let rect = egui::Rect::from_min_max(outer.min + egui::vec2(0.0, labels_h), outer.max);
         let clip = ui.clip_rect();
         let empty = ui.visuals().faint_bg_color;
-        let hover = ui
-            .ctx()
-            .input(|i| i.pointer.hover_pos())
-            .filter(|pos| clip.contains(*pos));
+        let pointer = chart_pointer_pos(ui, response.id.with("heatmap-tip"), &response, rect);
         let painter = ui.painter().clone();
-        let mut tooltip: Option<String> = None;
+        let mut tooltip: Option<(egui::Rect, String)> = None;
 
         let mut last_label_x: f32 = f32::NEG_INFINITY;
         let mut last_month: Option<(usize, &str)> = None;
@@ -2722,43 +2808,46 @@ pub(crate) fn heatmap(
                 rect.min + egui::vec2(col * step + cell, row * step + cell),
             );
             painter.rect_filled(cell_rect, 2.0, heat_color(count, quartiles, empty, accent));
-            if let Some(pos) = hover {
-                if cell_rect.contains(pos) {
-                    tooltip = Some(format!("{iso}: {count}"));
+            let hit_rect = egui::Rect::from_min_max(
+                rect.min + egui::vec2(col * step, row * step),
+                rect.min + egui::vec2((col + 1.0) * step, (row + 1.0) * step),
+            );
+            if let Some(pos) = pointer {
+                if hit_rect.contains(pos) {
+                    tooltip = Some((cell_rect, format!("{iso}: {count}")));
                 }
             }
         }
 
-        if let (Some(pos), Some(text)) = (hover, tooltip) {
-            let text_w = 12.0 + text.chars().count() as f32 * 6.4;
-            let mut bg =
-                egui::Rect::from_min_size(pos + egui::vec2(10.0, 10.0), egui::vec2(text_w, 20.0));
-            let max_x = clip.max.x.min(rect.max.x);
-            let max_y = clip.max.y.min(rect.max.y);
-            if bg.max.x > max_x {
-                bg = bg.translate(egui::vec2(-(bg.max.x - max_x), 0.0));
-            }
-            if bg.max.y > max_y {
-                bg = bg.translate(egui::vec2(0.0, -(bg.max.y - max_y)));
-            }
-            if bg.min.x < clip.min.x {
-                bg = bg.translate(egui::vec2(clip.min.x - bg.min.x, 0.0));
-            }
-            if bg.min.y < clip.min.y {
-                bg = bg.translate(egui::vec2(0.0, clip.min.y - bg.min.y));
-            }
+        if let (Some(pos), Some((sel_cell, text))) = (pointer, tooltip) {
+            painter.rect_stroke(
+                sel_cell.expand(1.0),
+                2.5,
+                egui::Stroke::new(1.5, ui.visuals().strong_text_color()),
+                egui::StrokeKind::Outside,
+            );
+            let galley =
+                painter.layout_no_wrap(text, egui::FontId::proportional(12.0), egui::Color32::WHITE);
+            let tip_size = galley.size() + egui::vec2(12.0, 6.0);
+            let bounds = outer.intersect(clip);
+            let tip_x = if pos.x + 10.0 + tip_size.x > bounds.max.x {
+                pos.x - 10.0 - tip_size.x
+            } else {
+                pos.x + 10.0
+            };
+            let bg = clamp_tooltip_rect(
+                egui::Rect::from_min_size(
+                    egui::pos2(tip_x, pos.y - tip_size.y - 8.0),
+                    tip_size,
+                ),
+                bounds,
+            );
             painter.rect_filled(
                 bg,
                 4.0,
                 egui::Color32::from_rgba_unmultiplied(24, 24, 28, 235),
             );
-            painter.text(
-                bg.left_center() + egui::vec2(6.0, 0.0),
-                egui::Align2::LEFT_CENTER,
-                text,
-                egui::FontId::proportional(12.0),
-                egui::Color32::WHITE,
-            );
+            painter.galley(bg.min + egui::vec2(6.0, 3.0), galley, egui::Color32::WHITE);
         }
     });
 }

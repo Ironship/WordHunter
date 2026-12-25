@@ -331,10 +331,33 @@ fn paint_speaker_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Co
         painter.ctx(),
         painter,
         rect.center(),
-        15.0,
+        16.0,
         crate::svg_assets::UiIcon::Speaker,
         color,
     );
+}
+
+/// Touch-comfortable 34x34px circular TTS speaker button with a centered 16px SVG glyph.
+pub(crate) fn speaker_circle_button(
+    ui: &mut egui::Ui,
+    tokens: &crate::app::ThemeTokens,
+    hover_text: &str,
+) -> egui::Response {
+    let resp = ui
+        .add(
+            egui::Button::new("")
+                .min_size(egui::vec2(34.0, 34.0))
+                .corner_radius(egui::CornerRadius::same(17))
+                .fill(tokens.panel_strong)
+                .stroke(crate::app::glass_card_stroke(tokens)),
+        )
+        .on_hover_text(hover_text);
+    paint_speaker_icon(
+        ui.painter(),
+        resp.rect,
+        if resp.hovered() { tokens.ink } else { tokens.muted },
+    );
+    resp
 }
 
 /// Button with an optional icon and inline shortcut badge inside its right edge.
@@ -1664,7 +1687,7 @@ fn show_column(
                 egui::Button::new("")
                     .fill(tokens.panel_strong)
                     .stroke(crate::app::glass_card_stroke(&tokens))
-                    .min_size(egui::vec2(dir_tw + 44.0, 32.0)),
+                    .min_size(egui::vec2(dir_tw + 44.0, 34.0)),
             )
             .on_hover_text(&reverse_tooltip);
         let dstart = direction_resp.rect.center().x - (14.0 + 7.0 + dir_tw) * 0.5;
@@ -1689,7 +1712,7 @@ fn show_column(
         let shuf_resp = ui
             .add(
                 egui::Button::new("")
-                    .min_size(egui::vec2(36.0, 32.0))
+                    .min_size(egui::vec2(36.0, 34.0))
                     .fill(tokens.panel_strong)
                     .stroke(crate::app::glass_card_stroke(&tokens)),
             )
@@ -1713,7 +1736,7 @@ fn show_column(
                     tokens.panel_strong
                 })
                 .stroke(crate::app::glass_card_stroke(&tokens))
-                .min_size(egui::vec2(0.0, 32.0)),
+                .min_size(egui::vec2(0.0, 34.0)),
         )
         .on_hover_text("Toggle swipe action when card answer is revealed")
         .clicked()
@@ -2020,8 +2043,16 @@ fn show_column(
             plain && input.key_pressed(egui::Key::Y),
         )
     });
-    if global_ai_req && app.data.prefs.ai_explanations_configured() {
-        ai_explain_clicked = true;
+    if global_ai_req {
+        if app.data.prefs.ai_explanations_configured() {
+            ai_explain_clicked = true;
+        } else {
+            app.set_status(tr(
+                app,
+                "graphs.aiExplainNotConfigured",
+                "AI is not configured. Add your API settings first.",
+            ));
+        }
     }
     if i_pressed && entry.image_url.is_empty() {
         add_image_clicked = true;
@@ -2339,7 +2370,7 @@ fn show_column(
                                                 )
                                                 .size()
                                                 .x;
-                                            let row_w = word_w + ui.spacing().item_spacing.x + 30.0;
+                                            let row_w = word_w + ui.spacing().item_spacing.x + 34.0;
                                             let avail_front = ui.available_width();
                                             let show_front = |ui: &mut egui::Ui,
                                                               card_inner_btn_clicked: &mut bool,
@@ -2358,19 +2389,9 @@ fn show_column(
                                                     .wrap(),
                                                 );
                                                 if !reverse {
-                                                    let resp = ui.add(
-                                                        egui::Button::new("")
-                                                            .min_size(egui::vec2(30.0, 30.0))
-                                                            .corner_radius(egui::CornerRadius::same(15))
-                                                            .fill(tokens.panel_strong)
-                                                            .stroke(crate::app::glass_card_stroke(&tokens)),
-                                                    );
-                                                    paint_speaker_icon(
-                                                        ui.painter(),
-                                                        resp.rect,
-                                                        tokens.muted,
-                                                    );
-                                                    if resp.on_hover_text("Speak").clicked() {
+                                                    if speaker_circle_button(ui, &tokens, "Speak")
+                                                        .clicked()
+                                                    {
                                                         *card_inner_btn_clicked = true;
                                                         *speak_request = Some((
                                                             display_headword.clone(),
@@ -2413,19 +2434,13 @@ fn show_column(
                                                 .wrap(),
                                             );
                                             if !reverse {
-                                                let s_resp = ui.add(
-                                                    egui::Button::new("")
-                                                        .min_size(egui::vec2(24.0, 24.0))
-                                                        .corner_radius(egui::CornerRadius::same(12))
-                                                        .fill(tokens.panel_strong)
-                                                        .stroke(crate::app::glass_card_stroke(&tokens)),
-                                                );
-                                                paint_speaker_icon(
-                                                    ui.painter(),
-                                                    s_resp.rect,
-                                                    tokens.muted,
-                                                );
-                                                if s_resp.on_hover_text("Read sentence").clicked() {
+                                                if speaker_circle_button(
+                                                    ui,
+                                                    &tokens,
+                                                    "Read sentence",
+                                                )
+                                                .clicked()
+                                                {
                                                     card_inner_btn_clicked = true;
                                                     speak_request = Some((
                                                         context_text.clone(),
@@ -2506,7 +2521,7 @@ fn show_column(
                                                 .size()
                                                 .x;
                                             let back_row_w =
-                                                word_w + ui.spacing().item_spacing.x + 28.0;
+                                                word_w + ui.spacing().item_spacing.x + 34.0;
                                             let avail_back = ui.available_width();
                                             ui.horizontal_wrapped(|ui| {
                                                 if back_row_w < avail_back {
@@ -2526,19 +2541,9 @@ fn show_column(
                                                     )
                                                     .wrap(),
                                                 );
-                                                let w_resp = ui.add(
-                                                    egui::Button::new("")
-                                                        .min_size(egui::vec2(28.0, 28.0))
-                                                        .corner_radius(egui::CornerRadius::same(14))
-                                                        .fill(tokens.panel_strong)
-                                                        .stroke(crate::app::glass_card_stroke(&tokens)),
-                                                );
-                                                paint_speaker_icon(
-                                                    ui.painter(),
-                                                    w_resp.rect,
-                                                    tokens.muted,
-                                                );
-                                                if w_resp.on_hover_text("Speak").clicked() {
+                                                if speaker_circle_button(ui, &tokens, "Speak")
+                                                    .clicked()
+                                                {
                                                     card_inner_btn_clicked = true;
                                                     speak_request = Some((
                                                         display_headword.clone(),
@@ -2560,19 +2565,13 @@ fn show_column(
                                                         )
                                                         .wrap(),
                                                     );
-                                                    let s_resp = ui.add(
-                                                        egui::Button::new("")
-                                                            .min_size(egui::vec2(24.0, 24.0))
-                                                            .corner_radius(egui::CornerRadius::same(12))
-                                                            .fill(tokens.panel_strong)
-                                                            .stroke(crate::app::glass_card_stroke(&tokens)),
-                                                    );
-                                                    paint_speaker_icon(
-                                                        ui.painter(),
-                                                        s_resp.rect,
-                                                        tokens.muted,
-                                                    );
-                                                    if s_resp.on_hover_text("Read sentence").clicked() {
+                                                    if speaker_circle_button(
+                                                        ui,
+                                                        &tokens,
+                                                        "Read sentence",
+                                                    )
+                                                    .clicked()
+                                                    {
                                                         card_inner_btn_clicked = true;
                                                         speak_request = Some((
                                                             context_text.clone(),
@@ -2840,6 +2839,14 @@ fn show_column(
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .loading;
                     let ai_label = tr(app, "reader.aiExplain", "Explain with AI");
+                    let mut ai_disabled_tapped = false;
+                    let ai_tap_blocked = typing
+                        || app.sidebar_open
+                        || app.gestures.clicks_suppressed()
+                        || app.quick_translator.open
+                        || app.update_available.is_some()
+                        || app.flashcards.image_picker_open
+                        || app.flashcards.ai_note_choice.is_some();
                     let toggle_icon = if app.flashcards.revealed {
                         crate::svg_assets::UiIcon::EyeOff
                     } else {
@@ -2889,7 +2896,15 @@ fn show_column(
                                 half,
                             );
                             if !ai_configured {
+                                let ai_rect = ai_resp.rect;
                                 ai_resp.on_disabled_hover_text(&ai_disabled_tip);
+                                if crate::views::graphs::disabled_button_tapped(
+                                    ui,
+                                    ai_tap_blocked,
+                                    ai_rect,
+                                ) {
+                                    ai_disabled_tapped = true;
+                                }
                             } else if ai_resp.clicked() {
                                 ai_explain_clicked = true;
                             }
@@ -2984,7 +2999,15 @@ fn show_column(
                                 120.0,
                             );
                             if !ai_configured {
+                                let ai_rect = ai_resp.rect;
                                 ai_resp.on_disabled_hover_text(&ai_disabled_tip);
+                                if crate::views::graphs::disabled_button_tapped(
+                                    ui,
+                                    ai_tap_blocked,
+                                    ai_rect,
+                                ) {
+                                    ai_disabled_tapped = true;
+                                }
                             } else if ai_resp.clicked() {
                                 ai_explain_clicked = true;
                             }
@@ -3033,6 +3056,9 @@ fn show_column(
                                 app.flashcards.last_card_dir = 1;
                             }
                         });
+                    }
+                    if ai_disabled_tapped {
+                        app.set_status(ai_disabled_tip);
                     }
                     if dict_clicked {
                         if app.data.prefs.offline_translator

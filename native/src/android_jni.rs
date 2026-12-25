@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 static JAVA_VM: OnceLock<usize> = OnceLock::new();
 static ACTIVITY: std::sync::RwLock<usize> = std::sync::RwLock::new(0);
 static REPAINT_CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
+#[cfg(target_os = "android")]
+static MANAGED_IMPORTS_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 static PAUSE_UI_SNAPSHOT: OnceLock<std::sync::Mutex<Option<(std::path::PathBuf, crate::store::PersistedUiState)>>> =
     OnceLock::new();
 
@@ -616,48 +618,235 @@ pub fn write_bytes_to_picker_uri(uri: &str, bytes: &[u8]) -> Result<(), String> 
 
 /// Speak `text` via Android platform `TextToSpeech` on `MainActivity`.
 pub fn speak_tts_android(text: &str, lang: &str, rate: f32) -> Result<(), String> {
-    let result = with_env(|env| -> Result<bool, Box<dyn std::error::Error>> {
-        use jni::objects::JObject;
-        use jni::JValue;
+    speak_tts_android_with_voice(text, lang, rate, "")
+}
 
-        let activity_raw = activity_jobject_raw()
-            .ok_or::<Box<dyn std::error::Error>>("no activity jobject".into())?;
-        let activity = unsafe { JObject::from_raw(env, activity_raw) };
-        let text_str = env.new_string(text)?;
-        let lang_str = env.new_string(lang)?;
-        let ok = env
-            .call_method(
-                &activity,
-                jni::jni_str!("speakTts"),
-                jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;F)Z"),
-                &[
-                    JValue::Object(&text_str),
-                    JValue::Object(&lang_str),
-                    JValue::Float(rate),
-                ],
-            )?
-            .z()?;
-        Ok(ok)
-    });
-    match result {
-        Ok(true) => {
-            jlog(
-                4,
-                format!("speak_tts_android ok: lang={lang} rate={rate:.2}"),
-            );
-            Ok(())
+/// Speak `text` via Android platform `TextToSpeech` with an optional voice name override.
+pub fn speak_tts_android_with_voice(
+    text: &str,
+    lang: &str,
+    rate: f32,
+    voice: &str,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let result = with_env(|env| -> Result<bool, Box<dyn std::error::Error>> {
+            use jni::objects::JObject;
+            use jni::JValue;
+
+            let activity_raw = activity_jobject_raw()
+                .ok_or::<Box<dyn std::error::Error>>("no activity jobject".into())?;
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            let text_str = env.new_string(text)?;
+            let lang_str = env.new_string(lang)?;
+            let voice_str = env.new_string(voice)?;
+            let ok = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("speakTtsWithVoice"),
+                    jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;FLjava/lang/String;)Z"),
+                    &[
+                        JValue::Object(&text_str),
+                        JValue::Object(&lang_str),
+                        JValue::Float(rate),
+                        JValue::Object(&voice_str),
+                    ],
+                )?
+                .z()?;
+            Ok(ok)
+        });
+        return match result {
+            Ok(true) => {
+                jlog(
+                    4,
+                    format!("speak_tts_android_with_voice ok: lang={lang} rate={rate:.2}"),
+                );
+                Ok(())
+            }
+            Ok(false) => {
+                jlog(
+                    5,
+                    format!("speak_tts_android_with_voice returned false: lang={lang} rate={rate:.2}"),
+                );
+                Err("Android TTS is not ready or language is unsupported.".to_string())
+            }
+            Err(e) => {
+                jlog(6, format!("speak_tts_android_with_voice failed: {e}"));
+                Err(e.to_string())
+            }
+        };
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (text, lang, rate, voice);
+        Err("Android TTS is unavailable on this platform.".to_string())
+    }
+}
+
+/// Start a continuous sentence queue on Android `TextToSpeech` (advances in the background).
+pub fn speak_tts_queue_android(
+    sentences: &[String],
+    start_index: usize,
+    lang: &str,
+    rate: f32,
+    voice: &str,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        if sentences.is_empty() || start_index >= sentences.len() || start_index > i32::MAX as usize
+        {
+            return Err("Nothing to speak.".to_string());
         }
-        Ok(false) => {
-            jlog(
-                5,
-                format!("speak_tts_android returned false: lang={lang} rate={rate:.2}"),
-            );
-            Err("Android TTS is not ready or language is unsupported.".to_string())
+        let result = with_env(|env| -> Result<bool, Box<dyn std::error::Error>> {
+            use jni::objects::{JObject, JObjectArray, JString};
+            use jni::JValue;
+
+            let activity_raw = activity_jobject_raw()
+                .ok_or::<Box<dyn std::error::Error>>("no activity jobject".into())?;
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            let empty = env.new_string("")?;
+            let arr = JObjectArray::<JString>::new(env, sentences.len(), &empty)?;
+            for (chunk_idx, chunk) in sentences.chunks(64).enumerate() {
+                let base = chunk_idx * 64;
+                env.with_local_frame(80, |env| -> Result<(), jni::errors::Error> {
+                    for (offset, sentence) in chunk.iter().enumerate() {
+                        let s = env.new_string(sentence)?;
+                        arr.set_element(env, base + offset, &s)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            let lang_str = env.new_string(lang)?;
+            let voice_str = env.new_string(voice)?;
+            let ok = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("speakTtsQueue"),
+                    jni::jni_sig!(
+                        "([Ljava/lang/String;ILjava/lang/String;FLjava/lang/String;)Z"
+                    ),
+                    &[
+                        JValue::Object(&arr),
+                        JValue::Int(start_index as i32),
+                        JValue::Object(&lang_str),
+                        JValue::Float(rate),
+                        JValue::Object(&voice_str),
+                    ],
+                )?
+                .z()?;
+            Ok(ok)
+        });
+        return match result {
+            Ok(true) => {
+                jlog(
+                    4,
+                    format!(
+                        "speak_tts_queue_android ok: count={} start={start_index} lang={lang} rate={rate:.2}",
+                        sentences.len()
+                    ),
+                );
+                Ok(())
+            }
+            Ok(false) => {
+                jlog(
+                    5,
+                    format!("speak_tts_queue_android returned false: lang={lang} rate={rate:.2}"),
+                );
+                Err("Android TTS is not ready or language is unsupported.".to_string())
+            }
+            Err(e) => {
+                jlog(6, format!("speak_tts_queue_android failed: {e}"));
+                Err(e.to_string())
+            }
+        };
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (sentences, start_index, lang, rate, voice);
+        Err("Android TTS is unavailable on this platform.".to_string())
+    }
+}
+
+/// Current Android background TTS queue state `(index, generation)` (`-1` when inactive).
+pub fn get_tts_queue_state_android() -> (i32, i32) {
+    #[cfg(target_os = "android")]
+    {
+        return with_env(|env| -> Result<(i32, i32), jni::errors::Error> {
+            use jni::objects::{JIntArray, JObject};
+            let Some(activity_raw) = activity_jobject_raw() else {
+                return Ok((-1, 0));
+            };
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            let obj = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("getTtsQueueState"),
+                    jni::jni_sig!("()[I"),
+                    &[],
+                )?
+                .l()?;
+            if obj.is_null() {
+                return Ok((-1, 0));
+            }
+            let arr: JIntArray = unsafe { JIntArray::from_raw(env, obj.as_raw()) };
+            let mut buf = [-1i32, 0i32];
+            let len = (arr.len(env)? as usize).min(2);
+            arr.get_region(env, 0, &mut buf[..len])?;
+            Ok((buf[0], buf[1]))
+        })
+        .unwrap_or((-1, 0));
+    }
+    #[cfg(not(target_os = "android"))]
+    (-1, 0)
+}
+
+/// Query installed Android TTS voices matching `lang` as `(name, locale_tag, is_network)`.
+pub fn list_tts_voices_android(lang: &str) -> Vec<(String, String, bool)> {
+    #[cfg(target_os = "android")]
+    {
+        let raw = with_env(|env| -> Result<Option<String>, jni::errors::Error> {
+            use jni::objects::{JObject, JString};
+            use jni::JValue;
+            let Some(activity_raw) = activity_jobject_raw() else {
+                return Ok(None);
+            };
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            let lang_str = env.new_string(lang)?;
+            let obj = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("getTtsVoices"),
+                    jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+                    &[JValue::Object(&lang_str)],
+                )?
+                .l()?;
+            if obj.is_null() {
+                return Ok(None);
+            }
+            let s: JString = unsafe { JString::from_raw(env, obj.as_raw()) };
+            Ok(try_to_string(env, &s).filter(|v| !v.is_empty()))
+        })
+        .ok()
+        .flatten();
+        let Some(raw) = raw else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for line in raw.lines() {
+            let mut parts = line.split('\t');
+            let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let locale = parts.next().unwrap_or("").trim().to_string();
+            let is_network = parts.next().map(str::trim) == Some("1");
+            out.push((name.to_string(), locale, is_network));
         }
-        Err(e) => {
-            jlog(6, format!("speak_tts_android failed: {e}"));
-            Err(e.to_string())
-        }
+        return out;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = lang;
+        Vec::new()
     }
 }
 
@@ -735,6 +924,58 @@ fn extension_for_mime(mime: &str) -> &'static str {
         "text/vtt" => "vtt",
         _ => "bin",
     }
+}
+
+/// Return the app's managed Android `<files>/imports` directory, cached once resolved.
+/// Returns `None` off Android or if the Activity is not yet available.
+pub fn managed_imports_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        if let Some(dir) = MANAGED_IMPORTS_DIR.get() {
+            return Some(dir.clone());
+        }
+        let fetched = with_env(|env| -> Result<Option<std::path::PathBuf>, jni::errors::Error> {
+            use jni::objects::{JObject, JString};
+
+            let Some(activity_raw) = activity_jobject_raw() else {
+                return Ok(None);
+            };
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            let files_obj: JObject = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("getFilesDir"),
+                    jni::jni_sig!("()Ljava/io/File;"),
+                    &[],
+                )?
+                .l()?;
+            if files_obj.is_null() {
+                return Ok(None);
+            }
+            let files_path_obj: JObject = env
+                .call_method(
+                    &files_obj,
+                    jni::jni_str!("getAbsolutePath"),
+                    jni::jni_sig!("()Ljava/lang/String;"),
+                    &[],
+                )?
+                .l()?;
+            if files_path_obj.is_null() {
+                return Ok(None);
+            }
+            // SAFETY: getAbsolutePath returns a String.
+            let files_path: JString = unsafe { JString::from_raw(env, files_path_obj.as_raw()) };
+            Ok(try_to_string(env, &files_path)
+                .filter(|s| !s.is_empty())
+                .map(|s| std::path::PathBuf::from(s).join("imports")))
+        })
+        .ok()
+        .flatten()?;
+        let _ = MANAGED_IMPORTS_DIR.set(fetched.clone());
+        return Some(fetched);
+    }
+    #[cfg(not(target_os = "android"))]
+    None
 }
 
 /// Copy a picker-granted content URI into the app files dir
@@ -882,6 +1123,8 @@ pub fn copy_picker_uri_to_file(uri: &str) -> Result<std::path::PathBuf, String> 
             let files_path_str = try_to_string(env, &files_path)
                 .ok_or::<Box<dyn std::error::Error>>("Could not read app files dir".into())?;
             let imports_dir = std::path::PathBuf::from(files_path_str).join("imports");
+            #[cfg(target_os = "android")]
+            let _ = MANAGED_IMPORTS_DIR.set(imports_dir.clone());
             std::fs::create_dir_all(&imports_dir)?;
             prune_stale_imports(&imports_dir);
 
@@ -1669,6 +1912,16 @@ pub fn drain_pending_ime_text() -> Option<String> {
     #[cfg(target_os = "android")]
     {
         return call_activity_string_method(jni::jni_str!("drainPendingImeText"));
+    }
+    #[cfg(not(target_os = "android"))]
+    None
+}
+
+/// Consume plain text or URL received via Android `ACTION_SEND` share intent.
+pub fn consume_shared_text() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        return call_activity_string_method(jni::jni_str!("consumeSharedText"));
     }
     #[cfg(not(target_os = "android"))]
     None

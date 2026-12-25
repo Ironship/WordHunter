@@ -995,7 +995,8 @@ impl Store {
                 None
             };
             bump_causal(&mut causal, &device_id, millis);
-            let payload = text_export_payload_preserving(text, preserved_raw_text.as_deref());
+            let payload =
+                text_export_payload_preserving(text, preserved_raw_text.as_deref(), None);
             ops.push(DirtyOp::Upsert {
                 key: key.clone(),
                 kind: kind.to_string(),
@@ -4105,32 +4106,12 @@ fn export_production_zip_inner(
         entries += 1;
     }
 
-    // Texts grouped by book id (the TextDoc id) into books/<id>/book.yaml.
-    let mut books: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    for text in &data.texts {
-        let (key, kind) = if text.kind == "book" {
-            (format!("book:{}:{}", text.language, text.id), "book")
-        } else {
-            (format!("text:{}", text.id), "text")
-        };
-        let envelope = export_envelope(&key, kind, text_export_payload(text), now_millis());
-        books.entry(text.id.clone()).or_default().push(envelope);
-    }
-    for (book_id, records) in &books {
-        let mut wrapper = Mapping::new();
-        wrapper.insert("schemaVersion".into(), 1i64.into());
-        wrapper.insert("bookId".into(), book_id.as_str().into());
-        wrapper.insert("records".into(), Value::Sequence(records.clone()));
-        write_export_zip_yaml(
-            &mut zip,
-            &format!("books/{book_id}/book.yaml"),
-            &Value::Mapping(wrapper),
-        )?;
-        entries += 1;
-    }
-
     // Book inline images under <data_dir>/books/<id>/images/ ride
-    // along at the same package paths production uses.
+    // along at the same package paths production uses. Pack them before
+    // emitting `books/<id>/book.yaml` so `imageName` is only ever emitted
+    // when the corresponding image file was actually verified and written
+    // into the transfer ZIP.
+    let mut packed_images: BTreeSet<(String, String)> = BTreeSet::new();
     if let Some(dir) = data_dir {
         use std::io::Write as _;
         let books_root = dir.join("books");
@@ -4166,10 +4147,10 @@ fn export_production_zip_inner(
                     let Some(name) = file_entry.file_name().to_str().map(|s| s.to_string()) else {
                         continue;
                     };
-                    if sanitize_book_asset_id(&name).is_none() {
+                    let Some(img_path) = book_image_path(dir, &book_id, &name) else {
                         continue;
-                    }
-                    let Ok(bytes) = std::fs::read(file_entry.path()) else {
+                    };
+                    let Ok(bytes) = std::fs::read(&img_path) else {
                         continue;
                     };
                     if bytes.len() as u64 > MAX_BOOK_IMAGE_BYTES {
@@ -4181,10 +4162,40 @@ fn export_production_zip_inner(
                     zip.start_file(format!("books/{book_id}/images/{name}"), options)
                         .map_err(|e| e.to_string())?;
                     zip.write_all(&bytes).map_err(|e| e.to_string())?;
+                    packed_images.insert((book_id.clone(), name));
                     entries += 1;
                 }
             }
         }
+    }
+
+    // Texts grouped by book id (the TextDoc id) into books/<id>/book.yaml.
+    let mut books: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for text in &data.texts {
+        let (key, kind) = if text.kind == "book" {
+            (format!("book:{}:{}", text.language, text.id), "book")
+        } else {
+            (format!("text:{}", text.id), "text")
+        };
+        let envelope = export_envelope(
+            &key,
+            kind,
+            text_export_payload_preserving(text, None, Some(&packed_images)),
+            now_millis(),
+        );
+        books.entry(text.id.clone()).or_default().push(envelope);
+    }
+    for (book_id, records) in &books {
+        let mut wrapper = Mapping::new();
+        wrapper.insert("schemaVersion".into(), 1i64.into());
+        wrapper.insert("bookId".into(), book_id.as_str().into());
+        wrapper.insert("records".into(), Value::Sequence(records.clone()));
+        write_export_zip_yaml(
+            &mut zip,
+            &format!("books/{book_id}/book.yaml"),
+            &Value::Mapping(wrapper),
+        )?;
+        entries += 1;
     }
 
     zip.finish()
@@ -4949,11 +4960,11 @@ fn ocr_boxes_payload(boxes: &[OcrWordBox]) -> Vec<Value> {
 
 /// WhText payload for one native text (`text`/`content`, `lang`/`language`;
 /// `level` only when non-empty, per the export recipe).
-fn text_export_payload(text: &TextDoc) -> Value {
-    text_export_payload_preserving(text, None)
-}
-
-fn text_export_payload_preserving(text: &TextDoc, preserved_raw_text: Option<&str>) -> Value {
+fn text_export_payload_preserving(
+    text: &TextDoc,
+    preserved_raw_text: Option<&str>,
+    verified_zip_images: Option<&BTreeSet<(String, String)>>,
+) -> Value {
     let mut payload = Mapping::new();
     payload.insert("id".into(), text.id.clone().into());
     payload.insert("title".into(), text.title.clone().into());
@@ -4991,7 +5002,11 @@ fn text_export_payload_preserving(text: &TextDoc, preserved_raw_text: Option<&st
             .iter()
             .map(|page| {
                 let mut payload = Mapping::new();
-                if !page.image_name.is_empty() {
+                if !page.image_name.is_empty()
+                    && verified_zip_images.is_none_or(|packed| {
+                        packed.contains(&(text.id.clone(), page.image_name.clone()))
+                    })
+                {
                     payload.insert("imageName".into(), page.image_name.clone().into());
                 }
                 payload.insert("width".into(), page.width.into());
@@ -5182,7 +5197,13 @@ fn desired_live_payloads(data: &AppData) -> BTreeMap<String, (String, Value)> {
         } else {
             (format!("text:{}", text.id), "text")
         };
-        desired.insert(key, (kind.to_string(), text_export_payload(text)));
+        desired.insert(
+            key,
+            (
+                kind.to_string(),
+                text_export_payload_preserving(text, None, None),
+            ),
+        );
     }
     desired
 }

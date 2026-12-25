@@ -1738,12 +1738,17 @@ fn fetch_youtube_discover_target(
     let is_yt_link = crate::import_formats::is_youtube_url(trimmed)
         || trimmed.starts_with("http://")
         || trimmed.starts_with("https://");
+    let is_handle = trimmed.starts_with('@')
+        && trimmed.len() > 1
+        && !trimmed.chars().any(char::is_whitespace);
     let target = if is_yt_link {
         trimmed.to_string()
+    } else if is_handle {
+        format!("https://www.youtube.com/{trimmed}")
     } else {
         format!("ytsearch12:{trimmed}")
     };
-    let limit = if is_yt_link { 20 } else { 12 };
+    let limit = if is_yt_link || is_handle { 20 } else { 12 };
     let entries = crate::import_formats::ytdlp_list_videos(&target, limit)?;
     let source_label = entries
         .first()
@@ -2485,6 +2490,52 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     }
 
+    if let Some(raw_shared) = app.pending_shared_url.take() {
+        let shared = crate::app::extract_shared_url(&raw_shared)
+            .unwrap_or_else(|| raw_shared.trim().to_string());
+        if !shared.is_empty() {
+            let learning_language = crate::model::effective_learning_language(&app.data.prefs);
+            let is_yt = crate::import_formats::is_youtube_url(&shared)
+                && !shared.contains("/feeds/videos.xml");
+            if is_yt {
+                {
+                    let mut st = state_lock();
+                    st.active_source = ActiveSource::YouTube;
+                    st.youtube_query = shared.clone();
+                    st.custom_name.clear();
+                    st.custom_filter.clear();
+                    st.custom_error.clear();
+                }
+                if !offline_only {
+                    start_custom_fetch(shared, ActiveSource::YouTube, learning_language);
+                }
+            } else {
+                {
+                    let mut st = state_lock();
+                    st.active_source = ActiveSource::CustomUrl;
+                    st.custom_url = shared.clone();
+                    st.custom_name.clear();
+                    st.custom_filter.clear();
+                    st.custom_error.clear();
+                }
+                if !offline_only {
+                    match normalize_custom_url(&shared) {
+                        Ok(norm_url) => {
+                            start_custom_fetch(norm_url, ActiveSource::CustomUrl, learning_language);
+                        }
+                        Err(e) => {
+                            let mut st = state_lock();
+                            st.custom_loaded_for = Some(ActiveSource::CustomUrl);
+                            st.custom_searched = true;
+                            st.custom_results.clear();
+                            st.custom_error = e;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // --- Poll background workers -------------------------------------------
     let mut bulk_inserted = false;
     let mut bulk_sel_key: Option<String> = None;
@@ -3109,16 +3160,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             .x;
                                         let btn_w = (ftw + 32.0).clamp(96.0, (inner_w * 0.48).max(96.0));
                                         let input_w = (inner_w - btn_w - 8.0).max(80.0);
-                                        let yt_hint = if cfg!(target_os = "android") {
-                                            "https://youtu.be/… or YouTube video URL"
-                                                .to_string()
-                                        } else {
-                                            tr(
-                                                app,
-                                                "discover.youtubePlaceholder",
-                                                "YouTube URL, @channel, playlist, or search…",
-                                            )
-                                        };
+                                        let yt_hint = tr(
+                                            app,
+                                            "discover.youtubePlaceholder",
+                                            "YouTube URL, @channel, playlist, or search…",
+                                        );
                                         let resp = ui.add_enabled(
                                             !offline_only,
                                             egui::TextEdit::singleline(&mut st.youtube_query)
@@ -3148,13 +3194,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             do_fetch = Some(st.youtube_query.clone());
                                         }
                                     });
-                                    let trimmed_yt = st.youtube_query.trim();
-                                    let is_channel_or_playlist = !cfg!(target_os = "android")
-                                        && crate::import_formats::is_youtube_url(trimmed_yt)
-                                        && crate::import_formats::extract_youtube_video_id(
-                                            trimmed_yt,
-                                        )
-                                        .is_none();
+                                    let trimmed_yt = st.youtube_query.trim().to_string();
+                                    let is_handle = trimmed_yt.starts_with('@')
+                                        && trimmed_yt.len() > 1
+                                        && !trimmed_yt.chars().any(char::is_whitespace);
+                                    let is_channel_or_playlist = is_handle
+                                        || (crate::import_formats::is_youtube_url(&trimmed_yt)
+                                            && crate::import_formats::extract_youtube_video_id(
+                                                &trimmed_yt,
+                                            )
+                                            .is_none());
                                     if is_channel_or_playlist {
                                         ui.add_space(6.0);
                                         ui.horizontal_wrapped(|ui| {
@@ -3178,10 +3227,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 ))
                                                 .clicked()
                                             {
-                                                do_save = Some((
-                                                    st.youtube_query.clone(),
-                                                    st.custom_name.clone(),
-                                                ));
+                                                let save_url = if is_handle {
+                                                    format!("https://www.youtube.com/{trimmed_yt}")
+                                                } else {
+                                                    st.youtube_query.clone()
+                                                };
+                                                do_save = Some((save_url, st.custom_name.clone()));
                                             }
                                         });
                                     }
@@ -3872,15 +3923,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 if !loaded_matches || !custom_searched {
                                     if !is_fetching_custom {
                                         let empty_desc = if active_source == ActiveSource::YouTube {
-                                            if cfg!(target_os = "android") {
-                                                "Paste a YouTube video URL to fetch its captions and read offline.".to_string()
-                                            } else {
-                                                tr(
-                                                    app,
-                                                    "discover.youtubeDescription",
-                                                    "Paste a YouTube video, @channel, or playlist URL, or search videos to read their captions.",
-                                                )
-                                            }
+                                            tr(
+                                                app,
+                                                "discover.youtubeDescription",
+                                                "Paste a YouTube video, @channel, or playlist URL, or search videos to read their captions.",
+                                            )
                                         } else {
                                             tr(
                                                 app,
