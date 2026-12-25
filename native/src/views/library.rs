@@ -5037,15 +5037,38 @@ fn render_books_column(
     }
 
     // --- Books header card + Category bar --------------------------------------
-    ui.add_space(4.0);
-    {
+    // On compact (phone) layouts the header is tighter and lives inside the book
+    // ScrollArea so it scrolls smoothly away instead of permanently occupying
+    // ~1/3 of the viewport above the book list.
+    let render_header_card = |ui: &mut egui::Ui,
+                              app: &mut WordHunterApp,
+                              ui_state_dirty: &mut bool| {
         let mut st = state_lock();
-        let filter_resp = crate::app::card_frame(tokens, 8, egui::Margin::same(16))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_max_width(ui.available_width());
-                let books_font = crate::app::heading_font(20.0, &app.data.prefs.theme);
-                let title_block = |ui: &mut egui::Ui| {
+        let card_margin = if compact {
+            egui::Margin::symmetric(10, 6)
+        } else {
+            egui::Margin::same(16)
+        };
+        let filter_resp = crate::app::card_frame(tokens, 8, card_margin).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_max_width(ui.available_width());
+            let books_font = crate::app::heading_font(
+                if compact { 16.0 } else { 20.0 },
+                &app.data.prefs.theme,
+            );
+            let title_block = |ui: &mut egui::Ui| {
+                if compact {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(tr(app, "library.heading", "Books"))
+                                .size(16.0)
+                                .strong()
+                                .font(books_font.clone())
+                                .color(tokens.ink),
+                        )
+                        .truncate(),
+                    );
+                } else {
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new(
@@ -5063,56 +5086,164 @@ fn render_books_column(
                                 .color(tokens.ink),
                         );
                     });
-                };
-                if compact {
-                    ui.horizontal(|ui| {
-                        title_block(ui);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
+                }
+            };
+            let mut inline_compact_categories_btn = false;
+            if compact {
+                inline_compact_categories_btn =
+                    categories_snapshot.is_empty() && ui.available_width() >= 285.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    title_block(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(tr(app, "library.import", "Import"))
+                                        .size(12.5)
+                                        .color(tokens.ink),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(crate::app::glass_card_stroke(tokens))
+                                .min_size(egui::vec2(58.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            st.mobile_import_open = true;
+                        }
+                        let chevron_resp = ui
+                            .add(
+                                egui::Button::new("")
+                                    .corner_radius(egui::CornerRadius::same(15))
+                                    .min_size(egui::vec2(30.0, 30.0))
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(crate::app::glass_card_stroke(tokens)),
+                            )
+                            .on_hover_text("Filters");
+                        crate::svg_assets::paint_icon_at(
+                            ui.ctx(),
+                            ui.painter(),
+                            chevron_resp.rect.center(),
+                            15.0,
+                            if st.mobile_filters_open {
+                                crate::svg_assets::UiIcon::ChevronUp
+                            } else {
+                                crate::svg_assets::UiIcon::ChevronDown
+                            },
+                            tokens.ink,
+                        );
+                        if chevron_resp.clicked() {
+                            st.mobile_filters_open = !st.mobile_filters_open;
+                        }
+                        if inline_compact_categories_btn
+                            && ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new(tr(app, "library.import", "Import"))
-                                            .color(tokens.ink),
+                                        egui::RichText::new(format!(
+                                            "+ {}",
+                                            tr(app, "library.categories", "Categories")
+                                        ))
+                                        .size(11.5)
+                                        .color(tokens.ink),
                                     )
-                                    .fill(egui::Color32::TRANSPARENT)
+                                    .fill(tokens.panel_strong)
                                     .stroke(crate::app::glass_card_stroke(tokens))
-                                    .min_size(egui::vec2(72.0, 34.0)),
+                                    .corner_radius(egui::CornerRadius::same(14))
+                                    .min_size(egui::vec2(0.0, 28.0)),
                                 )
+                                .on_hover_text(tr(
+                                    app,
+                                    "library.manageCategories",
+                                    "Manage categories",
+                                ))
                                 .clicked()
-                            {
-                                st.mobile_import_open = true;
-                            }
-                            let chevron_resp = ui
-                                .add(
-                                    egui::Button::new("")
-                                        .corner_radius(egui::CornerRadius::same(17))
-                                        .min_size(egui::vec2(34.0, 34.0))
-                                        .fill(egui::Color32::TRANSPARENT)
-                                        .stroke(crate::app::glass_card_stroke(tokens)),
-                                )
-                                .on_hover_text("Filters");
-                            crate::svg_assets::paint_icon_at(
-                                ui.ctx(),
-                                ui.painter(),
-                                chevron_resp.rect.center(),
-                                16.0,
-                                if st.mobile_filters_open {
-                                    crate::svg_assets::UiIcon::ChevronUp
-                                } else {
-                                    crate::svg_assets::UiIcon::ChevronDown
-                                },
-                                tokens.ink,
-                            );
-                            if chevron_resp.clicked() {
-                                st.mobile_filters_open = !st.mobile_filters_open;
+                        {
+                            st.categories_modal_open = true;
+                        }
+                    });
+                });
+                if st.mobile_filters_open {
+                    ui.add_space(6.0);
+                    let search_resp = ui.add(
+                        egui::TextEdit::singleline(&mut st.search)
+                            .id(egui::Id::unique("library-search-input-compact"))
+                            .hint_text(tr(
+                                app,
+                                "library.searchPlaceholder",
+                                "Kafka, Goethe, B1…",
+                            ))
+                            .margin(egui::Margin {
+                                left: 8,
+                                right: 24,
+                                top: 4,
+                                bottom: 4,
+                            })
+                            .desired_width(ui.available_width()),
+                    );
+                    if !st.edit_open
+                        && !st.youtube_picker_open
+                        && !st.move_open
+                        && !st.categories_modal_open
+                        && !st.mobile_import_open
+                        && st.pending_ocr_confirm.is_none()
+                        && !app.sidebar_open
+                        && !app.quick_translator.open
+                        && !ui.ctx().egui_wants_keyboard_input()
+                        && ui.input(|i| {
+                            i.key_pressed(egui::Key::Slash)
+                                && !i.modifiers.shift
+                                && !i.modifiers.ctrl
+                                && !i.modifiers.command
+                                && !i.modifiers.alt
+                        })
+                    {
+                        search_resp.request_focus();
+                    }
+                    if search_resp.has_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        ui.ctx().memory_mut(|m| m.surrender_focus(search_resp.id));
+                    }
+                    crate::app::paint_search_slash_badge(ui, search_resp.rect, tokens);
+                    library_filter_row(ui, app, tokens, &mut st);
+                }
+            } else {
+                let single_row_header = ui.available_width() >= 760.0;
+                if !single_row_header {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            title_block(ui);
+                            if !dock_import {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(tr(
+                                                        app,
+                                                        "library.import",
+                                                        "Import",
+                                                    ))
+                                                    .color(tokens.ink),
+                                                )
+                                                .fill(tokens.panel_strong)
+                                                .stroke(crate::app::glass_card_stroke(tokens))
+                                                .min_size(egui::vec2(72.0, 32.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            st.mobile_import_open = true;
+                                        }
+                                    },
+                                );
                             }
                         });
-                    });
-                    if st.mobile_filters_open {
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                         let search_resp = ui.add(
                             egui::TextEdit::singleline(&mut st.search)
-                                .id(egui::Id::unique("library-search-input-compact"))
+                                .id(egui::Id::unique("library-search-input-medium"))
                                 .hint_text(tr(
                                     app,
                                     "library.searchPlaceholder",
@@ -5124,7 +5255,7 @@ fn render_books_column(
                                     top: 4,
                                     bottom: 4,
                                 })
-                                .desired_width(ui.available_width()),
+                                .desired_width(ui.available_width().min(260.0)),
                         );
                         if !st.edit_open
                             && !st.youtube_picker_open
@@ -5152,150 +5283,85 @@ fn render_books_column(
                         }
                         crate::app::paint_search_slash_badge(ui, search_resp.rect, tokens);
                         library_filter_row(ui, app, tokens, &mut st);
-                    }
+                    });
                 } else {
-                    let single_row_header = ui.available_width() >= 760.0;
-                    if !single_row_header {
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                title_block(ui);
-                                if !dock_import {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        egui::RichText::new(tr(
-                                                            app,
-                                                            "library.import",
-                                                            "Import",
-                                                        ))
-                                                        .color(tokens.ink),
-                                                    )
-                                                    .fill(tokens.panel_strong)
-                                                    .stroke(crate::app::glass_card_stroke(tokens))
-                                                    .min_size(egui::vec2(72.0, 32.0)),
-                                                )
-                                                .clicked()
-                                            {
-                                                st.mobile_import_open = true;
-                                            }
-                                        },
-                                    );
-                                }
-                            });
-                            ui.add_space(6.0);
-                            let search_resp = ui.add(
-                                egui::TextEdit::singleline(&mut st.search)
-                                    .id(egui::Id::unique("library-search-input-medium"))
-                                    .hint_text(tr(
-                                        app,
-                                        "library.searchPlaceholder",
-                                        "Kafka, Goethe, B1…",
-                                    ))
-                                    .margin(egui::Margin {
-                                        left: 8,
-                                        right: 24,
-                                        top: 4,
-                                        bottom: 4,
-                                    })
-                                    .desired_width(ui.available_width().min(260.0)),
-                            );
-                            if !st.edit_open
-                                && !st.youtube_picker_open
-                                && !st.move_open
-                                && !st.categories_modal_open
-                                && !st.mobile_import_open
-                                && st.pending_ocr_confirm.is_none()
-                                && !app.sidebar_open
-                                && !app.quick_translator.open
-                                && !ui.ctx().egui_wants_keyboard_input()
-                                && ui.input(|i| {
-                                    i.key_pressed(egui::Key::Slash)
-                                        && !i.modifiers.shift
-                                        && !i.modifiers.ctrl
-                                        && !i.modifiers.command
-                                        && !i.modifiers.alt
-                                })
-                            {
-                                search_resp.request_focus();
-                            }
-                            if search_resp.has_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Escape))
-                            {
-                                ui.ctx().memory_mut(|m| m.surrender_focus(search_resp.id));
-                            }
-                            crate::app::paint_search_slash_badge(ui, search_resp.rect, tokens);
-                            library_filter_row(ui, app, tokens, &mut st);
-                        });
-                    } else {
-                        let compact_widths = ui.available_width() < 880.0;
-                        ui.horizontal(|ui| {
-                            title_block(ui);
-                            ui.add_space(if compact_widths { 10.0 } else { 16.0 });
-                            library_filter_row_desktop(ui, app, tokens, &mut st, compact_widths);
-                            if !dock_import {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new(tr(
-                                                        app,
-                                                        "library.import",
-                                                        "Import",
-                                                    ))
-                                                    .color(tokens.ink),
-                                                )
-                                                .fill(tokens.panel_strong)
-                                                .stroke(crate::app::glass_card_stroke(tokens))
-                                                .min_size(egui::vec2(66.0, 32.0)),
+                    let compact_widths = ui.available_width() < 880.0;
+                    ui.horizontal(|ui| {
+                        title_block(ui);
+                        ui.add_space(if compact_widths { 10.0 } else { 16.0 });
+                        library_filter_row_desktop(ui, app, tokens, &mut st, compact_widths);
+                        if !dock_import {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(tr(
+                                                    app,
+                                                    "library.import",
+                                                    "Import",
+                                                ))
+                                                .color(tokens.ink),
                                             )
-                                            .clicked()
-                                        {
-                                            st.mobile_import_open = true;
-                                        }
-                                    },
-                                );
-                            }
-                        });
-                    }
+                                            .fill(tokens.panel_strong)
+                                            .stroke(crate::app::glass_card_stroke(tokens))
+                                            .min_size(egui::vec2(66.0, 32.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        st.mobile_import_open = true;
+                                    }
+                                },
+                            );
+                        }
+                    });
                 }
+            }
 
-                // --- Category filter chips + group toggle + manage button ---
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
+            // --- Category filter chips + group toggle + manage button ---
+            if !inline_compact_categories_btn {
+                if compact {
+                    ui.add_space(5.0);
+                } else {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                }
+                let chip_h = if compact { 24.0 } else { 26.0 };
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                    let chip_btn = |ui: &mut egui::Ui, label: String, active: bool| -> egui::Response {
-                        ui.add(
-                            egui::Button::new(
-                                egui::RichText::new(label)
-                                    .size(12.0)
-                                    .strong()
-                                    .color(if active {
-                                        tokens.accent_ink
-                                    } else {
-                                        tokens.ink
-                                    }),
-                            )
-                            .fill(if active {
-                                tokens.accent
-                            } else {
-                                crate::app::glass_subpanel_fill(tokens)
-                            })
-                            .stroke(if active {
-                                egui::Stroke::new(1.0, tokens.accent)
-                            } else {
-                                crate::app::glass_card_stroke(tokens)
-                            })
-                            .corner_radius(egui::CornerRadius::same(14))
-                            .min_size(egui::vec2(0.0, 26.0)),
-                        )
+                    ui.spacing_mut().item_spacing = if compact {
+                        egui::vec2(5.0, 4.0)
+                    } else {
+                        egui::vec2(6.0, 6.0)
                     };
+                    let chip_btn =
+                        |ui: &mut egui::Ui, label: String, active: bool| -> egui::Response {
+                            ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new(label)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(if active {
+                                            tokens.accent_ink
+                                        } else {
+                                            tokens.ink
+                                        }),
+                                )
+                                .fill(if active {
+                                    tokens.accent
+                                } else {
+                                    crate::app::glass_subpanel_fill(tokens)
+                                })
+                                .stroke(if active {
+                                    egui::Stroke::new(1.0, tokens.accent)
+                                } else {
+                                    crate::app::glass_card_stroke(tokens)
+                                })
+                                .corner_radius(egui::CornerRadius::same(14))
+                                .min_size(egui::vec2(0.0, chip_h)),
+                            )
+                        };
                     if !categories_snapshot.is_empty() {
                         let all_active = app.ui_state.library_category_filter.is_empty();
                         if chip_btn(
@@ -5310,7 +5376,7 @@ fn render_books_column(
                         .clicked()
                         {
                             app.ui_state.library_category_filter.clear();
-                            ui_state_dirty = true;
+                            *ui_state_dirty = true;
                         }
                         for cat in &categories_snapshot {
                             let cnt = cat_counts.get(cat).copied().unwrap_or(0);
@@ -5321,7 +5387,7 @@ fn render_books_column(
                                 } else {
                                     app.ui_state.library_category_filter = cat.clone();
                                 }
-                                ui_state_dirty = true;
+                                *ui_state_dirty = true;
                             }
                         }
                         let uncat_active = app.ui_state.library_category_filter
@@ -5342,7 +5408,7 @@ fn render_books_column(
                                 app.ui_state.library_category_filter =
                                     crate::store::UNCATEGORIZED_FILTER.to_string();
                             }
-                            ui_state_dirty = true;
+                            *ui_state_dirty = true;
                         }
                         let grouped = app.ui_state.library_group_by_category;
                         if ui
@@ -5367,12 +5433,12 @@ fn render_books_column(
                                     crate::app::glass_card_stroke(tokens)
                                 })
                                 .corner_radius(egui::CornerRadius::same(14))
-                                .min_size(egui::vec2(0.0, 26.0)),
+                                .min_size(egui::vec2(0.0, chip_h)),
                             )
                             .clicked()
                         {
                             app.ui_state.library_group_by_category = !grouped;
-                            ui_state_dirty = true;
+                            *ui_state_dirty = true;
                         }
                     }
                     if ui
@@ -5388,7 +5454,7 @@ fn render_books_column(
                             .fill(tokens.panel_strong)
                             .stroke(crate::app::glass_card_stroke(tokens))
                             .corner_radius(egui::CornerRadius::same(14))
-                            .min_size(egui::vec2(0.0, 26.0)),
+                            .min_size(egui::vec2(0.0, chip_h)),
                         )
                         .on_hover_text(tr(app, "library.manageCategories", "Manage categories"))
                         .clicked()
@@ -5396,13 +5462,18 @@ fn render_books_column(
                         st.categories_modal_open = true;
                     }
                 });
-            });
+            }
+        });
         crate::app::paint_glass_sheen(ui.painter(), filter_resp.response.rect, 10, tokens);
+    };
+
+    if !compact {
+        ui.add_space(4.0);
+        render_header_card(ui, app, &mut ui_state_dirty);
+        ui.add_space(12.0);
     }
-    ui.add_space(12.0);
 
     // --- Book cards grid (flat or grouped by user categories) -----------------
-    let active_cat_filter = app.ui_state.library_category_filter.clone();
     let archive_eff = if archive_filter.is_empty() {
         "active"
     } else {
@@ -5415,16 +5486,28 @@ fn render_books_column(
     };
     let has_narrowing_filter =
         !query.trim().is_empty() || level_eff != "all" || archive_eff != "active";
-    let grouping_active = app.ui_state.library_group_by_category
-        && !categories_snapshot.is_empty()
-        && active_cat_filter.is_empty();
 
     egui::ScrollArea::vertical()
         .id_salt("library-books-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let scroll_inner_w = (ui.available_width() - 14.0).max(240.0);
+            let scroll_inner_w = if compact {
+                (ui.available_width() - 4.0).max(240.0)
+            } else {
+                (ui.available_width() - 14.0).max(240.0)
+            };
             ui.set_max_width(scroll_inner_w);
+            if compact {
+                ui.allocate_ui(egui::vec2(scroll_inner_w, 0.0), |ui| {
+                    ui.set_max_width(scroll_inner_w);
+                    render_header_card(ui, app, &mut ui_state_dirty);
+                });
+                ui.add_space(8.0);
+            }
+            let active_cat_filter = app.ui_state.library_category_filter.clone();
+            let grouping_active = app.ui_state.library_group_by_category
+                && !categories_snapshot.is_empty()
+                && active_cat_filter.is_empty();
             let num_columns = if compact || scroll_inner_w < 780.0 {
                 1
             } else if scroll_inner_w >= 1220.0 {

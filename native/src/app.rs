@@ -4771,7 +4771,27 @@ impl eframe::App for WordHunterApp {
         // bottom tab bar.
 
         // ---- Main column: page header + active view ----
-        let base_pad = if compact && focus_reader { 6.0 } else { 18.0 };
+        let base_pad = if compact && focus_reader {
+            6.0
+        } else if compact {
+            12.0
+        } else {
+            18.0
+        };
+        let top_pad = if compact && focus_reader {
+            6.0
+        } else if compact {
+            if safe_top > 1.0 { 4.0 } else { 8.0 }
+        } else {
+            18.0
+        };
+        let bottom_pad = if compact && focus_reader {
+            0.0
+        } else if compact {
+            if safe_bot > 1.0 { 6.0 } else { 10.0 }
+        } else {
+            18.0
+        };
         let desktop_left_pad = if compact { base_pad } else { 28.0 };
         let central_safe_left = if compact {
             safe_left
@@ -4942,11 +4962,10 @@ impl eframe::App for WordHunterApp {
                     .inner_margin(egui::Margin {
                         left: (desktop_left_pad + central_safe_left).round().clamp(0.0, 127.0) as i8,
                         right: (base_pad + safe_right).round().clamp(0.0, 127.0) as i8,
-                        top: (base_pad + safe_top).round().clamp(0.0, 127.0) as i8,
-                        bottom: (if compact && focus_reader { 0.0 } else { base_pad }
-                            + if ime_bot > 0.0 { 0.0 } else { safe_bot })
-                        .round()
-                        .clamp(0.0, 127.0) as i8,
+                        top: (top_pad + safe_top).round().clamp(0.0, 127.0) as i8,
+                        bottom: (bottom_pad + if ime_bot > 0.0 { 0.0 } else { safe_bot })
+                            .round()
+                            .clamp(0.0, 127.0) as i8,
                     }),
             )
             .show(ui, |ui| {
@@ -4973,12 +4992,12 @@ impl eframe::App for WordHunterApp {
                     let total_tip = self.t("topbar.totalTooltip");
                     let eyebrow_text = self.view_eyebrow_text();
                     if compact {
-                        // Pocket header: hamburger + title on row 1, counts +
-                        // circular refresh/theme buttons on row 2 (matching
-                        // docs/screenshots/pocket-library.png).
+                        // Compact Pocket header: [☰] + title on left and action icons on right
+                        // of row 1, with a slim vocabulary counts strip directly underneath.
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             let (rect, response) = ui
-                                .allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::click());
+                                .allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
                             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                             let p = ui.painter().clone();
                             p.rect_filled(rect, egui::CornerRadius::same(6), tokens.sidebar_bg);
@@ -4992,88 +5011,131 @@ impl eframe::App for WordHunterApp {
                                 ui.ctx(),
                                 &p,
                                 rect.center(),
-                                20.0,
+                                18.0,
                                 crate::svg_assets::UiIcon::Menu,
                                 tokens.sidebar_ink,
                             );
                             if response.clicked() {
                                 self.sidebar_open = !self.sidebar_open;
                             }
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(self.t(self.view.i18n_key()))
-                                    .size(22.0)
-                                    .font(crate::app::heading_font(22.0, &self.data.prefs.theme))
-                                    .color(tokens.ink),
+                            let actions_w = 3.0 * 32.0 + 2.0 * 5.0 + 6.0;
+                            let title_max_w = (ui.available_width() - actions_w).max(60.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(title_max_w, 34.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_max_width(title_max_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(self.t(self.view.i18n_key()))
+                                                .size(19.0)
+                                                .font(crate::app::heading_font(
+                                                    19.0,
+                                                    &self.data.prefs.theme,
+                                                ))
+                                                .color(tokens.ink),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    if paint_circle_icon_btn(
+                                        ui,
+                                        &tokens,
+                                        ("topbar-circle-hover", active_theme_icon as u8),
+                                        active_theme_icon,
+                                        15.5,
+                                        32.0,
+                                        false,
+                                        &theme_tip,
+                                    ) {
+                                        self.cycle_theme();
+                                    }
+                                    if paint_circle_icon_btn(
+                                        ui,
+                                        &tokens,
+                                        (
+                                            "topbar-circle-hover",
+                                            crate::svg_assets::UiIcon::Reload as u8,
+                                        ),
+                                        crate::svg_assets::UiIcon::Reload,
+                                        15.0,
+                                        32.0,
+                                        false,
+                                        &reload_tip,
+                                    ) {
+                                        self.reload_from_disk();
+                                    }
+                                    if paint_circle_icon_btn(
+                                        ui,
+                                        &tokens,
+                                        (
+                                            "topbar-circle-hover",
+                                            crate::svg_assets::UiIcon::NavTranslator as u8,
+                                        ),
+                                        crate::svg_assets::UiIcon::NavTranslator,
+                                        15.5,
+                                        32.0,
+                                        false,
+                                        &quick_tx_tip,
+                                    ) {
+                                        self.open_quick_translator(None);
+                                    }
+                                },
                             );
                         });
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            for (icon, count, color, tip) in [
-                                (crate::svg_assets::UiIcon::Check, known, tokens.green, known_tip.as_str()),
-                                (crate::svg_assets::UiIcon::Pencil, learning, tokens.blue, learning_tip.as_str()),
-                                (crate::svg_assets::UiIcon::Star, new_words, tokens.purple, new_tip.as_str()),
-                            ] {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 3.0;
-                                    crate::svg_assets::inline_icon(ui, 13.0, icon, color);
-                                    ui.label(
-                                        egui::RichText::new(format!("{count}"))
-                                            .font(crate::app::semibold_font(
-                                                12.5,
-                                                &self.data.prefs.theme,
-                                            ))
-                                            .color(color),
-                                    )
-                                    .on_hover_text(tip);
-                                });
-                            }
-                            ui.label(
-                                egui::RichText::new(&total_label)
-                                    .font(crate::app::heading_font(12.5, &self.data.prefs.theme))
-                                    .color(tokens.ink),
-                            )
-                            .on_hover_text(total_tip.as_str());
-                            if paint_circle_icon_btn(
-                                ui,
-                                &tokens,
-                                (
-                                    "topbar-circle-hover",
-                                    crate::svg_assets::UiIcon::NavTranslator as u8,
-                                ),
-                                crate::svg_assets::UiIcon::NavTranslator,
-                                17.0,
-                                36.0,
-                                false,
-                                &quick_tx_tip,
-                            ) {
-                                self.open_quick_translator(None);
-                            }
-                            if paint_circle_icon_btn(
-                                ui,
-                                &tokens,
-                                ("topbar-circle-hover", crate::svg_assets::UiIcon::Reload as u8),
-                                crate::svg_assets::UiIcon::Reload,
-                                16.0,
-                                36.0,
-                                false,
-                                &reload_tip,
-                            ) {
-                                self.reload_from_disk();
-                            }
-                            if paint_circle_icon_btn(
-                                ui,
-                                &tokens,
-                                ("topbar-circle-hover", active_theme_icon as u8),
-                                active_theme_icon,
-                                17.0,
-                                36.0,
-                                false,
-                                &theme_tip,
-                            ) {
-                                self.cycle_theme();
-                            }
+                        ui.scope(|ui| {
+                            ui.spacing_mut().interact_size.y = 16.0;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 2.0);
+                                for (icon, count, color, tip) in [
+                                    (
+                                        crate::svg_assets::UiIcon::Check,
+                                        known,
+                                        tokens.green,
+                                        known_tip.as_str(),
+                                    ),
+                                    (
+                                        crate::svg_assets::UiIcon::Pencil,
+                                        learning,
+                                        tokens.blue,
+                                        learning_tip.as_str(),
+                                    ),
+                                    (
+                                        crate::svg_assets::UiIcon::Star,
+                                        new_words,
+                                        tokens.purple,
+                                        new_tip.as_str(),
+                                    ),
+                                ] {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.5;
+                                        crate::svg_assets::inline_icon(ui, 12.0, icon, color);
+                                        ui.label(
+                                            egui::RichText::new(format!("{count}"))
+                                                .font(crate::app::semibold_font(
+                                                    11.5,
+                                                    &self.data.prefs.theme,
+                                                ))
+                                                .color(color),
+                                        )
+                                        .on_hover_text(tip);
+                                    });
+                                }
+                                ui.label(
+                                    egui::RichText::new(&total_label)
+                                        .font(crate::app::heading_font(
+                                            11.5,
+                                            &self.data.prefs.theme,
+                                        ))
+                                        .color(tokens.ink),
+                                )
+                                .on_hover_text(total_tip.as_str());
+                            });
                         });
                     } else {
                         let mut topbar_reload = false;
@@ -5314,9 +5376,9 @@ impl eframe::App for WordHunterApp {
                         }
                     }
                     if compact {
-                        ui.add_space(8.0);
+                        ui.add_space(1.0);
                         ui.separator();
-                        ui.add_space(10.0);
+                        ui.add_space(2.0);
                     }
                 }
 
