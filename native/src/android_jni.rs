@@ -60,6 +60,16 @@ pub extern "system" fn Java_com_wordhunter_app_MainActivity_nativeFlushOnPause(
     crate::store::flush_global_writer_bounded(std::time::Duration::from_millis(1500));
 }
 
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_wordhunter_app_MainActivity_nativeOnTrimMemory(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jclass,
+) {
+    crate::offline_translator::evict_cached_models();
+    crate::android_ocr::evict_cached_engines();
+}
+
 /// Seed the VM pointer and the Activity jobject (called from `android_main`
 /// before the event loop consumes the app).
 pub fn init(vm_ptr: usize, activity_ptr: usize) {
@@ -1213,6 +1223,41 @@ pub fn copy_picker_uri_to_file(uri: &str) -> Result<std::path::PathBuf, String> 
 /// Maximum rendered bitmap pixels (production
 /// `ANDROID_PDF_MAX_BITMAP_PIXELS`).
 const MAX_BITMAP_PIXELS: i64 = 8_000_000;
+
+/// Return total page count of a local PDF via `MainActivity.getPdfPageCount`.
+pub fn get_pdf_page_count_android(path: &str) -> Result<u32, String> {
+    #[cfg(target_os = "android")]
+    {
+        let count = with_env(|env| -> Result<i32, Box<dyn std::error::Error>> {
+            use jni::objects::JObject;
+            use jni::JValue;
+            let activity_raw = activity_jobject_raw()
+                .ok_or::<Box<dyn std::error::Error>>("no activity jobject".into())?;
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            let path_str = env.new_string(path)?;
+            let n = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("getPdfPageCount"),
+                    jni::jni_sig!("(Ljava/lang/String;)I"),
+                    &[JValue::Object(&path_str)],
+                )?
+                .i()?;
+            Ok(n)
+        })
+        .map_err(|e| e.to_string())?;
+        if count <= 0 {
+            Err("Could not open PDF to count pages.".to_string())
+        } else {
+            Ok(count as u32)
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = path;
+        Err("Android PdfRenderer is only available on Android.".to_string())
+    }
+}
 
 /// Render one PDF page to PNG bytes via `PdfRenderer`
 /// (production `renderPdfPage`): `page` is 1-based like the desktop

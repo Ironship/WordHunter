@@ -25,8 +25,13 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: clippy
+          workspaces: |
+            native
+            src-tauri/ocr-runner
       - run: cargo check --manifest-path native/Cargo.toml --bin wordhunter-native
       - run: cargo clippy --manifest-path native/Cargo.toml --bin wordhunter-native
+      - run: cargo check --manifest-path src-tauri/ocr-runner/Cargo.toml
+      - run: cargo clippy --manifest-path src-tauri/ocr-runner/Cargo.toml
 
   native-android:
     runs-on: ubuntu-24.04

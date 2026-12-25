@@ -44,6 +44,9 @@ winresource = "0.1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+mnn-sys-lite = { path = "crates/mnn-sys-lite" }
+slimt-sys = { path = "crates/slimt-sys" }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 eframe = { version = "0", default-features = false, features = ["clipboard", "wgpu_no_default_features"] }

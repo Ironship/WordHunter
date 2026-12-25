@@ -1348,6 +1348,30 @@ pub struct Prefs {
     /// Explicit offline-only consent flag (true when user chose "Stay offline").
     #[serde(default)]
     pub offline_only: bool,
+    /// OCR model tier:
+    /// - Desktop: `"small"` (default, bundled PP-OCRv6_small) | `"medium"` (optional PP-OCRv6_medium)
+    /// - Android: `"small"` (default, compact PP-OCRv5 Mobile FP16) | `"v6_small"` (universal PP-OCRv6_small) | `"medium"` (PP-OCRv6_medium)
+    #[serde(default = "default_ocr_model_tier")]
+    pub ocr_model_tier: String,
+    /// OCR resolution/quality preset: `"fast"` | `"balanced"` (default) | `"high"`.
+    #[serde(default = "default_ocr_quality")]
+    pub ocr_quality: String,
+    /// Desktop OCR compute device: `"auto"` (default, GPU + CPU fallback) | `"cpu"` | `"gpu"`.
+    #[serde(default = "default_ocr_device")]
+    pub ocr_device: String,
+    /// Desktop OCR text-line orientation classification (`--angle`, default off).
+    #[serde(default)]
+    pub ocr_angle: bool,
+    /// Desktop OCR optional PP-DocLayoutV4 layout analysis (default off; active when downloaded).
+    #[serde(default)]
+    pub ocr_layout: bool,
+    /// Desktop OCR engine preference: `"auto"` (default, bundled PP-OCRv6) | `"tesseract"`.
+    #[serde(default = "default_ocr_engine")]
+    pub ocr_engine: String,
+    /// Android on-device OCR: auto-download missing pack on first scanned PDF/image import
+    /// (default on; still gated by `offline_only`).
+    #[serde(default = "default_true")]
+    pub ocr_auto_download: bool,
 }
 
 /// One row of the selected-word panel customization (production
@@ -1583,6 +1607,49 @@ fn default_flashcard_swipe_mode() -> String {
 fn default_tts_engine() -> String {
     "edge".to_string()
 }
+fn default_ocr_model_tier() -> String {
+    "small".to_string()
+}
+fn default_ocr_quality() -> String {
+    "balanced".to_string()
+}
+fn default_ocr_device() -> String {
+    "auto".to_string()
+}
+fn default_ocr_engine() -> String {
+    "auto".to_string()
+}
+
+pub fn normalize_ocr_model_tier(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "medium" | "v6_medium" => "medium",
+        "v6_small" => "v6_small",
+        _ => "small",
+    }
+}
+
+pub fn normalize_ocr_quality(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fast" => "fast",
+        "high" => "high",
+        _ => "balanced",
+    }
+}
+
+pub fn normalize_ocr_device(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cpu" => "cpu",
+        "gpu" | "directml" | "webgpu" | "coreml" => "gpu",
+        _ => "auto",
+    }
+}
+
+pub fn normalize_ocr_engine(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tesseract" => "tesseract",
+        _ => "auto",
+    }
+}
 fn default_color_new() -> String {
     "#ff6b6b".to_string()
 }
@@ -1774,6 +1841,13 @@ impl Default for Prefs {
             tts_custom_model: String::new(),
             tts_custom_voice: String::new(),
             offline_only: false,
+            ocr_model_tier: default_ocr_model_tier(),
+            ocr_quality: default_ocr_quality(),
+            ocr_device: default_ocr_device(),
+            ocr_angle: false,
+            ocr_layout: false,
+            ocr_engine: default_ocr_engine(),
+            ocr_auto_download: true,
         }
     }
 }

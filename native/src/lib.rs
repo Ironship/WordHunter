@@ -1,7 +1,10 @@
 #[cfg(target_os = "android")]
 mod android_jni;
+pub mod android_ocr;
 pub mod anim;
 mod app;
+#[cfg(not(target_os = "android"))]
+pub mod desktop_ocr_models;
 pub mod gestures;
 pub mod import_formats;
 mod model;

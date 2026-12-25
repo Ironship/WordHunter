@@ -294,13 +294,14 @@ fn show_panels_inner(
                     let current_lang = app.current_lang();
                     let is_other_profile = app.data.prefs.learning_language == "other";
                     let effective_src = crate::model::effective_learning_language(&app.data.prefs);
-                    let auto_allowed = app.data.prefs.online_auto_allowed()
-                        || (app.data.prefs.translation_provider == "lmstudio"
-                            && crate::app::is_private_lan_http_url(
-                                &app.data.prefs.lmstudio_endpoint,
-                            ))
-                        || app.data.prefs.translation_provider == "offline"
-                        || app.data.prefs.translation_provider == "argos";
+                    let compute_auto_allowed = |prefs: &crate::model::Prefs| {
+                        prefs.online_auto_allowed()
+                            || (prefs.translation_provider == "lmstudio"
+                                && crate::app::is_private_lan_http_url(&prefs.lmstudio_endpoint))
+                            || prefs.translation_provider == "offline"
+                            || prefs.translation_provider == "argos"
+                    };
+                    let mut auto_allowed = compute_auto_allowed(&app.data.prefs);
                     let (mut from_lang, mut to_lang, mut from_draft, mut to_draft, loading) = {
                         let mut st = state_lock();
                         if st.last_profile_lang != current_lang
@@ -486,10 +487,9 @@ fn show_panels_inner(
                             }
                         }
                     });
-                    #[cfg(not(target_os = "android"))]
                     {
                         static TX_PACK_DL: OnceLock<
-                            Mutex<Option<(String, String, std::sync::mpsc::Receiver<Result<bool, String>>)>>,
+                            Mutex<Option<(String, String, mpsc::Receiver<Result<bool, String>>)>>,
                         > = OnceLock::new();
                         let dl_slot = TX_PACK_DL.get_or_init(|| Mutex::new(None));
                         let mut done_msg: Option<(bool, String)> = None;
@@ -498,18 +498,28 @@ fn show_panels_inner(
                             let mut g = dl_slot.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some((dl_f, dl_t, rx)) = g.as_ref() {
                                 match rx.try_recv() {
-                                    Ok(Ok(_)) => {
-                                        let msg = format!("Offline pack {dl_f}→{dl_t} installed.");
+                                    Ok(Ok(newly_installed)) => {
+                                        let key = if newly_installed {
+                                            "settings.offlinePackInstalled"
+                                        } else {
+                                            "settings.offlinePackAlreadyInstalled"
+                                        };
+                                        let msg = app
+                                            .t(key)
+                                            .replace("{from}", dl_f)
+                                            .replace("{to}", dl_t);
                                         *g = None;
                                         done_msg = Some((true, msg));
                                     }
                                     Ok(Err(e)) => {
-                                        let msg = format!("Pack download failed: {e}");
+                                        let msg = app
+                                            .t("settings.offlinePackInstallFailed")
+                                            .replace("{error}", &e);
                                         *g = None;
                                         done_msg = Some((false, msg));
                                     }
-                                    Err(std::sync::mpsc::TryRecvError::Disconnected) => *g = None,
-                                    Err(std::sync::mpsc::TryRecvError::Empty) => busy = true,
+                                    Err(mpsc::TryRecvError::Disconnected) => *g = None,
+                                    Err(mpsc::TryRecvError::Empty) => busy = true,
                                 }
                             }
                         }
@@ -517,36 +527,79 @@ fn show_panels_inner(
                             if installed {
                                 app.data.prefs.offline_translator = true;
                                 app.save();
+                                trigger_immediate = true;
                             }
                             app.set_status(msg);
                         }
-                        if app.data.prefs.translation_provider == "offline"
+                        let is_offline_provider = matches!(
+                            app.data.prefs.translation_provider.as_str(),
+                            "offline" | "argos"
+                        );
+                        if is_offline_provider
                             && !crate::offline_translator::has_pack_or_pivot(&from_lang, &to_lang)
                         {
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format!("No offline pack for {from_lang}→{to_lang}."))
-                                        .small()
-                                        .color(tokens.amber),
+                                    egui::RichText::new(
+                                        app.t_or(
+                                            "translator.noOfflinePack",
+                                            "No offline pack for {from}→{to}.",
+                                        )
+                                        .replace("{from}", &from_lang)
+                                        .replace("{to}", &to_lang),
+                                    )
+                                    .small()
+                                    .color(tokens.amber),
                                 );
                                 if busy {
                                     ui.spinner();
-                                    ui.label("Downloading…");
+                                    ui.label(app.t("settings.offlinePackDownloading"));
                                     ui.ctx().request_repaint_after_secs(0.2);
+                                } else if app.data.prefs.offline_only {
+                                    ui.label(
+                                        egui::RichText::new(app.t_or(
+                                            "settings.offlinePackDownloadBlockedOffline",
+                                            "Disable Offline-only mode in Privacy to download new language packs.",
+                                        ))
+                                        .small()
+                                        .color(tokens.muted),
+                                    );
                                 } else if ui
-                                    .small_button(format!("Download {from_lang}→{to_lang} pack"))
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(
+                                                app.t_or(
+                                                    "translator.installOfflinePack",
+                                                    "Install offline pack ({from}→{to})",
+                                                )
+                                                .replace("{from}", &from_lang)
+                                                .replace("{to}", &to_lang),
+                                            )
+                                            .strong()
+                                            .color(tokens.accent_ink),
+                                        )
+                                        .fill(tokens.accent)
+                                        .min_size(egui::vec2(
+                                            0.0,
+                                            if cfg!(target_os = "android") { 38.0 } else { 30.0 },
+                                        )),
+                                    )
                                     .clicked()
                                 {
                                     let f = from_lang.clone();
                                     let t = to_lang.clone();
                                     let f2 = f.clone();
                                     let t2 = t.clone();
-                                    let (tx, rx) = std::sync::mpsc::channel();
-                                    *dl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((f2, t2, rx));
+                                    let (tx, rx) = mpsc::channel();
+                                    *dl_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some((f2, t2, rx));
                                     std::thread::spawn(move || {
-                                        let _ = tx.send(crate::offline_translator::install_pair(&f, &t));
+                                        let _ = tx.send(crate::offline_translator::install_pair(
+                                            &f, &t,
+                                        ));
                                     });
+                                    ui.ctx().request_repaint_after_secs(0.15);
                                 }
                             });
                         } else if busy {
@@ -824,23 +877,75 @@ fn show_panels_inner(
                             ui.spinner();
                             ui.label(egui::RichText::new("Translating…").color(tokens.muted));
                         }
-                        let provider_label = match app.data.prefs.translation_provider.as_str() {
-                            "deepl" => "DeepL",
-                            "lmstudio" => "LM Studio",
-                            "offline" => "Offline (Argos)",
-                            _ => "Google",
+                        let current_provider = app.data.prefs.translation_provider.clone();
+                        let offline_label = app
+                            .t_or(
+                                "settings.translationProviderOfflineEngine",
+                                "Offline ({engine})",
+                            )
+                            .replace("{engine}", crate::offline_translator::engine_display_name());
+                        let google_lbl = app.t("settings.translationProviderGoogle");
+                        let deepl_lbl = app.t("settings.translationProviderDeepL");
+                        let lm_lbl = app.t("settings.translationProviderLmStudio");
+                        let selected_provider_label = match current_provider.as_str() {
+                            "deepl" => deepl_lbl.as_str(),
+                            "lmstudio" => lm_lbl.as_str(),
+                            "offline" | "argos" => offline_label.as_str(),
+                            _ => google_lbl.as_str(),
                         };
                         ui.label(
-                            egui::RichText::new(format!("Provider: {provider_label} (Settings)"))
-                                .small()
-                                .color(tokens.muted),
+                            egui::RichText::new(format!(
+                                "{}:",
+                                app.t("settings.translationProvider")
+                            ))
+                            .small()
+                            .color(tokens.muted),
                         );
+                        let mut picked_provider: Option<&'static str> = None;
+                        egui::ComboBox::from_id_salt("translator-provider-select")
+                            .selected_text(selected_provider_label)
+                            .show_ui(ui, |ui| {
+                                for (code, lbl) in [
+                                    ("google", google_lbl.as_str()),
+                                    ("deepl", deepl_lbl.as_str()),
+                                    ("lmstudio", lm_lbl.as_str()),
+                                    ("offline", offline_label.as_str()),
+                                ] {
+                                    let is_sel = current_provider == code
+                                        || (code == "offline" && current_provider == "argos");
+                                    if ui.selectable_label(is_sel, lbl).clicked() {
+                                        picked_provider = Some(code);
+                                    }
+                                }
+                            });
+                        if let Some(code) = picked_provider {
+                            if code != app.data.prefs.translation_provider {
+                                app.data.prefs.translation_provider = code.to_string();
+                                if code == "offline" {
+                                    app.data.prefs.offline_translator = true;
+                                }
+                                auto_allowed = compute_auto_allowed(&app.data.prefs);
+                                app.save();
+                                if !trimmed.is_empty()
+                                    && (code != "offline"
+                                        || crate::offline_translator::has_pack_or_pivot(
+                                            &from_lang, &to_lang,
+                                        ))
+                                {
+                                    if code == "offline" {
+                                        manual_translate_clicked = true;
+                                    } else {
+                                        trigger_immediate = true;
+                                    }
+                                }
+                            }
+                        }
                     });
                     if let Some(msg) = ai_disabled_status {
                         app.set_status(msg);
                     }
                     if manual_translate_clicked
-                        || fire_debounced
+                        || (fire_debounced && auto_allowed)
                         || (trigger_immediate && auto_allowed && !trimmed.is_empty())
                     {
                         if !trimmed.is_empty() {

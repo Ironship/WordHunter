@@ -259,6 +259,47 @@ pub(crate) fn cleanup_managed_android_pdf(
     }
 }
 
+/// Remove a managed Android temp file created during a background file import
+/// when the import is cancelled, empty, or fails.
+fn cleanup_managed_android_import(
+    extension: &str,
+    source_path: &str,
+    remaining_texts: &[crate::model::TextDoc],
+) {
+    if extension == "pdf" {
+        cleanup_managed_android_pdf(source_path, remaining_texts);
+    } else {
+        #[cfg(target_os = "android")]
+        if matches!(extension, "png" | "jpg" | "jpeg" | "webp") && !source_path.is_empty() {
+            let _ = std::fs::remove_file(source_path);
+        }
+    }
+}
+
+/// Decode an image with its EXIF orientation applied and re-encode it as an
+/// upright PNG so saved OCR page images match `PdfOcrPage` dimensions and boxes 1:1.
+fn decode_oriented_image_to_png(raw_bytes: &[u8]) -> Option<Vec<u8>> {
+    use image::ImageDecoder as _;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(raw_bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut im = image::DynamicImage::from_decoder(decoder).ok()?;
+    im.apply_orientation(orientation);
+    let mut buf = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut buf);
+    im.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
+    Some(buf)
+}
+
 fn encode_pdf_cover_data_url(png: &[u8]) -> Option<String> {
     if (png.len() as u64) <= crate::import_formats::EPUB_COVER_MAX_BYTES {
         return Some(format!(
@@ -336,25 +377,19 @@ fn add_text(
             let mut img_written = false;
             if let Ok(raw_bytes) = std::fs::read(source_path) {
                 let img_name = "page-001.png".to_string();
-                let encoded = image::load_from_memory(&raw_bytes).ok().and_then(|im| {
-                    let mut buf = Vec::new();
-                    let mut cursor = std::io::Cursor::new(&mut buf);
-                    im.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
-                    Some(buf)
-                });
-                let bytes_to_store = encoded.as_deref().unwrap_or(&raw_bytes);
-                if app.store.write_book_image(&id, &img_name, bytes_to_store).is_ok() {
-                    if let Some(p0) = ocr_pages.first_mut() {
-                        p0.image_name = img_name;
+                if let Some(png_bytes) = decode_oriented_image_to_png(&raw_bytes) {
+                    if app.store.write_book_image(&id, &img_name, &png_bytes).is_ok() {
+                        if let Some(p0) = ocr_pages.first_mut() {
+                            p0.image_name = img_name;
+                        }
+                        if final_cover.trim().is_empty() {
+                            if let Some(cover_data) = encode_pdf_cover_data_url(&png_bytes) {
+                                final_cover = cover_data;
+                            }
+                        }
+                        stored_source_path.clear();
+                        img_written = true;
                     }
-                    if final_cover.trim().is_empty() {
-                        final_cover = format!(
-                            "data:image/png;base64,{}",
-                            crate::import_formats::base64_encode(bytes_to_store)
-                        );
-                    }
-                    stored_source_path.clear();
-                    img_written = true;
                 }
             }
             if !img_written {
@@ -2528,22 +2563,21 @@ fn poll_bg_file_import(app: &mut WordHunterApp) -> bool {
                 let _ = std::fs::remove_file(&outcome.source_path);
             }
             if cancelled {
-                if outcome.extension == "pdf" {
-                    cleanup_managed_android_pdf(&outcome.source_path, &app.data.texts);
-                } else {
-                    #[cfg(target_os = "android")]
-                    if keep_ext && !outcome.source_path.is_empty() {
-                        let _ = std::fs::remove_file(&outcome.source_path);
-                    }
-                }
+                cleanup_managed_android_import(
+                    &outcome.extension,
+                    &outcome.source_path,
+                    &app.data.texts,
+                );
                 app.set_status(tr(app, "import.ocrCancelled", "Import cancelled."));
                 return false;
             }
             match outcome.result {
                 Ok((content, _cover, _author, _pages, _engine)) if content.trim().is_empty() => {
-                    if outcome.extension == "pdf" {
-                        cleanup_managed_android_pdf(&outcome.source_path, &app.data.texts);
-                    }
+                    cleanup_managed_android_import(
+                        &outcome.extension,
+                        &outcome.source_path,
+                        &app.data.texts,
+                    );
                     app.set_status("Imported file is empty.");
                 }
                 Ok((content, cover, author, ocr_pages, ocr_engine)) => {
@@ -2568,9 +2602,11 @@ fn poll_bg_file_import(app: &mut WordHunterApp) -> bool {
                     ));
                 }
                 Err(e) => {
-                    if outcome.extension == "pdf" {
-                        cleanup_managed_android_pdf(&outcome.source_path, &app.data.texts);
-                    }
+                    cleanup_managed_android_import(
+                        &outcome.extension,
+                        &outcome.source_path,
+                        &app.data.texts,
+                    );
                     app.set_status(e);
                 }
             }
@@ -2673,6 +2709,9 @@ fn start_bg_heavy_import(
     if state_lock().file_import_rx.is_some() {
         app.set_status("Another file import is already running.");
         return;
+    }
+    if matches!(extension.as_str(), "pdf" | "jpg" | "jpeg" | "png" | "webp") {
+        crate::app::sync_ocr_runtime_prefs(&app.data.prefs);
     }
     let source_path = path_owned.to_string_lossy().into_owned();
     let (tx, rx) = mpsc::channel();
@@ -3541,38 +3580,44 @@ fn show_import_card(
             }
             ui.add_space(8.0);
             let import_formats_hint = if cfg!(target_os = "android") {
-                "UTF-8 text (.txt, .md), subtitles (.srt, .vtt, .ass), .epub, and PDFs with text layers are supported."
+                app.t_or(
+                    "import.androidFormatsHint",
+                    "UTF-8 text (.txt, .md), subtitles (.srt, .vtt, .ass), .epub, PDFs (text-layer & scanned), and images (.jpg, .jpeg, .png, .webp) with on-device OCR are supported.",
+                )
             } else {
-                "UTF-8 text, subtitles, .epub, PDFs, and desktop OCR for .jpg, .jpeg, .png, and .webp are supported. MOBI/AZW works when Calibre (ebook-convert) is installed."
+                "UTF-8 text, subtitles, .epub, PDFs, and desktop OCR for .jpg, .jpeg, .png, and .webp are supported. MOBI/AZW works when Calibre (ebook-convert) is installed.".to_string()
             };
             ui.label(
                 egui::RichText::new(import_formats_hint)
                     .small()
                     .color(tokens.muted),
             );
-            #[cfg(not(target_os = "android"))]
-            {
-                ui.add_space(8.0);
-                egui::Frame::new()
-                    .fill(tokens.panel_strong.gamma_multiply(0.85))
-                    .stroke(crate::app::glass_card_stroke(&tokens))
-                    .corner_radius(egui::CornerRadius::same(6))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        let ocr_inner_w = (inner_w - 20.0).max(160.0);
-                        ui.set_max_width(ocr_inner_w);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(
-                                    "OCR supports Chinese, English, Japanese, Latin, East Slavic and Greek scripts via tesseract/pdftoppm or the PaddleOCR runner.",
-                                )
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(tokens.panel_strong.gamma_multiply(0.85))
+                .stroke(crate::app::glass_card_stroke(&tokens))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    let ocr_inner_w = (inner_w - 20.0).max(160.0);
+                    ui.set_max_width(ocr_inner_w);
+                    let ocr_note = if cfg!(target_os = "android") {
+                        app.t_or(
+                            "import.androidOcrNote",
+                            "On-device PP-OCRv5 automatically downloads a small language pack (~6–10 MB) on first scanned PDF or image import (manage packs in Settings).",
+                        )
+                    } else {
+                        "OCR supports Chinese, English, Japanese, Latin, East Slavic and Greek scripts via tesseract/pdftoppm or the PaddleOCR runner.".to_string()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(ocr_note)
                                 .small()
                                 .color(tokens.ink),
-                            )
-                            .wrap(),
-                        );
-                    });
-            }
+                        )
+                        .wrap(),
+                    );
+                });
             ui.add_space(10.0);
 
             // --- Paste-to-add fields ---

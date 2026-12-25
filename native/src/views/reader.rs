@@ -15346,13 +15346,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     egui::pos2(overlay_left_x, row_origin.y),
                     egui::vec2(target_panel_w, row_height),
                 );
-                egui::Area::new(egui::Id::unique("reader-overlay-word-panel"))
-                    .order(overlay_order)
-                    .interactable(!reader_modal_open)
-                    .fixed_pos(egui::pos2(overlay_left_x, row_origin.y))
-                    .movable(false)
-                    .constrain(false)
-                    .show(ui.ctx(), |ui| {
+                let overlay_panel_resp =
+                    egui::Area::new(egui::Id::unique("reader-overlay-word-panel"))
+                        .order(overlay_order)
+                        .interactable(!reader_modal_open)
+                        .fixed_pos(egui::pos2(overlay_left_x, row_origin.y))
+                        .movable(false)
+                        .constrain(false)
+                        .show(ui.ctx(), |ui| {
                         ui.set_clip_rect(scrim_rect);
                         ui.multiply_opacity(panel_t.powf(0.55));
                         let has_word_or_phrase =
@@ -15404,6 +15405,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             }
                         }
                     });
+                if !reader_modal_open && !egui::Popup::is_any_open(ui.ctx()) {
+                    ui.ctx().move_to_top(overlay_panel_resp.response.layer_id);
+                }
                 if scrim.inner && desktop_panel && !reader_modal_open {
                     app.reader.show_word_panel = false;
                     app.data.prefs.reader_word_panel_visible = false;

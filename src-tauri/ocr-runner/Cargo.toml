@@ -7,17 +7,20 @@ license = "AGPL-3.0-or-later"
 [dependencies]
 anyhow = "1.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-ort = { version = "=2.0.0-rc.10", default-features = false, features = ["download-binaries", "copy-dylibs", "ndarray"] }
-paddle-ocr-rs = "0.6"
+oar-ocr = { version = "0.12.0", default-features = false, features = ["download-binaries", "simd"] }
 pdfium-render = "0.9"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+unicode-segmentation = "1"
 
 [target.'cfg(windows)'.dependencies]
-ort = { version = "=2.0.0-rc.10", default-features = false, features = ["directml"] }
+oar-ocr = { version = "0.12.0", default-features = false, features = ["directml"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ort = { version = "=2.0.0-rc.10", default-features = false, features = ["webgpu"] }
+oar-ocr = { version = "0.12.0", default-features = false, features = ["webgpu"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+oar-ocr = { version = "0.12.0", default-features = false, features = ["coreml"] }
 
 [dev-dependencies]
 tempfile = "3"

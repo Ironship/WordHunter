@@ -670,6 +670,48 @@ fn is_valid_profile_code(code: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
+const OFFLINE_PAIR_LANGS: &[&str] = &[
+    "en", "de", "es", "fr", "it", "pl", "uk", "ru", "ja", "zh", "pt", "nl", "cs", "sv", "tr",
+    "ko", "ar", "el", "fi", "hu", "ro", "bg", "da", "nb", "sk", "sl", "hr", "ca", "et", "lt",
+    "lv", "id", "vi", "fa", "he",
+];
+
+fn offline_lang_label(code: &str) -> String {
+    let name = match code {
+        "pt" => "Portuguese",
+        "nl" => "Dutch",
+        "cs" => "Czech",
+        "sv" => "Swedish",
+        "tr" => "Turkish",
+        "ko" => "Korean",
+        "ar" => "Arabic",
+        "el" => "Greek",
+        "fi" => "Finnish",
+        "hu" => "Hungarian",
+        "ro" => "Romanian",
+        "bg" => "Bulgarian",
+        "da" => "Danish",
+        "nb" => "Norwegian",
+        "sk" => "Slovak",
+        "sl" => "Slovenian",
+        "hr" => "Croatian",
+        "ca" => "Catalan",
+        "et" => "Estonian",
+        "lt" => "Lithuanian",
+        "lv" => "Latvian",
+        "id" => "Indonesian",
+        "vi" => "Vietnamese",
+        "fa" => "Persian",
+        "he" => "Hebrew",
+        _ => locale_display_name(code),
+    };
+    if name == code {
+        code.to_string()
+    } else {
+        format!("{name} ({code})")
+    }
+}
+
 /// One production-style settings card: panel fill, hairline border (red-tinted
 /// for the danger zone), radius 8, 18px inner margin, 16px strong heading.
 fn section_card<F: FnOnce(&mut egui::Ui)>(
@@ -793,6 +835,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             ("learning", "settings.groupLearningDisplay"),
             ("ai", "settings.aiEyebrow"),
             ("translator", "settings.translatorEyebrow"),
+            ("ocr", "settings.ocrEyebrow"),
             ("data", "settings.dataEyebrow"),
         ] {
             let label = app.t(key);
@@ -3947,17 +3990,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             // --- Translator -----------------------------------------------------------
             maybe_scroll(ui, "translator");
             section_card(ui, tokens, &app.t("settings.translatorEyebrow"), false, |ui| {
+                let offline_engine = crate::offline_translator::engine_display_name();
+                let off_lbl = app
+                    .t_or(
+                        "settings.translationProviderOfflineEngine",
+                        "Offline ({engine})",
+                    )
+                    .replace("{engine}", offline_engine);
+
                 // Provider: immediate-save ComboBox, like theme/SRS above.
                 label_row(ui, tokens, &app.t("settings.translationProvider"), |ui| {
                     let current = app.data.prefs.translation_provider.clone();
                     let google_lbl = app.t("settings.translationProviderGoogle");
                     let deepl_lbl = app.t("settings.translationProviderDeepL");
                     let lm_lbl = app.t("settings.translationProviderLmStudio");
-                    let off_lbl = app.t("settings.translationProviderOffline");
                     let selected_label = match current.as_str() {
                         "deepl" => deepl_lbl.as_str(),
                         "lmstudio" => lm_lbl.as_str(),
-                        "offline" => off_lbl.as_str(),
+                        "offline" | "argos" => off_lbl.as_str(),
                         "google" => google_lbl.as_str(),
                         other => other,
                     };
@@ -3965,28 +4015,24 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     egui::ComboBox::from_id_salt("settings-translation-provider")
                         .selected_text(selected_label)
                         .show_ui(ui, |ui| {
-                            let providers: Vec<(&str, &str)> = if cfg!(target_os = "android") {
-                                vec![
-                                    ("google", google_lbl.as_str()),
-                                    ("deepl", deepl_lbl.as_str()),
-                                    ("lmstudio", lm_lbl.as_str()),
-                                ]
-                            } else {
-                                vec![
-                                    ("google", google_lbl.as_str()),
-                                    ("deepl", deepl_lbl.as_str()),
-                                    ("lmstudio", lm_lbl.as_str()),
-                                    ("offline", off_lbl.as_str()),
-                                ]
-                            };
-                            for (code, label) in providers {
-                                if ui.selectable_label(current == code, label).clicked() {
+                            for (code, label) in [
+                                ("google", google_lbl.as_str()),
+                                ("deepl", deepl_lbl.as_str()),
+                                ("lmstudio", lm_lbl.as_str()),
+                                ("offline", off_lbl.as_str()),
+                            ] {
+                                let is_cur = current == code
+                                    || (code == "offline" && current == "argos");
+                                if ui.selectable_label(is_cur, label).clicked() {
                                     chosen = Some(code.to_string());
                                 }
                             }
                         });
                     if let Some(code) = chosen {
                         if code != app.data.prefs.translation_provider {
+                            if code == "offline" {
+                                app.data.prefs.offline_translator = true;
+                            }
                             app.data.prefs.translation_provider = code;
                             app.save();
                         }
@@ -3999,42 +4045,73 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
                 muted_note(ui, tokens, app.t("settings.autoTranslateHint"));
-                #[cfg(not(target_os = "android"))]
-                {
-                    label_row(ui, tokens, &app.t("settings.offlineTranslator"), |ui| {
-                        let mut enabled = app.data.prefs.offline_translator;
-                        if ui.checkbox(&mut enabled, "").changed() {
-                            app.data.prefs.offline_translator = enabled;
-                            if !enabled {
-                                app.data.prefs.argos_as_dict = false;
-                            }
-                            app.save();
+
+                label_row(ui, tokens, &app.t("settings.offlineTranslator"), |ui| {
+                    let mut enabled = app.data.prefs.offline_translator;
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        app.data.prefs.offline_translator = enabled;
+                        if !enabled {
+                            app.data.prefs.argos_as_dict = false;
                         }
-                    });
-                    muted_note(ui, tokens, app.t("settings.offlineTranslatorHint"));
-                    label_row(ui, tokens, &app.t("settings.argosAsDict"), |ui| {
-                        let enabled = app.data.prefs.offline_translator
-                            && app.data.prefs.translation_provider == "offline";
-                        let mut value = app.data.prefs.argos_as_dict;
-                        if ui
-                            .add_enabled(enabled, egui::Checkbox::new(&mut value, ""))
-                            .changed()
-                        {
-                            app.data.prefs.argos_as_dict = value;
-                            app.save();
-                        }
-                    });
-                    muted_note(ui, tokens, app.t("settings.argosAsDictHint"));
-                }
-                #[cfg(not(target_os = "android"))]
+                        app.save();
+                    }
+                });
+                let offline_hint = if cfg!(target_os = "android") {
+                    app.t_or(
+                        "settings.offlineTranslatorHintAndroid",
+                        "Enables local Mozilla Firefox Translations (Bergamot) for words and full sentences. Runs fully offline after downloading language packs (~25–42 MB per pair).",
+                    )
+                } else {
+                    app.t("settings.offlineTranslatorHint")
+                };
+                muted_note(ui, tokens, offline_hint);
+
+                label_row(ui, tokens, &app.t("settings.argosAsDict"), |ui| {
+                    let enabled = app.data.prefs.offline_translator
+                        && matches!(
+                            app.data.prefs.translation_provider.as_str(),
+                            "offline" | "argos"
+                        );
+                    let mut value = app.data.prefs.argos_as_dict;
+                    if ui
+                        .add_enabled(enabled, egui::Checkbox::new(&mut value, ""))
+                        .changed()
+                    {
+                        app.data.prefs.argos_as_dict = value;
+                        app.save();
+                    }
+                });
+                muted_note(ui, tokens, app.t("settings.argosAsDictHint"));
+
+                // --- Offline language packs (Argos on desktop, Bergamot on Android) ---
                 {
-                    static PACK_DL_RX: OnceLock<Mutex<Option<std::sync::mpsc::Receiver<Result<String, String>>>>> =
-                        OnceLock::new();
+                    static PACK_DL_RX: OnceLock<
+                        Mutex<Option<mpsc::Receiver<Result<String, String>>>>,
+                    > = OnceLock::new();
                     static PACK_FROM: OnceLock<Mutex<String>> = OnceLock::new();
                     static PACK_TO: OnceLock<Mutex<String>> = OnceLock::new();
                     let dl_slot = PACK_DL_RX.get_or_init(|| Mutex::new(None));
-                    let from_slot = PACK_FROM.get_or_init(|| Mutex::new("en".to_string()));
-                    let to_slot = PACK_TO.get_or_init(|| Mutex::new("de".to_string()));
+                    let active_src = crate::offline_translator::norm_argos_lang(
+                        &crate::model::effective_learning_language(&app.data.prefs),
+                    );
+                    let active_tgt =
+                        crate::offline_translator::norm_argos_lang(&app.data.prefs.locale);
+                    let from_slot = PACK_FROM.get_or_init(|| {
+                        let init = if !active_src.is_empty() && active_src != active_tgt {
+                            active_src.clone()
+                        } else {
+                            "de".to_string()
+                        };
+                        Mutex::new(init)
+                    });
+                    let to_slot = PACK_TO.get_or_init(|| {
+                        let init = if !active_tgt.is_empty() && active_src != active_tgt {
+                            active_tgt.clone()
+                        } else {
+                            "en".to_string()
+                        };
+                        Mutex::new(init)
+                    });
                     let mut dl_done: Option<(bool, String)> = None;
                     let mut dl_busy = false;
                     {
@@ -4049,8 +4126,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     *g = None;
                                     dl_done = Some((false, msg));
                                 }
-                                Err(std::sync::mpsc::TryRecvError::Disconnected) => *g = None,
-                                Err(std::sync::mpsc::TryRecvError::Empty) => dl_busy = true,
+                                Err(mpsc::TryRecvError::Disconnected) => *g = None,
+                                Err(mpsc::TryRecvError::Empty) => dl_busy = true,
                             }
                         }
                     }
@@ -4061,13 +4138,137 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                         app.set_status(msg);
                     }
+                    if dl_busy {
+                        ui.ctx().request_repaint_after_secs(0.2);
+                    }
+
+                    let offline_only = app.data.prefs.offline_only;
+                    let mut install_request: Option<(String, String)> = None;
+
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new(app.t("settings.offlinePacksHeading"))
-                            .small()
-                            .strong()
-                            .color(tokens.ink),
+                        egui::RichText::new(
+                            app.t_or(
+                                "settings.offlinePacksHeadingEngine",
+                                "Offline Language Packs ({engine})",
+                            )
+                            .replace("{engine}", offline_engine),
+                        )
+                        .small()
+                        .strong()
+                        .color(tokens.ink),
                     );
+                    if cfg!(target_os = "android") {
+                        muted_note(
+                            ui,
+                            tokens,
+                            app.t_or(
+                                "settings.offlinePacksSubtitleAndroid",
+                                "Mozilla Firefox Translations (Bergamot), ~25–42 MB per pair, runs locally offline.",
+                            ),
+                        );
+                    }
+
+                    // 1-tap active learning ↔ native language pair quick install
+                    if !active_src.is_empty()
+                        && !active_tgt.is_empty()
+                        && active_src != active_tgt
+                    {
+                        let fwd_ready = crate::offline_translator::has_pack_or_pivot(
+                            &active_src,
+                            &active_tgt,
+                        );
+                        let rev_ready = crate::offline_translator::has_pack_or_pivot(
+                            &active_tgt,
+                            &active_src,
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if fwd_ready && rev_ready {
+                                ui.label(
+                                    egui::RichText::new(
+                                        app.t_or(
+                                            "settings.offlineActivePairReadyBoth",
+                                            "Active pair {from}↔{to} installed",
+                                        )
+                                        .replace("{from}", &active_src)
+                                        .replace("{to}", &active_tgt),
+                                    )
+                                    .small()
+                                    .strong()
+                                    .color(tokens.green),
+                                );
+                            } else {
+                                if fwd_ready {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            app.t_or(
+                                                "settings.offlineActivePairReady",
+                                                "Active pair {from}→{to} ready",
+                                            )
+                                            .replace("{from}", &active_src)
+                                            .replace("{to}", &active_tgt),
+                                        )
+                                        .small()
+                                        .strong()
+                                        .color(tokens.green),
+                                    );
+                                } else if !dl_busy {
+                                    let btn_lbl = app
+                                        .t_or(
+                                            "settings.offlineInstallActivePair",
+                                            "Install {from}→{to}",
+                                        )
+                                        .replace("{from}", &active_src)
+                                        .replace("{to}", &active_tgt);
+                                    if ui
+                                        .add_enabled(
+                                            !offline_only,
+                                            egui::Button::new(
+                                                egui::RichText::new(btn_lbl)
+                                                    .strong()
+                                                    .color(tokens.accent_ink),
+                                            )
+                                            .fill(tokens.accent)
+                                            .min_size(egui::vec2(
+                                                0.0,
+                                                if cfg!(target_os = "android") { 38.0 } else { 34.0 },
+                                            )),
+                                        )
+                                        .clicked()
+                                    {
+                                        install_request =
+                                            Some((active_src.clone(), active_tgt.clone()));
+                                    }
+                                }
+                                if !rev_ready && !dl_busy {
+                                    let rev_lbl = app
+                                        .t_or(
+                                            "settings.offlineInstallActivePair",
+                                            "Install {from}→{to}",
+                                        )
+                                        .replace("{from}", &active_tgt)
+                                        .replace("{to}", &active_src);
+                                    if ui
+                                        .add_enabled(
+                                            !offline_only,
+                                            egui::Button::new(rev_lbl).min_size(egui::vec2(
+                                                0.0,
+                                                if cfg!(target_os = "android") { 38.0 } else { 34.0 },
+                                            )),
+                                        )
+                                        .clicked()
+                                    {
+                                        install_request =
+                                            Some((active_tgt.clone(), active_src.clone()));
+                                    }
+                                }
+                            }
+                        });
+                    }
+
+                    // Installed packs list
+                    ui.add_space(4.0);
                     let packs = crate::offline_translator::installed_packs();
                     if packs.is_empty() {
                         muted_note(ui, tokens, app.t("settings.offlinePacksEmpty"));
@@ -4084,7 +4285,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         .small()
                                         .color(tokens.ink),
                                     );
-                                    if ui.small_button(app.t("vocab.btnDelete")).clicked() {
+                                    if ui
+                                        .add_enabled(
+                                            !dl_busy,
+                                            egui::Button::new(app.t("vocab.btnDelete")).min_size(
+                                                egui::vec2(
+                                                    0.0,
+                                                    if cfg!(target_os = "android") {
+                                                        38.0
+                                                    } else {
+                                                        0.0
+                                                    },
+                                                ),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
                                         del_pair = Some((pack.from.clone(), pack.to.clone()));
                                     }
                                 });
@@ -4104,56 +4320,129 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             }
                         }
                     }
-                    ui.horizontal(|ui| {
-                        let mut f = from_slot.lock().unwrap_or_else(|e| e.into_inner());
-                        ui.add(
-                            egui::TextEdit::singleline(&mut *f)
-                                .id(egui::Id::unique("settings-pack-from"))
-                                .desired_width(48.0)
-                                .hint_text(app.t("settings.offlinePackFrom")),
-                        );
-                        let from_code = f.trim().to_ascii_lowercase();
-                        drop(f);
+
+                    // Download any language pair picker
+                    ui.add_space(4.0);
+                    let mut picker_langs: Vec<String> = OFFLINE_PAIR_LANGS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect();
+                    for extra in [&active_src, &active_tgt] {
+                        if !extra.is_empty() && !picker_langs.iter().any(|c| c == extra) {
+                            picker_langs.push(extra.clone());
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let mut from_code = from_slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let mut to_code = to_slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+
+                        let mut picked_from: Option<String> = None;
+                        egui::ComboBox::from_id_salt("settings-pack-from-combo")
+                            .selected_text(offline_lang_label(&from_code))
+                            .width(126.0)
+                            .show_ui(ui, |ui| {
+                                for code in &picker_langs {
+                                    if ui
+                                        .selectable_label(
+                                            from_code == *code,
+                                            offline_lang_label(code),
+                                        )
+                                        .clicked()
+                                    {
+                                        picked_from = Some(code.clone());
+                                    }
+                                }
+                            });
+                        if let Some(code) = picked_from {
+                            from_code = code.clone();
+                            *from_slot.lock().unwrap_or_else(|e| e.into_inner()) = code;
+                        }
+
                         ui.label("→");
-                        let mut t = to_slot.lock().unwrap_or_else(|e| e.into_inner());
-                        ui.add(
-                            egui::TextEdit::singleline(&mut *t)
-                                .id(egui::Id::unique("settings-pack-to"))
-                                .desired_width(48.0)
-                                .hint_text(app.t("settings.offlinePackTo")),
-                        );
-                        let to_code = t.trim().to_ascii_lowercase();
-                        drop(t);
+
+                        let mut picked_to: Option<String> = None;
+                        egui::ComboBox::from_id_salt("settings-pack-to-combo")
+                            .selected_text(offline_lang_label(&to_code))
+                            .width(126.0)
+                            .show_ui(ui, |ui| {
+                                for code in &picker_langs {
+                                    if ui
+                                        .selectable_label(
+                                            to_code == *code,
+                                            offline_lang_label(code),
+                                        )
+                                        .clicked()
+                                    {
+                                        picked_to = Some(code.clone());
+                                    }
+                                }
+                            });
+                        if let Some(code) = picked_to {
+                            to_code = code.clone();
+                            *to_slot.lock().unwrap_or_else(|e| e.into_inner()) = code;
+                        }
+
                         if dl_busy {
                             ui.spinner();
                             ui.label(app.t("settings.offlinePackDownloading"));
-                            ui.ctx().request_repaint_after_secs(0.2);
-                        } else if ui.small_button(app.t("settings.offlinePackDownload")).clicked()
-                            && !from_code.is_empty()
-                            && !to_code.is_empty()
-                        {
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            *dl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
-                            let fc = from_code.clone();
-                            let tc = to_code.clone();
-                            let msg_installed = app.t("settings.offlinePackInstalled");
-                            let msg_exists = app.t("settings.offlinePackAlreadyInstalled");
-                            let msg_fail = app.t("settings.offlinePackInstallFailed");
-                            std::thread::spawn(move || {
-                                let res = match crate::offline_translator::install_pair(&fc, &tc) {
-                                    Ok(true) => Ok(msg_installed
-                                        .replace("{from}", &fc)
-                                        .replace("{to}", &tc)),
-                                    Ok(false) => Ok(msg_exists
-                                        .replace("{from}", &fc)
-                                        .replace("{to}", &tc)),
-                                    Err(e) => Err(msg_fail.replace("{error}", &e)),
-                                };
-                                let _ = tx.send(res);
-                            });
-                            ui.ctx().request_repaint_after_secs(0.15);
+                        } else {
+                            let valid_pair = !from_code.is_empty()
+                                && !to_code.is_empty()
+                                && from_code != to_code;
+                            if ui
+                                .add_enabled(
+                                    valid_pair && !offline_only,
+                                    egui::Button::new(app.t("settings.offlinePackDownload"))
+                                        .min_size(egui::vec2(
+                                            0.0,
+                                            if cfg!(target_os = "android") { 38.0 } else { 30.0 },
+                                        )),
+                                )
+                                .clicked()
+                            {
+                                install_request = Some((from_code, to_code));
+                            }
                         }
                     });
+
+                    if offline_only {
+                        ui.add_space(2.0);
+                        muted_note(
+                            ui,
+                            tokens,
+                            app.t_or(
+                                "settings.offlinePackDownloadBlockedOffline",
+                                "Disable Offline-only mode in Privacy to download new language packs.",
+                            ),
+                        );
+                    }
+
+                    if let Some((fc, tc)) = install_request {
+                        let (tx, rx) = mpsc::channel();
+                        *dl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                        let msg_installed = app.t("settings.offlinePackInstalled");
+                        let msg_exists = app.t("settings.offlinePackAlreadyInstalled");
+                        let msg_fail = app.t("settings.offlinePackInstallFailed");
+                        std::thread::spawn(move || {
+                            let res = match crate::offline_translator::install_pair(&fc, &tc) {
+                                Ok(true) => Ok(msg_installed
+                                    .replace("{from}", &fc)
+                                    .replace("{to}", &tc)),
+                                Ok(false) => Ok(msg_exists
+                                    .replace("{from}", &fc)
+                                    .replace("{to}", &tc)),
+                                Err(e) => Err(msg_fail.replace("{error}", &e)),
+                            };
+                            let _ = tx.send(res);
+                        });
+                        ui.ctx().request_repaint_after_secs(0.15);
+                    }
                 }
                 // Show provider-specific fields only for the active provider.
                 let is_deepl = app.data.prefs.translation_provider == "deepl";
@@ -4391,6 +4680,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             if ui.checkbox(&mut off, "").changed() {
                                 app.data.prefs.offline_only = off;
                                 app.data.prefs.privacy_choice_made = true;
+                                crate::app::sync_ocr_runtime_prefs(&app.data.prefs);
                                 app.save();
                                 app.set_status(if off {
                                     app.privacy_offline_applied_msg()
@@ -4422,8 +4712,1179 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         app.data.prefs.ai_explanation_auto_trigger = false;
                         app.data.prefs.disable_update_check = true;
                         app.data.prefs.privacy_choice_made = true;
+                        crate::app::sync_ocr_runtime_prefs(&app.data.prefs);
                         app.save();
                         app.set_status(app.privacy_offline_applied_msg());
+                    }
+                },
+            );
+
+            // --- OCR & Scanned Documents (desktop & Android) -------------------------
+            maybe_scroll(ui, "ocr");
+            #[cfg(not(target_os = "android"))]
+            section_card(
+                ui,
+                tokens,
+                &tr(app, "settings.ocrHeadingDesktop", "OCR & Scanned Documents"),
+                false,
+                |ui| {
+                    static DESKTOP_OCR_DL_RX: OnceLock<
+                        Mutex<Option<(String, mpsc::Receiver<Result<String, String>>)>>,
+                    > = OnceLock::new();
+                    static DESKTOP_OCR_DEL_RX: OnceLock<
+                        Mutex<Option<mpsc::Receiver<Result<String, String>>>>,
+                    > = OnceLock::new();
+                    static DESKTOP_GPU_PROBE_RX: OnceLock<
+                        Mutex<Option<mpsc::Receiver<Result<(String, String), String>>>>,
+                    > = OnceLock::new();
+                    static DESKTOP_GPU_STATUS_LABEL: OnceLock<Mutex<Option<String>>> =
+                        OnceLock::new();
+
+                    let dl_slot = DESKTOP_OCR_DL_RX.get_or_init(|| Mutex::new(None));
+                    let del_slot = DESKTOP_OCR_DEL_RX.get_or_init(|| Mutex::new(None));
+                    let gpu_rx_slot = DESKTOP_GPU_PROBE_RX.get_or_init(|| Mutex::new(None));
+                    let gpu_label_slot =
+                        DESKTOP_GPU_STATUS_LABEL.get_or_init(|| Mutex::new(None));
+
+                    let mut dl_done: Option<String> = None;
+                    let mut dl_active_id: Option<String> = None;
+                    {
+                        let mut g = dl_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((active_id, rx)) = g.as_ref() {
+                            match rx.try_recv() {
+                                Ok(Ok(msg)) | Ok(Err(msg)) => {
+                                    *g = None;
+                                    dl_done = Some(msg);
+                                }
+                                Err(mpsc::TryRecvError::Disconnected) => *g = None,
+                                Err(mpsc::TryRecvError::Empty) => {
+                                    dl_active_id = Some(active_id.clone());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(msg) = dl_done {
+                        app.set_status(msg);
+                    }
+
+                    let mut del_done: Option<String> = None;
+                    let mut del_busy = false;
+                    {
+                        let mut g = del_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(rx) = g.as_ref() {
+                            match rx.try_recv() {
+                                Ok(Ok(msg)) | Ok(Err(msg)) => {
+                                    *g = None;
+                                    del_done = Some(msg);
+                                }
+                                Err(mpsc::TryRecvError::Disconnected) => *g = None,
+                                Err(mpsc::TryRecvError::Empty) => del_busy = true,
+                            }
+                        }
+                    }
+                    if let Some(msg) = del_done {
+                        app.set_status(msg);
+                    }
+
+                    let mut gpu_probing = false;
+                    {
+                        let mut g = gpu_rx_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(rx) = g.as_ref() {
+                            match rx.try_recv() {
+                                Ok(res) => {
+                                    *g = None;
+                                    let text = match res {
+                                        Ok((status, provider)) if status == "ready" => tr(
+                                            app,
+                                            "settings.ocrGpuStatusReady",
+                                            "GPU acceleration ready ({provider})",
+                                        )
+                                        .replace("{provider}", &provider),
+                                        Ok(_) => tr(
+                                            app,
+                                            "settings.ocrGpuStatusUnavailable",
+                                            "GPU unavailable — using CPU",
+                                        ),
+                                        Err(e) => format!(
+                                            "{} ({e})",
+                                            tr(
+                                                app,
+                                                "settings.ocrGpuStatusUnavailable",
+                                                "GPU unavailable — using CPU",
+                                            )
+                                        ),
+                                    };
+                                    *gpu_label_slot
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) = Some(text);
+                                }
+                                Err(mpsc::TryRecvError::Disconnected) => *g = None,
+                                Err(mpsc::TryRecvError::Empty) => gpu_probing = true,
+                            }
+                        }
+                    }
+
+                    let pack_busy = dl_active_id.is_some() || del_busy;
+                    if pack_busy || gpu_probing {
+                        ui.ctx().request_repaint_after_secs(0.2);
+                    }
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                app.t("settings.ocrEngine").replace(
+                                    "{status}",
+                                    &crate::import_formats::detected_ocr_status(),
+                                ),
+                            )
+                            .small()
+                            .color(tokens.muted),
+                        );
+                        if gpu_probing {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    app,
+                                    "settings.ocrGpuChecking",
+                                    "Checking GPU acceleration…",
+                                ))
+                                .small()
+                                .color(tokens.muted),
+                            );
+                        } else if ui
+                            .button(tr(app, "settings.ocrGpuCheckBtn", "Check GPU"))
+                            .clicked()
+                        {
+                            let (tx, rx) = mpsc::channel();
+                            *gpu_rx_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                            std::thread::spawn(move || {
+                                let _ = tx.send(crate::desktop_ocr_models::probe_gpu_status());
+                            });
+                            ui.ctx().request_repaint_after_secs(0.15);
+                        }
+                    });
+                    if let Some(gpu_txt) = gpu_label_slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                    {
+                        muted_note(ui, tokens, gpu_txt);
+                    }
+
+                    ui.add_space(6.0);
+                    let mut prefs_changed = false;
+
+                    // Model tier selector (Small vs Medium)
+                    let cur_tier =
+                        crate::model::normalize_ocr_model_tier(&app.data.prefs.ocr_model_tier);
+                    let desktop_tier = if cur_tier == "medium" { "medium" } else { "small" };
+                    let tier_opts = [
+                        (
+                            "small",
+                            tr(
+                                app,
+                                "settings.ocrModelSmallDesktop",
+                                "PP-OCRv6 Small (bundled, fast)",
+                            ),
+                        ),
+                        (
+                            "medium",
+                            tr(
+                                app,
+                                "settings.ocrModelMediumDesktop",
+                                "PP-OCRv6 Medium (high accuracy)",
+                            ),
+                        ),
+                    ];
+                    label_row(
+                        ui,
+                        tokens,
+                        &tr(app, "settings.ocrModelLabel", "OCR model"),
+                        |ui| {
+                            let selected_lbl = tier_opts
+                                .iter()
+                                .find(|(code, _)| *code == desktop_tier)
+                                .map(|(_, l)| l.as_str())
+                                .unwrap_or(tier_opts[0].1.as_str());
+                            let mut next: Option<&'static str> = None;
+                            egui::ComboBox::from_id_salt("settings-desktop-ocr-tier")
+                                .selected_text(selected_lbl)
+                                .width(280.0)
+                                .show_ui(ui, |ui| {
+                                    for (code, label) in &tier_opts {
+                                        if ui
+                                            .selectable_label(desktop_tier == *code, label)
+                                            .clicked()
+                                        {
+                                            next = Some(*code);
+                                        }
+                                    }
+                                });
+                            if let Some(code) = next {
+                                if code != app.data.prefs.ocr_model_tier {
+                                    app.data.prefs.ocr_model_tier = code.to_string();
+                                    prefs_changed = true;
+                                }
+                            }
+                        },
+                    );
+                    if desktop_tier == "medium"
+                        && !crate::desktop_ocr_models::is_pack_installed("v6_medium")
+                    {
+                        muted_note(
+                            ui,
+                            tokens,
+                            tr(
+                                app,
+                                "settings.ocrModelMediumNotInstalled",
+                                "Download PP-OCRv6 Medium below to activate it; until then the bundled Small model is used.",
+                            ),
+                        );
+                    }
+
+                    // Quality / resolution preset
+                    let cur_quality =
+                        crate::model::normalize_ocr_quality(&app.data.prefs.ocr_quality);
+                    let quality_opts = [
+                        (
+                            "fast",
+                            tr(app, "settings.ocrQualityFast", "Fast (lower resolution)"),
+                        ),
+                        (
+                            "balanced",
+                            tr(app, "settings.ocrQualityBalanced", "Balanced (default)"),
+                        ),
+                        (
+                            "high",
+                            tr(app, "settings.ocrQualityHigh", "High detail (small print)"),
+                        ),
+                    ];
+                    label_row(
+                        ui,
+                        tokens,
+                        &tr(app, "settings.ocrQualityLabel", "Scan quality & resolution"),
+                        |ui| {
+                            let selected_lbl = quality_opts
+                                .iter()
+                                .find(|(code, _)| *code == cur_quality)
+                                .map(|(_, l)| l.as_str())
+                                .unwrap_or(quality_opts[1].1.as_str());
+                            let mut next: Option<&'static str> = None;
+                            egui::ComboBox::from_id_salt("settings-desktop-ocr-quality")
+                                .selected_text(selected_lbl)
+                                .width(280.0)
+                                .show_ui(ui, |ui| {
+                                    for (code, label) in &quality_opts {
+                                        if ui
+                                            .selectable_label(cur_quality == *code, label)
+                                            .clicked()
+                                        {
+                                            next = Some(*code);
+                                        }
+                                    }
+                                });
+                            if let Some(code) = next {
+                                if code != app.data.prefs.ocr_quality {
+                                    app.data.prefs.ocr_quality = code.to_string();
+                                    prefs_changed = true;
+                                }
+                            }
+                        },
+                    );
+
+                    // Compute device selector
+                    let gpu_provider_name = if cfg!(windows) {
+                        "DirectML"
+                    } else if cfg!(target_os = "macos") {
+                        "CoreML"
+                    } else {
+                        "WebGPU"
+                    };
+                    let cur_device =
+                        crate::model::normalize_ocr_device(&app.data.prefs.ocr_device);
+                    let device_opts = [
+                        (
+                            "auto",
+                            tr(
+                                app,
+                                "settings.ocrDeviceAuto",
+                                "Auto (GPU with CPU fallback)",
+                            ),
+                        ),
+                        ("cpu", tr(app, "settings.ocrDeviceCpu", "CPU only")),
+                        (
+                            "gpu",
+                            tr(
+                                app,
+                                "settings.ocrDeviceGpu",
+                                "GPU acceleration ({provider})",
+                            )
+                            .replace("{provider}", gpu_provider_name),
+                        ),
+                    ];
+                    label_row(
+                        ui,
+                        tokens,
+                        &tr(app, "settings.ocrDeviceLabel", "Compute device"),
+                        |ui| {
+                            let selected_lbl = device_opts
+                                .iter()
+                                .find(|(code, _)| *code == cur_device)
+                                .map(|(_, l)| l.as_str())
+                                .unwrap_or(device_opts[0].1.as_str());
+                            let mut next: Option<&'static str> = None;
+                            egui::ComboBox::from_id_salt("settings-desktop-ocr-device")
+                                .selected_text(selected_lbl)
+                                .width(280.0)
+                                .show_ui(ui, |ui| {
+                                    for (code, label) in &device_opts {
+                                        if ui
+                                            .selectable_label(cur_device == *code, label)
+                                            .clicked()
+                                        {
+                                            next = Some(*code);
+                                        }
+                                    }
+                                });
+                            if let Some(code) = next {
+                                if code != app.data.prefs.ocr_device {
+                                    app.data.prefs.ocr_device = code.to_string();
+                                    prefs_changed = true;
+                                }
+                            }
+                        },
+                    );
+
+                    // Engine selector (Bundled PP-OCRv6 vs System Tesseract)
+                    let cur_engine =
+                        crate::model::normalize_ocr_engine(&app.data.prefs.ocr_engine);
+                    let engine_opts = [
+                        (
+                            "auto",
+                            tr(app, "settings.ocrEngineAuto", "Bundled PP-OCRv6 (default)"),
+                        ),
+                        (
+                            "tesseract",
+                            tr(
+                                app,
+                                "settings.ocrEngineTesseract",
+                                "System Tesseract (fallback)",
+                            ),
+                        ),
+                    ];
+                    label_row(
+                        ui,
+                        tokens,
+                        &tr(app, "settings.ocrEngineChoiceLabel", "OCR engine"),
+                        |ui| {
+                            let selected_lbl = engine_opts
+                                .iter()
+                                .find(|(code, _)| *code == cur_engine)
+                                .map(|(_, l)| l.as_str())
+                                .unwrap_or(engine_opts[0].1.as_str());
+                            let mut next: Option<&'static str> = None;
+                            egui::ComboBox::from_id_salt("settings-desktop-ocr-engine")
+                                .selected_text(selected_lbl)
+                                .width(280.0)
+                                .show_ui(ui, |ui| {
+                                    for (code, label) in &engine_opts {
+                                        if ui
+                                            .selectable_label(cur_engine == *code, label)
+                                            .clicked()
+                                        {
+                                            next = Some(*code);
+                                        }
+                                    }
+                                });
+                            if let Some(code) = next {
+                                if code != app.data.prefs.ocr_engine {
+                                    app.data.prefs.ocr_engine = code.to_string();
+                                    prefs_changed = true;
+                                }
+                            }
+                        },
+                    );
+
+                    // Text-line orientation correction (--angle)
+                    label_row(
+                        ui,
+                        tokens,
+                        &tr(app, "settings.ocrAngleLabel", "Correct rotated text lines"),
+                        |ui| {
+                            if ui.checkbox(&mut app.data.prefs.ocr_angle, "").changed() {
+                                prefs_changed = true;
+                            }
+                        },
+                    );
+                    muted_note(
+                        ui,
+                        tokens,
+                        tr(
+                            app,
+                            "settings.ocrAngleHint",
+                            "Runs text-line orientation classification for tilted or upside-down scans (slightly slower).",
+                        ),
+                    );
+
+                    // Optional PP-DocLayoutV4 layout analysis
+                    label_row(
+                        ui,
+                        tokens,
+                        &tr(
+                            app,
+                            "settings.ocrLayoutLabel",
+                            "Advanced page layout (PP-DocLayoutV4)",
+                        ),
+                        |ui| {
+                            if ui.checkbox(&mut app.data.prefs.ocr_layout, "").changed() {
+                                prefs_changed = true;
+                            }
+                        },
+                    );
+                    muted_note(
+                        ui,
+                        tokens,
+                        tr(
+                            app,
+                            "settings.ocrLayoutHint",
+                            "Uses PP-DocLayoutV4 for multi-column magazines, footnotes, and tables (requires download below).",
+                        ),
+                    );
+
+                    if prefs_changed {
+                        crate::app::sync_ocr_runtime_prefs(&app.data.prefs);
+                        app.save();
+                    }
+
+                    // Optional larger desktop model packs
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(tr(
+                            app,
+                            "settings.ocrOptionalModelsHeading",
+                            "Optional larger models (high accuracy)",
+                        ))
+                        .strong()
+                        .color(tokens.ink),
+                    );
+                    muted_note(
+                        ui,
+                        tokens,
+                        tr(
+                            app,
+                            "settings.ocrOptionalModelsHint",
+                            "Downloaded once into your data folder and verified by SHA-256. You can switch between models anytime without deleting them.",
+                        ),
+                    );
+
+                    let offline_only = app.data.prefs.offline_only;
+                    if offline_only {
+                        muted_note(
+                            ui,
+                            tokens,
+                            tr(
+                                app,
+                                "settings.ocrPackOfflineBlocked",
+                                "Disable Offline-only mode in Privacy to download OCR packs.",
+                            ),
+                        );
+                    }
+                    if del_busy {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    app,
+                                    "settings.ocrPackDeleting",
+                                    "Deleting OCR pack…",
+                                ))
+                                .small()
+                                .color(tokens.muted),
+                            );
+                        });
+                    }
+
+                    let mut start_dl: Option<&'static crate::desktop_ocr_models::DesktopOcrPackInfo> =
+                        None;
+                    let mut start_del: Option<&'static crate::desktop_ocr_models::DesktopOcrPackInfo> =
+                        None;
+                    ui.add_space(4.0);
+                    for pack in crate::desktop_ocr_models::all_packs() {
+                        let installed = crate::desktop_ocr_models::is_pack_installed(pack.id);
+                        let is_this_dl = dl_active_id.as_deref() == Some(pack.id);
+                        let label = tr(app, pack.label_key, pack.label_fallback);
+                        let desc = tr(app, pack.desc_key, pack.desc_fallback);
+                        egui::Frame::new()
+                            .fill(tokens.panel_strong)
+                            .stroke(crate::app::glass_card_stroke(&tokens))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{label} (~{:.0} MB)",
+                                            pack.approx_mb
+                                        ))
+                                        .strong()
+                                        .color(tokens.ink),
+                                    );
+                                    if installed {
+                                        ui.label(
+                                            egui::RichText::new(tr(
+                                                app,
+                                                "settings.ocrPackInstalledBadge",
+                                                "Installed",
+                                            ))
+                                            .small()
+                                            .strong()
+                                            .color(tokens.green),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !pack_busy,
+                                                egui::Button::new(app.t("vocab.btnDelete")),
+                                            )
+                                            .clicked()
+                                        {
+                                            start_del = Some(pack);
+                                        }
+                                    } else if is_this_dl {
+                                        ui.spinner();
+                                        ui.label(
+                                            egui::RichText::new(tr(
+                                                app,
+                                                "settings.ocrPackDownloading",
+                                                "Downloading OCR pack…",
+                                            ))
+                                            .small()
+                                            .color(tokens.muted),
+                                        );
+                                    } else {
+                                        let btn_lbl = tr(
+                                            app,
+                                            "settings.ocrPackDownloadSize",
+                                            "Download (~{mb} MB)",
+                                        )
+                                        .replace("{mb}", &format!("{:.0}", pack.approx_mb));
+                                        if ui
+                                            .add_enabled(
+                                                !pack_busy && !offline_only,
+                                                egui::Button::new(btn_lbl),
+                                            )
+                                            .clicked()
+                                        {
+                                            start_dl = Some(pack);
+                                        }
+                                    }
+                                });
+                                muted_note(ui, tokens, desc);
+                            });
+                        ui.add_space(4.0);
+                    }
+
+                    if let Some(pack) = start_dl {
+                        let (tx, rx) = mpsc::channel();
+                        *dl_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((pack.id.to_string(), rx));
+                        let pack_id = pack.id;
+                        let pack_label = tr(app, pack.label_key, pack.label_fallback);
+                        let msg_ok = tr(
+                            app,
+                            "settings.ocrPackInstalled",
+                            "Installed OCR pack: {pack}.",
+                        );
+                        let msg_err = tr(
+                            app,
+                            "settings.ocrPackInstallFailed",
+                            "OCR pack download failed: {error}",
+                        );
+                        std::thread::spawn(move || {
+                            let res = match crate::desktop_ocr_models::download_pack(pack_id) {
+                                Ok(()) => Ok(msg_ok.replace("{pack}", &pack_label)),
+                                Err(e) => Err(msg_err.replace("{error}", &e)),
+                            };
+                            let _ = tx.send(res);
+                        });
+                        ui.ctx().request_repaint_after_secs(0.15);
+                    } else if let Some(pack) = start_del {
+                        let (tx, rx) = mpsc::channel();
+                        *del_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                        let pack_id = pack.id;
+                        let pack_label = tr(app, pack.label_key, pack.label_fallback);
+                        let msg_ok =
+                            tr(app, "settings.ocrPackDeleted", "Deleted OCR pack: {pack}.");
+                        let msg_err = tr(
+                            app,
+                            "settings.ocrPackDeleteFailed",
+                            "Could not delete OCR pack: {error}",
+                        );
+                        std::thread::spawn(move || {
+                            let res = match crate::desktop_ocr_models::delete_pack(pack_id) {
+                                Ok(()) => Ok(msg_ok.replace("{pack}", &pack_label)),
+                                Err(e) => Err(msg_err.replace("{error}", &e)),
+                            };
+                            let _ = tx.send(res);
+                        });
+                        ui.ctx().request_repaint_after_secs(0.15);
+                    }
+                },
+            );
+
+            #[cfg(target_os = "android")]
+            section_card(
+                ui,
+                tokens,
+                &app.t_or("settings.ocrHeadingDesktop", "OCR & Scanned Documents"),
+                false,
+                |ui| {
+                    enum AndroidOcrJobTarget {
+                        Script(&'static str, String),
+                        Tier(&'static str, String),
+                    }
+                    static OCR_DL_RX: OnceLock<
+                        Mutex<Option<(String, mpsc::Receiver<Result<String, String>>)>>,
+                    > = OnceLock::new();
+                    static OCR_DEL_RX: OnceLock<
+                        Mutex<Option<mpsc::Receiver<Result<String, String>>>>,
+                    > = OnceLock::new();
+                    let dl_slot = OCR_DL_RX.get_or_init(|| Mutex::new(None));
+                    let del_slot = OCR_DEL_RX.get_or_init(|| Mutex::new(None));
+                    let mut dl_done: Option<String> = None;
+                    let mut dl_active_id: Option<String> = None;
+                    {
+                        let mut g = dl_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((active_id, rx)) = g.as_ref() {
+                            match rx.try_recv() {
+                                Ok(Ok(msg)) | Ok(Err(msg)) => {
+                                    *g = None;
+                                    dl_done = Some(msg);
+                                }
+                                Err(mpsc::TryRecvError::Disconnected) => *g = None,
+                                Err(mpsc::TryRecvError::Empty) => {
+                                    dl_active_id = Some(active_id.clone());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(msg) = dl_done {
+                        app.set_status(msg);
+                    }
+                    let mut del_done: Option<String> = None;
+                    let mut del_busy = false;
+                    {
+                        let mut g = del_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(rx) = g.as_ref() {
+                            match rx.try_recv() {
+                                Ok(Ok(msg)) | Ok(Err(msg)) => {
+                                    *g = None;
+                                    del_done = Some(msg);
+                                }
+                                Err(mpsc::TryRecvError::Disconnected) => *g = None,
+                                Err(mpsc::TryRecvError::Empty) => {
+                                    del_busy = true;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(msg) = del_done {
+                        app.set_status(msg);
+                    }
+                    let ocr_pack_busy = dl_active_id.is_some() || del_busy;
+                    if ocr_pack_busy {
+                        ui.ctx().request_repaint_after_secs(0.2);
+                    }
+
+                    muted_note(
+                        ui,
+                        tokens,
+                        app.t("settings.ocrEngine")
+                            .replace("{status}", &crate::android_ocr::status_label()),
+                    );
+                    muted_note(
+                        ui,
+                        tokens,
+                        app.t_or(
+                            "settings.androidOcrHint",
+                            "Recognizes text in scanned PDFs and photos directly on your device. Language packs (~6–10 MB each) auto-download on first import when online.",
+                        ),
+                    );
+
+                    ui.add_space(6.0);
+                    let mut ocr_prefs_changed = false;
+                    let cur_tier =
+                        crate::model::normalize_ocr_model_tier(&app.data.prefs.ocr_model_tier);
+                    let tier_opts = [
+                        (
+                            "small",
+                            app.t_or(
+                                "settings.ocrModelCompactAndroid",
+                                "Compact — PP-OCRv5 Mobile (~6–10 MB per script)",
+                            ),
+                        ),
+                        (
+                            "v6_small",
+                            app.t_or(
+                                "settings.ocrModelV6SmallAndroid",
+                                "Universal — PP-OCRv6 Small (~15 MB, 50 languages)",
+                            ),
+                        ),
+                        (
+                            "medium",
+                            app.t_or(
+                                "settings.ocrModelV6MediumAndroid",
+                                "High accuracy — PP-OCRv6 Medium (~66 MB, 50 languages)",
+                            ),
+                        ),
+                    ];
+                    stacked_row(
+                        ui,
+                        tokens,
+                        &app.t_or("settings.ocrModelLabel", "OCR model"),
+                        |ui| {
+                            let selected_lbl = tier_opts
+                                .iter()
+                                .find(|(code, _)| *code == cur_tier)
+                                .map(|(_, l)| l.as_str())
+                                .unwrap_or(tier_opts[0].1.as_str());
+                            let mut next: Option<&'static str> = None;
+                            egui::ComboBox::from_id_salt("settings-android-ocr-tier")
+                                .selected_text(selected_lbl)
+                                .width(ui.available_width().min(360.0))
+                                .show_ui(ui, |ui| {
+                                    for (code, label) in &tier_opts {
+                                        if ui.selectable_label(cur_tier == *code, label).clicked() {
+                                            next = Some(*code);
+                                        }
+                                    }
+                                });
+                            if let Some(code) = next {
+                                if code != app.data.prefs.ocr_model_tier {
+                                    app.data.prefs.ocr_model_tier = code.to_string();
+                                    ocr_prefs_changed = true;
+                                }
+                            }
+                        },
+                    );
+                    if (cur_tier == "v6_small"
+                        && !crate::android_ocr::is_tier_pack_installed("v6_small"))
+                        || (cur_tier == "medium"
+                            && !crate::android_ocr::is_tier_pack_installed("v6_medium"))
+                    {
+                        muted_note(
+                            ui,
+                            tokens,
+                            app.t_or(
+                                "settings.ocrModelAndroidNotInstalled",
+                                "Download this PP-OCRv6 model below to use it; until then compact PP-OCRv5 packs are used.",
+                            ),
+                        );
+                    }
+
+                    let cur_quality =
+                        crate::model::normalize_ocr_quality(&app.data.prefs.ocr_quality);
+                    let quality_opts = [
+                        (
+                            "fast",
+                            app.t_or("settings.ocrQualityFast", "Fast (lower resolution)"),
+                        ),
+                        (
+                            "balanced",
+                            app.t_or("settings.ocrQualityBalanced", "Balanced (default)"),
+                        ),
+                        (
+                            "high",
+                            app.t_or("settings.ocrQualityHigh", "High detail (small print)"),
+                        ),
+                    ];
+                    stacked_row(
+                        ui,
+                        tokens,
+                        &app.t_or("settings.ocrQualityLabel", "Scan quality & resolution"),
+                        |ui| {
+                            let selected_lbl = quality_opts
+                                .iter()
+                                .find(|(code, _)| *code == cur_quality)
+                                .map(|(_, l)| l.as_str())
+                                .unwrap_or(quality_opts[1].1.as_str());
+                            let mut next: Option<&'static str> = None;
+                            egui::ComboBox::from_id_salt("settings-android-ocr-quality")
+                                .selected_text(selected_lbl)
+                                .width(ui.available_width().min(360.0))
+                                .show_ui(ui, |ui| {
+                                    for (code, label) in &quality_opts {
+                                        if ui
+                                            .selectable_label(cur_quality == *code, label)
+                                            .clicked()
+                                        {
+                                            next = Some(*code);
+                                        }
+                                    }
+                                });
+                            if let Some(code) = next {
+                                if code != app.data.prefs.ocr_quality {
+                                    app.data.prefs.ocr_quality = code.to_string();
+                                    ocr_prefs_changed = true;
+                                }
+                            }
+                        },
+                    );
+
+                    label_row(
+                        ui,
+                        tokens,
+                        &app.t_or(
+                            "settings.ocrAutoDownloadLabel",
+                            "Auto-download OCR pack on first import",
+                        ),
+                        |ui| {
+                            if ui.checkbox(&mut app.data.prefs.ocr_auto_download, "").changed() {
+                                ocr_prefs_changed = true;
+                            }
+                        },
+                    );
+
+                    if ocr_prefs_changed {
+                        crate::app::sync_ocr_runtime_prefs(&app.data.prefs);
+                        app.save();
+                    }
+
+                    let offline_only = app.data.prefs.offline_only;
+                    if offline_only {
+                        ui.add_space(4.0);
+                        muted_note(
+                            ui,
+                            tokens,
+                            app.t_or(
+                                "settings.ocrPackOfflineBlocked",
+                                "Disable Offline-only mode in Privacy to download OCR packs.",
+                            ),
+                        );
+                    }
+
+                    let mut start_download: Option<AndroidOcrJobTarget> = None;
+                    let mut delete_target: Option<AndroidOcrJobTarget> = None;
+
+                    // Optional larger PP-OCRv6 universal models
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(app.t_or(
+                            "settings.ocrAndroidLargerModelsHeading",
+                            "Optional larger models (PP-OCRv6, 50 languages)",
+                        ))
+                        .small()
+                        .strong()
+                        .color(tokens.ink),
+                    );
+                    muted_note(
+                        ui,
+                        tokens,
+                        app.t_or(
+                            "settings.ocrAndroidLargerModelsHint",
+                            "Universal PP-OCRv6 improves accuracy for Latin, German, Polish, Japanese, and Chinese. For Cyrillic/Greek/Arabic/Korean, its stronger detector pairs automatically with your script pack.",
+                        ),
+                    );
+                    ui.add_space(4.0);
+                    for tier in crate::android_ocr::tier_packs() {
+                        let installed = crate::android_ocr::is_tier_pack_installed(tier.id);
+                        let key_id = format!("tier:{}", tier.id);
+                        let is_this_dl = dl_active_id.as_deref() == Some(key_id.as_str());
+                        let label = match tier.id {
+                            "v6_small" => app.t_or(
+                                "settings.ocrAndroidV6SmallLabel",
+                                "PP-OCRv6 Small (50 languages)",
+                            ),
+                            "v6_medium" => app.t_or(
+                                "settings.ocrAndroidV6MediumLabel",
+                                "PP-OCRv6 Medium — High accuracy (50 languages)",
+                            ),
+                            _ => tier.label.to_string(),
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{label} (~{:.1} MB)",
+                                    tier.approx_mb
+                                ))
+                                .size(13.5)
+                                .color(tokens.ink),
+                            );
+                            if installed {
+                                ui.label(
+                                    egui::RichText::new(app.t_or(
+                                        "settings.ocrPackInstalledBadge",
+                                        "Installed",
+                                    ))
+                                    .small()
+                                    .strong()
+                                    .color(tokens.green),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        !ocr_pack_busy,
+                                        egui::Button::new(app.t("vocab.btnDelete"))
+                                            .min_size(egui::vec2(0.0, 38.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    delete_target =
+                                        Some(AndroidOcrJobTarget::Tier(tier.id, label.clone()));
+                                }
+                            } else if is_this_dl {
+                                ui.spinner();
+                                ui.label(
+                                    egui::RichText::new(app.t_or(
+                                        "settings.ocrPackDownloading",
+                                        "Downloading OCR pack…",
+                                    ))
+                                    .small()
+                                    .color(tokens.muted),
+                                );
+                            } else if ui
+                                .add_enabled(
+                                    !ocr_pack_busy && !offline_only,
+                                    egui::Button::new(
+                                        app.t_or("settings.ocrPackDownloadSize", "Download (~{mb} MB)")
+                                            .replace("{mb}", &format!("{:.0}", tier.approx_mb)),
+                                    )
+                                    .min_size(egui::vec2(0.0, 38.0)),
+                                )
+                                .clicked()
+                            {
+                                start_download =
+                                    Some(AndroidOcrJobTarget::Tier(tier.id, label.clone()));
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+
+                    let all_packs = crate::android_ocr::all_packs();
+                    let eff_lang = crate::model::effective_learning_language(&app.data.prefs);
+                    let rec_id = crate::android_ocr::pack_id_for_lang(&eff_lang);
+
+                    if let Some(rec) = all_packs.iter().find(|p| p.id == rec_id) {
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(tokens.panel_strong)
+                            .stroke(crate::app::glass_card_stroke(&tokens))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let lang_name = locale_display_name(&eff_lang);
+                                ui.label(
+                                    egui::RichText::new(
+                                        app.t_or(
+                                            "settings.androidOcrRecommended",
+                                            "Recommended for {lang}: {pack}",
+                                        )
+                                        .replace("{lang}", lang_name)
+                                        .replace("{pack}", rec.label),
+                                    )
+                                    .strong()
+                                    .color(tokens.ink),
+                                );
+                                ui.add_space(6.0);
+                                if crate::android_ocr::is_pack_installed(rec.id) {
+                                    ui.label(
+                                        egui::RichText::new(app.t_or(
+                                            "settings.ocrPackInstalledBadge",
+                                            "Installed",
+                                        ))
+                                        .strong()
+                                        .color(tokens.green),
+                                    );
+                                } else if dl_active_id.as_deref() == Some(rec.id) {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            egui::RichText::new(app.t_or(
+                                                "settings.ocrPackDownloading",
+                                                "Downloading OCR pack…",
+                                            ))
+                                            .color(tokens.muted),
+                                        );
+                                    });
+                                } else {
+                                    let btn_text = app
+                                        .t_or("settings.ocrPackDownloadSize", "Download (~{mb} MB)")
+                                        .replace("{mb}", &format!("{:.1}", rec.approx_mb));
+                                    if ui
+                                        .add_enabled(
+                                            !ocr_pack_busy && !offline_only,
+                                            egui::Button::new(
+                                                egui::RichText::new(btn_text)
+                                                    .strong()
+                                                    .color(tokens.accent_ink),
+                                            )
+                                            .fill(tokens.accent)
+                                            .min_size(egui::vec2(
+                                                ui.available_width().min(260.0),
+                                                38.0,
+                                            )),
+                                        )
+                                        .clicked()
+                                    {
+                                        start_download = Some(AndroidOcrJobTarget::Script(
+                                            rec.id,
+                                            rec.label.to_string(),
+                                        ));
+                                    }
+                                }
+                            });
+                    }
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(
+                            app.t_or("settings.androidOcrAllPacks", "Available OCR packs"),
+                        )
+                        .small()
+                        .strong()
+                        .color(tokens.ink),
+                    );
+                    ui.add_space(4.0);
+                    if del_busy {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new(app.t_or(
+                                    "settings.ocrPackDeleting",
+                                    "Deleting OCR pack…",
+                                ))
+                                .small()
+                                .color(tokens.muted),
+                            );
+                        });
+                        ui.add_space(4.0);
+                    }
+                    for pack in all_packs {
+                        let installed = crate::android_ocr::is_pack_installed(pack.id);
+                        let is_this_dl = dl_active_id.as_deref() == Some(pack.id);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} (~{:.1} MB)",
+                                    pack.label, pack.approx_mb
+                                ))
+                                .size(13.5)
+                                .color(tokens.ink),
+                            );
+                            if installed {
+                                ui.label(
+                                    egui::RichText::new(app.t_or(
+                                        "settings.ocrPackInstalledBadge",
+                                        "Installed",
+                                    ))
+                                    .small()
+                                    .strong()
+                                    .color(tokens.green),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        !ocr_pack_busy,
+                                        egui::Button::new(app.t("vocab.btnDelete"))
+                                            .min_size(egui::vec2(0.0, 38.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    delete_target = Some(AndroidOcrJobTarget::Script(
+                                        pack.id,
+                                        pack.label.to_string(),
+                                    ));
+                                }
+                            } else if is_this_dl {
+                                ui.spinner();
+                                ui.label(
+                                    egui::RichText::new(app.t_or(
+                                        "settings.ocrPackDownloading",
+                                        "Downloading OCR pack…",
+                                    ))
+                                    .small()
+                                    .color(tokens.muted),
+                                );
+                            } else if ui
+                                .add_enabled(
+                                    !ocr_pack_busy && !offline_only,
+                                    egui::Button::new(
+                                        app.t_or("settings.argosDownloadConfirm", "Download"),
+                                    )
+                                    .min_size(egui::vec2(0.0, 38.0)),
+                                )
+                                .clicked()
+                            {
+                                start_download = Some(AndroidOcrJobTarget::Script(
+                                    pack.id,
+                                    pack.label.to_string(),
+                                ));
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+
+                    if let Some(target) = start_download {
+                        let (tx, rx) = mpsc::channel();
+                        let (active_key, pack_label) = match &target {
+                            AndroidOcrJobTarget::Script(id, lbl) => {
+                                ((*id).to_string(), lbl.clone())
+                            }
+                            AndroidOcrJobTarget::Tier(id, lbl) => {
+                                (format!("tier:{id}"), lbl.clone())
+                            }
+                        };
+                        *dl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((active_key, rx));
+                        let msg_ok =
+                            app.t_or("settings.ocrPackInstalled", "Installed OCR pack: {pack}.");
+                        let msg_err = app.t_or(
+                            "settings.ocrPackInstallFailed",
+                            "OCR pack download failed: {error}",
+                        );
+                        std::thread::spawn(move || {
+                            let res = match target {
+                                AndroidOcrJobTarget::Script(id, _) => {
+                                    crate::android_ocr::download_pack(id)
+                                }
+                                AndroidOcrJobTarget::Tier(id, _) => {
+                                    crate::android_ocr::download_tier_pack(id)
+                                }
+                            };
+                            let out = match res {
+                                Ok(()) => Ok(msg_ok.replace("{pack}", &pack_label)),
+                                Err(e) => Err(msg_err.replace("{error}", &e)),
+                            };
+                            let _ = tx.send(out);
+                        });
+                        ui.ctx().request_repaint_after_secs(0.15);
+                    } else if let Some(target) = delete_target {
+                        let (tx, rx) = mpsc::channel();
+                        *del_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                        let pack_label = match &target {
+                            AndroidOcrJobTarget::Script(_, lbl)
+                            | AndroidOcrJobTarget::Tier(_, lbl) => lbl.clone(),
+                        };
+                        let msg_ok =
+                            app.t_or("settings.ocrPackDeleted", "Deleted OCR pack: {pack}.");
+                        let msg_err = app.t_or(
+                            "settings.ocrPackDeleteFailed",
+                            "Could not delete OCR pack: {error}",
+                        );
+                        std::thread::spawn(move || {
+                            let res = match target {
+                                AndroidOcrJobTarget::Script(id, _) => {
+                                    crate::android_ocr::delete_pack(id)
+                                }
+                                AndroidOcrJobTarget::Tier(id, _) => {
+                                    crate::android_ocr::delete_tier_pack(id)
+                                }
+                            };
+                            let out = match res {
+                                Ok(()) => Ok(msg_ok.replace("{pack}", &pack_label)),
+                                Err(e) => Err(msg_err.replace("{error}", &e)),
+                            };
+                            let _ = tx.send(out);
+                        });
+                        ui.ctx().request_repaint_after_secs(0.15);
                     }
                 },
             );
@@ -4448,13 +5909,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ui,
                     tokens,
                     app.t("settings.dataFolderPath").replace("{path}", &path),
-                );
-                #[cfg(not(target_os = "android"))]
-                muted_note(
-                    ui,
-                    tokens,
-                    app.t("settings.ocrEngine")
-                        .replace("{status}", &crate::import_formats::detected_ocr_status()),
                 );
                 muted_note(
                     ui,
@@ -4790,6 +6244,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         *armed = false;
                         drop(armed);
                         app.data.prefs.reset_to_defaults_preserving_user_state();
+                        crate::app::sync_ocr_runtime_prefs(&app.data.prefs);
                         app.last_applied_theme = None;
                         app.reload_locale();
                         app.reader.show_word_panel = app.data.prefs.reader_word_panel_visible;

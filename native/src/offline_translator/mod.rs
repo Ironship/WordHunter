@@ -1,6 +1,9 @@
-//! Offline CTranslate2 / Argos translation engine (desktop only).
-//! Shares `<data_dir>/argos-packages` 1:1 with classic Tauri.
+//! Offline translation engines:
+//! - Desktop: CTranslate2 / Argos (shares `<data_dir>/argos-packages` 1:1 with classic Tauri)
+//! - Android: Mozilla Firefox Translations / Bergamot (`slimt-sys`, `<filesDir>/bergamot-models`)
 
+#[cfg(target_os = "android")]
+pub(crate) mod bergamot;
 #[cfg(not(target_os = "android"))]
 pub(crate) mod bpe;
 #[cfg(not(target_os = "android"))]
@@ -24,11 +27,10 @@ pub struct AvailablePack {
     pub to: String,
 }
 
-#[cfg(not(target_os = "android"))]
 static PACKS_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<Vec<InstalledPack>>>> =
     std::sync::OnceLock::new();
 
-/// Normalize language codes for Argos/CTranslate2 (shared across lookup, install, delete, translate).
+/// Normalize language codes for offline translation (shared across lookup, install, delete, translate).
 pub fn norm_argos_lang(code: &str) -> String {
     let lower = code.trim().replace('_', "-").to_ascii_lowercase();
     match lower.as_str() {
@@ -39,9 +41,26 @@ pub fn norm_argos_lang(code: &str) -> String {
 }
 
 pub fn invalidate_packs_cache() {
-    #[cfg(not(target_os = "android"))]
     if let Some(m) = PACKS_CACHE.get() {
         *m.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Release loaded in-memory translation models (called on Android memory trim).
+pub fn evict_cached_models() {
+    #[cfg(target_os = "android")]
+    bergamot::evict_cached_models();
+}
+
+/// Human-readable name of the active offline translation engine.
+pub fn engine_display_name() -> &'static str {
+    #[cfg(target_os = "android")]
+    {
+        "Bergamot"
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        "Argos"
     }
 }
 
@@ -51,8 +70,8 @@ pub fn translate_pair(text: &str, from: &str, to: &str) -> Result<String, String
 }
 
 #[cfg(target_os = "android")]
-pub fn translate_pair(_text: &str, _from: &str, _to: &str) -> Result<String, String> {
-    Err("Offline CTranslate2 translator is desktop-only in this build.".to_string())
+pub fn translate_pair(text: &str, from: &str, to: &str) -> Result<String, String> {
+    bergamot::translate_pair(text, from, to)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -65,24 +84,20 @@ pub fn run_worker() -> i32 {
     2
 }
 
-#[cfg(not(target_os = "android"))]
 pub fn installed_packs() -> Vec<InstalledPack> {
     let slot = PACKS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(cached) = g.as_ref() {
         return cached.clone();
     }
+    #[cfg(not(target_os = "android"))]
     let fresh = models::native_ct2_models();
+    #[cfg(target_os = "android")]
+    let fresh = bergamot::installed_packs();
     *g = Some(fresh.clone());
     fresh
 }
 
-#[cfg(target_os = "android")]
-pub fn installed_packs() -> Vec<InstalledPack> {
-    Vec::new()
-}
-
-#[cfg(not(target_os = "android"))]
 pub fn has_pack_or_pivot(from: &str, to: &str) -> bool {
     let from = norm_argos_lang(from);
     let to = norm_argos_lang(to);
@@ -95,17 +110,16 @@ pub fn has_pack_or_pivot(from: &str, to: &str) -> bool {
     let packs = installed_packs();
     let has = |f: &str, t: &str| packs.iter().any(|p| p.from == f && p.to == t);
     let has_with_pb = |f: &str, t: &str| {
-        has(f, t) || (f == "pt" && has("pb", t)) || (t == "pt" && has(f, "pb"))
+        has(f, t)
+            || (f == "pt" && has("pb", t))
+            || (f == "pb" && has("pt", t))
+            || (t == "pt" && has(f, "pb"))
+            || (t == "pb" && has(f, "pt"))
     };
     if has_with_pb(&from, &to) {
         return true;
     }
     from != "en" && to != "en" && has_with_pb(&from, "en") && has_with_pb("en", &to)
-}
-
-#[cfg(target_os = "android")]
-pub fn has_pack_or_pivot(_from: &str, _to: &str) -> bool {
-    false
 }
 
 #[cfg(not(target_os = "android"))]
@@ -124,7 +138,7 @@ pub fn available_packs() -> Result<Vec<AvailablePack>, String> {
 
 #[cfg(target_os = "android")]
 pub fn available_packs() -> Result<Vec<AvailablePack>, String> {
-    Err("Offline CTranslate2 packs are desktop-only in this build.".to_string())
+    bergamot::available_packs()
 }
 
 #[cfg(not(target_os = "android"))]
@@ -139,8 +153,14 @@ pub fn install_pair(from: &str, to: &str) -> Result<bool, String> {
 }
 
 #[cfg(target_os = "android")]
-pub fn install_pair(_from: &str, _to: &str) -> Result<bool, String> {
-    Err("Offline CTranslate2 packs are desktop-only in this build.".to_string())
+pub fn install_pair(from: &str, to: &str) -> Result<bool, String> {
+    let from = norm_argos_lang(from);
+    let to = norm_argos_lang(to);
+    let res = bergamot::install_pair(&from, &to);
+    if matches!(res, Ok(true)) {
+        invalidate_packs_cache();
+    }
+    res
 }
 
 #[cfg(not(target_os = "android"))]
@@ -158,6 +178,8 @@ pub fn delete_pack(from: &str, to: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "android")]
-pub fn delete_pack(_from: &str, _to: &str) -> Result<(), String> {
-    Err("Offline CTranslate2 packs are desktop-only in this build.".to_string())
+pub fn delete_pack(from: &str, to: &str) -> Result<(), String> {
+    let from = norm_argos_lang(from);
+    let to = norm_argos_lang(to);
+    bergamot::delete_pack(&from, &to)
 }

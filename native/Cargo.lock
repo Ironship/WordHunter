@@ -2732,6 +2732,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mnn-sys-lite"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "cmake",
+ "flate2",
+ "libc",
+ "sha2",
+ "tar",
+ "ureq 2.8.0",
+]
+
+[[package]]
 name = "moxcms"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4452,6 +4465,18 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "slimt-sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "cmake",
+ "flate2",
+ "sha2",
+ "tar",
+ "ureq 2.8.0",
+]
 
 [[package]]
 name = "slotmap"
@@ -6253,8 +6278,10 @@ dependencies = [
  "edge-tts-rust",
  "eframe",
  "encoding_rs",
+ "flate2",
  "image",
  "jni 0.22.5",
+ "mnn-sys-lite",
  "pdf-extract",
  "pollster 1.0.3",
  "regex",
@@ -6266,6 +6293,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2",
+ "slimt-sys",
  "tempfile",
  "tokio",
  "unicode-normalization",

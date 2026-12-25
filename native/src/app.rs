@@ -2136,6 +2136,22 @@ pub fn resolve_selected_text_for_lang(data: &AppData, lang: &str) -> Option<Stri
         })
 }
 
+pub fn sync_ocr_runtime_prefs(prefs: &crate::model::Prefs) {
+    crate::android_ocr::set_runtime_config(
+        &prefs.ocr_model_tier,
+        &prefs.ocr_quality,
+        !prefs.offline_only && prefs.ocr_auto_download,
+    );
+    crate::import_formats::set_desktop_ocr_config(crate::import_formats::DesktopOcrRuntimeConfig {
+        model_tier: prefs.ocr_model_tier.clone(),
+        quality: prefs.ocr_quality.clone(),
+        device: prefs.ocr_device.clone(),
+        angle: prefs.ocr_angle,
+        layout: prefs.ocr_layout,
+        engine: prefs.ocr_engine.clone(),
+    });
+}
+
 impl WordHunterApp {
     pub fn new() -> Self {
         let store = Store::new();
@@ -2146,6 +2162,7 @@ impl WordHunterApp {
                 (crate::model::seed_data(), Some(e))
             }
         };
+        sync_ocr_runtime_prefs(&data.prefs);
         let ui_state = store.load_ui_state();
         let strings = load_strings(&data.prefs.locale);
         let show_onboarding = cfg!(target_os = "android") && !data.prefs.language_onboarding_done;
@@ -3051,6 +3068,7 @@ impl WordHunterApp {
         match self.store.load() {
             Ok(data) => {
                 self.data = data;
+                sync_ocr_runtime_prefs(&self.data.prefs);
                 self.ui_state = self.store.load_ui_state();
                 crate::views::settings::clear_all_drafts();
                 self.load_error = None;
@@ -3069,6 +3087,7 @@ impl WordHunterApp {
     pub fn notify_data_replaced(&mut self) {
         self.reset_epoch = self.reset_epoch.wrapping_add(1).max(1);
         self.bump_data_rev();
+        sync_ocr_runtime_prefs(&self.data.prefs);
         crate::views::settings::clear_all_drafts();
         self.selected_word_key = None;
         self.reader.clear_selection_and_caches();
@@ -4650,62 +4669,86 @@ impl eframe::App for WordHunterApp {
                 } else {
                     0.0
                 };
-                let scrim = egui::Area::new(egui::Id::unique("pocket-drawer-scrim"))
+                let (safe_top_d, safe_bot_d, safe_left_d, _, _) = self.safe_insets;
+                let drawer_outer_w = (288.0 + safe_left_d).min((screen.width() * 0.86).max(240.0));
+                let drawer_inner_w = (drawer_outer_w - 24.0 - safe_left_d).max(180.0);
+                let drawer_x = screen.min.x - drawer_outer_w * (1.0 - drawer_t) + drag_dx;
+                let drawer_rect = egui::Rect::from_min_size(
+                    egui::pos2(drawer_x, screen.min.y),
+                    egui::vec2(drawer_outer_w, screen.height()),
+                );
+                let scrim_left = drawer_rect.max.x.clamp(screen.min.x, screen.max.x);
+                let scrim_rect = egui::Rect::from_min_max(
+                    egui::pos2(scrim_left, screen.min.y),
+                    screen.max,
+                );
+                // Render scrim and drawer inside ONE Area layer with disjoint rects so the
+                // scrim can never jump above the drawer in egui's Foreground Z-order, never
+                // dims the menu items, and never steals taps from navigation buttons.
+                let overlay = egui::Area::new(egui::Id::unique("pocket-drawer-overlay"))
                     .fixed_pos(screen.min)
                     .constrain(false)
                     .order(egui::Order::Foreground)
+                    .interactable(self.sidebar_open)
                     .movable(false)
                     .show(&ctx, |ui| {
-                        let (sr, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                        ui.painter().rect_filled(
-                            sr,
-                            egui::CornerRadius::ZERO,
-                            egui::Color32::from_black_alpha((125.0 * drawer_t).round() as u8),
-                        );
-                        resp.clicked()
-                    });
-                let (safe_top_d, safe_bot_d, safe_left_d, _, _) = self.safe_insets;
-                let drawer = egui::Area::new(egui::Id::unique("pocket-drawer"))
-                    .fixed_pos(egui::pos2(
-                        screen.min.x - 288.0 * (1.0 - drawer_t) + drag_dx,
-                        screen.min.y,
-                    ))
-                    .constrain(false)
-                    .order(egui::Order::Foreground)
-                    .movable(false)
-                    .sense(egui::Sense::click())
-                    .show(&ctx, |ui| {
-                        egui::Frame::new()
-                            .fill(if tokens.glass {
-                                let [r, g, b, a] = tokens.sidebar_bg.to_srgba_unmultiplied();
-                                egui::Color32::from_rgba_unmultiplied(r, g, b, a.max(210))
-                            } else {
-                                tokens.sidebar_bg
-                            })
-                            .stroke(if tokens.glass {
-                                egui::Stroke::new(
-                                    1.0,
-                                    egui::Color32::from_rgba_unmultiplied(190, 232, 255, 68),
-                                )
-                            } else {
-                                egui::Stroke::NONE
-                            })
-                            .inner_margin(egui::Margin {
-                                left: (12.0 + safe_left_d).round().clamp(0.0, 127.0) as i8,
-                                right: 12,
-                                top: (12.0 + safe_top_d).round().clamp(0.0, 127.0) as i8,
-                                bottom: (12.0 + safe_bot_d).round().clamp(0.0, 127.0) as i8,
-                            })
-                            .show(ui, |ui| {
-                                ui.set_width(264.0);
-                                ui.set_height(
-                                    (screen.height() - 24.0 - safe_top_d - safe_bot_d).max(0.0),
+                        ui.set_clip_rect(screen);
+                        ui.set_min_size(screen.size());
+                        let mut scrim_clicked = false;
+                        if scrim_rect.width() > 0.5 {
+                            ui.painter().rect_filled(
+                                scrim_rect,
+                                egui::CornerRadius::ZERO,
+                                egui::Color32::from_black_alpha((135.0 * drawer_t).round() as u8),
+                            );
+                            if self.sidebar_open {
+                                let scrim_resp = ui.interact(
+                                    scrim_rect,
+                                    egui::Id::unique("pocket-drawer-scrim-hit"),
+                                    egui::Sense::click(),
                                 );
-                                egui::ScrollArea::vertical()
-                                    .id_salt("pocket-drawer-scroll")
-                                    .show(ui, |ui| self.sidebar_content(ui, &tokens, compact, 0.0, 0.0));
-                            })
+                                scrim_clicked = scrim_resp.clicked();
+                            }
+                        }
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(drawer_rect), |ui| {
+                            egui::Frame::new()
+                                .fill(if tokens.glass {
+                                    let [r, g, b, _] = tokens.sidebar_bg.to_srgba_unmultiplied();
+                                    egui::Color32::from_rgba_unmultiplied(r, g, b, 242)
+                                } else {
+                                    tokens.sidebar_bg
+                                })
+                                .stroke(if tokens.glass {
+                                    egui::Stroke::new(
+                                        1.0,
+                                        egui::Color32::from_rgba_unmultiplied(190, 232, 255, 68),
+                                    )
+                                } else {
+                                    egui::Stroke::NONE
+                                })
+                                .inner_margin(egui::Margin {
+                                    left: (12.0 + safe_left_d).round().clamp(0.0, 127.0) as i8,
+                                    right: 12,
+                                    top: (12.0 + safe_top_d).round().clamp(0.0, 127.0) as i8,
+                                    bottom: (12.0 + safe_bot_d).round().clamp(0.0, 127.0) as i8,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(drawer_inner_w);
+                                    ui.set_height(
+                                        (screen.height() - 24.0 - safe_top_d - safe_bot_d).max(0.0),
+                                    );
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("pocket-drawer-scroll")
+                                        .show(ui, |ui| {
+                                            self.sidebar_content(ui, &tokens, compact, 0.0, 0.0)
+                                        });
+                                });
+                        });
+                        scrim_clicked
                     });
+                if self.sidebar_open && !egui::Popup::is_any_open(&ctx) {
+                    ctx.move_to_top(overlay.response.layer_id);
+                }
                 if self.sidebar_open {
                     // Swipe left closes the open Pocket drawer (matches classic Android).
                     if self.gestures.horizontal_swipe_dir(screen, 48.0, 1.15, 150.0) == Some(1) {
@@ -4713,23 +4756,11 @@ impl eframe::App for WordHunterApp {
                         self.gestures.suppress_clicks(0.25);
                         self.sidebar_open = false;
                         ctx.request_repaint();
-                    } else if scrim.inner && !self.gestures.clicks_suppressed() {
+                    } else if overlay.inner
+                        && !egui::Popup::is_any_open(&ctx)
+                        && !self.gestures.clicks_suppressed()
+                    {
                         self.sidebar_open = false;
-                    } else {
-                        let drawer_rect = drawer.response.rect;
-                        let popup_open = egui::Popup::is_any_open(&ctx);
-                        let outside_press = !popup_open
-                            && !self.gestures.clicks_suppressed()
-                            && ctx.input(|i| {
-                                i.pointer.primary_pressed()
-                                    && i.pointer
-                                        .interact_pos()
-                                        .or_else(|| i.pointer.press_origin())
-                                        .map_or(false, |pos| !drawer_rect.contains(pos))
-                            });
-                        if outside_press {
-                            self.sidebar_open = false;
-                        }
                     }
                 }
             }
@@ -5475,6 +5506,7 @@ impl eframe::App for WordHunterApp {
                             self.data.prefs.ai_explanation_auto_trigger = false;
                             self.data.prefs.disable_update_check = true;
                             self.data.prefs.privacy_choice_made = true;
+                            sync_ocr_runtime_prefs(&self.data.prefs);
                             self.save();
                             let msg = self.privacy_offline_applied_msg();
                             self.set_status(msg);
@@ -5482,6 +5514,7 @@ impl eframe::App for WordHunterApp {
                         Some(2) => {
                             self.data.prefs.offline_only = false;
                             self.data.prefs.privacy_choice_made = true;
+                            sync_ocr_runtime_prefs(&self.data.prefs);
                             self.save();
                             let msg = self.t("toast.privacyOnlineConfirmed");
                             self.set_status(msg);

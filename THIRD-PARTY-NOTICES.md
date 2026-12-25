@@ -37,19 +37,24 @@ https://github.com/Ironship/WordHunter/tree/WordHunter1.2.9
 | --- | --- | --- |
 | CTranslate2 | 4.6.0, https://github.com/OpenNMT/CTranslate2/tree/v4.6.0 | MIT |
 | ctranslate2-rs bindings | Locked Rust packages and local patches | MIT; exact package notices are in `THIRD-PARTY-LICENSES.html` |
-| SentencePiece | 0.2.0 source used by `sentencepiece-sys` | Apache-2.0 |
-| paddle-ocr-rs | 0.6.1, https://github.com/mg-chao/paddle-ocr-rs | Apache-2.0 |
-| PaddleOCR | Model architecture and upstream project, https://github.com/PaddlePaddle/PaddleOCR | Apache-2.0 |
-| PP-OCR ONNX model files | Pinned archive `Paddle.OCR.V5.zip` from the paddle-ocr-rs release page | Distributed with attribution to paddle-ocr-rs and PaddleOCR. The exact archive checksum is recorded in the build scripts and Flatpak manifest. |
-| PP-OCRv5 recognizer models (latin/eslav/el) | RapidAI/RapidOCR v3.6.0 on ModelScope (SHA256-pinned in the prepare scripts) | Apache-2.0; upstream model project https://github.com/RapidAI/RapidOCR |
-| ONNX Runtime | 1.22.0 | MIT; upstream third-party notices: https://github.com/microsoft/onnxruntime/blob/v1.22.0/ThirdPartyNotices.txt |
-| Dawn WebGPU runtime | bundled with ONNX Runtime 1.22.0 WebGPU | BSD-3-Clause; https://dawn.googlesource.com/dawn/+/refs/heads/main/LICENSE |
+| slimt (Mozilla / Bergamot) | Pinned commit `fdc0f987` (with SentencePiece, ruy, cpuinfo) for Android offline translation, https://github.com/DavidVentura/slimt | MPL-2.0 / Apache-2.0 / MIT |
+| SentencePiece | 0.2.0 / BrowserMT source used by `sentencepiece-sys` and `slimt-sys` | Apache-2.0 |
+| oar-ocr | 0.12.0, https://github.com/GreatV/oar-ocr | Apache-2.0 |
+| MNN | 3.6.2, https://github.com/alibaba/MNN/tree/3.6.2 (Android on-device OCR runtime) | Apache-2.0 |
+| PaddleOCR | Model architecture and upstream project (PP-OCRv5 / PP-OCRv6 / PP-DocLayoutV4), https://github.com/PaddlePaddle/PaddleOCR | Apache-2.0 |
+| PP-OCRv6 & Metrika Cyrillic ONNX models | Bundled `PP-OCRv6_small` (PaddlePaddle/Hugging Face) + Metrika Cyrillic (`metrika-labs`) + optional `PP-OCRv6_medium` / `PP-DocLayoutV4` downloads (SHA-256-pinned) | Apache-2.0 |
+| PP-OCRv5 & PP-OCRv6 MNN models (Android) | On-demand SHA-256-verified `.mnn` packs for Android Pocket (RapidOCR / PaddleOCR) | Apache-2.0 |
+| PP-OCRv5 Greek recognizer (`el`) | RapidAI/RapidOCR v3.6.0 on ModelScope (SHA-256-pinned in the prepare scripts) | Apache-2.0; upstream model project https://github.com/RapidAI/RapidOCR |
+| ONNX Runtime | Bundled via `ort` 2.0.0-rc.15 (`oar-ocr`) | MIT; upstream third-party notices: https://github.com/microsoft/onnxruntime/blob/main/ThirdPartyNotices.txt |
+| Dawn WebGPU runtime | Bundled with ONNX Runtime WebGPU on Linux | BSD-3-Clause; https://dawn.googlesource.com/dawn/+/refs/heads/main/LICENSE |
 | PDFium | Chromium build 7920 from pdfium-binaries | BSD-3-Clause for PDFium plus licenses of its bundled third-party components; source notice: https://pdfium.googlesource.com/pdfium/+/refs/heads/main/LICENSE |
 | DirectML | Windows OCR execution provider | Microsoft Software License Terms for DirectML; https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4/license |
 
 The model and native-runtime URLs and SHA-256 checksums used for release builds
 are pinned in `src-tauri/ocr-runtime/prepare-runtime.ps1`,
-`scripts/build-linux-native.sh`, and `com.wordhunter.app.yml`.
+`src-tauri/ocr-runtime/prepare-runtime.sh`, `native/src/desktop_ocr_models.rs`,
+`native/src/android_ocr.rs`, `scripts/build-linux-native.sh`, and
+`com.wordhunter.app.yml`.
 
 ## Linux Packaging Tools
 

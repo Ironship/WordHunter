@@ -352,6 +352,43 @@ pub fn argos_packages_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+fn app_data_root_dir() -> PathBuf {
+    let base = data_file_path();
+    base.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_production_dir)
+}
+
+/// Directory holding downloaded on-device/optional OCR models (`<data_dir>/ocr-models`).
+#[allow(dead_code)]
+pub fn ocr_models_dir() -> Result<PathBuf, String> {
+    let dir = app_data_root_dir().join("ocr-models");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+/// Directory holding downloaded Android on-device OCR models (`<filesDir>/ocr-models`).
+#[allow(dead_code)]
+pub fn android_ocr_models_dir() -> Result<PathBuf, String> {
+    ocr_models_dir()
+}
+
+/// Directory holding optional desktop OCR models (`<data_dir>/ocr-models`).
+#[allow(dead_code)]
+pub fn desktop_ocr_models_dir() -> Result<PathBuf, String> {
+    ocr_models_dir()
+}
+
+/// Directory holding downloaded Android Mozilla Firefox Translations / Bergamot models
+/// (`<filesDir>/bergamot-models`).
+#[allow(dead_code)]
+pub fn android_bergamot_models_dir() -> Result<PathBuf, String> {
+    let dir = app_data_root_dir().join("bergamot-models");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
 pub fn store_diagnostics() -> StoreDiagnostics {
     diagnostics_lock().clone()
 }
@@ -2146,6 +2183,13 @@ fn hash_prefs(prefs: &crate::model::Prefs) -> u64 {
     prefs.tts_custom_api_key.hash(&mut h);
     prefs.tts_custom_model.hash(&mut h);
     prefs.tts_custom_voice.hash(&mut h);
+    prefs.ocr_model_tier.hash(&mut h);
+    prefs.ocr_quality.hash(&mut h);
+    prefs.ocr_device.hash(&mut h);
+    prefs.ocr_angle.hash(&mut h);
+    prefs.ocr_layout.hash(&mut h);
+    prefs.ocr_engine.hash(&mut h);
+    prefs.ocr_auto_download.hash(&mut h);
     if let Some(cache) = &prefs.ai_explanation_models_cache {
         hash_yaml_value_fast(cache).hash(&mut h);
     }
@@ -3313,6 +3357,56 @@ fn parse_records_dir_full(
             "ttsCustomEndpoint" => match value.as_str() {
                 Some(s) => {
                     data.prefs.tts_custom_endpoint = s.to_string();
+                    true
+                }
+                None => false,
+            },
+            "ocrModelTier" => match value.as_str() {
+                Some(s) if !s.trim().is_empty() => {
+                    data.prefs.ocr_model_tier =
+                        crate::model::normalize_ocr_model_tier(s).to_string();
+                    true
+                }
+                _ => false,
+            },
+            "ocrQuality" => match value.as_str() {
+                Some(s) if !s.trim().is_empty() => {
+                    data.prefs.ocr_quality = crate::model::normalize_ocr_quality(s).to_string();
+                    true
+                }
+                _ => false,
+            },
+            "ocrDevice" => match value.as_str() {
+                Some(s) if !s.trim().is_empty() => {
+                    data.prefs.ocr_device = crate::model::normalize_ocr_device(s).to_string();
+                    true
+                }
+                _ => false,
+            },
+            "ocrAngle" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.ocr_angle = b;
+                    true
+                }
+                None => false,
+            },
+            "ocrLayout" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.ocr_layout = b;
+                    true
+                }
+                None => false,
+            },
+            "ocrEngine" => match value.as_str() {
+                Some(s) if !s.trim().is_empty() => {
+                    data.prefs.ocr_engine = crate::model::normalize_ocr_engine(s).to_string();
+                    true
+                }
+                _ => false,
+            },
+            "ocrAutoDownload" => match ybool(value) {
+                Some(b) => {
+                    data.prefs.ocr_auto_download = b;
                     true
                 }
                 None => false,
@@ -4932,6 +5026,13 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
         ("ttsCustomApiKey", prefs.tts_custom_api_key.clone().into()),
         ("ttsCustomModel", prefs.tts_custom_model.clone().into()),
         ("ttsCustomVoice", prefs.tts_custom_voice.clone().into()),
+        ("ocrModelTier", prefs.ocr_model_tier.clone().into()),
+        ("ocrQuality", prefs.ocr_quality.clone().into()),
+        ("ocrDevice", prefs.ocr_device.clone().into()),
+        ("ocrAngle", prefs.ocr_angle.into()),
+        ("ocrLayout", prefs.ocr_layout.into()),
+        ("ocrEngine", prefs.ocr_engine.clone().into()),
+        ("ocrAutoDownload", prefs.ocr_auto_download.into()),
         ("readerBookmarks", reader_bookmarks),
     ];
     if let Some(cache) = &prefs.ai_explanation_models_cache {

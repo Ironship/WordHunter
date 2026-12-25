@@ -1702,8 +1702,8 @@ pub fn pdf_text_or_ocr(path: &Path, lang: &str) -> Result<String, String> {
 // (Paddle JSON words/lines, tesseract TSV) for the reader overlay.
 
 #[cfg(not(target_os = "android"))]
-const OCR_TOOLS_NOT_FOUND: &str = "OCR tools not found: install poppler-utils \
-     (pdftoppm) and tesseract-ocr (desktop app bundles its own OCR)";
+const OCR_TOOLS_NOT_FOUND: &str = "OCR runtime not found: bundled PaddleOCR v6 (oar-ocr) \
+     runner is missing and fallback system tools (tesseract-ocr, poppler-utils) were not found";
 
 /// OCR a scanned/image-only PDF to plain text (pages joined with
 /// [`PDF_PAGE_SEPARATOR`], blank pages kept empty so page numbers align).
@@ -1714,49 +1714,183 @@ const OCR_TOOLS_NOT_FOUND: &str = "OCR tools not found: install poppler-utils \
 /// it for both tools). Errors with [`OCR_TOOLS_NOT_FOUND`] when neither
 /// is available.
 /// Cancel flag polled by active OCR child processes every 50 ms.
-#[cfg(not(target_os = "android"))]
 static OCR_CANCEL_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 pub fn cancel_active_ocr() {
-    #[cfg(not(target_os = "android"))]
     OCR_CANCEL_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
 }
 
-#[cfg(not(target_os = "android"))]
+pub(crate) fn is_ocr_cancelled() -> bool {
+    OCR_CANCEL_REQUESTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn reset_ocr_cancel() {
     OCR_CANCEL_REQUESTED.store(false, std::sync::atomic::Ordering::Release);
 }
 
-/// Human-readable status of the detected desktop OCR engine(s).
+/// Runtime configuration for desktop OCR (mirrored from `Prefs` so background
+/// OCR import workers always read the latest user settings).
+#[derive(Clone, Debug)]
+pub struct DesktopOcrRuntimeConfig {
+    pub model_tier: String,
+    pub quality: String,
+    pub device: String,
+    pub angle: bool,
+    pub layout: bool,
+    pub engine: String,
+}
+
+impl Default for DesktopOcrRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            model_tier: "small".to_string(),
+            quality: "balanced".to_string(),
+            device: "auto".to_string(),
+            angle: false,
+            layout: false,
+            engine: "auto".to_string(),
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+static DESKTOP_OCR_CONFIG: std::sync::OnceLock<std::sync::Mutex<DesktopOcrRuntimeConfig>> =
+    std::sync::OnceLock::new();
+
+#[cfg(not(target_os = "android"))]
+fn desktop_ocr_config() -> DesktopOcrRuntimeConfig {
+    DESKTOP_OCR_CONFIG
+        .get_or_init(|| std::sync::Mutex::new(DesktopOcrRuntimeConfig::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Update the active desktop OCR runtime settings (no-op on Android).
+pub fn set_desktop_ocr_config(cfg: DesktopOcrRuntimeConfig) {
+    #[cfg(not(target_os = "android"))]
+    {
+        let normalized = DesktopOcrRuntimeConfig {
+            model_tier: crate::model::normalize_ocr_model_tier(&cfg.model_tier).to_string(),
+            quality: crate::model::normalize_ocr_quality(&cfg.quality).to_string(),
+            device: crate::model::normalize_ocr_device(&cfg.device).to_string(),
+            angle: cfg.angle,
+            layout: cfg.layout,
+            engine: crate::model::normalize_ocr_engine(&cfg.engine).to_string(),
+        };
+        let slot = DESKTOP_OCR_CONFIG
+            .get_or_init(|| std::sync::Mutex::new(DesktopOcrRuntimeConfig::default()));
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = normalized;
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = cfg;
+    }
+}
+
+/// Human-readable status of the detected OCR engine(s).
 pub fn detected_ocr_status() -> String {
     #[cfg(target_os = "android")]
     {
-        return "Desktop only (PaddleOCR / Tesseract)".to_string();
+        return crate::android_ocr::status_label();
     }
     #[cfg(not(target_os = "android"))]
     {
-        if let Some(p) = find_paddle_runner() {
-            return format!("PaddleOCR bundled ({})", p.display());
+        let cfg = desktop_ocr_config();
+        static HAS_TESSERACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static HAS_PDFTOPPM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let has_tesseract = || *HAS_TESSERACT.get_or_init(tesseract_available);
+        let has_pdftoppm = || *HAS_PDFTOPPM.get_or_init(pdftoppm_available);
+
+        if cfg.engine == "tesseract" && has_tesseract() {
+            return if has_pdftoppm() {
+                "Tesseract + pdftoppm (system PATH)".to_string()
+            } else {
+                "Tesseract (system PATH)".to_string()
+            };
         }
-        if tesseract_available() && pdftoppm_available() {
+        if find_paddle_runner().is_some() {
+            let use_medium = cfg.model_tier == "medium"
+                && crate::desktop_ocr_models::is_pack_installed("v6_medium");
+            let tier_label = if use_medium {
+                "PP-OCRv6 Medium"
+            } else {
+                "PP-OCRv6 Small"
+            };
+            let has_layout =
+                cfg.layout && crate::desktop_ocr_models::is_pack_installed("doclayout_v4");
+            return if has_layout {
+                format!("{tier_label} + DocLayoutV4")
+            } else {
+                tier_label.to_string()
+            };
+        }
+        if has_tesseract() && has_pdftoppm() {
             return "Tesseract + pdftoppm (system PATH)".to_string();
+        }
+        if has_tesseract() {
+            return "Tesseract (system PATH)".to_string();
         }
         "No OCR engine found".to_string()
     }
 }
 
-#[cfg(not(target_os = "android"))]
 struct OcrCancelGuard;
-#[cfg(not(target_os = "android"))]
 impl Drop for OcrCancelGuard {
     fn drop(&mut self) {
         reset_ocr_cancel();
     }
 }
 
+#[cfg(not(target_os = "android"))]
+fn run_tesseract_pdf_import(
+    path: &Path,
+    lang: &str,
+) -> Result<(String, Vec<PdfOcrPage>, String), String> {
+    let pages = tesseract_pdf_pages(path, lang)?;
+    let text = pages
+        .iter()
+        .map(|page| page.text.clone())
+        .collect::<Vec<_>>()
+        .join(PDF_PAGE_SEPARATOR);
+    if text.trim().is_empty() {
+        return Err("OCR did not find readable text in this PDF".to_string());
+    }
+    Ok((text, pages, "tesseract".to_string()))
+}
+
+#[cfg(not(target_os = "android"))]
+fn run_tesseract_image_import(
+    path: &Path,
+    lang: &str,
+) -> Result<(String, Vec<PdfOcrPage>, String), String> {
+    let bin = tesseract_bin();
+    let text = tesseract_image_text(&bin, path, lang)?;
+    if OCR_CANCEL_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("OCR cancelled.".to_string());
+    }
+    let (words, width, height) =
+        tesseract_image_geometry(&bin, path, lang).unwrap_or_else(|| (Vec::new(), 0.0, 0.0));
+    if OCR_CANCEL_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("OCR cancelled.".to_string());
+    }
+    let page = PdfOcrPage {
+        image_name: String::new(),
+        width,
+        height,
+        text: text.clone(),
+        corrected_text: None,
+        words,
+        lines: Vec::new(),
+        bounds_version: String::new(),
+    };
+    Ok((text, vec![page], "tesseract".to_string()))
+}
+
 /// Desktop only: prefers bundled PaddleOCR runner (`wordhunter-paddleocr`),
-/// falling back to system pdftoppm + tesseract on non-cancel errors.
+/// falling back to system pdftoppm + tesseract on non-cancel errors (or trying
+/// Tesseract first when `cfg.engine == "tesseract"`).
 #[cfg(not(target_os = "android"))]
 pub fn pdf_ocr_import(
     path: &Path,
@@ -1764,7 +1898,18 @@ pub fn pdf_ocr_import(
 ) -> Result<(String, Vec<PdfOcrPage>, String), String> {
     reset_ocr_cancel();
     let _guard = OcrCancelGuard;
-    let mut paddle_err: Option<String> = None;
+    let cfg = desktop_ocr_config();
+    let prefer_tesseract = cfg.engine == "tesseract";
+    let mut primary_err: Option<String> = None;
+
+    if prefer_tesseract && tesseract_available() && pdftoppm_available() {
+        match run_tesseract_pdf_import(path, lang) {
+            Ok(result) => return Ok(result),
+            Err(e) if e == "OCR cancelled." => return Err(e),
+            Err(e) => primary_err = Some(e),
+        }
+    }
+
     if let Some(runner) = find_paddle_runner() {
         match run_paddle_runner(&runner, path, 0, lang) {
             Ok(pages) => {
@@ -1779,22 +1924,19 @@ pub fn pdf_ocr_import(
                 return Ok((text, pages, "paddleocr".to_string()));
             }
             Err(e) if e == "OCR cancelled." => return Err(e),
-            Err(e) => paddle_err = Some(e),
+            Err(e) => {
+                if primary_err.is_none() {
+                    primary_err = Some(e);
+                }
+            }
         }
     }
-    if tesseract_available() && pdftoppm_available() {
-        let pages = tesseract_pdf_pages(path, lang)?;
-        let text = pages
-            .iter()
-            .map(|page| page.text.clone())
-            .collect::<Vec<_>>()
-            .join(PDF_PAGE_SEPARATOR);
-        if text.trim().is_empty() {
-            return Err("OCR did not find readable text in this PDF".to_string());
-        }
-        return Ok((text, pages, "tesseract".to_string()));
+
+    if !prefer_tesseract && tesseract_available() && pdftoppm_available() {
+        return run_tesseract_pdf_import(path, lang);
     }
-    Err(paddle_err.unwrap_or_else(|| OCR_TOOLS_NOT_FOUND.to_string()))
+
+    Err(primary_err.unwrap_or_else(|| OCR_TOOLS_NOT_FOUND.to_string()))
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1803,7 +1945,8 @@ pub fn pdf_ocr_text(path: &Path, lang: &str) -> Result<String, String> {
 }
 
 /// OCR a single image (JPG/PNG/WebP) to plain text plus its word-box
-/// page. Prefers PaddleOCR runner, falling back to Tesseract on non-cancel error.
+/// page. Prefers PaddleOCR runner, falling back to Tesseract on non-cancel error
+/// (or trying Tesseract first when `cfg.engine == "tesseract"`).
 #[cfg(not(target_os = "android"))]
 pub fn image_ocr_import(
     path: &Path,
@@ -1811,7 +1954,18 @@ pub fn image_ocr_import(
 ) -> Result<(String, Vec<PdfOcrPage>, String), String> {
     reset_ocr_cancel();
     let _guard = OcrCancelGuard;
-    let mut paddle_err: Option<String> = None;
+    let cfg = desktop_ocr_config();
+    let prefer_tesseract = cfg.engine == "tesseract";
+    let mut primary_err: Option<String> = None;
+
+    if prefer_tesseract && tesseract_available() {
+        match run_tesseract_image_import(path, lang) {
+            Ok(result) => return Ok(result),
+            Err(e) if e == "OCR cancelled." => return Err(e),
+            Err(e) => primary_err = Some(e),
+        }
+    }
+
     if let Some(runner) = find_paddle_runner() {
         match run_paddle_runner(&runner, path, 1, lang) {
             Ok(pages) => {
@@ -1826,33 +1980,19 @@ pub fn image_ocr_import(
                 return Ok((text, pages, "paddleocr".to_string()));
             }
             Err(e) if e == "OCR cancelled." => return Err(e),
-            Err(e) => paddle_err = Some(e),
+            Err(e) => {
+                if primary_err.is_none() {
+                    primary_err = Some(e);
+                }
+            }
         }
     }
-    if tesseract_available() {
-        let bin = tesseract_bin();
-        let text = tesseract_image_text(&bin, path, lang)?;
-        if OCR_CANCEL_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
-            return Err("OCR cancelled.".to_string());
-        }
-        let (words, width, height) =
-            tesseract_image_geometry(&bin, path, lang).unwrap_or_else(|| (Vec::new(), 0.0, 0.0));
-        if OCR_CANCEL_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
-            return Err("OCR cancelled.".to_string());
-        }
-        let page = PdfOcrPage {
-            image_name: String::new(),
-            width,
-            height,
-            text: text.clone(),
-            corrected_text: None,
-            words,
-            lines: Vec::new(),
-            bounds_version: String::new(),
-        };
-        return Ok((text, vec![page], "tesseract".to_string()));
+
+    if !prefer_tesseract && tesseract_available() {
+        return run_tesseract_image_import(path, lang);
     }
-    Err(paddle_err.unwrap_or_else(|| OCR_TOOLS_NOT_FOUND.to_string()))
+
+    Err(primary_err.unwrap_or_else(|| OCR_TOOLS_NOT_FOUND.to_string()))
 }
 
 /// OCR a single image (JPG/PNG/WebP) to plain text. Desktop only; see
@@ -1862,46 +2002,103 @@ pub fn image_ocr_text(path: &Path, lang: &str) -> Result<String, String> {
     image_ocr_import(path, lang).map(|(text, _pages, _engine)| text)
 }
 
-/// OCR needs external desktop binaries the Android build cannot provide.
+/// On-device Android PDF OCR via `PdfRenderer` + MNN PP-OCRv5 Mobile FP16.
 #[cfg(target_os = "android")]
 pub fn pdf_ocr_import(
-    _path: &Path,
-    _lang: &str,
+    path: &Path,
+    lang: &str,
 ) -> Result<(String, Vec<PdfOcrPage>, String), String> {
-    Err("OCR is desktop-only in this build.".to_string())
+    reset_ocr_cancel();
+    let _guard = OcrCancelGuard;
+    crate::android_ocr::pdf_ocr_import_android(path, lang)
 }
 
-/// OCR needs external desktop binaries the Android build cannot provide.
+/// On-device Android PDF OCR returning plain text.
 #[cfg(target_os = "android")]
-pub fn pdf_ocr_text(_path: &Path, _lang: &str) -> Result<String, String> {
-    Err("OCR is desktop-only in this build.".to_string())
+pub fn pdf_ocr_text(path: &Path, lang: &str) -> Result<String, String> {
+    pdf_ocr_import(path, lang).map(|(text, _pages, _engine)| text)
 }
 
-/// OCR needs external desktop binaries the Android build cannot provide.
+/// On-device Android image OCR via MNN PP-OCRv5 Mobile FP16.
 #[cfg(target_os = "android")]
 pub fn image_ocr_import(
-    _path: &Path,
-    _lang: &str,
+    path: &Path,
+    lang: &str,
 ) -> Result<(String, Vec<PdfOcrPage>, String), String> {
-    Err("OCR is desktop-only in this build.".to_string())
+    reset_ocr_cancel();
+    let _guard = OcrCancelGuard;
+    crate::android_ocr::image_ocr_import_android(path, lang)
 }
 
-/// OCR needs external desktop binaries the Android build cannot provide.
+/// On-device Android image OCR returning plain text.
 #[cfg(target_os = "android")]
-pub fn image_ocr_text(_path: &Path, _lang: &str) -> Result<String, String> {
-    Err("OCR is desktop-only in this build.".to_string())
+pub fn image_ocr_text(path: &Path, lang: &str) -> Result<String, String> {
+    image_ocr_import(path, lang).map(|(text, _pages, _engine)| text)
 }
 
-/// Render one PDF page (`page_1based`) to PNG bytes at `dpi` via pdftoppm
-/// (desktop only; the reader shows it above the extracted text). The temp
-/// render directory (PNG, and any stray PPM) is deleted before returning.
+/// Render one PDF page (`page_1based`) to PNG bytes at `dpi`.
+/// Desktop prefers the bundled OCR runner's built-in PDFium `--render-page`
+/// fast path (zero `pdftoppm` dependency), falling back to system `pdftoppm`
+/// only when no runner exists or PDFium rendering fails.
 #[cfg(not(target_os = "android"))]
 pub fn render_pdf_page_png(pdf_path: &str, page_1based: u32, dpi: u32) -> Result<Vec<u8>, String> {
-    if !pdftoppm_available() {
-        return Err(OCR_TOOLS_NOT_FOUND.to_string());
-    }
     let tmp = TempDir::new("pdf-page")?;
-    render_pdf_page_png_inner(pdf_path, page_1based, dpi, tmp.path())
+    let mut runner_err: Option<String> = None;
+    if let Some(runner) = find_paddle_runner() {
+        let out_png = tmp.path().join("page.png");
+        match render_pdf_page_png_via_runner(&runner, pdf_path, page_1based, dpi, &out_png) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => runner_err = Some(err),
+        }
+    }
+    if pdftoppm_available() {
+        return render_pdf_page_png_inner(pdf_path, page_1based, dpi, tmp.path());
+    }
+    Err(runner_err.unwrap_or_else(|| OCR_TOOLS_NOT_FOUND.to_string()))
+}
+
+#[cfg(not(target_os = "android"))]
+fn render_pdf_page_png_via_runner(
+    runner: &Path,
+    pdf_path: &str,
+    page_1based: u32,
+    dpi: u32,
+    out_png: &Path,
+) -> Result<Vec<u8>, String> {
+    let mut command = Command::new(runner);
+    command
+        .arg("--render-page")
+        .arg(page_1based.to_string())
+        .arg("--dpi")
+        .arg(dpi.to_string())
+        .arg("--input")
+        .arg(pdf_path)
+        .arg("--out-png")
+        .arg(out_png);
+    if let Some(parent) = runner.parent() {
+        command.current_dir(parent);
+    }
+    let output = run_command_with_timeout(
+        &mut command,
+        "PaddleOCR PDF renderer",
+        60,
+        4 * 1024 * 1024,
+        None,
+    )
+    .map_err(|(_, msg)| msg)?;
+    if output.status != 0 {
+        return Err(tool_failure_buf("PaddleOCR PDF renderer", &output));
+    }
+    let bytes = std::fs::read(out_png).map_err(|e| {
+        format!(
+            "PaddleOCR PDF renderer did not produce {}: {e}",
+            out_png.display()
+        )
+    })?;
+    if bytes.is_empty() {
+        return Err("PaddleOCR PDF renderer wrote an empty PNG".to_string());
+    }
+    Ok(bytes)
 }
 
 /// Android page rendering via the platform `PdfRenderer` (JNI
@@ -2524,9 +2721,28 @@ fn find_paddle_runner() -> Option<PathBuf> {
                     .join("bin")
                     .join(name),
             );
+            candidates.push(
+                dir.join("..")
+                    .join("lib")
+                    .join("wordhunter-native")
+                    .join("ocr-runtime")
+                    .join("bin")
+                    .join(name),
+            );
+            candidates.push(
+                dir.join("..")
+                    .join("Resources")
+                    .join("ocr-runtime")
+                    .join("bin")
+                    .join(name),
+            );
             candidates.push(dir.join("ocr-runtime").join(name));
         }
     }
+    #[cfg(target_os = "linux")]
+    candidates.push(
+        PathBuf::from("/usr/lib/wordhunter-native/ocr-runtime/bin").join(name),
+    );
     candidates.push(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -2585,6 +2801,78 @@ fn run_paddle_runner(
 }
 
 #[cfg(not(target_os = "android"))]
+fn platform_gpu_provider() -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        Some("directml")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Some("webgpu")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some("coreml")
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Probe hardware OCR acceleration via `wordhunter-paddleocr --gpu-status`.
+/// Returns `(status, provider)` parsed from its JSON stdout.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn probe_paddle_gpu_status() -> Result<(String, String), String> {
+    let runner = find_paddle_runner().ok_or_else(|| OCR_TOOLS_NOT_FOUND.to_string())?;
+    let mut command = Command::new(&runner);
+    command.arg("--gpu-status");
+    if let Some(models_dir) = paddle_models_dir(&runner) {
+        command.arg("--models-dir").arg(models_dir);
+    }
+    if let Some(parent) = runner.parent() {
+        command.current_dir(parent);
+    }
+    let output = run_command_with_timeout(
+        &mut command,
+        "PaddleOCR GPU check",
+        30,
+        1024 * 1024,
+        None,
+    )
+    .map_err(|(not_found, msg)| {
+        if not_found {
+            format!("PaddleOCR runner not found: {}", runner.display())
+        } else {
+            msg
+        }
+    })?;
+    if output.status != 0 {
+        return Err(tool_failure_buf("PaddleOCR GPU check", &output));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json_line = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with('{'))
+        .unwrap_or_else(|| stdout.trim());
+    let parsed: serde_json::Value = serde_json::from_str(json_line)
+        .map_err(|e| format!("PaddleOCR GPU check returned invalid JSON: {e}"))?;
+    let status = parsed
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unavailable")
+        .to_string();
+    let provider = parsed
+        .get("provider")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("cpu")
+        .to_string();
+    Ok((status, provider))
+}
+
+#[cfg(not(target_os = "android"))]
 fn run_paddle_runner_inner(
     runner: &Path,
     input: &Path,
@@ -2597,10 +2885,34 @@ fn run_paddle_runner_inner(
     let json_path = tmp.join("ocr.json");
     let runner_lang = paddle_runner_lang(&ocr_lang_base(lang));
     let models_dir = paddle_models_dir(runner);
+    let extra_models_dir = crate::store::desktop_ocr_models_dir().ok();
+    let cfg = desktop_ocr_config();
+
+    let (render_width, ocr_max_side) = match cfg.quality.as_str() {
+        "fast" => (1280, 1280),
+        "high" => (2400, 2400),
+        _ => (1800, 1800),
+    };
+    let model_tier = if cfg.model_tier == "medium" {
+        "medium"
+    } else {
+        "small"
+    };
+    let devices: Vec<&'static str> = match cfg.device.as_str() {
+        "cpu" => vec!["cpu"],
+        "gpu" => {
+            let provider = platform_gpu_provider().ok_or_else(|| {
+                "GPU OCR acceleration is not available on this platform (switch OCR device to Auto or CPU)."
+                    .to_string()
+            })?;
+            vec![provider]
+        }
+        _ => vec!["auto", "cpu"],
+    };
 
     let mut accelerated_error = None;
-    for device in ["auto", "cpu"] {
-        if device == "cpu" {
+    for (attempt_idx, &device) in devices.iter().enumerate() {
+        if attempt_idx > 0 {
             // Clear the failed accelerated attempt's partial output, like
             // production's `reset_attempt_output`.
             let _ = std::fs::remove_file(&json_path);
@@ -2619,10 +2931,25 @@ fn run_paddle_runner_inner(
             .arg(&runner_lang)
             .arg("--max-pages")
             .arg(max_pages.to_string())
+            .arg("--render-width")
+            .arg(render_width.to_string())
+            .arg("--ocr-max-side")
+            .arg(ocr_max_side.to_string())
+            .arg("--model-tier")
+            .arg(model_tier)
             .arg("--device")
             .arg(device);
         if let Some(models_dir) = &models_dir {
             command.arg("--models-dir").arg(models_dir);
+        }
+        if let Some(extra_dir) = &extra_models_dir {
+            command.arg("--extra-models-dir").arg(extra_dir);
+        }
+        if cfg.angle {
+            command.arg("--angle");
+        }
+        if !cfg.layout {
+            command.arg("--no-layout");
         }
         if let Some(parent) = runner.parent() {
             command.current_dir(parent);
@@ -2641,11 +2968,18 @@ fn run_paddle_runner_inner(
             Err((false, msg)) => return Err(msg),
         };
         if output.status != 0 {
-            let error = format!(
-                "PaddleOCR runner failed (device {device}): {}",
-                tool_failure_buf("runner", &output)
-            );
-            if device == "auto" {
+            let error = if cfg.device == "gpu" {
+                format!(
+                    "GPU OCR ({device}) is unavailable or failed (switch OCR device to Auto or CPU to fall back to CPU): {}",
+                    tool_failure_buf("runner", &output)
+                )
+            } else {
+                format!(
+                    "PaddleOCR runner failed (device {device}): {}",
+                    tool_failure_buf("runner", &output)
+                )
+            };
+            if attempt_idx + 1 < devices.len() {
                 accelerated_error = Some(error);
                 continue;
             }
@@ -3824,20 +4158,73 @@ fn yt_scrape_video_info(id: &str) -> Result<YtVideoInfo, String> {
     Ok(yt_video_info_from_player_json(id, &player))
 }
 
-/// Pure-Rust Innertube `/youtubei/v1/player` fallback using the `ANDROID`
-/// client context when the desktop watch page omits caption tracks.
-fn yt_innertube_android_video_info(id: &str) -> Result<YtVideoInfo, String> {
+struct YtInnertubeClient {
+    name: &'static str,
+    version: &'static str,
+    client_id_header: &'static str,
+    user_agent: &'static str,
+    android_sdk: Option<u32>,
+    device_make: Option<&'static str>,
+    device_model: Option<&'static str>,
+    os_name: Option<&'static str>,
+    os_version: Option<&'static str>,
+}
+
+/// Active Innertube mobile clients that return directly downloadable timedtext
+/// caption URLs without the desktop `WEB` `exp=xpe` PO-token gate (which
+/// returns HTTP 200 with an empty body to unauthenticated GET requests).
+const YT_INNERTUBE_CLIENTS: &[YtInnertubeClient] = &[
+    YtInnertubeClient {
+        name: "ANDROID",
+        version: "20.10.38",
+        client_id_header: "3",
+        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+        android_sdk: Some(34),
+        device_make: None,
+        device_model: None,
+        os_name: None,
+        os_version: None,
+    },
+    YtInnertubeClient {
+        name: "IOS",
+        version: "20.10.4",
+        client_id_header: "5",
+        user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        android_sdk: None,
+        device_make: Some("Apple"),
+        device_model: Some("iPhone16,2"),
+        os_name: Some("iPhone"),
+        os_version: Some("18.3.2.22D82"),
+    },
+];
+
+fn yt_innertube_client_video_info(
+    id: &str,
+    client: &YtInnertubeClient,
+) -> Result<YtVideoInfo, String> {
     use std::io::Read as _;
+    let mut client_obj = serde_json::Map::new();
+    client_obj.insert("clientName".into(), serde_json::json!(client.name));
+    client_obj.insert("clientVersion".into(), serde_json::json!(client.version));
+    client_obj.insert("hl".into(), serde_json::json!("en"));
+    client_obj.insert("gl".into(), serde_json::json!("US"));
+    if let Some(sdk) = client.android_sdk {
+        client_obj.insert("androidSdkVersion".into(), serde_json::json!(sdk));
+    }
+    if let Some(make) = client.device_make {
+        client_obj.insert("deviceMake".into(), serde_json::json!(make));
+    }
+    if let Some(model) = client.device_model {
+        client_obj.insert("deviceModel".into(), serde_json::json!(model));
+    }
+    if let Some(os) = client.os_name {
+        client_obj.insert("osName".into(), serde_json::json!(os));
+    }
+    if let Some(os_ver) = client.os_version {
+        client_obj.insert("osVersion".into(), serde_json::json!(os_ver));
+    }
     let payload = serde_json::json!({
-        "context": {
-            "client": {
-                "clientName": "ANDROID",
-                "clientVersion": "19.09.37",
-                "androidSdkVersion": 30,
-                "hl": "en",
-                "gl": "US"
-            }
-        },
+        "context": { "client": serde_json::Value::Object(client_obj) },
         "videoId": id
     })
     .to_string();
@@ -3847,13 +4234,10 @@ fn yt_innertube_android_video_info(id: &str) -> Result<YtVideoInfo, String> {
     let response = agent
         .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
         .set("Content-Type", "application/json")
-        .set(
-            "User-Agent",
-            "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip",
-        )
+        .set("User-Agent", client.user_agent)
         .set("Accept-Language", "en-US,en;q=0.8")
-        .set("X-YouTube-Client-Name", "3")
-        .set("X-YouTube-Client-Version", "19.09.37")
+        .set("X-YouTube-Client-Name", client.client_id_header)
+        .set("X-YouTube-Client-Version", client.version)
         .send_string(&payload)
         .map_err(|e| e.to_string())?;
     let mut text = String::new();
@@ -3891,6 +4275,31 @@ fn yt_innertube_android_video_info(id: &str) -> Result<YtVideoInfo, String> {
         return Err(reason);
     }
     Ok(info)
+}
+
+/// Pure-Rust Innertube `/youtubei/v1/player` query cycling through supported
+/// mobile clients (`ANDROID`, `IOS`) until one returns caption tracks.
+fn yt_innertube_video_info(id: &str) -> Result<YtVideoInfo, String> {
+    let mut fallback_info: Option<YtVideoInfo> = None;
+    let mut last_err: Option<String> = None;
+    for client in YT_INNERTUBE_CLIENTS {
+        match yt_innertube_client_video_info(id, client) {
+            Ok(info) if !info.tracks.is_empty() => return Ok(info),
+            Ok(info) => {
+                if fallback_info.is_none() {
+                    fallback_info = Some(info);
+                }
+            }
+            Err(err) => {
+                last_err = Some(format!("{}: {err}", client.name));
+            }
+        }
+    }
+    if let Some(info) = fallback_info {
+        Ok(info)
+    } else {
+        Err(last_err.unwrap_or_else(|| "Video is unavailable".to_string()))
+    }
 }
 
 /// Caption URL with `fmt=vtt` (production `format_caption_url`):
@@ -4043,17 +4452,31 @@ fn is_safe_yt_track_lang(lang: &str) -> bool {
 }
 
 /// Direct caption download returning grouped text and timestamped cues.
+/// Tries `fmt=vtt` first, then falls back to the raw `base_url` (some mobile
+/// Innertube endpoints serve srv3/xml directly when `fmt=vtt` returns empty).
 fn yt_download_caption_direct(base_url: &str) -> Result<(String, Vec<SubtitleCue>), String> {
     if !is_safe_yt_caption_url(base_url) {
         return Err("Rejected unexpected YouTube caption URL host.".to_string());
     }
-    let raw = yt_fetch_text(&yt_format_caption_url(base_url), YT_MAX_CAPTION_BODY)?;
-    Ok(yt_caption_body_to_text_and_cues(&raw))
+    let formatted = yt_format_caption_url(base_url);
+    let raw = yt_fetch_text(&formatted, YT_MAX_CAPTION_BODY)?;
+    let parsed = yt_caption_body_to_text_and_cues(&raw);
+    if !parsed.0.trim().is_empty() || formatted == base_url {
+        return Ok(parsed);
+    }
+    if let Ok(raw_orig) = yt_fetch_text(base_url, YT_MAX_CAPTION_BODY) {
+        let parsed_orig = yt_caption_body_to_text_and_cues(&raw_orig);
+        if !parsed_orig.0.trim().is_empty() {
+            return Ok(parsed_orig);
+        }
+    }
+    Ok(parsed)
 }
 
-/// List the caption tracks for a YouTube URL (production
-/// `video_tracks`): the watch page first, then pure-Rust Innertube
-/// `ANDROID` player fallback, and finally `yt-dlp -J` on desktop.
+/// List the caption tracks for a YouTube URL: pure-Rust Innertube mobile
+/// clients (`ANDROID`, `IOS`) first (their timedtext URLs bypass the desktop
+/// `WEB` `exp=xpe` empty-body gate), then the watch page, and finally
+/// `yt-dlp -J` on desktop.
 pub fn youtube_video_tracks(url: &str) -> Result<YtVideoInfo, String> {
     let url = url.trim();
     if url.is_empty() {
@@ -4061,58 +4484,77 @@ pub fn youtube_video_tracks(url: &str) -> Result<YtVideoInfo, String> {
     }
     let video_id = yt_video_id_strict(url)
         .map_err(|_| "Enter a valid YouTube video URL or 11-character video ID.".to_string())?;
-    let (mut page, mut page_error): (Option<YtVideoInfo>, String) =
-        match yt_scrape_video_info(&video_id) {
-            Ok(info) if !info.tracks.is_empty() => return Ok(info),
-            Ok(info) => (Some(info), "the watch page lists no captions".to_string()),
-            Err(error) => (None, error),
-        };
-    let using_watch_override = std::env::var_os("WORDHUNTER_YOUTUBE_WATCH_BASE")
-        .is_some_and(|v| !v.is_empty());
+    let using_watch_override =
+        std::env::var_os("WORDHUNTER_YOUTUBE_WATCH_BASE").is_some_and(|v| !v.is_empty());
+
+    let mut fallback_info: Option<YtVideoInfo> = None;
+    let mut last_error = String::new();
+
     if !using_watch_override {
-        match yt_innertube_android_video_info(&video_id) {
-            Ok(mut it_info) if !it_info.tracks.is_empty() => {
-                if let Some(p) = &page {
-                    if it_info.title == "YouTube video" && p.title != "YouTube video" {
-                        it_info.title = p.title.clone();
-                    }
-                    if it_info.author.is_empty() && !p.author.is_empty() {
-                        it_info.author = p.author.clone();
-                    }
-                    if it_info.duration_secs.is_none() {
-                        it_info.duration_secs = p.duration_secs;
-                    }
-                }
-                return Ok(it_info);
+        match yt_innertube_video_info(&video_id) {
+            Ok(info) if !info.tracks.is_empty() => return Ok(info),
+            Ok(info) => {
+                fallback_info = Some(info);
+                last_error = "no captions listed for this video".to_string();
             }
-            Ok(it_info) => {
-                if page.is_none() {
-                    page = Some(it_info);
-                    page_error = "no captions listed for this video".to_string();
-                }
-            }
-            Err(it_err) => {
-                if page.is_none() {
-                    page_error = format!("{page_error}; innertube: {it_err}");
-                }
+            Err(err) => {
+                last_error = format!("innertube: {err}");
             }
         }
     }
+
+    match yt_scrape_video_info(&video_id) {
+        Ok(mut info) if !info.tracks.is_empty() => {
+            if let Some(prev) = &fallback_info {
+                if info.title == "YouTube video" && prev.title != "YouTube video" {
+                    info.title = prev.title.clone();
+                }
+                if info.author.is_empty() && !prev.author.is_empty() {
+                    info.author = prev.author.clone();
+                }
+                if info.duration_secs.is_none() {
+                    info.duration_secs = prev.duration_secs;
+                }
+            }
+            return Ok(info);
+        }
+        Ok(info) => {
+            if fallback_info.is_none() {
+                fallback_info = Some(info);
+            }
+            if last_error.is_empty() {
+                last_error = "the watch page lists no captions".to_string();
+            }
+        }
+        Err(error) => {
+            if last_error.is_empty() {
+                last_error = error;
+            } else {
+                last_error = format!("{last_error}; watch page: {error}");
+            }
+        }
+    }
+
     #[cfg(not(target_os = "android"))]
     {
         let canonical_url = yt_watch_url(&video_id);
-        return match (ytdlp_video_tracks(&canonical_url, Some(&video_id)), page) {
+        return match (
+            ytdlp_video_tracks(&canonical_url, Some(&video_id)),
+            fallback_info,
+        ) {
             (Ok(Some(found)), _) => Ok(found),
-            (Ok(None), Some(page)) => Ok(page),
-            (Ok(None), None) => Err(page_error),
-            (Err(error), _) => Err(format!("{page_error}; yt-dlp: {error}")),
+            (Ok(None), Some(info)) => Ok(info),
+            (Ok(None), None) => Err(last_error),
+            (Err(error), _) => Err(format!("{last_error}; yt-dlp: {error}")),
         };
     }
     #[cfg(target_os = "android")]
     {
-        match page {
+        match fallback_info {
             Some(p) => Ok(p),
-            None => Err(format!("Could not fetch YouTube captions directly: {page_error}")),
+            None => Err(format!(
+                "Could not fetch YouTube captions directly: {last_error}"
+            )),
         }
     }
 }
@@ -4184,7 +4626,7 @@ pub fn youtube_captions_with_cues(
     url: &str,
     track: &YtTrack,
 ) -> Result<(String, Vec<SubtitleCue>), String> {
-    let direct_error = if let Some(base_url) = &track.base_url {
+    let mut direct_error = if let Some(base_url) = &track.base_url {
         match yt_download_caption_direct(base_url) {
             Ok((text, cues)) if !text.trim().is_empty() => return Ok((text, cues)),
             Ok(_) => "caption track is empty".to_string(),
@@ -4193,6 +4635,42 @@ pub fn youtube_captions_with_cues(
     } else {
         "the track is only available through yt-dlp".to_string()
     };
+
+    // If the initial baseUrl came from an expired/exp=xpe WEB track or failed,
+    // retry via fresh Innertube mobile clients (`ANDROID`, `IOS`) before
+    // falling back to yt-dlp (desktop) or failing (Android).
+    let using_watch_override =
+        std::env::var_os("WORDHUNTER_YOUTUBE_WATCH_BASE").is_some_and(|v| !v.is_empty());
+    if !using_watch_override {
+        if let Some(video_id) = extract_youtube_video_id(url) {
+            for client in YT_INNERTUBE_CLIENTS {
+                let Ok(fresh_info) = yt_innertube_client_video_info(&video_id, client) else {
+                    continue;
+                };
+                if fresh_info.tracks.is_empty() {
+                    continue;
+                }
+                let matched = fresh_info
+                    .tracks
+                    .iter()
+                    .find(|t| {
+                        t.language.eq_ignore_ascii_case(&track.language) && t.auto == track.auto
+                    })
+                    .or_else(|| pick_best_youtube_track(&fresh_info.tracks, &track.language));
+                if let Some(fresh_url) = matched.and_then(|t| t.base_url.as_deref()) {
+                    if track.base_url.as_deref() == Some(fresh_url) {
+                        continue;
+                    }
+                    match yt_download_caption_direct(fresh_url) {
+                        Ok((text, cues)) if !text.trim().is_empty() => return Ok((text, cues)),
+                        Ok(_) => direct_error = "caption track is empty".to_string(),
+                        Err(err) => direct_error = err,
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(not(target_os = "android"))]
     {
         return youtube_captions_for_track_via_ytdlp(url, track).map_err(|fallback_error| {
@@ -4203,7 +4681,6 @@ pub fn youtube_captions_with_cues(
     }
     #[cfg(target_os = "android")]
     {
-        let _ = url;
         Err(format!(
             "Could not download YouTube captions directly: {direct_error}"
         ))
@@ -4844,8 +5321,8 @@ fn yt_list_videos_pure_rust(target: &str, limit: usize) -> Result<Vec<YtSearchEn
         return yt_list_playlist(&list_id, cap);
     }
     if let Some(video_id) = extract_youtube_video_id(trimmed) {
-        let info = yt_scrape_video_info(&video_id)
-            .or_else(|_| yt_innertube_android_video_info(&video_id))?;
+        let info = yt_innertube_video_info(&video_id)
+            .or_else(|_| yt_scrape_video_info(&video_id))?;
         return Ok(vec![YtSearchEntry {
             watch_url: canonical_youtube_watch_url(&video_id),
             video_id,

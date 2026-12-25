@@ -57,6 +57,21 @@ METAINFO_FILE="$WORK_DIR/com.wordhunter.app.metainfo.xml"
 sed 's|<binary>word-hunter-rustified</binary>|<binary>wordhunter-native</binary>|' \
   "$REPO_ROOT/packaging/linux/com.wordhunter.app.metainfo.xml" > "$METAINFO_FILE"
 
+OCR_RUNTIME_SRC="$REPO_ROOT/src-tauri/ocr-runtime"
+if [[ ! -d "$OCR_RUNTIME_SRC" ]]; then
+  echo "Bundled OCR runtime directory not found: $OCR_RUNTIME_SRC (run src-tauri/ocr-runtime/prepare-runtime.sh first)" >&2
+  exit 1
+fi
+for req in \
+  "$OCR_RUNTIME_SRC/bin/wordhunter-paddleocr" \
+  "$OCR_RUNTIME_SRC/bin/libpdfium.so" \
+  "$OCR_RUNTIME_SRC/models/pp-ocrv6_small_det.onnx"; do
+  if [[ ! -s "$req" ]]; then
+    echo "Bundled Linux OCR runtime is missing required file: $req (run src-tauri/ocr-runtime/prepare-runtime.sh first)" >&2
+    exit 1
+  fi
+done
+
 # --- .deb package ---
 DEB_ROOT="$WORK_DIR/deb-root"
 mkdir -p "$DEB_ROOT/DEBIAN" \
@@ -66,10 +81,10 @@ mkdir -p "$DEB_ROOT/DEBIAN" \
   "$DEB_ROOT/usr/share/doc/word-hunter"
 
 install -m 0755 "$BIN" "$DEB_ROOT/usr/bin/wordhunter-native"
-if [[ -d "$REPO_ROOT/src-tauri/ocr-runtime" ]]; then
-  mkdir -p "$DEB_ROOT/usr/lib/wordhunter-native"
-  cp -r "$REPO_ROOT/src-tauri/ocr-runtime" "$DEB_ROOT/usr/lib/wordhunter-native/ocr-runtime"
-fi
+mkdir -p "$DEB_ROOT/usr/lib/wordhunter-native"
+cp -r "$OCR_RUNTIME_SRC" "$DEB_ROOT/usr/lib/wordhunter-native/ocr-runtime"
+rm -f "$DEB_ROOT/usr/lib/wordhunter-native/ocr-runtime"/prepare-runtime.*
+chmod 0755 "$DEB_ROOT/usr/lib/wordhunter-native/ocr-runtime/bin/wordhunter-paddleocr"
 install -m 0644 "$DESKTOP_FILE" "$DEB_ROOT/usr/share/applications/com.wordhunter.app.desktop"
 install -m 0644 "$METAINFO_FILE" "$DEB_ROOT/usr/share/metainfo/com.wordhunter.app.metainfo.xml"
 
@@ -125,6 +140,10 @@ mkdir -p "$APPDIR/usr/bin" \
   "$APPDIR/usr/share/doc/word-hunter"
 
 install -m 0755 "$BIN" "$APPDIR/usr/bin/wordhunter-native"
+mkdir -p "$APPDIR/usr/lib/wordhunter-native"
+cp -r "$OCR_RUNTIME_SRC" "$APPDIR/usr/lib/wordhunter-native/ocr-runtime"
+rm -f "$APPDIR/usr/lib/wordhunter-native/ocr-runtime"/prepare-runtime.*
+chmod 0755 "$APPDIR/usr/lib/wordhunter-native/ocr-runtime/bin/wordhunter-paddleocr"
 install -m 0644 "$DESKTOP_FILE" "$APPDIR/com.wordhunter.app.desktop"
 install -m 0644 "$DESKTOP_FILE" "$APPDIR/usr/share/applications/com.wordhunter.app.desktop"
 install -m 0644 "$METAINFO_FILE" "$APPDIR/usr/share/metainfo/com.wordhunter.app.metainfo.xml"

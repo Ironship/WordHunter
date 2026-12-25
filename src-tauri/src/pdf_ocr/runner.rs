@@ -24,6 +24,8 @@ pub(crate) fn gpu_status_value(status: &str) -> Value {
         "directml"
     } else if cfg!(target_os = "linux") {
         "webgpu"
+    } else if cfg!(target_os = "macos") {
+        "coreml"
     } else {
         "cpu"
     };
@@ -32,7 +34,7 @@ pub(crate) fn gpu_status_value(status: &str) -> Value {
 
 pub(crate) fn gpu_status_value_with_provider(status: &str, provider: &str) -> Value {
     match status {
-        "ready" if matches!(provider, "directml" | "webgpu") => {
+        "ready" if matches!(provider, "directml" | "webgpu" | "coreml") => {
             json!({ "status": status, "provider": provider })
         }
         "unavailable" => json!({ "status": status, "provider": "cpu" }),
@@ -59,7 +61,7 @@ pub(crate) fn parse_gpu_probe_output(stdout: &[u8]) -> Value {
 }
 
 pub(crate) fn platform_gpu_status_without_runner() -> Option<Value> {
-    if cfg!(any(windows, target_os = "linux")) {
+    if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
         None
     } else {
         Some(gpu_status_value("unavailable"))
@@ -197,6 +199,9 @@ pub(crate) fn image_ocr_runtime_available(app_handle: &AppHandle) -> bool {
     has_any_model(
         &models,
         &[
+            "pp-ocrv6_medium_det.onnx",
+            "pp-ocrv6_small_det.onnx",
+            "pp-ocrv6_tiny_det.onnx",
             "ch_PP-OCRv5_mobile_det.onnx",
             "ch_PP-OCRv4_det_infer.onnx",
             "det.onnx",
@@ -204,13 +209,9 @@ pub(crate) fn image_ocr_runtime_available(app_handle: &AppHandle) -> bool {
     ) && has_any_model(
         &models,
         &[
-            "ch_ppocr_mobile_v2.0_cls_infer.onnx",
-            "ch_ppocr_mobile_v2.0_cls.onnx",
-            "cls.onnx",
-        ],
-    ) && has_any_model(
-        &models,
-        &[
+            "pp-ocrv6_medium_rec.onnx",
+            "pp-ocrv6_small_rec.onnx",
+            "pp-ocrv6_tiny_rec.onnx",
             "ch_PP-OCRv5_rec_mobile_infer.onnx",
             "ch_PP-OCRv4_rec_infer.onnx",
             "rec.onnx",

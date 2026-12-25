@@ -90,6 +90,9 @@ jobs:
         run: |
           if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
           if (-not (Get-Command cmake.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files\CMake\bin\cmake.exe")) { choco install cmake -y --no-progress }
+      - name: Prepare bundled OCR runtime
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File src-tauri/ocr-runtime/prepare-runtime.ps1
       - shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File native/scripts/package-windows.ps1
       - uses: actions/upload-artifact@v4
@@ -110,6 +113,8 @@ jobs:
         with:
           targets: aarch64-apple-darwin
       - run: command -v cmake || brew install cmake
+      - name: Prepare bundled OCR runtime
+        run: bash src-tauri/ocr-runtime/prepare-runtime.sh
       - run: bash native/scripts/package-macos.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -127,6 +132,8 @@ jobs:
         with:
           extra-packages: desktop-file-utils curl file xvfb dbus-x11 libgl1-mesa-dri
       - uses: ./.github/actions/setup-rust
+      - name: Prepare bundled OCR runtime
+        run: bash src-tauri/ocr-runtime/prepare-runtime.sh
       - run: bash native/scripts/package-linux.sh
       - name: Smoke-test DEB and AppImage
         run: |

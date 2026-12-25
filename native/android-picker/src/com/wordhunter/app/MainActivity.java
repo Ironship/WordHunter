@@ -66,6 +66,7 @@ public class MainActivity extends NativeActivity {
 
     private static native void nativeFlushOnPause();
     private static native void nativeRequestRepaint();
+    private static native void nativeOnTrimMemory();
 
     private static final int REQ_POST_NOTIFICATIONS = 0xAC73;
     private volatile boolean notifPermissionAsked = false;
@@ -464,6 +465,7 @@ public class MainActivity extends NativeActivity {
         super.onTrimMemory(level);
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
             closeCachedPdf();
+            try { nativeOnTrimMemory(); } catch (UnsatisfiedLinkError ignored) {}
         }
     }
 
@@ -471,6 +473,7 @@ public class MainActivity extends NativeActivity {
     public void onLowMemory() {
         super.onLowMemory();
         closeCachedPdf();
+        try { nativeOnTrimMemory(); } catch (UnsatisfiedLinkError ignored) {}
     }
 
     @Override
@@ -762,6 +765,45 @@ public class MainActivity extends NativeActivity {
         }
     }
 
+    private PdfRenderer openCachedPdfLocked(String path) throws java.io.IOException {
+        File pdfFile = new File(path);
+        long mod = pdfFile.lastModified();
+        long len = pdfFile.length();
+        if (cachedPdfRenderer == null || !path.equals(cachedPdfPath) || mod != cachedPdfMod || len != cachedPdfLen) {
+            closeCachedPdf();
+            ParcelFileDescriptor fd = ParcelFileDescriptor.open(
+                pdfFile,
+                ParcelFileDescriptor.MODE_READ_ONLY
+            );
+            PdfRenderer renderer;
+            try {
+                renderer = new PdfRenderer(fd);
+            } catch (Throwable openErr) {
+                try { fd.close(); } catch (Throwable ignored) {}
+                throw openErr;
+            }
+            cachedPdfPath = path;
+            cachedPdfMod = mod;
+            cachedPdfLen = len;
+            cachedPdfFd = fd;
+            cachedPdfRenderer = renderer;
+        }
+        return cachedPdfRenderer;
+    }
+
+    public int getPdfPageCount(String path) {
+        if (path == null || path.isEmpty()) return -1;
+        synchronized (pdfLock) {
+            try {
+                return openCachedPdfLocked(path).getPageCount();
+            } catch (Throwable t) {
+                Log.w("WHJNI", "getPdfPageCount failed for " + path, t);
+                closeCachedPdf();
+                return -1;
+            }
+        }
+    }
+
     public byte[] renderPdfPageCached(String path, int pageIndex, int dpi) {
         if (path == null || path.isEmpty() || pageIndex < 0) return null;
         final long maxPixels = 8_000_000L;
@@ -769,32 +811,11 @@ public class MainActivity extends NativeActivity {
             PdfRenderer.Page page = null;
             Bitmap bitmap = null;
             try {
-                File pdfFile = new File(path);
-                long mod = pdfFile.lastModified();
-                long len = pdfFile.length();
-                if (cachedPdfRenderer == null || !path.equals(cachedPdfPath) || mod != cachedPdfMod || len != cachedPdfLen) {
-                    closeCachedPdf();
-                    ParcelFileDescriptor fd = ParcelFileDescriptor.open(
-                        pdfFile,
-                        ParcelFileDescriptor.MODE_READ_ONLY
-                    );
-                    PdfRenderer renderer;
-                    try {
-                        renderer = new PdfRenderer(fd);
-                    } catch (Throwable openErr) {
-                        try { fd.close(); } catch (Throwable ignored) {}
-                        throw openErr;
-                    }
-                    cachedPdfPath = path;
-                    cachedPdfMod = mod;
-                    cachedPdfLen = len;
-                    cachedPdfFd = fd;
-                    cachedPdfRenderer = renderer;
-                }
-                if (pageIndex >= cachedPdfRenderer.getPageCount()) {
+                PdfRenderer renderer = openCachedPdfLocked(path);
+                if (pageIndex >= renderer.getPageCount()) {
                     return null;
                 }
-                page = cachedPdfRenderer.openPage(pageIndex);
+                page = renderer.openPage(pageIndex);
                 int srcW = Math.max(1, page.getWidth());
                 int srcH = Math.max(1, page.getHeight());
                 double scale = Math.max(36, Math.min(300, dpi)) / 72.0;

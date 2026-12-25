@@ -3,22 +3,24 @@ use image::{
     imageops::FilterType, metadata::Orientation, DynamicImage, ImageDecoder, ImageFormat,
     ImageReader, Limits, Rgb, RgbImage,
 };
-use paddle_ocr_rs::ocr_lite::OcrLite;
-use paddle_ocr_rs::ocr_result::Point;
+use oar_ocr::core::config::{OrtExecutionProvider, OrtSessionConfig};
+use oar_ocr::core::verify_execution_provider;
+use oar_ocr::oarocr::{OAROCRBuilder, ReadingOrder, TextRegion, OAROCR};
+use oar_ocr::predictors::{
+    LayoutDetectionConfig, LayoutDetectionElement, LayoutDetectionPredictor, TextDetectionConfig,
+};
+use oar_ocr::processors::{BoundingBox, LimitType};
 use pdfium_render::prelude::{PdfPage, PdfRect, PdfRenderConfig, Pdfium};
 use serde::Serialize;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use unicode_segmentation::UnicodeSegmentation;
 
-#[cfg(windows)]
-use ort::execution_providers::DirectMLExecutionProvider;
-#[cfg(target_os = "linux")]
-use ort::execution_providers::{webgpu::WebGPUDawnBackendType, WebGPUExecutionProvider};
-
-const PDF_ENGINE_NAME: &str = "pdfium-text-layer+paddleocr-rs-onnx";
-const IMAGE_ENGINE_NAME: &str = "paddleocr-rs-onnx";
+const PDF_ENGINE_NAME: &str = "pdfium-text-layer+oar-ocr-v6";
+const IMAGE_ENGINE_NAME: &str = "oar-ocr-v6";
 const TEXT_LAYER_BOUNDS_VERSION: &str = "text-glyph-v2";
+const OCR_CTC_BOUNDS_VERSION: &str = "ctc-word-v1";
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_IMAGE_PIXELS: u64 = 40_000_000;
 const MAX_IMAGE_DECODE_BYTES: u64 = 256 * 1024 * 1024;
@@ -31,12 +33,36 @@ struct Args {
     lang: String,
     max_pages: usize,
     models_dir: Option<PathBuf>,
+    extra_models_dir: Option<PathBuf>,
+    model_tier: ModelTier,
     render_width: i32,
     ocr_max_side: i32,
     threads: usize,
     angle: bool,
+    no_layout: bool,
     device: DeviceMode,
     gpu_status: bool,
+    render_page: Option<usize>,
+    dpi: u32,
+    out_png: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ModelTier {
+    Auto,
+    Small,
+    Medium,
+}
+
+impl ModelTier {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "small" => Ok(Self::Small),
+            "medium" => Ok(Self::Medium),
+            _ => bail!("invalid --model-tier: {value} (expected auto, small, or medium)"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,6 +71,7 @@ enum DeviceMode {
     Cpu,
     DirectMl,
     WebGpu,
+    CoreMl,
 }
 
 impl DeviceMode {
@@ -54,7 +81,10 @@ impl DeviceMode {
             "cpu" => Ok(Self::Cpu),
             "directml" => Ok(Self::DirectMl),
             "webgpu" => Ok(Self::WebGpu),
-            _ => bail!("invalid --device: {value} (expected auto, cpu, directml, or webgpu)"),
+            "coreml" => Ok(Self::CoreMl),
+            _ => bail!(
+                "invalid --device: {value} (expected auto, cpu, directml, webgpu, or coreml)"
+            ),
         }
     }
 }
@@ -111,10 +141,15 @@ struct OcrLine {
 
 fn main() -> Result<()> {
     let args = parse_args()?;
+    // Fast PDFium rasterization submode: execute before any ORT/OCR initialization.
+    if let Some(page_number) = args.render_page {
+        let input = args.input.as_ref().context("missing --input")?;
+        let out_png = args.out_png.as_ref().context("missing --out-png")?;
+        return render_single_pdf_page(input, page_number, args.dpi, out_png);
+    }
     if args.gpu_status {
         return write_gpu_status(&args);
     }
-    configure_ort(args.device)?;
     let input = args.input.as_ref().context("missing --input")?;
     let output_dir = args.output_dir.as_ref().context("missing --output-dir")?;
     let json_path = args.json.as_ref().context("missing --json")?;
@@ -142,6 +177,105 @@ fn main() -> Result<()> {
     fs::write(json_path, json)
         .with_context(|| format!("failed to write OCR JSON {}", json_path.display()))?;
 
+    Ok(())
+}
+
+fn render_single_pdf_page(
+    input: &Path,
+    page_number: usize,
+    dpi: u32,
+    out_png: &Path,
+) -> Result<()> {
+    if page_number == 0 {
+        bail!("--render-page must be 1-based (>= 1)");
+    }
+    if dpi == 0 {
+        bail!("--dpi must be greater than 0");
+    }
+    let pdfium = load_pdfium()?;
+    let document = pdfium
+        .load_pdf_from_file(input, None)
+        .with_context(|| format!("failed to load PDF {}", input.display()))?;
+    let page_index = i32::try_from(page_number - 1).context("PDF page number out of range")?;
+    let page = document
+        .pages()
+        .get(page_index)
+        .with_context(|| format!("PDF page {page_number} not found in {}", input.display()))?;
+    let page_w_pt = f64::from(page.width().value);
+    let page_h_pt = f64::from(page.height().value);
+    if !page_w_pt.is_finite() || !page_h_pt.is_finite() || page_w_pt <= 0.0 || page_h_pt <= 0.0 {
+        bail!("PDF page {page_number} has invalid dimensions ({page_w_pt}x{page_h_pt})");
+    }
+    let mut scaled_w = page_w_pt * f64::from(dpi) / 72.0;
+    let mut scaled_h = page_h_pt * f64::from(dpi) / 72.0;
+    let max_dim = f64::from(MAX_IMAGE_DIMENSION);
+    let max_side = scaled_w.max(scaled_h);
+    if max_side > max_dim {
+        let scale = max_dim / max_side;
+        scaled_w *= scale;
+        scaled_h *= scale;
+    }
+    let scaled_pixels = scaled_w * scaled_h;
+    if scaled_pixels > MAX_IMAGE_PIXELS as f64 {
+        let scale = (MAX_IMAGE_PIXELS as f64 / scaled_pixels).sqrt();
+        scaled_w *= scale;
+        scaled_h *= scale;
+    }
+    let mut target_w = (scaled_w.round() as u64).clamp(1, u64::from(MAX_IMAGE_DIMENSION));
+    let mut target_h = (scaled_h.round() as u64).clamp(1, u64::from(MAX_IMAGE_DIMENSION));
+    if target_w.saturating_mul(target_h) > MAX_IMAGE_PIXELS {
+        let scale = (MAX_IMAGE_PIXELS as f64 / (target_w as f64 * target_h as f64)).sqrt();
+        target_w =
+            ((target_w as f64 * scale).floor() as u64).clamp(1, u64::from(MAX_IMAGE_DIMENSION));
+        target_h =
+            ((target_h as f64 * scale).floor() as u64).clamp(1, u64::from(MAX_IMAGE_DIMENSION));
+    }
+    let render_config = PdfRenderConfig::new()
+        .set_target_width(target_w as i32)
+        .set_maximum_height(target_h as i32);
+    let rendered = page
+        .render_with_config(&render_config)
+        .with_context(|| format!("failed to render PDF page {page_number}"))?
+        .as_image()
+        .with_context(|| format!("failed to convert PDF page {page_number} to image"))?;
+    let page_image = to_rgb_image(rendered);
+
+    if let Some(parent) = out_png.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create output dir {}", parent.display()))?;
+        }
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}.png",
+        out_png
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("page"),
+        std::process::id()
+    );
+    let tmp_path = out_png.with_file_name(tmp_name);
+    if let Err(save_err) = page_image.save_with_format(&tmp_path, ImageFormat::Png) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(save_err)
+            .with_context(|| format!("failed to save temp page image {}", tmp_path.display()));
+    }
+    if let Err(rename_err) = fs::rename(&tmp_path, out_png) {
+        if out_png.exists() {
+            let _ = fs::remove_file(out_png);
+            if fs::rename(&tmp_path, out_png).is_ok() {
+                return Ok(());
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(rename_err).with_context(|| {
+            format!(
+                "failed to move rendered page {} to {}",
+                tmp_path.display(),
+                out_png.display()
+            )
+        });
+    }
     Ok(())
 }
 
@@ -186,10 +320,10 @@ fn process_pdf(
             match extract_pdf_text_layer(&page, page_image.width(), page_image.height())? {
                 Some((lines, words, text)) => (lines, words, text, Some(TEXT_LAYER_BOUNDS_VERSION)),
                 None => {
-                    let ocr = ensure_ocr(&mut ocr, models_dir, args.threads, &args.lang)?;
-                    let (lines, words, text) = run_page_ocr(ocr, &page_image, args)
-                        .with_context(|| format!("PaddleOCR failed on PDF page {page_number}"))?;
-                    (lines, words, text, None)
+                    let ocr = ensure_ocr(&mut ocr, models_dir, args)?;
+                    let (lines, words, text) = run_page_ocr(ocr, &page_image)
+                        .with_context(|| format!("OCR failed on PDF page {page_number}"))?;
+                    (lines, words, text, Some(OCR_CTC_BOUNDS_VERSION))
                 }
             };
         pages.push(OcrPage {
@@ -219,16 +353,16 @@ fn process_image(
     page_image
         .save_with_format(&image_path, ImageFormat::Png)
         .with_context(|| format!("failed to save OCR image {}", image_path.display()))?;
-    let mut ocr = load_ocr(models_dir, args.threads, &args.lang)?;
-    let (lines, words, text) = run_page_ocr(&mut ocr, &page_image, args)
-        .with_context(|| format!("PaddleOCR failed on image {}", input.display()))?;
+    let ocr = load_ocr(models_dir, args, args.device)?;
+    let (lines, words, text) = run_page_ocr(&ocr, &page_image)
+        .with_context(|| format!("OCR failed on image {}", input.display()))?;
     let page = OcrPage {
         page: 1,
         image_name,
         width: page_image.width(),
         height: page_image.height(),
         text,
-        bounds_version: None,
+        bounds_version: Some(OCR_CTC_BOUNDS_VERSION),
         lines,
         words,
     };
@@ -292,12 +426,18 @@ fn parse_args() -> Result<Args> {
     let mut lang = "auto".to_string();
     let mut max_pages = 50usize;
     let mut models_dir = None;
+    let mut extra_models_dir = None;
+    let mut model_tier = ModelTier::Auto;
     let mut render_width = 1800i32;
     let mut ocr_max_side = 1800i32;
     let mut threads = 2usize;
     let mut angle = false;
+    let mut no_layout = false;
     let mut device = DeviceMode::Auto;
     let mut gpu_status = false;
+    let mut render_page = None;
+    let mut dpi = 150u32;
+    let mut out_png = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -308,12 +448,22 @@ fn parse_args() -> Result<Args> {
             "--lang" => lang = next_value(&mut args, "--lang")?,
             "--max-pages" => max_pages = parse_next(&mut args, "--max-pages")?,
             "--models-dir" => models_dir = Some(next_path(&mut args, "--models-dir")?),
+            "--extra-models-dir" => {
+                extra_models_dir = Some(next_path(&mut args, "--extra-models-dir")?)
+            }
+            "--model-tier" => {
+                model_tier = ModelTier::parse(&next_value(&mut args, "--model-tier")?)?
+            }
             "--render-width" => render_width = parse_next(&mut args, "--render-width")?,
             "--ocr-max-side" => ocr_max_side = parse_next(&mut args, "--ocr-max-side")?,
             "--threads" => threads = parse_next(&mut args, "--threads")?,
             "--angle" => angle = true,
+            "--no-layout" => no_layout = true,
             "--device" => device = DeviceMode::parse(&next_value(&mut args, "--device")?)?,
             "--gpu-status" => gpu_status = true,
+            "--render-page" => render_page = Some(parse_next(&mut args, "--render-page")?),
+            "--dpi" => dpi = parse_next(&mut args, "--dpi")?,
+            "--out-png" => out_png = Some(next_path(&mut args, "--out-png")?),
             "--help" | "-h" => {
                 print_usage();
                 std::process::exit(0);
@@ -325,7 +475,16 @@ fn parse_args() -> Result<Args> {
     if threads == 0 {
         bail!("--threads must be greater than 0");
     }
-    if !gpu_status {
+    if let Some(page) = render_page {
+        if page == 0 {
+            bail!("--render-page must be at least 1");
+        }
+        if dpi == 0 {
+            bail!("--dpi must be greater than 0");
+        }
+        input = Some(input.context("missing --input")?);
+        out_png = Some(out_png.context("missing --out-png")?);
+    } else if !gpu_status {
         input = Some(input.context("missing --input")?);
         output_dir = Some(output_dir.context("missing --output-dir")?);
         json = Some(json.context("missing --json")?);
@@ -344,18 +503,24 @@ fn parse_args() -> Result<Args> {
         lang,
         max_pages,
         models_dir,
+        extra_models_dir,
+        model_tier,
         render_width,
         ocr_max_side,
         threads,
         angle,
+        no_layout,
         device,
         gpu_status,
+        render_page,
+        dpi,
+        out_png,
     })
 }
 
 fn print_usage() {
     println!(
-        "wordhunter-paddleocr --input input.pdf|image.jpg --output-dir pages --json ocr.json [--lang pl] [--max-pages 0] [--device auto|cpu|directml|webgpu] (0 = all PDF pages)\nwordhunter-paddleocr --gpu-status"
+        "wordhunter-paddleocr --input input.pdf|image.jpg --output-dir pages --json ocr.json [--lang pl] [--max-pages 0] [--device auto|cpu|directml|webgpu|coreml] [--models-dir DIR] [--extra-models-dir DIR] [--model-tier auto|small|medium] [--angle] [--no-layout] (0 = all PDF pages)\nwordhunter-paddleocr --render-page 1 [--dpi 150] --input input.pdf --out-png page.png\nwordhunter-paddleocr --gpu-status [--models-dir DIR] [--extra-models-dir DIR]"
     );
 }
 
@@ -794,40 +959,101 @@ mod tests {
     }
 }
 
-fn configure_ort(device: DeviceMode) -> Result<()> {
-    let _ = match device {
+struct OcrEngine {
+    ocr: OAROCR,
+    layout: Option<LayoutDetectionPredictor>,
+}
+
+const DETECTION_MODELS: &[&str] = &[
+    "det.onnx",
+    "pp-ocrv6_medium_det.onnx",
+    "pp-ocrv6_small_det.onnx",
+    "pp-ocrv6_tiny_det.onnx",
+    "ch_PP-OCRv5_mobile_det.onnx",
+    "ch_PP-OCRv4_det_infer.onnx",
+    "ch_PP-OCRv4_det_server_infer.onnx",
+    "ch_PP-OCRv3_det_infer.onnx",
+];
+
+const DETECTION_MODELS_SMALL: &[&str] = &[
+    "det.onnx",
+    "pp-ocrv6_small_det.onnx",
+    "pp-ocrv6_medium_det.onnx",
+    "pp-ocrv6_tiny_det.onnx",
+    "ch_PP-OCRv5_mobile_det.onnx",
+    "ch_PP-OCRv4_det_infer.onnx",
+    "ch_PP-OCRv4_det_server_infer.onnx",
+    "ch_PP-OCRv3_det_infer.onnx",
+];
+
+const ORIENTATION_MODELS: &[&str] = &[
+    "p2o_pp-lcnet_x0_25_textline_ori.onnx",
+    "PP-LCNet_x0_25_textline_ori.onnx",
+    "cls.onnx",
+    "ch_ppocr_mobile_v2.0_cls_infer.onnx",
+    "ch_ppocr_mobile_v2.0_cls.onnx",
+];
+
+fn build_ort_session_config(device: DeviceMode, threads: usize) -> Result<OrtSessionConfig> {
+    let base = OrtSessionConfig::new()
+        .with_intra_threads(threads)
+        .with_log_severity_level(3);
+
+    let cpu_only = || base.clone().with_execution_providers(vec![OrtExecutionProvider::CPU]);
+
+    match device {
+        DeviceMode::Cpu => Ok(cpu_only()),
         DeviceMode::Auto => {
             #[cfg(windows)]
             {
-                ort::init()
-                    .with_execution_providers([DirectMLExecutionProvider::default()
-                        .build()
-                        .fail_silently()])
-                    .commit()?
+                let dml = OrtExecutionProvider::DirectML { device_id: Some(0) };
+                if verify_execution_provider(&dml).is_ok() {
+                    return Ok(base
+                        .with_execution_providers(vec![dml, OrtExecutionProvider::CPU])
+                        .with_parallel_execution(false)
+                        .with_memory_pattern(false));
+                }
+                Ok(cpu_only())
             }
             #[cfg(target_os = "linux")]
             {
-                ort::init()
-                    .with_execution_providers([WebGPUExecutionProvider::default()
-                        .with_dawn_backend_type(WebGPUDawnBackendType::Vulkan)
-                        .build()
-                        .fail_silently()])
-                    .commit()?
+                if verify_execution_provider(&OrtExecutionProvider::WebGPU).is_ok() {
+                    return Ok(base.with_execution_providers(vec![
+                        OrtExecutionProvider::WebGPU,
+                        OrtExecutionProvider::CPU,
+                    ]));
+                }
+                Ok(cpu_only())
             }
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(target_os = "macos")]
             {
-                ort::init().commit()?
+                let coreml = OrtExecutionProvider::CoreML {
+                    ane_only: None,
+                    subgraphs: None,
+                };
+                if verify_execution_provider(&coreml).is_ok() {
+                    return Ok(base.with_execution_providers(vec![
+                        coreml,
+                        OrtExecutionProvider::CPU,
+                    ]));
+                }
+                Ok(cpu_only())
+            }
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            {
+                Ok(cpu_only())
             }
         }
-        DeviceMode::Cpu => ort::init().commit()?,
         DeviceMode::DirectMl => {
             #[cfg(windows)]
             {
-                ort::init()
-                    .with_execution_providers([DirectMLExecutionProvider::default()
-                        .build()
-                        .error_on_failure()])
-                    .commit()?
+                let dml = OrtExecutionProvider::DirectML { device_id: Some(0) };
+                verify_execution_provider(&dml)
+                    .map_err(|err| anyhow::anyhow!("DirectML EP is unavailable: {err}"))?;
+                Ok(base
+                    .with_execution_providers(vec![dml, OrtExecutionProvider::CPU])
+                    .with_parallel_execution(false)
+                    .with_memory_pattern(false))
             }
             #[cfg(not(windows))]
             {
@@ -837,20 +1063,35 @@ fn configure_ort(device: DeviceMode) -> Result<()> {
         DeviceMode::WebGpu => {
             #[cfg(target_os = "linux")]
             {
-                ort::init()
-                    .with_execution_providers([WebGPUExecutionProvider::default()
-                        .with_dawn_backend_type(WebGPUDawnBackendType::Vulkan)
-                        .build()
-                        .error_on_failure()])
-                    .commit()?
+                verify_execution_provider(&OrtExecutionProvider::WebGPU)
+                    .map_err(|err| anyhow::anyhow!("WebGPU EP is unavailable: {err}"))?;
+                Ok(base.with_execution_providers(vec![
+                    OrtExecutionProvider::WebGPU,
+                    OrtExecutionProvider::CPU,
+                ]))
             }
             #[cfg(not(target_os = "linux"))]
             {
                 bail!("WebGPU is not available on this platform")
             }
         }
-    };
-    Ok(())
+        DeviceMode::CoreMl => {
+            #[cfg(target_os = "macos")]
+            {
+                let coreml = OrtExecutionProvider::CoreML {
+                    ane_only: None,
+                    subgraphs: None,
+                };
+                verify_execution_provider(&coreml)
+                    .map_err(|err| anyhow::anyhow!("CoreML EP is unavailable: {err}"))?;
+                Ok(base.with_execution_providers(vec![coreml, OrtExecutionProvider::CPU]))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                bail!("CoreML is not available on this platform")
+            }
+        }
+    }
 }
 
 fn write_gpu_status(args: &Args) -> Result<()> {
@@ -858,16 +1099,16 @@ fn write_gpu_status(args: &Args) -> Result<()> {
     let (device, provider) = (DeviceMode::DirectMl, "directml");
     #[cfg(target_os = "linux")]
     let (device, provider) = (DeviceMode::WebGpu, "webgpu");
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    let (device, provider) = (DeviceMode::CoreMl, "coreml");
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     return print_gpu_status("unavailable", "cpu");
 
     let models_dir = args
         .models_dir
         .clone()
         .unwrap_or(runtime_root()?.join("models"));
-    let ready = configure_ort(device)
-        .and_then(|_| load_ocr(&models_dir, args.threads, "auto").map(|_| ()))
-        .is_ok();
+    let ready = load_ocr(&models_dir, args, device).is_ok();
     print_gpu_status(
         if ready { "ready" } else { "unavailable" },
         if ready { provider } else { "cpu" },
@@ -919,91 +1160,232 @@ fn runtime_root() -> Result<PathBuf> {
     }
 }
 
-fn load_ocr(models_dir: &Path, threads: usize, lang: &str) -> Result<OcrLite> {
-    // The drop-in names from ocr-runtime/README.md come before the bundled ones.
-    let det = find_existing(
-        models_dir,
-        &[
-            "det.onnx",
-            "ch_PP-OCRv5_mobile_det.onnx",
-            "ch_PP-OCRv4_det_infer.onnx",
-            "ch_PP-OCRv4_det_server_infer.onnx",
-            "ch_PP-OCRv3_det_infer.onnx",
-        ],
-        "detection model",
-    )?;
-    let cls = find_existing(
-        models_dir,
-        &[
-            "cls.onnx",
-            "ch_ppocr_mobile_v2.0_cls_infer.onnx",
-            "ch_ppocr_mobile_v2.0_cls.onnx",
-        ],
-        "classification model",
-    )?;
-    // The first recognizer that has a character list that fits it: its
-    // dictionary file, or the one embedded in the model.
-    for recognizer in recognizer_candidates(models_dir, lang) {
-        let dict = match recognizer_dictionary(&recognizer) {
-            Ok(dict) => dict,
+fn model_search_dirs<'a>(models_dir: &'a Path, extra_models_dir: Option<&'a Path>) -> Vec<&'a Path> {
+    let mut dirs = Vec::with_capacity(2);
+    if let Some(extra) = extra_models_dir {
+        if extra != models_dir {
+            dirs.push(extra);
+        }
+    }
+    dirs.push(models_dir);
+    dirs
+}
+
+fn format_dirs(dirs: &[&Path]) -> String {
+    dirs.iter()
+        .map(|d| d.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn load_ocr(models_dir: &Path, args: &Args, device: DeviceMode) -> Result<OcrEngine> {
+    let ort_config = build_ort_session_config(device, args.threads)?;
+    let dirs = model_search_dirs(models_dir, args.extra_models_dir.as_deref());
+    let det_candidates = match args.model_tier {
+        ModelTier::Small => DETECTION_MODELS_SMALL,
+        ModelTier::Auto | ModelTier::Medium => DETECTION_MODELS,
+    };
+    let det = find_existing_in_dirs(&dirs, det_candidates, "detection model")?;
+    let ori = if args.angle {
+        find_optional_in_dirs(&dirs, ORIENTATION_MODELS)
+    } else {
+        None
+    };
+    let det_config = TextDetectionConfig {
+        score_threshold: 0.3,
+        box_threshold: 0.6,
+        unclip_ratio: 1.5,
+        max_candidates: 3000,
+        limit_side_len: Some(args.ocr_max_side as u32),
+        limit_type: Some(LimitType::Max),
+        max_side_len: Some(4000),
+    };
+
+    let mut last_error: Option<anyhow::Error> = None;
+    for recognizer in recognizer_candidates_in_dirs(&dirs, &args.lang, args.model_tier) {
+        let Some(dict_path) = &recognizer.dict else {
+            eprintln!(
+                "wordhunter-paddleocr: skipping {} (no matching dictionary file found)",
+                recognizer.rec.display()
+            );
+            continue;
+        };
+        let dict_content = match load_character_dict_content(dict_path) {
+            Ok(content) => content,
             Err(error) => {
                 eprintln!(
-                    "wordhunter-paddleocr: not using {}: {error:#}",
+                    "wordhunter-paddleocr: skipping {} ({error:#})",
                     recognizer.rec.display()
                 );
+                last_error = Some(error);
                 continue;
             }
         };
-        if recognizer.bundled && recognizer_family(lang).is_some() {
+
+        let base = lang_base(&args.lang);
+        if recognizer.bundled
+            && (is_cyrillic_lang(&base)
+                || matches!(base.as_str(), "el" | "grc")
+                || non_v6_script_family(&base).is_some())
+        {
             eprintln!(
-                "wordhunter-paddleocr: no recognizer for \"{lang}\" in {}; using the bundled Chinese/English model, which may drop this language's letters",
-                models_dir.display()
+                "wordhunter-paddleocr: no script recognizer for \"{}\" in {}; falling back to {}",
+                args.lang,
+                format_dirs(&dirs),
+                recognizer.rec.display()
             );
         }
-        let mut ocr = OcrLite::new();
-        let loaded = match &dict {
-            Some(dict) => ocr.init_models_with_dict(
-                path_str(&det)?,
-                path_str(&cls)?,
-                path_str(&recognizer.rec)?,
-                path_str(dict)?,
-                threads,
-            ),
-            None => ocr.init_models(
-                path_str(&det)?,
-                path_str(&cls)?,
-                path_str(&recognizer.rec)?,
-                threads,
-            ),
-        };
-        if let Some(dict) = dict {
-            let _ = fs::remove_file(dict);
+
+        let mut builder = OAROCRBuilder::new(&det, &recognizer.rec, dict_path)
+            .character_dict_content(dict_content)
+            .ort_session(ort_config.clone())
+            .return_word_box(true)
+            .reading_order(ReadingOrder::TextColumns)
+            .split_column_gutters(true)
+            .text_detection_config(det_config.clone());
+
+        if let Some(ori_path) = &ori {
+            builder = builder.with_text_line_orientation_classification(ori_path);
         }
-        loaded?;
-        return Ok(ocr);
+
+        match builder.build() {
+            Ok(ocr) => {
+                let layout = if args.no_layout || args.gpu_status {
+                    None
+                } else {
+                    load_optional_layout_detector(&dirs, &ort_config)
+                };
+                return Ok(OcrEngine { ocr, layout });
+            }
+            Err(error) => {
+                eprintln!(
+                    "wordhunter-paddleocr: failed to load {}: {error}",
+                    recognizer.rec.display()
+                );
+                last_error = Some(anyhow::anyhow!(error));
+            }
+        }
     }
-    bail!(
-        "missing a usable PaddleOCR recognition model in {}",
-        models_dir.display()
+
+    match last_error {
+        Some(err) => Err(err).context(format!(
+            "missing a usable PaddleOCR recognition model in {}",
+            format_dirs(&dirs)
+        )),
+        None => bail!(
+            "missing a usable PaddleOCR recognition model in {}",
+            format_dirs(&dirs)
+        ),
+    }
+}
+
+fn load_optional_layout_detector(
+    dirs: &[&Path],
+    ort_config: &OrtSessionConfig,
+) -> Option<LayoutDetectionPredictor> {
+    type LayoutCandidate = (&'static str, &'static str, fn() -> LayoutDetectionConfig);
+    let candidates: &[LayoutCandidate] = &[
+        (
+            "pp-doclayoutv4.onnx",
+            "pp_doclayoutv4",
+            LayoutDetectionConfig::with_pp_doclayoutv4_defaults,
+        ),
+        (
+            "pp-doclayout-m.onnx",
+            "pp_doclayout_m",
+            LayoutDetectionConfig::with_pp_structurev3_defaults,
+        ),
+        (
+            "pp-doclayout-s.onnx",
+            "pp_doclayout_s",
+            LayoutDetectionConfig::with_pp_structurev3_defaults,
+        ),
+    ];
+    for &(filename, model_name, config_fn) in candidates {
+        for dir in dirs {
+            let path = dir.join(filename);
+            if !path.is_file() {
+                continue;
+            }
+            match LayoutDetectionPredictor::builder()
+                .model_name(model_name)
+                .with_config(config_fn())
+                .with_ort_config(ort_config.clone())
+                .build(&path)
+            {
+                Ok(predictor) => return Some(predictor),
+                Err(error) => {
+                    eprintln!(
+                        "wordhunter-paddleocr: ignoring optional layout model {}: {error}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    None
+}
+
+fn lang_base(lang: &str) -> String {
+    lang.split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn is_cyrillic_lang(base: &str) -> bool {
+    matches!(
+        base,
+        "ru" | "uk" | "be" | "bg" | "mk" | "sr" | "kk" | "ky" | "mn" | "tg" | "uz"
     )
 }
 
-/// PaddleOCR's multilingual PP-OCRv5 recognizer family for a learning
-/// language, or None where the bundled Chinese/English model is the right one.
-fn recognizer_family(lang: &str) -> Option<&'static str> {
-    let base = lang
-        .split(['-', '_'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    Some(match base.as_str() {
-        "de" | "pl" | "fr" | "es" | "it" | "pt" | "nl" | "cs" | "sk" | "sl" | "hr" | "bs"
-        | "hu" | "ro" | "sv" | "da" | "no" | "nb" | "nn" | "fi" | "et" | "lv" | "lt" | "tr"
-        | "az" | "sq" | "ga" | "cy" | "is" | "mt" | "la" | "id" | "ms" | "ca" | "eu" | "gl"
-        | "af" | "sw" | "tl" => "latin",
-        "ru" | "uk" | "be" => "eslav",
-        "bg" | "mk" | "sr" | "kk" | "ky" | "mn" | "tg" => "cyrillic",
-        "el" | "grc" => "el",
+fn is_latin_lang(base: &str) -> bool {
+    matches!(
+        base,
+        "de" | "pl"
+            | "fr"
+            | "es"
+            | "it"
+            | "pt"
+            | "nl"
+            | "cs"
+            | "sk"
+            | "sl"
+            | "hr"
+            | "bs"
+            | "hu"
+            | "ro"
+            | "sv"
+            | "da"
+            | "no"
+            | "nb"
+            | "nn"
+            | "fi"
+            | "et"
+            | "lv"
+            | "lt"
+            | "tr"
+            | "az"
+            | "sq"
+            | "ga"
+            | "cy"
+            | "is"
+            | "mt"
+            | "la"
+            | "id"
+            | "ms"
+            | "ca"
+            | "eu"
+            | "gl"
+            | "af"
+            | "sw"
+            | "tl"
+    )
+}
+
+fn non_v6_script_family(base: &str) -> Option<&'static str> {
+    Some(match base {
         "ar" | "fa" | "ur" | "ug" => "arabic",
         "hi" | "mr" | "ne" | "sa" => "devanagari",
         "ko" => "korean",
@@ -1014,48 +1396,210 @@ fn recognizer_family(lang: &str) -> Option<&'static str> {
 
 struct Recognizer {
     rec: PathBuf,
-    /// Its own dictionary; never another model's.
+    /// Its own dictionary (`.txt` or PaddleX `.yml`); never another model's.
     dict: Option<PathBuf>,
     bundled: bool,
 }
 
-/// Recognizers for the language, best first: the language's own
-/// `{lang}_rec.onnx` (+ `{lang}_dict.txt`); the drop-in `rec.onnx`
-/// (+ `dict.txt`); the language's PaddleOCR script family (+ its
-/// `{family}_dict.txt`); the bundled Chinese/English model.
+/// Recognizers for the language, best first:
+/// 1. Language-specific `{lang}_rec.onnx` (+ `{lang}_dict.txt` / `.yml`)
+/// 2. Drop-in `rec.onnx` (+ `dict.txt` / `.yml`)
+/// 3. Cyrillic (`ru`, `uk`, `be`, `bg`, `mk`, `sr`, `kk`, `ky`, `mn`, `tg`, `uz`) ->
+///    `cyrillic_pp-ocrv6_{medium,small,tiny}_rec.onnx` -> fallback `eslav`/`cyrillic` v5
+/// 4. Greek (`el`, `grc`) -> `el_PP-OCRv5_*` + `el_dict.txt`
+/// 5. Non-v6 scripts (`arabic`, `devanagari`, `korean`, `th`) -> `{family}_PP-OCRv5_*`
+/// 6. Universal PP-OCRv6 (`pp-ocrv6_{medium,small,tiny}_rec.onnx` + `ppocrv6_dict.txt`/`.yml`)
+/// 7. Legacy Latin v5 (`latin_PP-OCRv5_*`) -> Legacy Chinese/English v5/v4/v3 fallback.
+#[cfg_attr(not(test), allow(dead_code))]
 fn recognizer_candidates(models_dir: &Path, lang: &str) -> Vec<Recognizer> {
-    let existing = |name: &str| Some(models_dir.join(name)).filter(|path| path.is_file());
-    let base = lang
-        .split(['-', '_'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let mut names = Vec::new();
+    recognizer_candidates_in_dirs(&[models_dir], lang, ModelTier::Auto)
+}
+
+fn recognizer_candidates_in_dirs(dirs: &[&Path], lang: &str, tier: ModelTier) -> Vec<Recognizer> {
+    let base = lang_base(lang);
+    let mut candidates = Vec::new();
+    let mut push_if_exists = |rec_name: &str, dict_names: &[&str], bundled: bool| {
+        for dir in dirs {
+            let rec = dir.join(rec_name);
+            if rec.is_file() {
+                candidates.push(Recognizer {
+                    rec,
+                    dict: find_optional_preferring_dir(Some(dir), dirs, dict_names),
+                    bundled,
+                });
+            }
+        }
+    };
+
+    // 1. Language-specific drop-in
     if !base.is_empty() && base != "auto" {
-        names.push((format!("{base}_rec.onnx"), format!("{base}_dict.txt")));
+        let rec_name = format!("{base}_rec.onnx");
+        let d_txt = format!("{base}_dict.txt");
+        let d_yml = format!("{base}_rec.yml");
+        let d_base_yml = format!("{base}.yml");
+        push_if_exists(
+            &rec_name,
+            &[d_txt.as_str(), d_yml.as_str(), d_base_yml.as_str()],
+            false,
+        );
     }
-    names.push(("rec.onnx".to_string(), "dict.txt".to_string()));
-    if let Some(family) = recognizer_family(lang) {
+
+    // 2. Generic drop-in
+    push_if_exists(
+        "rec.onnx",
+        &["dict.txt", "rec.yml", "inference.yml"],
+        false,
+    );
+
+    // 3. Cyrillic (v6 preferred, then v5 eslav/cyrillic fallback)
+    if is_cyrillic_lang(&base) {
+        let cyrillic_v6: &[(&str, &[&str])] = match tier {
+            ModelTier::Small => &[
+                (
+                    "cyrillic_pp-ocrv6_small_rec.onnx",
+                    &[
+                        "cyrillic_pp-ocrv6_small_rec.yml",
+                        "cyrillic_pp-ocrv6_small_dict.txt",
+                        "cyrillic_dict.txt",
+                    ],
+                ),
+                (
+                    "cyrillic_pp-ocrv6_medium_rec.onnx",
+                    &[
+                        "cyrillic_pp-ocrv6_medium_rec.yml",
+                        "cyrillic_pp-ocrv6_medium_dict.txt",
+                        "cyrillic_dict.txt",
+                    ],
+                ),
+                (
+                    "cyrillic_pp-ocrv6_tiny_rec.onnx",
+                    &[
+                        "cyrillic_pp-ocrv6_tiny_rec.yml",
+                        "cyrillic_pp-ocrv6_tiny_dict.txt",
+                        "cyrillic_dict.txt",
+                    ],
+                ),
+            ],
+            ModelTier::Auto | ModelTier::Medium => &[
+                (
+                    "cyrillic_pp-ocrv6_medium_rec.onnx",
+                    &[
+                        "cyrillic_pp-ocrv6_medium_rec.yml",
+                        "cyrillic_pp-ocrv6_medium_dict.txt",
+                        "cyrillic_dict.txt",
+                    ],
+                ),
+                (
+                    "cyrillic_pp-ocrv6_small_rec.onnx",
+                    &[
+                        "cyrillic_pp-ocrv6_small_rec.yml",
+                        "cyrillic_pp-ocrv6_small_dict.txt",
+                        "cyrillic_dict.txt",
+                    ],
+                ),
+                (
+                    "cyrillic_pp-ocrv6_tiny_rec.onnx",
+                    &[
+                        "cyrillic_pp-ocrv6_tiny_rec.yml",
+                        "cyrillic_pp-ocrv6_tiny_dict.txt",
+                        "cyrillic_dict.txt",
+                    ],
+                ),
+            ],
+        };
+        for &(rec, dicts) in cyrillic_v6 {
+            push_if_exists(rec, dicts, false);
+        }
+        if matches!(base.as_str(), "ru" | "uk" | "be") {
+            for rec in [
+                "eslav_PP-OCRv5_mobile_rec_infer.onnx",
+                "eslav_PP-OCRv5_rec_mobile_infer.onnx",
+                "eslav_rec.onnx",
+            ] {
+                push_if_exists(rec, &["eslav_dict.txt"], false);
+            }
+        }
+        for rec in [
+            "cyrillic_PP-OCRv5_mobile_rec_infer.onnx",
+            "cyrillic_PP-OCRv5_rec_mobile_infer.onnx",
+            "cyrillic_rec.onnx",
+        ] {
+            push_if_exists(rec, &["cyrillic_dict.txt"], false);
+        }
+    }
+
+    // 4. Greek (v5)
+    if matches!(base.as_str(), "el" | "grc") {
+        for rec in [
+            "el_PP-OCRv5_mobile_rec_infer.onnx",
+            "el_PP-OCRv5_rec_mobile_infer.onnx",
+            "el_rec.onnx",
+        ] {
+            push_if_exists(rec, &["el_dict.txt"], false);
+        }
+    }
+
+    // 5. Non-v6 scripts (Arabic, Devanagari, Korean, Thai)
+    if let Some(family) = non_v6_script_family(&base) {
+        let dict_name = format!("{family}_dict.txt");
         for rec in [
             format!("{family}_PP-OCRv5_mobile_rec_infer.onnx"),
             format!("{family}_PP-OCRv5_rec_mobile_infer.onnx"),
             format!("{family}_rec.onnx"),
         ] {
-            names.push((rec, format!("{family}_dict.txt")));
+            push_if_exists(&rec, &[dict_name.as_str()], false);
         }
     }
-    let mut candidates = names
-        .into_iter()
-        .filter_map(|(rec, dict)| {
-            Some(Recognizer {
-                rec: existing(&rec)?,
-                dict: existing(&dict),
-                bundled: false,
-            })
-        })
-        .collect::<Vec<_>>();
-    if let Some(rec) = find_optional(
-        models_dir,
+
+    // 6. Universal PP-OCRv6 (covers EN, ZH, JA, PL, DE, FR, ES, IT, PT, CS, TR, etc.)
+    let universal_v6: &[(&str, &[&str])] = match tier {
+        ModelTier::Small => &[
+            (
+                "pp-ocrv6_small_rec.onnx",
+                &["pp-ocrv6_small_rec.yml", "ppocrv6_dict.txt", "inference.yml"],
+            ),
+            (
+                "pp-ocrv6_medium_rec.onnx",
+                &["pp-ocrv6_medium_rec.yml", "ppocrv6_dict.txt", "inference.yml"],
+            ),
+            (
+                "pp-ocrv6_tiny_rec.onnx",
+                &["pp-ocrv6_tiny_rec.yml", "ppocrv6_tiny_dict.txt"],
+            ),
+        ],
+        ModelTier::Auto | ModelTier::Medium => &[
+            (
+                "pp-ocrv6_medium_rec.onnx",
+                &["pp-ocrv6_medium_rec.yml", "ppocrv6_dict.txt", "inference.yml"],
+            ),
+            (
+                "pp-ocrv6_small_rec.onnx",
+                &["pp-ocrv6_small_rec.yml", "ppocrv6_dict.txt", "inference.yml"],
+            ),
+            (
+                "pp-ocrv6_tiny_rec.onnx",
+                &["pp-ocrv6_tiny_rec.yml", "ppocrv6_tiny_dict.txt"],
+            ),
+        ],
+    };
+    for &(rec, dicts) in universal_v6 {
+        push_if_exists(rec, dicts, true);
+    }
+
+    // 7. Legacy Latin v5 fallback (used when only v5 models are installed)
+    if is_latin_lang(&base) {
+        for rec in [
+            "latin_PP-OCRv5_mobile_rec_infer.onnx",
+            "latin_PP-OCRv5_rec_mobile_infer.onnx",
+            "latin_rec.onnx",
+        ] {
+            push_if_exists(rec, &["latin_dict.txt"], false);
+        }
+    }
+
+    // 8. Legacy bundled Chinese/English v5/v4/v3 fallback
+    if let Some(rec) = find_optional_in_dirs(
+        dirs,
         &[
             "ch_PP-OCRv5_rec_mobile_infer.onnx",
             "ch_PP-OCRv5_mobile_rec.onnx",
@@ -1063,19 +1607,22 @@ fn recognizer_candidates(models_dir: &Path, lang: &str) -> Vec<Recognizer> {
             "ch_PP-OCRv3_rec_infer.onnx",
         ],
     ) {
+        let dict = find_optional_preferring_dir(
+            rec.parent(),
+            dirs,
+            &[
+                "ppocrv5_dict.txt",
+                "ch_PP-OCRv5_rec_mobile_infer.txt",
+                "ppocr_keys_v1.txt",
+            ],
+        );
         candidates.push(Recognizer {
             rec,
-            dict: find_optional(
-                models_dir,
-                &[
-                    "ppocrv5_dict.txt",
-                    "ch_PP-OCRv5_rec_mobile_infer.txt",
-                    "ppocr_keys_v1.txt",
-                ],
-            ),
+            dict,
             bundled: true,
         });
     }
+
     candidates
 }
 
@@ -1087,89 +1634,122 @@ fn recognizer_files(models_dir: &Path, lang: &str) -> Option<(PathBuf, Option<Pa
         .map(|recognizer| (recognizer.rec, recognizer.dict))
 }
 
-/// The dictionary file to load with a recognizer, or None when the model
-/// carries its own character list. paddle-ocr-rs uses a file's lines as the
-/// model's classes as they are, while PaddleOCR's own dictionaries leave
-/// out the CTC blank before the first character and the space after the
-/// last one; a copy with them added is written when the model has room
-/// for them.
-fn recognizer_dictionary(recognizer: &Recognizer) -> Result<Option<PathBuf>> {
-    // Only its outputs and metadata are read: no GPU, no optimisation.
-    let session = ort::session::Session::builder()?
-        .with_no_environment_execution_providers()?
-        .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Disable)?
-        .with_intra_threads(1)?
-        .commit_from_file(&recognizer.rec)
-        .context("the model does not load")?;
-    let classes = session
-        .outputs
-        .first()
-        .and_then(|output| output.output_type.tensor_shape())
-        .and_then(|shape| shape.last().copied())
-        .and_then(|classes| usize::try_from(classes).ok())
-        .filter(|classes| *classes > 0);
-    let embedded = session.metadata()?.custom("character")?.is_some();
-    drop(session);
-    let Some(dict) = &recognizer.dict else {
-        if embedded {
-            return Ok(None);
-        }
-        bail!("it has no character list; put its dictionary next to it");
-    };
-    let keys = fs::read_to_string(dict)
-        .with_context(|| format!("failed to read {}", dict.display()))
-        .and_then(|content| dictionary_keys(&content, classes));
-    let keys = match keys {
-        Ok(keys) => keys,
-        // The model's own list is the right one.
-        Err(error) if embedded => {
-            eprintln!(
-                "wordhunter-paddleocr: ignoring {}: {error:#}; using the list in the model",
-                dict.display()
-            );
-            return Ok(None);
-        }
-        Err(error) => {
-            return Err(error.context(format!("{} does not belong to it", dict.display())));
-        }
-    };
-    write_temp_dictionary(&keys.join("\n")).map(Some)
+fn load_character_dict_content(path: &Path) -> Result<String> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read dictionary {}", path.display()))?;
+    let is_yaml = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"));
+    if is_yaml {
+        let chars = parse_yaml_character_dict(&raw)
+            .with_context(|| format!("failed to parse YAML character_dict in {}", path.display()))?;
+        return Ok(chars.join("\n"));
+    }
+    let mut lines: Vec<&str> = raw
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    if lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        bail!("dictionary file {} is empty", path.display());
+    }
+    Ok(lines.join("\n"))
 }
 
-/// A new file in the temp directory that nothing else has created, so a
-/// planted link cannot redirect the write.
-fn write_temp_dictionary(content: &str) -> Result<PathBuf> {
-    use std::io::Write;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.subsec_nanos())
-        .unwrap_or_default();
-    for attempt in 0..16u32 {
-        let path = env::temp_dir().join(format!(
-            "wordhunter-paddleocr-{}-{nanos:08x}-{attempt}-dict.txt",
-            std::process::id()
-        ));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                file.write_all(content.as_bytes())
-                    .with_context(|| format!("failed to write {}", path.display()))?;
-                return Ok(path);
+/// Minimal parser for PaddleX `inference.yml` `PostProcess.character_dict:` lists.
+/// Preserves Unicode spaces (e.g. U+3000) by only trimming ASCII indentation.
+fn parse_yaml_character_dict(content: &str) -> Result<Vec<String>> {
+    let mut items = Vec::new();
+    let mut dict_indent: Option<usize> = None;
+    for raw in content.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let indent = line
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        let rest = &line[indent..];
+        let Some(base_indent) = dict_indent else {
+            if rest.trim_end() == "character_dict:" {
+                dict_indent = Some(indent);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to create {}", path.display()));
-            }
+            continue;
+        };
+        if rest.is_empty() || rest.starts_with('#') {
+            continue;
+        }
+        if let Some(val) = rest.strip_prefix("- ") {
+            let unquoted = if val.len() >= 2 && val.starts_with('\'') && val.ends_with('\'') {
+                val[1..val.len() - 1].replace("''", "'")
+            } else if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+                parse_yaml_double_quoted(&val[1..val.len() - 1])
+            } else {
+                val.to_string()
+            };
+            items.push(unquoted);
+        } else if indent <= base_indent {
+            break;
         }
     }
-    bail!("failed to create a temporary dictionary file")
+    if items.is_empty() {
+        bail!("YAML dictionary contains no character_dict entries");
+    }
+    Ok(items)
 }
 
-/// A dictionary's lines as the recognizer's classes (see
-/// `recognizer_dictionary`), for a model with `classes` outputs per step.
+fn parse_yaml_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some('x') => {
+                let hex: String = chars.by_ref().take(2).collect();
+                if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                    if let Some(c) = char::from_u32(code) {
+                        out.push(c);
+                    }
+                }
+            }
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                    if let Some(c) = char::from_u32(code) {
+                        out.push(c);
+                    }
+                }
+            }
+            Some('U') => {
+                let hex: String = chars.by_ref().take(8).collect();
+                if hex.len() == 8 {
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(c) = char::from_u32(code) {
+                            out.push(c);
+                        }
+                    }
+                }
+            }
+            Some(other) => out.push(other),
+            None => break,
+        }
+    }
+    out
+}
+
+/// A dictionary's lines as the recognizer's classes, for a model with
+/// `classes` outputs per step. Kept for compatibility with existing tests.
+#[cfg_attr(not(test), allow(dead_code))]
 fn dictionary_keys(content: &str, classes: Option<usize>) -> Result<Vec<String>> {
     let mut lines = content
         .split('\n')
@@ -1197,37 +1777,61 @@ fn dictionary_keys(content: &str, classes: Option<usize>) -> Result<Vec<String>>
 }
 
 fn ensure_ocr<'a>(
-    ocr: &'a mut Option<OcrLite>,
+    ocr: &'a mut Option<OcrEngine>,
     models_dir: &Path,
-    threads: usize,
-    lang: &str,
-) -> Result<&'a mut OcrLite> {
+    args: &Args,
+) -> Result<&'a OcrEngine> {
     if ocr.is_none() {
-        *ocr = Some(load_ocr(models_dir, threads, lang)?);
+        *ocr = Some(load_ocr(models_dir, args, args.device)?);
     }
-    Ok(ocr.as_mut().expect("OCR was initialized"))
+    Ok(ocr.as_ref().expect("OCR was initialized"))
 }
 
-fn find_existing(models_dir: &Path, names: &[&str], description: &str) -> Result<PathBuf> {
-    find_optional(models_dir, names).with_context(|| {
+fn find_existing_in_dirs(dirs: &[&Path], names: &[&str], description: &str) -> Result<PathBuf> {
+    find_optional_in_dirs(dirs, names).with_context(|| {
         let expected = names.join(", ");
         format!(
             "missing PaddleOCR {description} in {} (expected one of: {expected})",
-            models_dir.display()
+            format_dirs(dirs)
         )
     })
 }
 
-fn find_optional(models_dir: &Path, names: &[&str]) -> Option<PathBuf> {
-    names
-        .iter()
-        .map(|name| models_dir.join(name))
-        .find(|path| path.is_file())
+fn find_optional_in_dirs(dirs: &[&Path], names: &[&str]) -> Option<PathBuf> {
+    for name in names {
+        for dir in dirs {
+            let path = dir.join(name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
-fn path_str(path: &Path) -> Result<&str> {
-    path.to_str()
-        .with_context(|| format!("path is not valid UTF-8: {}", path.display()))
+fn find_optional_preferring_dir(
+    preferred: Option<&Path>,
+    dirs: &[&Path],
+    names: &[&str],
+) -> Option<PathBuf> {
+    for name in names {
+        if let Some(pref) = preferred {
+            let path = pref.join(name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        for dir in dirs {
+            if preferred == Some(*dir) {
+                continue;
+            }
+            let path = dir.join(name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 fn load_pdfium() -> Result<Pdfium> {
@@ -1415,13 +2019,8 @@ fn native_space_is_word_break(
     }
 
     let gap = native_horizontal_gap(previous, next);
-    if gap <= native_false_space_gap(previous, next)
-        && native_chars_can_merge_across_pdf_space(current, next_char)
-    {
-        return false;
-    }
-
-    true
+    !(gap <= native_false_space_gap(previous, next)
+        && native_chars_can_merge_across_pdf_space(current, next_char))
 }
 
 fn native_gap_without_space_is_word_break(
@@ -1891,33 +2490,57 @@ fn native_word_to_line(word: &OcrWord) -> OcrLine {
 }
 
 fn run_page_ocr(
-    ocr: &mut OcrLite,
+    engine: &OcrEngine,
     image: &RgbImage,
-    args: &Args,
 ) -> Result<(Vec<OcrLine>, Vec<OcrWord>, String)> {
-    let result = ocr.detect(
-        image,
-        50,
-        args.ocr_max_side as u32,
-        0.5,
-        0.3,
-        1.6,
-        args.angle,
-        false,
-    )?;
+    let mut results = engine
+        .ocr
+        .predict(std::slice::from_ref(image))
+        .map_err(|err| anyhow::anyhow!("oar-ocr predict failed: {err}"))?;
+    let mut regions = results
+        .pop()
+        .map(|result| result.text_regions)
+        .unwrap_or_default();
+
+    if let Some(layout) = &engine.layout {
+        match layout.predict(std::slice::from_ref(image)) {
+            Ok(layout_result) => {
+                if let Some(elements) = layout_result.elements.into_iter().next() {
+                    if !elements.is_empty() {
+                        reorder_regions_by_layout(
+                            &mut regions,
+                            elements,
+                            layout_result.is_reading_order_sorted,
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("wordhunter-paddleocr: layout detection skipped on page: {error}");
+            }
+        }
+    }
 
     let mut lines = Vec::new();
     let mut words = Vec::new();
     let mut text_lines = Vec::new();
 
-    for block in result.text_blocks {
-        let text = block.text.trim().to_string();
+    for region in &regions {
+        let Some(raw_text) = region.text.as_deref() else {
+            continue;
+        };
+        let text = raw_text.trim().to_string();
         if text.is_empty() {
             continue;
         }
         let (x, y, width, height) =
-            rect_from_points(&block.box_points, image.width(), image.height());
-        let confidence = block.text_score.clamp(0.0, 1.0);
+            rect_from_bbox(&region.bounding_box, image.width(), image.height())
+                .unwrap_or((0.0, 0.0, 1.0, 1.0));
+        let confidence = region
+            .confidence
+            .filter(|c| c.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
         lines.push(OcrLine {
             text: text.clone(),
             x,
@@ -1926,38 +2549,192 @@ fn run_page_ocr(
             height,
             confidence,
         });
-        words.extend(split_line_into_words(
-            &text, x, y, width, height, confidence,
-        ));
+        let region_words = region
+            .word_boxes
+            .as_deref()
+            .and_then(|boxes| {
+                merge_ctc_char_boxes(raw_text, boxes, confidence, image.width(), image.height())
+            })
+            .unwrap_or_else(|| split_line_into_words(&text, x, y, width, height, confidence));
+        words.extend(region_words);
         text_lines.push(text);
     }
 
     Ok((lines, words, text_lines.join("\n")))
 }
 
-fn rect_from_points(points: &[Point], image_width: u32, image_height: u32) -> (f32, f32, f32, f32) {
-    let mut min_x = image_width as f32;
-    let mut min_y = image_height as f32;
-    let mut max_x = 0.0f32;
-    let mut max_y = 0.0f32;
-
-    for point in points {
-        min_x = min_x.min(point.x as f32);
-        min_y = min_y.min(point.y as f32);
-        max_x = max_x.max(point.x as f32);
-        max_y = max_y.max(point.y as f32);
+fn reorder_regions_by_layout(
+    regions: &mut Vec<TextRegion>,
+    mut elements: Vec<LayoutDetectionElement>,
+    is_reading_order_sorted: bool,
+) {
+    if !is_reading_order_sorted {
+        elements.sort_by(|a, b| {
+            a.bbox
+                .y_min()
+                .total_cmp(&b.bbox.y_min())
+                .then_with(|| a.bbox.x_min().total_cmp(&b.bbox.x_min()))
+        });
     }
 
-    min_x = min_x.clamp(0.0, image_width as f32);
-    min_y = min_y.clamp(0.0, image_height as f32);
-    max_x = max_x.clamp(min_x, image_width as f32);
-    max_y = max_y.clamp(min_y, image_height as f32);
-    (
+    let mut indexed: Vec<(usize, usize, TextRegion)> = regions
+        .drain(..)
+        .enumerate()
+        .map(|(orig_idx, region)| {
+            let rank = layout_rank_for_region(&region.bounding_box, &elements);
+            (rank, orig_idx, region)
+        })
+        .collect();
+    indexed.sort_by_key(|(rank, orig_idx, _)| (*rank, *orig_idx));
+    regions.extend(indexed.into_iter().map(|(_, _, region)| region));
+}
+
+fn layout_rank_for_region(bbox: &BoundingBox, elements: &[LayoutDetectionElement]) -> usize {
+    let rx1 = bbox.x_min();
+    let ry1 = bbox.y_min();
+    let rx2 = bbox.x_max();
+    let ry2 = bbox.y_max();
+    let r_area = ((rx2 - rx1).max(0.0) * (ry2 - ry1).max(0.0)).max(1.0);
+    let rcx = (rx1 + rx2) * 0.5;
+    let rcy = (ry1 + ry2) * 0.5;
+
+    let mut best_overlap_rank: Option<(f32, usize)> = None;
+    let mut center_rank: Option<usize> = None;
+
+    for (idx, elem) in elements.iter().enumerate() {
+        let ex1 = elem.bbox.x_min();
+        let ey1 = elem.bbox.y_min();
+        let ex2 = elem.bbox.x_max();
+        let ey2 = elem.bbox.y_max();
+
+        let ix1 = rx1.max(ex1);
+        let iy1 = ry1.max(ey1);
+        let ix2 = rx2.min(ex2);
+        let iy2 = ry2.min(ey2);
+        let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+        let ratio = inter / r_area;
+        if ratio >= 0.25 && best_overlap_rank.is_none_or(|(best, _)| ratio > best) {
+            best_overlap_rank = Some((ratio, idx));
+        }
+        if center_rank.is_none() && rcx >= ex1 && rcx <= ex2 && rcy >= ey1 && rcy <= ey2 {
+            center_rank = Some(idx);
+        }
+    }
+
+    best_overlap_rank
+        .map(|(_, idx)| idx)
+        .or(center_rank)
+        .unwrap_or(usize::MAX)
+}
+
+fn merge_ctc_char_boxes(
+    raw_text: &str,
+    char_boxes: &[BoundingBox],
+    confidence: f32,
+    image_width: u32,
+    image_height: u32,
+) -> Option<Vec<OcrWord>> {
+    if raw_text.chars().count() != char_boxes.len()
+        || char_boxes.is_empty()
+        || image_width == 0
+        || image_height == 0
+    {
+        return None;
+    }
+
+    let max_w = image_width as f32;
+    let max_h = image_height as f32;
+    let mut words = Vec::new();
+    let mut char_idx = 0usize;
+
+    for segment in raw_text.split_word_bounds() {
+        let seg_len = segment.chars().count();
+        let seg_boxes = &char_boxes[char_idx..char_idx + seg_len];
+        char_idx += seg_len;
+        if seg_boxes.is_empty() || !segment.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for b in seg_boxes {
+            if b.points.is_empty() {
+                continue;
+            }
+            let bx_min = b.x_min();
+            let bx_max = b.x_max();
+            let by_min = b.y_min();
+            let by_max = b.y_max();
+            if !bx_min.is_finite()
+                || !bx_max.is_finite()
+                || !by_min.is_finite()
+                || !by_max.is_finite()
+            {
+                continue;
+            }
+            min_x = min_x.min(bx_min.min(bx_max));
+            min_y = min_y.min(by_min.min(by_max));
+            max_x = max_x.max(bx_min.max(bx_max));
+            max_y = max_y.max(by_min.max(by_max));
+        }
+        if !min_x.is_finite()
+            || !min_y.is_finite()
+            || !max_x.is_finite()
+            || !max_y.is_finite()
+            || (max_x <= min_x && max_y <= min_y)
+        {
+            continue;
+        }
+        min_x = min_x.clamp(0.0, max_w);
+        min_y = min_y.clamp(0.0, max_h);
+        max_x = max_x.clamp(min_x, max_w);
+        max_y = max_y.clamp(min_y, max_h);
+        words.push(OcrWord {
+            text: segment.to_string(),
+            x: min_x,
+            y: min_y,
+            width: (max_x - min_x).max(1.0),
+            height: (max_y - min_y).max(1.0),
+            confidence,
+        });
+    }
+
+    (!words.is_empty()).then_some(words)
+}
+
+fn rect_from_bbox(
+    bbox: &BoundingBox,
+    image_width: u32,
+    image_height: u32,
+) -> Option<(f32, f32, f32, f32)> {
+    let max_w = image_width as f32;
+    let max_h = image_height as f32;
+    if bbox.points.is_empty()
+        || !max_w.is_finite()
+        || !max_h.is_finite()
+        || max_w <= 0.0
+        || max_h <= 0.0
+    {
+        return None;
+    }
+    let x_min = bbox.x_min();
+    let x_max = bbox.x_max();
+    let y_min = bbox.y_min();
+    let y_max = bbox.y_max();
+    if !x_min.is_finite() || !x_max.is_finite() || !y_min.is_finite() || !y_max.is_finite() {
+        return None;
+    }
+    let min_x = x_min.min(x_max).clamp(0.0, max_w);
+    let min_y = y_min.min(y_max).clamp(0.0, max_h);
+    let max_x = x_min.max(x_max).clamp(min_x, max_w);
+    let max_y = y_min.max(y_max).clamp(min_y, max_h);
+    Some((
         min_x,
         min_y,
         (max_x - min_x).max(1.0),
         (max_y - min_y).max(1.0),
-    )
+    ))
 }
 
 fn split_line_into_words(

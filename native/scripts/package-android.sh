@@ -74,6 +74,7 @@ keytool -genkeypair -noprompt \
   -keysize 2048 \
   -validity 1 >/dev/null 2>&1
 
+RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384" \
 CARGO_APK_RELEASE_KEYSTORE="$TMP_KS" \
 CARGO_APK_RELEASE_KEYSTORE_PASSWORD="android" \
   cargo apk build --release --lib --manifest-path "$NATIVE_DIR/Cargo.toml"
@@ -199,5 +200,44 @@ fi
 ZIP_LIST="$(unzip -l "$OUT_APK")"
 echo "$ZIP_LIST" | grep -q "classes.dex"
 echo "$ZIP_LIST" | grep -q "lib/arm64-v8a/libwordhunter_native.so"
+echo "$ZIP_LIST" | grep -q "lib/arm64-v8a/libc++_shared.so"
+
+if [[ ! -x "$NDK_BIN/llvm-readelf" ]]; then
+  echo "NDK llvm-readelf not found at $NDK_BIN/llvm-readelf" >&2
+  exit 1
+fi
+unzip -q -o "$OUT_APK" "lib/arm64-v8a/libwordhunter_native.so" -d "$WORK_DIR"
+SO_PATH="$WORK_DIR/lib/arm64-v8a/libwordhunter_native.so"
+LOAD_SEGMENTS="$("$NDK_BIN/llvm-readelf" -lW "$SO_PATH" | awk '$1 == "LOAD"')"
+if [[ -z "$LOAD_SEGMENTS" ]]; then
+  echo "Failed to read ELF LOAD segments from $SO_PATH" >&2
+  exit 1
+fi
+echo "$LOAD_SEGMENTS"
+python3 - "$LOAD_SEGMENTS" <<'PY'
+import sys
+
+lines = [line.strip() for line in sys.argv[1].splitlines() if line.strip()]
+if not lines:
+    sys.exit("No ELF LOAD segments found in libwordhunter_native.so")
+bad = []
+for line in lines:
+    align_str = line.split()[-1]
+    try:
+        align = int(align_str, 16)
+    except ValueError:
+        bad.append(line)
+        continue
+    if align < 0x4000 or (align % 0x4000) != 0:
+        bad.append(line)
+if bad:
+    sys.stderr.write(
+        "ELF LOAD segment(s) in libwordhunter_native.so do not have 16 KB (0x4000) alignment:\n"
+    )
+    for line in bad:
+        sys.stderr.write(f"  {line}\n")
+    sys.exit(1)
+PY
+echo "Verified 16 KB (0x4000) ELF LOAD segment alignment on libwordhunter_native.so."
 
 ls -lh "$OUT_APK"

@@ -8,27 +8,6 @@ cache_dir="${WORDHUNTER_LINUX_CACHE_DIR:-$root/build/linux-native-cache}"
 outputs_dir="${WORDHUNTER_OUTPUTS_DIR:-$root/outputs}"
 ctranslate2_release="4.6.0"
 
-ort_url="https://cdn.pyke.io/0/pyke:ort-rs/ms@1.22.0/x86_64-unknown-linux-gnu+wgpu.tgz"
-ort_sha256="d766b62a8419124d242bb02a0ab1d2407b86c39011fec6214d83d5ac304d5593"
-pdfium_url="https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F7920/pdfium-linux-x64.tgz"
-pdfium_sha256="49ab3afbd4e6c1e284b5f2898129c8bb8a10fd785c1c5392c8c1fc70242f9ced"
-models_url="https://github.com/mg-chao/paddle-ocr-rs/releases/download/onnx_models/Paddle.OCR.V5.zip"
-models_sha256="2fa4055b10dc4e9c1433444fe29f8d5acca2fccc0a0e86b3313caa5cc9e56b7a"
-# PP-OCRv5 mobile recognizers for the Latin / East-Slavic / Greek families
-# (RapidAI/RapidOCR v3.6.0 on ModelScope, SHA256-pinned from paddle-ocr-rs default_models.yaml).
-rapidocr_base="https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.6.0"
-latin_rec_url="$rapidocr_base/onnx/PP-OCRv5/rec/latin_PP-OCRv5_rec_mobile_infer.onnx"
-latin_rec_sha256="b20bd37c168a570f583afbc8cd7925603890efbcdc000a59e22c269d160b5f5a"
-latin_dict_url="$rapidocr_base/paddle/PP-OCRv5/rec/latin_PP-OCRv5_rec_mobile_infer/ppocrv5_latin_dict.txt"
-latin_dict_sha256="3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff"
-eslav_rec_url="$rapidocr_base/onnx/PP-OCRv5/rec/eslav_PP-OCRv5_rec_mobile_infer.onnx"
-eslav_rec_sha256="08705d6721849b1347d26187f15a5e362c431963a2a62bfff4feac578c489aab"
-eslav_dict_url="$rapidocr_base/paddle/PP-OCRv5/rec/eslav_PP-OCRv5_rec_mobile_infer/ppocrv5_eslav_dict.txt"
-eslav_dict_sha256="3e95f1581557162870cacdba5af91a4c6be2890710d395b0c3c7578e7ee5e6eb"
-el_rec_url="$rapidocr_base/onnx/PP-OCRv5/rec/el_PP-OCRv5_rec_mobile_infer.onnx"
-el_rec_sha256="b4368bccd557123c702b7549fee6cd1e94b581337d1c9b65310f109131542b7f"
-el_dict_url="$rapidocr_base/paddle/PP-OCRv5/rec/el_PP-OCRv5_rec_mobile_infer/ppocrv5_el_dict.txt"
-el_dict_sha256="31defc62c0c3ad3674a82da6192226a2ba98ef4ff014a7045cb88d59f9c3de31"
 apprun_url="https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64"
 apprun_sha256="f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f"
 linuxdeploy_url="https://github.com/tauri-apps/binary-releases/releases/download/linuxdeploy/linuxdeploy-x86_64.AppImage"
@@ -225,54 +204,22 @@ prepare_ctranslate2_sources() {
 }
 
 prepare_native_runtime() {
-  local ort_archive pdfium_archive models_archive
+  local ort_archive="${WORDHUNTER_ORT_ARCHIVE:-}"
   local ort_dir="$root/src-tauri/target/linux-native-onnxruntime"
-  local pdfium_dir="$root/src-tauri/target/linux-native-pdfium"
-  local models_dir="$root/src-tauri/target/linux-native-ocr-models"
-  local runtime_bin="$root/src-tauri/ocr-runtime/bin"
-  local runtime_models="$root/src-tauri/ocr-runtime/models"
-  local pdfium_library model_count webgpu_library
 
-  ort_archive="$(download_checked "ort-1.22.0-linux-x86_64-wgpu.tgz" "$ort_url" "$ort_sha256")"
-  pdfium_archive="$(download_checked "pdfium-chromium-7920-linux-x64.tgz" "$pdfium_url" "$pdfium_sha256")"
-  models_archive="$(download_checked "Paddle.OCR.V5.zip" "$models_url" "$models_sha256")"
-  note "Extracting OCR runtime inputs"
-  extract_tgz "$ort_archive" "$ort_dir" 1
-  extract_tgz "$pdfium_archive" "$pdfium_dir"
-  extract_zip "$models_archive" "$models_dir"
+  if [[ -n "$ort_archive" ]]; then
+    note "Extracting pre-fetched ONNX Runtime archive"
+    extract_tgz "$ort_archive" "$ort_dir" 1
+    export ORT_LIB_LOCATION="$ort_dir"
+  fi
 
-  [[ -d "$ort_dir/lib" ]] || die "ONNX Runtime archive does not contain lib/"
-  pdfium_library="$(find "$pdfium_dir" -type f -name 'libpdfium.so' -print -quit)"
-  [[ -n "$pdfium_library" ]] || die "PDFium archive does not contain libpdfium.so"
-  find "$runtime_bin" -mindepth 1 ! -name .gitkeep -delete
-  find "$runtime_models" -mindepth 1 ! -name .gitkeep -delete
-
-  cp "$pdfium_library" "$runtime_bin/libpdfium.so"
-  webgpu_library="$(find -L "$ort_dir/lib" -maxdepth 1 -type f -name 'libwebgpu_dawn.so' -print -quit)"
-  [[ -n "$webgpu_library" ]] || die "ONNX Runtime archive does not contain libwebgpu_dawn.so"
-  cp -L "$webgpu_library" "$runtime_bin/libwebgpu_dawn.so"
-  strip --strip-unneeded "$runtime_bin/libpdfium.so" "$runtime_bin/libwebgpu_dawn.so"
-
-  while IFS= read -r -d '' model; do
-    cp "$model" "$runtime_models/$(basename "$model")"
-  done < <(find "$models_dir" -type f \( -name '*.onnx' -o -name '*.txt' \) -print0)
-
-  note "Downloading multilingual PaddleOCR recognizer models (latin, eslav, el)"
-  cp "$(download_checked "latin_PP-OCRv5_rec_mobile_infer.onnx" "$latin_rec_url" "$latin_rec_sha256")" "$runtime_models/latin_PP-OCRv5_rec_mobile_infer.onnx"
-  cp "$(download_checked "latin_dict.txt" "$latin_dict_url" "$latin_dict_sha256")" "$runtime_models/latin_dict.txt"
-  cp "$(download_checked "eslav_PP-OCRv5_rec_mobile_infer.onnx" "$eslav_rec_url" "$eslav_rec_sha256")" "$runtime_models/eslav_PP-OCRv5_rec_mobile_infer.onnx"
-  cp "$(download_checked "eslav_dict.txt" "$eslav_dict_url" "$eslav_dict_sha256")" "$runtime_models/eslav_dict.txt"
-  cp "$(download_checked "el_PP-OCRv5_rec_mobile_infer.onnx" "$el_rec_url" "$el_rec_sha256")" "$runtime_models/el_PP-OCRv5_rec_mobile_infer.onnx"
-  cp "$(download_checked "el_dict.txt" "$el_dict_url" "$el_dict_sha256")" "$runtime_models/el_dict.txt"
-
-  model_count="$(find "$runtime_models" -maxdepth 1 -type f -name '*.onnx' | wc -l)"
-  [[ "$model_count" -ge 3 ]] || die "PaddleOCR archive yielded fewer than three ONNX models"
-  printf '%s\n' "$ort_dir"
+  note "Preparing bundled OCR v6 runtime (models, PDFium, oar-ocr runner)"
+  WORDHUNTER_OCR_CACHE_DIR="$cache_dir" bash "$root/src-tauri/ocr-runtime/prepare-runtime.sh"
 }
 
 prepare_ctranslate2_sources
 prepare_tauri_appimage_tools
-ort_dir="$(prepare_native_runtime)"
+prepare_native_runtime
 
 if [[ ! -f node_modules/typescript/bin/tsc || ! -f node_modules/esbuild/lib/main.js ]]; then
   note "Restoring frontend dependencies"
@@ -280,21 +227,6 @@ if [[ ! -f node_modules/typescript/bin/tsc || ! -f node_modules/esbuild/lib/main
 fi
 note "Building frontend"
 npm run build:frontend
-
-note "Building native PaddleOCR runner"
-ocr_rustflags="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-rpath,\$ORIGIN"
-ORT_LIB_LOCATION="$ort_dir" \
-RUSTFLAGS="$ocr_rustflags" \
-cargo build \
-  --locked \
-  --release \
-  --manifest-path "$root/src-tauri/ocr-runner/Cargo.toml"
-
-ocr_runner="$root/src-tauri/ocr-runner/target/release/wordhunter-paddleocr"
-[[ -x "$ocr_runner" ]] || die "OCR runner build did not produce $ocr_runner"
-strip --strip-unneeded "$ocr_runner"
-cp "$ocr_runner" "$root/src-tauri/ocr-runtime/bin/wordhunter-paddleocr"
-chmod 0755 "$root/src-tauri/ocr-runtime/bin/wordhunter-paddleocr"
 
 note "Building Tauri AppImage and Debian packages"
 rm -rf \

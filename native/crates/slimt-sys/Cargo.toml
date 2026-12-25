@@ -1,0 +1,15 @@
+[package]
+name = "slimt-sys"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Lean Android static DavidVentura/slimt FFI wrapper (zero bindgen)"
+publish = false
+
+[build-dependencies]
+cc = "1"
+cmake = "0.1"
+flate2 = "1"
+sha2 = "0.10"
+tar = "0.4"
+ureq = { version = "2", default-features = false, features = ["tls"] }
