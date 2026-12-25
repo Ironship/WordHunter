@@ -1182,6 +1182,21 @@ pub struct WordHunterApp {
     pub ui_state: crate::store::PersistedUiState,
     /// Logical safe-area insets `(top, bottom, left, right, ime_bottom)` in points.
     pub safe_insets: (f32, f32, f32, f32, f32),
+    /// True on frames where Android IME opened/grew or focus moved to another text input,
+    /// telling scrollable views to scroll the focused widget into view above the keyboard.
+    pub(crate) ime_scroll_needed: bool,
+    #[cfg(target_os = "android")]
+    android_last_ime: Option<(egui::Id, egui::output::IMEOutput)>,
+    #[cfg(target_os = "android")]
+    android_last_ime_bot: f32,
+    #[cfg(target_os = "android")]
+    android_ime_opened_at: Option<f64>,
+    #[cfg(target_os = "android")]
+    android_last_focused: Option<egui::Id>,
+    #[cfg(target_os = "android")]
+    android_ime_bar_height: f32,
+    #[cfg(target_os = "android")]
+    android_ime_bar_rect: Option<egui::Rect>,
     /// Compact-layout drawer state (hamburger) — ignored on desktop widths.
     pub sidebar_open: bool,
     /// Single source of truth for compact (Pocket) layout shared across views.
@@ -2069,6 +2084,19 @@ impl WordHunterApp {
             gestures: crate::gestures::TouchGestureState::default(),
             ui_state,
             safe_insets: (0.0, 0.0, 0.0, 0.0, 0.0),
+            ime_scroll_needed: false,
+            #[cfg(target_os = "android")]
+            android_last_ime: None,
+            #[cfg(target_os = "android")]
+            android_last_ime_bot: 0.0,
+            #[cfg(target_os = "android")]
+            android_ime_opened_at: None,
+            #[cfg(target_os = "android")]
+            android_last_focused: None,
+            #[cfg(target_os = "android")]
+            android_ime_bar_height: 0.0,
+            #[cfg(target_os = "android")]
+            android_ime_bar_rect: None,
             sidebar_open: false,
             compact_layout: false,
             last_narrow_desktop: None,
@@ -2242,6 +2270,66 @@ impl WordHunterApp {
         }
     }
 
+    /// Safe viewport rectangle excluding Android system bars, display cutout,
+    /// soft keyboard (`ime_bottom`), and the Android IME accessory bar.
+    pub(crate) fn modal_safe_rect(&self, ctx: &egui::Context) -> egui::Rect {
+        let screen = ctx.content_rect();
+        let (safe_top, safe_bot, safe_left, safe_right, ime_bot) = self.safe_insets;
+        #[cfg(target_os = "android")]
+        let bar_h = self.android_ime_bar_height;
+        #[cfg(not(target_os = "android"))]
+        let bar_h = 0.0_f32;
+        let bottom = safe_bot.max(ime_bot) + bar_h;
+        let min = egui::pos2(screen.min.x + safe_left, screen.min.y + safe_top);
+        let max = egui::pos2(
+            (screen.max.x - safe_right).max(min.x + 220.0),
+            (screen.max.y - bottom).max(min.y + 180.0),
+        );
+        egui::Rect::from_min_max(min, max)
+    }
+
+    /// Anchor offset from `Align2::CENTER_CENTER` that centers a modal inside
+    /// `modal_safe_rect` (above the Android keyboard and below the status bar).
+    pub(crate) fn modal_center_offset(&self, ctx: &egui::Context) -> egui::Vec2 {
+        self.modal_safe_rect(ctx).center() - ctx.content_rect().center()
+    }
+
+    /// True when `pos` lies inside the Android IME accessory bar (prevents
+    /// modals with click-outside dismissal from closing when tapping Paste/Copy).
+    pub(crate) fn is_in_ime_bar(&self, pos: egui::Pos2) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            return self
+                .android_ime_bar_rect
+                .is_some_and(|r| r.expand(4.0).contains(pos));
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = pos;
+            false
+        }
+    }
+
+    /// Stop active Reader media (desktop inline video + TTS + Android TTS effects).
+    pub(crate) fn stop_reader_media(&mut self) {
+        crate::video_player::stop();
+        crate::views::reader::stop_tts(self);
+    }
+
+    /// Flush any pending debounced Reader saves (scroll position & word panel edits).
+    pub(crate) fn flush_reader_debounced_saves(&mut self) {
+        let mut need_vocab_rev = false;
+        if self.reader.panel_save_due.take().is_some() {
+            need_vocab_rev = true;
+        }
+        let had_scroll = self.reader.scroll_save_due.take().is_some();
+        if need_vocab_rev {
+            self.save();
+        } else if had_scroll {
+            self.save_without_vocab_rev();
+        }
+    }
+
     /// Modal Append/Replace/Cancel choice for a pending AI-note write
     /// (production `showChoiceDialog` in `ai-note-append.ts`). `pending`
     /// holds `(key, lang, text)`; it is cleared on any choice (Cancel
@@ -2256,14 +2344,19 @@ impl WordHunterApp {
         };
         let mut choice: Option<bool> = None;
         let mut cancelled = false;
+        let safe = self.modal_safe_rect(ctx);
+        let modal_w = (safe.width() - 32.0).clamp(240.0, 380.0);
         egui::Window::new(self.t("reader.aiNoteChoiceTitle"))
+            .id(egui::Id::unique("ai-note-choice-modal"))
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .anchor(egui::Align2::CENTER_CENTER, self.modal_center_offset(ctx))
+            .max_width(modal_w)
             .show(ctx, |ui| {
+                ui.set_max_width(modal_w);
                 ui.label(self.t("reader.aiNoteChoiceMessage"));
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(self.t("dialog.cancel")).clicked() {
                         cancelled = true;
                     }
@@ -2456,83 +2549,94 @@ impl WordHunterApp {
         let mut close_clicked = false;
         let from_badge = self.quick_translator.from_lang.to_ascii_uppercase();
         let to_badge = self.quick_translator.to_lang.to_ascii_uppercase();
-        let max_w = (ctx.content_rect().width() - 32.0).clamp(260.0, 440.0);
+        let safe = self.modal_safe_rect(ctx);
+        let max_w = (safe.width() - 24.0).clamp(240.0, 440.0);
+        let max_h = (safe.height() - 24.0).max(160.0);
         egui::Window::new("Quick Translator")
             .id(egui::Id::unique("quick-translator-modal"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .fixed_size(egui::vec2(max_w, 220.0))
+            .anchor(egui::Align2::CENTER_CENTER, self.modal_center_offset(ctx))
+            .default_width(max_w)
+            .max_width(max_w)
+            .max_height(max_h)
             .show(ctx, |ui| {
-                ui.set_width((max_w - 20.0).max(220.0));
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("{from_badge} → {to_badge}"))
-                            .strong()
-                            .small()
-                            .color(tokens.accent),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(&self.data.prefs.translation_provider)
-                                .small()
-                                .color(tokens.muted),
-                        );
-                    });
-                });
-                ui.add_space(6.0);
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.quick_translator.input)
-                        .hint_text("Type a word or phrase…")
-                        .desired_width(f32::INFINITY),
-                );
-                if self.quick_translator.focus_input {
-                    resp.request_focus();
-                    self.quick_translator.focus_input = false;
-                }
-                if resp.lost_focus()
-                    && !self.quick_translator.busy
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                {
-                    do_translate = true;
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if self.quick_translator.busy {
-                        ui.spinner();
-                        ui.label(egui::RichText::new("Translating…").small().color(tokens.muted));
-                    } else if ui.button("Translate").clicked() {
-                        do_translate = true;
-                    }
-                    if !self.quick_translator.output.is_empty() && ui.button("Copy").clicked() {
-                        do_copy = true;
-                    }
-                    if ui.button("Close").clicked() {
-                        close_clicked = true;
-                    }
-                });
-                if let Some(err) = &self.quick_translator.error {
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new(err).small().color(tokens.red));
-                }
-                if !self.quick_translator.output.is_empty() {
-                    ui.add_space(8.0);
-                    egui::Frame::new()
-                        .fill(tokens.panel_strong)
-                        .stroke(egui::Stroke::new(1.0, tokens.line))
-                        .corner_radius(egui::CornerRadius::same(6))
-                        .inner_margin(egui::Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let mut ro = self.quick_translator.output.as_str();
-                            ui.add(
-                                egui::TextEdit::multiline(&mut ro)
-                                    .desired_rows(3)
-                                    .desired_width(f32::INFINITY),
+                ui.set_width((max_w - 20.0).max(200.0));
+                egui::ScrollArea::vertical()
+                    .id_salt("quick-translator-scroll")
+                    .max_height((max_h - 48.0).max(120.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{from_badge} → {to_badge}"))
+                                    .strong()
+                                    .small()
+                                    .color(tokens.accent),
                             );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(&self.data.prefs.translation_provider)
+                                        .small()
+                                        .color(tokens.muted),
+                                );
+                            });
                         });
-                }
+                        ui.add_space(6.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.quick_translator.input)
+                                .id(egui::Id::unique("quick-translator-input"))
+                                .hint_text("Type a word or phrase…")
+                                .desired_width(f32::INFINITY),
+                        );
+                        if self.quick_translator.focus_input {
+                            resp.request_focus();
+                            self.quick_translator.focus_input = false;
+                        }
+                        if resp.lost_focus()
+                            && !self.quick_translator.busy
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            do_translate = true;
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if self.quick_translator.busy {
+                                ui.spinner();
+                                ui.label(egui::RichText::new("Translating…").small().color(tokens.muted));
+                            } else if ui.button("Translate").clicked() {
+                                do_translate = true;
+                            }
+                            if !self.quick_translator.output.is_empty() && ui.button("Copy").clicked() {
+                                do_copy = true;
+                            }
+                            if ui.button("Close").clicked() {
+                                close_clicked = true;
+                            }
+                        });
+                        if let Some(err) = &self.quick_translator.error {
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new(err).small().color(tokens.red));
+                        }
+                        if !self.quick_translator.output.is_empty() {
+                            ui.add_space(8.0);
+                            egui::Frame::new()
+                                .fill(tokens.panel_strong)
+                                .stroke(egui::Stroke::new(1.0, tokens.line))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let mut ro = self.quick_translator.output.as_str();
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut ro)
+                                            .id(egui::Id::unique("quick-translator-output"))
+                                            .desired_rows(3)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                });
+                        }
+                    });
             });
         if !open || close_clicked {
             self.close_quick_translator();
@@ -2562,10 +2666,13 @@ impl WordHunterApp {
         let mut skip = false;
         let mut disable = false;
         let mut open = false;
-        let update_modal_w = (ctx.content_rect().width() - 40.0).clamp(260.0, 340.0);
+        let safe = self.modal_safe_rect(ctx);
+        let update_modal_w = (safe.width() - 32.0).clamp(240.0, 340.0);
         egui::Window::new(self.t("update.title"))
+            .id(egui::Id::unique("update-available-modal"))
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, self.modal_center_offset(ctx))
             .default_width(update_modal_w + 20.0)
             .show(ctx, |ui| {
                 ui.set_width(update_modal_w);
@@ -2631,11 +2738,13 @@ impl WordHunterApp {
                 profile_codes.push(extra.clone());
             }
         }
-        let max_w = (ctx.content_rect().width() - 28.0).clamp(240.0, 340.0);
+        let safe = self.modal_safe_rect(ctx);
+        let max_w = (safe.width() - 28.0).clamp(240.0, 340.0);
         egui::Window::new(self.t("onboarding.languageHeading"))
+            .id(egui::Id::unique("onboarding-language-modal"))
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .anchor(egui::Align2::CENTER_CENTER, self.modal_center_offset(ctx))
             .default_width(max_w)
             .show(ctx, |ui| {
                 ui.set_width((max_w - 20.0).max(220.0));
@@ -2840,6 +2949,7 @@ impl WordHunterApp {
     pub fn notify_data_replaced(&mut self) {
         self.reset_epoch = self.reset_epoch.wrapping_add(1).max(1);
         self.bump_data_rev();
+        crate::views::settings::clear_all_drafts();
         self.selected_word_key = None;
         self.reader.clear_selection_and_caches();
         self.flashcards = FlashcardState::default();
@@ -2877,7 +2987,8 @@ impl WordHunterApp {
 
     pub fn goto(&mut self, view: View) {
         if view != View::Reader {
-            crate::video_player::stop();
+            self.flush_reader_debounced_saves();
+            self.stop_reader_media();
         }
         self.view = view;
     }
@@ -2924,7 +3035,21 @@ impl WordHunterApp {
             return;
         }
         if ai_explain_key {
-            self.global_ai_explain_requested = true;
+            let modal_blocking_ai = self.quick_translator.open
+                || self.update_available.is_some()
+                || self.show_onboarding
+                || self.reader.bookmarks_modal_open
+                || self.reader.edit_modal_open
+                || self.reader.delete_confirm_open
+                || self.reader.ocr_correction_open
+                || self.reader.ocr_box_editor.is_some()
+                || self.reader.image_picker_open
+                || self.reader.ai_note_choice.is_some()
+                || self.flashcards.image_picker_open
+                || self.flashcards.ai_note_choice.is_some();
+            if !modal_blocking_ai {
+                self.global_ai_explain_requested = true;
+            }
             return;
         }
         if cycle_theme_key {
@@ -2958,10 +3083,14 @@ impl WordHunterApp {
                 if self.view == View::Reader && self.data.prefs.reader_focus_mode {
                     self.data.prefs.reader_focus_mode = false;
                     self.ui_state.sidebar_collapsed = false;
+                    self.runtime_sidebar_override = Some(false);
                     self.save_without_vocab_rev();
                     self.store.save_ui_state(&self.ui_state);
                     let msg = self.t("toast.exitedFocusMode");
                     self.set_status(msg);
+                } else if self.last_narrow_desktop == Some(true) {
+                    let cur = self.runtime_sidebar_override.unwrap_or(true);
+                    self.runtime_sidebar_override = Some(!cur);
                 } else {
                     self.ui_state.sidebar_collapsed = !self.ui_state.sidebar_collapsed;
                     self.store.save_ui_state(&self.ui_state);
@@ -2987,11 +3116,15 @@ impl WordHunterApp {
                     self.data.prefs.reader_focus_mode = !self.data.prefs.reader_focus_mode;
                     if !self.data.prefs.reader_focus_mode {
                         self.ui_state.sidebar_collapsed = false;
+                        self.runtime_sidebar_override = Some(false);
                         self.store.save_ui_state(&self.ui_state);
                         let msg = self.t("toast.exitedFocusMode");
-                    self.set_status(msg);
+                        self.set_status(msg);
                     }
                     self.save_without_vocab_rev();
+                } else if self.last_narrow_desktop == Some(true) {
+                    let cur = self.runtime_sidebar_override.unwrap_or(true);
+                    self.runtime_sidebar_override = Some(!cur);
                 } else {
                     self.ui_state.sidebar_collapsed = !self.ui_state.sidebar_collapsed;
                     self.store.save_ui_state(&self.ui_state);
@@ -3088,13 +3221,13 @@ impl WordHunterApp {
             (v, help)
         });
         if help_pressed {
-            self.view = View::Help;
+            self.goto(View::Help);
         } else if let Some(v) = target_view {
             if v == View::Reader && self.selected_text_id.is_none() {
                 let lang = self.current_lang();
                 self.selected_text_id = resolve_selected_text_for_lang(&self.data, &lang);
             }
-            self.view = v;
+            self.goto(v);
         }
     }
 
@@ -3416,7 +3549,7 @@ impl WordHunterApp {
                         let lang = self.current_lang();
                         self.selected_text_id = resolve_selected_text_for_lang(&self.data, &lang);
                     }
-                    self.view = view;
+                    self.goto(view);
                     self.sidebar_open = false;
                 }
                 ui.add_space(5.0);
@@ -3680,6 +3813,9 @@ fn paint_nav_icon(painter: &egui::Painter, center: egui::Pos2, view: View, color
 
 /// Paint a subtle `/` keyboard-shortcut keycap inside the right edge of a Search field.
 pub(crate) fn paint_search_slash_badge(ui: &egui::Ui, rect: egui::Rect, tokens: &ThemeTokens) {
+    if cfg!(target_os = "android") {
+        return;
+    }
     if rect.width() < 90.0 {
         return;
     }
@@ -3711,6 +3847,32 @@ pub(crate) fn paint_search_slash_badge(ui: &egui::Ui, rect: egui::Rect, tokens: 
     );
 }
 
+/// Scroll the enclosing `ScrollArea` so a focused text input stays visible
+/// above the Android soft keyboard when the IME opens or focus changes.
+pub(crate) fn scroll_focused_into_view(ui: &egui::Ui, scroll_needed: bool) {
+    if !scroll_needed {
+        return;
+    }
+    let Some(fid) = ui.ctx().memory(|m| m.focused()) else {
+        return;
+    };
+    let Some(resp) = ui.ctx().read_response(fid) else {
+        return;
+    };
+    if resp.layer_id == ui.layer_id() && resp.rect.is_positive() && resp.rect.is_finite() {
+        let clip = ui.clip_rect();
+        if resp.rect.center().x >= clip.min.x - 4.0
+            && resp.rect.center().x <= clip.max.x + 4.0
+            && (resp.rect.max.y > clip.max.y - 12.0 || resp.rect.min.y < clip.min.y + 8.0)
+        {
+            ui.scroll_to_rect(
+                resp.rect.expand2(egui::vec2(0.0, 20.0)),
+                Some(egui::Align::Center),
+            );
+        }
+    }
+}
+
 /// Paints the production SVG flag for `code` (rasterized once and cached).
 pub(crate) fn paint_flag(painter: &egui::Painter, rect: egui::Rect, code: &str) {
     crate::svg_assets::paint_svg_flag(painter.ctx(), painter, rect, code);
@@ -3729,9 +3891,8 @@ impl eframe::App for WordHunterApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if self.reader.scroll_save_due.take().is_some() {
-            self.save_without_vocab_rev();
-        }
+        self.flush_reader_debounced_saves();
+        self.stop_reader_media();
         self.ui_state.active_view = self.view.as_str().to_string();
         self.ui_state.current_text_id = self.selected_text_id.clone();
         self.ui_state.pdf_zoom = self.reader.pdf_zoom;
@@ -3883,14 +4044,46 @@ impl eframe::App for WordHunterApp {
                 px[3] as f32 / ppp,
                 px[4] as f32 / ppp,
             );
+            let cur_ime_bot = self.safe_insets.4;
+            if cur_ime_bot > 20.0 {
+                self.android_ime_opened_at.get_or_insert(anim_now);
+            } else if cur_ime_bot <= 0.5 {
+                if self
+                    .android_ime_opened_at
+                    .is_some_and(|opened_at| anim_now - opened_at >= 0.35)
+                {
+                    // User dismissed the Android soft keyboard (Back / keyboard chevron):
+                    // clear focus so tapping the field again cleanly re-opens the keyboard.
+                    ctx.memory_mut(|m| m.stop_text_input());
+                    self.android_last_ime = None;
+                }
+                self.android_ime_opened_at = None;
+            }
+            let cur_focused = ctx.memory(|m| m.focused());
+            let ime_grew = cur_ime_bot > self.android_last_ime_bot + 8.0;
+            let focus_moved = cur_focused.is_some() && cur_focused != self.android_last_focused;
+            self.ime_scroll_needed = ime_grew || (cur_ime_bot > 20.0 && focus_moved);
+            self.android_last_ime_bot = cur_ime_bot;
+            self.android_last_focused = cur_focused;
+
+            // Drain any multi-character / IME / Gboard-clipboard / diacritic text
+            // intercepted by MainActivity.dispatchKeyEvent and inject as Event::Paste.
+            if let Some(ime_text) = crate::android_jni::drain_pending_ime_text() {
+                let normalized = ime_text.replace("\r\n", "\n");
+                if !normalized.is_empty() {
+                    ctx.input_mut(|i| i.events.push(egui::Event::Paste(normalized)));
+                }
+            }
+
             self.ui_state.active_view = self.view.as_str().to_string();
             self.ui_state.current_text_id = self.selected_text_id.clone();
             self.ui_state.pdf_zoom = self.reader.pdf_zoom;
             self.ui_state.pdf_view_mode = self.reader.pdf_view_mode.clone();
             crate::android_jni::update_pause_ui_snapshot(&self.store, &self.ui_state);
             if crate::android_jni::consume_pause_flush() {
+                self.flush_reader_debounced_saves();
                 self.store.save_ui_state(&self.ui_state);
-                crate::store::flush_global_writer();
+                crate::store::flush_global_writer_bounded(std::time::Duration::from_millis(1500));
             }
             if crate::android_jni::consume_back_requested() {
                 if self.sidebar_open {
@@ -3899,9 +4092,10 @@ impl eframe::App for WordHunterApp {
                     self.close_quick_translator();
                 } else if self.update_available.is_some() {
                     self.update_available = None;
+                } else if self.view == View::Library && crate::views::library::try_close_modal_on_back() {
                 } else if self.view == View::Vocabulary && crate::views::vocab::try_close_modal_on_back() {
                 } else if self.flashcards.image_picker_open {
-                    self.flashcards.image_picker_open = false;
+                    crate::views::flashcards::clear_flashcard_image_picker(self);
                 } else if self.flashcards.ai_note_choice.is_some() {
                     self.flashcards.ai_note_choice = None;
                 } else if self.reader.bookmarks_modal_open {
@@ -3930,11 +4124,14 @@ impl eframe::App for WordHunterApp {
                     self.selected_word_key = None;
                     self.reader.transient_range = None;
                 } else if self.view != View::Library {
-                    self.view = View::Library;
+                    self.goto(View::Library);
                 } else {
                     crate::android_jni::move_app_to_back();
                 }
             }
+        }
+        if let Some(bg_err) = crate::store::take_bg_save_error() {
+            self.set_status(bg_err);
         }
         self.poll_update_check(&ctx);
         crate::tts::set_status_sound_volume(self.data.prefs.status_sound_volume);
@@ -4319,7 +4516,9 @@ impl eframe::App for WordHunterApp {
                         self.sidebar_open = false;
                     } else {
                         let drawer_rect = drawer.response.rect;
-                        let outside_press = !self.gestures.clicks_suppressed()
+                        let popup_open = egui::Popup::is_any_open(&ctx);
+                        let outside_press = !popup_open
+                            && !self.gestures.clicks_suppressed()
                             && ctx.input(|i| {
                                 i.pointer.primary_pressed()
                                     && i.pointer
@@ -4349,6 +4548,159 @@ impl eframe::App for WordHunterApp {
                 .exact_size(ime_bot)
                 .frame(egui::Frame::NONE)
                 .show(ui, |_| {});
+        }
+        // Android touch clipboard / editing accessory bar directly above the soft keyboard
+        // whenever a text field has focus (enables 1-tap Paste, Select All, Copy, Cut, Done
+        // across every TextEdit in the app without surrendering focus).
+        #[cfg(target_os = "android")]
+        let mut restore_surrender_focus: Option<egui::SurrenderFocusOn> = None;
+        #[cfg(target_os = "android")]
+        {
+            let focused_id = ctx.memory(|m| m.focused());
+            let show_ime_bar = focused_id.is_some()
+                && self
+                    .android_last_ime
+                    .as_ref()
+                    .is_some_and(|(id, _)| Some(*id) == focused_id);
+            if show_ime_bar {
+                const BAR_H: f32 = 42.0;
+                self.android_ime_bar_height = BAR_H;
+                let mut bar_interacted = false;
+                let mut paste_clicked = false;
+                let mut select_all_clicked = false;
+                let mut copy_clicked = false;
+                let mut cut_clicked = false;
+                let mut done_clicked = false;
+                let bar_resp = egui::Panel::bottom("android-ime-bar")
+                    .exact_size(BAR_H)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(tokens.panel_strong)
+                            .stroke(egui::Stroke::new(1.0, tokens.line))
+                            .inner_margin(egui::Margin {
+                                left: (8.0 + safe_left).round().clamp(0.0, 127.0) as i8,
+                                right: (8.0 + safe_right).round().clamp(0.0, 127.0) as i8,
+                                top: 4,
+                                bottom: 4,
+                            }),
+                    )
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let mut pill =
+                                |ui: &mut egui::Ui, label: &str, primary: bool| -> bool {
+                                    let text = if primary {
+                                        egui::RichText::new(label)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(tokens.accent_ink)
+                                    } else {
+                                        egui::RichText::new(label).size(13.0).color(tokens.ink)
+                                    };
+                                    let btn = egui::Button::new(text)
+                                        .fill(if primary { tokens.accent } else { tokens.panel })
+                                        .min_size(egui::vec2(0.0, 32.0));
+                                    let r = ui.add(btn);
+                                    if r.is_pointer_button_down_on() || r.clicked() {
+                                        bar_interacted = true;
+                                    }
+                                    r.clicked()
+                                };
+                            let (paste_lbl, all_lbl, cut_lbl) = match self
+                                .data
+                                .prefs
+                                .locale
+                                .split(['-', '_'])
+                                .next()
+                                .unwrap_or("en")
+                            {
+                                "pl" => ("Wklej", "Wszystko", "Wytnij"),
+                                "de" => ("Einfügen", "Alle", "Ausschneiden"),
+                                "es" => ("Pegar", "Todo", "Cortar"),
+                                "fr" => ("Coller", "Tout", "Couper"),
+                                "it" => ("Incolla", "Tutto", "Taglia"),
+                                "uk" => ("Вставити", "Усе", "Вирізати"),
+                                "ru" => ("Вставить", "Всё", "Вырезать"),
+                                "ja" => ("貼付", "全選択", "切取"),
+                                "zh" => ("粘贴", "全选", "剪切"),
+                                _ => ("Paste", "All", "Cut"),
+                            };
+                            let copy_lbl = {
+                                let s = self.t("reader.copySelection");
+                                if s == "reader.copySelection" {
+                                    "Copy".to_string()
+                                } else {
+                                    s
+                                }
+                            };
+                            if pill(ui, paste_lbl, true) {
+                                paste_clicked = true;
+                            }
+                            if pill(ui, all_lbl, false) {
+                                select_all_clicked = true;
+                            }
+                            if pill(ui, &copy_lbl, false) {
+                                copy_clicked = true;
+                            }
+                            if pill(ui, cut_lbl, false) {
+                                cut_clicked = true;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if pill(ui, "✓", false) {
+                                    done_clicked = true;
+                                }
+                            });
+                        });
+                    });
+                self.android_ime_bar_rect = Some(bar_resp.response.rect);
+                let pointer_in_bar = ctx.input(|i| {
+                    i.pointer
+                        .interact_pos()
+                        .or_else(|| i.pointer.press_origin())
+                        .is_some_and(|p| bar_resp.response.rect.contains(p))
+                });
+                if done_clicked {
+                    ctx.memory_mut(|m| m.stop_text_input());
+                    self.android_last_ime = None;
+                    self.android_ime_opened_at = None;
+                } else if bar_interacted || pointer_in_bar {
+                    let prev = ctx.options(|o| o.input_options.surrender_focus_on);
+                    restore_surrender_focus = Some(prev);
+                    ctx.options_mut(|o| {
+                        o.input_options.surrender_focus_on = egui::SurrenderFocusOn::Never;
+                    });
+                    if paste_clicked {
+                        match crate::android_jni::get_clipboard_text() {
+                            Some(clip) => {
+                                let normalized = clip.replace("\r\n", "\n");
+                                if !normalized.is_empty() {
+                                    ctx.input_mut(|i| i.events.push(egui::Event::Paste(normalized)));
+                                }
+                            }
+                            None => {
+                                self.set_status("Clipboard is empty.");
+                            }
+                        }
+                    } else if select_all_clicked {
+                        ctx.input_mut(|i| {
+                            i.events.push(egui::Event::Key {
+                                key: egui::Key::A,
+                                physical_key: Some(egui::Key::A),
+                                pressed: true,
+                                repeat: false,
+                                modifiers: egui::Modifiers::COMMAND,
+                            });
+                        });
+                    } else if copy_clicked {
+                        ctx.input_mut(|i| i.events.push(egui::Event::Copy));
+                    } else if cut_clicked {
+                        ctx.input_mut(|i| i.events.push(egui::Event::Cut));
+                    }
+                }
+            } else {
+                self.android_ime_bar_height = 0.0;
+                self.android_ime_bar_rect = None;
+            }
         }
         egui::CentralPanel::default()
             .frame(
@@ -4937,7 +5289,8 @@ impl eframe::App for WordHunterApp {
                 );
                 if self.view != self.last_animated_view {
                     if self.view != View::Reader {
-                        crate::video_player::stop();
+                        self.flush_reader_debounced_saves();
+                        self.stop_reader_media();
                     }
                     self.last_animated_view = self.view;
                     self.view_transition_at = anim_now;
@@ -4954,18 +5307,27 @@ impl eframe::App for WordHunterApp {
                     ui.add_space((1.0 - e) * 8.0);
                     ui.multiply_opacity(0.50 + 0.50 * e);
                 }
-                match self.view {
-                    View::Library => crate::views::library::show(self, ui),
-                    View::Reader => crate::views::reader::show(self, ui),
-                    View::Translator => crate::views::translator::show(self, ui),
-                    View::Discover => crate::views::discover::show(self, ui),
-                    View::Vocabulary => crate::views::vocab::show(self, ui),
-                    View::Flashcards => crate::views::flashcards::show(self, ui),
-                    View::Graphs => crate::views::graphs::show(self, ui),
-                    View::Export => crate::views::export::show(self, ui),
-                    View::Settings => crate::views::settings::show(self, ui),
-                    View::Help => crate::views::help::show(self, ui),
-                }
+                // Explicit root Id isolates every view's widget auto-IDs from conditional
+                // panels (ime-spacer, android-ime-bar, desktop sidebar, topbar, banners)
+                // so toggling the soft keyboard or sidebar never drops TextEdit focus.
+                let view_rect = ui.available_rect_before_wrap();
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .scope_id(egui::Id::unique(("wh-view-root", self.view as u8)))
+                        .max_rect(view_rect),
+                    |ui| match self.view {
+                        View::Library => crate::views::library::show(self, ui),
+                        View::Reader => crate::views::reader::show(self, ui),
+                        View::Translator => crate::views::translator::show(self, ui),
+                        View::Discover => crate::views::discover::show(self, ui),
+                        View::Vocabulary => crate::views::vocab::show(self, ui),
+                        View::Flashcards => crate::views::flashcards::show(self, ui),
+                        View::Graphs => crate::views::graphs::show(self, ui),
+                        View::Export => crate::views::export::show(self, ui),
+                        View::Settings => crate::views::settings::show(self, ui),
+                        View::Help => crate::views::help::show(self, ui),
+                    },
+                );
                 self.global_ai_explain_requested = false;
             });
 
@@ -5000,7 +5362,7 @@ impl eframe::App for WordHunterApp {
                 let slide_y = (1.0 - alpha) * 12.0;
                 let pocket_sheet_open =
                     compact && self.view == View::Reader && self.reader.pocket_sheet_rect.is_some();
-                let (align, offset) = if pocket_sheet_open {
+                let (align, offset) = if pocket_sheet_open || self.safe_insets.4 > 10.0 {
                     (
                         egui::Align2::CENTER_TOP,
                         egui::vec2(0.0, self.safe_insets.0 + 70.0 - slide_y),
@@ -5031,7 +5393,9 @@ impl eframe::App for WordHunterApp {
                             })
                             .inner_margin(egui::Margin::symmetric(14, 10))
                             .show(ui, |ui| {
-                                ui.set_max_width(420.0);
+                                ui.set_max_width(
+                                    (ctx.content_rect().width() - 48.0).clamp(200.0, 420.0),
+                                );
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(msg)
@@ -5063,6 +5427,46 @@ impl eframe::App for WordHunterApp {
         }
         if self.quick_translator.open {
             self.show_quick_translator_window(ui.ctx());
+        }
+        #[cfg(target_os = "android")]
+        {
+            if let Some(prev) = restore_surrender_focus {
+                ctx.options_mut(|o| o.input_options.surrender_focus_on = prev);
+            }
+            // Keep PlatformOutput.ime alive while the same text widget stays focused even
+            // if IME resize temporarily clips it below the viewport before ScrollArea scrolls.
+            let prev_had_ime = self.android_last_ime.is_some();
+            let focused_after = ctx.memory(|m| m.focused());
+            let cur_ime = ctx.output(|o| o.ime.clone());
+            match (focused_after, cur_ime) {
+                (Some(fid), Some(ime_out)) => {
+                    self.android_last_ime = Some((fid, ime_out));
+                }
+                (Some(fid), None) => {
+                    if let Some((cached_id, cached_ime)) = &self.android_last_ime {
+                        if *cached_id == fid {
+                            let preserved = cached_ime.clone();
+                            ctx.output_mut(|o| o.ime = Some(preserved));
+                        } else {
+                            self.android_last_ime = None;
+                        }
+                    }
+                }
+                (None, _) => {
+                    self.android_last_ime = None;
+                }
+            }
+            if prev_had_ime != self.android_last_ime.is_some() {
+                ctx.request_repaint();
+            }
+            // Forward every egui CopyText command to Android's system ClipboardManager.
+            ctx.output(|o| {
+                for cmd in &o.commands {
+                    if let egui::OutputCommand::CopyText(text) = cmd {
+                        crate::android_jni::set_clipboard_text(text);
+                    }
+                }
+            });
         }
         crate::profiler::end_frame(ui.ctx());
     }

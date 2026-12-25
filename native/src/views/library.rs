@@ -113,6 +113,58 @@ struct LibraryState {
 
 static STATE: OnceLock<Mutex<LibraryState>> = OnceLock::new();
 
+/// Close the top-most open Library modal on Android Back press.
+/// Returns `true` if a modal was handled, `false` if no modal was open.
+#[cfg(target_os = "android")]
+pub(crate) fn try_close_modal_on_back() -> bool {
+    let mut st = state_lock();
+    if st.youtube_picker_open {
+        st.youtube_picker_open = false;
+        st.youtube_picker_info = None;
+        return true;
+    }
+    if st.categories_modal_open {
+        st.categories_modal_open = false;
+        st.renaming_category = None;
+        st.confirming_delete_category = None;
+        return true;
+    }
+    if st.move_open {
+        st.move_open = false;
+        st.move_id = None;
+        return true;
+    }
+    if st.edit_open {
+        let cur_snap = format!(
+            "{}\0{}\0{}\0{}\0{}\0{}\0{}",
+            st.edit_title,
+            st.edit_author,
+            st.edit_tags,
+            st.edit_level,
+            st.edit_category,
+            st.edit_cover,
+            st.edit_text
+        );
+        if cur_snap != st.edit_original && !st.edit_confirm_close {
+            st.edit_confirm_close = true;
+        } else {
+            st.edit_open = false;
+            st.edit_id = None;
+            st.edit_confirm_close = false;
+        }
+        return true;
+    }
+    if st.pending_ocr_confirm.is_some() {
+        st.pending_ocr_confirm = None;
+        return true;
+    }
+    if st.mobile_import_open {
+        st.mobile_import_open = false;
+        return true;
+    }
+    false
+}
+
 fn state_lock() -> MutexGuard<'static, LibraryState> {
     STATE
         .get_or_init(|| Mutex::new(LibraryState::default()))
@@ -952,18 +1004,18 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut keep_clicked = false;
     let mut upload_clicked = false;
     let mut remove_cover_clicked = false;
-    let screen = ui.ctx().content_rect();
-    let modal_w = (screen.width() - 48.0).clamp(260.0, 480.0);
-    let modal_h = (screen.height() - 120.0).max(200.0);
-    let window_pos = screen.center() - egui::vec2(modal_w * 0.5, modal_h * 0.5);
+    let safe = app.modal_safe_rect(ui.ctx());
+    let modal_w = (safe.width() - 32.0).clamp(240.0, 480.0);
+    let modal_h = (safe.height() - 96.0).max(160.0);
     egui::Window::new(tr(app, "editBook.title", "Edit book"))
+        .id(egui::Id::unique("library-edit-book-modal"))
         .open(&mut new_open)
         .collapsible(false)
         .resizable(true)
+        .anchor(egui::Align2::CENTER_CENTER, app.modal_center_offset(ui.ctx()))
         .default_width(modal_w)
-        .default_pos(window_pos)
         .show(ui.ctx(), |ui| {
-            ui.set_width((modal_w - 20.0).max(240.0));
+            ui.set_width((modal_w - 20.0).max(220.0));
             egui::ScrollArea::vertical()
                 .id_salt("edit-book-scroll")
                 .max_height(modal_h)
@@ -972,6 +1024,7 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ui.label(tr(app, "editBook.titleLabel", "Title"));
                     let title_response = ui.add(
                         egui::TextEdit::singleline(&mut title)
+                            .id(egui::Id::unique("edit-book-title"))
                             .desired_width(f32::INFINITY)
                             .hint_text(tr(app, "editBook.titleLabel", "Title")),
                     );
@@ -979,6 +1032,7 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ui.label(tr(app, "editBook.authorLabel", "Author"));
                     let author_response = ui.add(
                         egui::TextEdit::singleline(&mut author)
+                            .id(egui::Id::unique("edit-book-author"))
                             .desired_width(f32::INFINITY)
                             .hint_text(tr(app, "editBook.authorLabel", "Author")),
                     );
@@ -986,9 +1040,12 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ui.label(tr(app, "editBook.tagsLabel", "Tags"));
                     let tags_response = ui.add(
                         egui::TextEdit::singleline(&mut tags)
+                            .id(egui::Id::unique("edit-book-tags"))
                             .desired_width(f32::INFINITY)
                             .hint_text("tag1, tag2"),
                     );
+                    #[cfg(target_os = "android")]
+                    let _ = (&title_response, &author_response, &tags_response);
                     ui.add_space(6.0);
                     ui.label(tr(app, "editBook.levelLabel", "Level"));
                     let mut picked_level: Option<String> = None;
@@ -1069,11 +1126,16 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         upload_clicked = true;
                     }
                     ui.add_space(6.0);
-                    ui.label(tr(
-                        app,
-                        "editBook.textLabel",
-                        "Text (You can paste images with Ctrl+V)",
-                    ));
+                    let text_label = if cfg!(target_os = "android") {
+                        tr(app, "import.text", "Text")
+                    } else {
+                        tr(
+                            app,
+                            "editBook.textLabel",
+                            "Text (You can paste images with Ctrl+V)",
+                        )
+                    };
+                    ui.label(text_label);
                     let mut fmt_marker: Option<&'static str> = None;
                     if !readonly_text {
                         ui.horizontal(|ui| {
@@ -1103,20 +1165,27 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             }
                         });
                     }
-                    let text_response = ui
-                        .add_enabled_ui(!readonly_text, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut text)
-                                    .id_salt("edit-book-text")
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(10),
-                            )
-                        })
-                        .inner;
+                    let text_response = if readonly_text {
+                        let mut ro = text.as_str();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut ro)
+                                .id(egui::Id::unique("edit-book-text"))
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(10),
+                        )
+                    } else {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .id(egui::Id::unique("edit-book-text"))
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(10),
+                        )
+                    };
                     if let Some(marker) = fmt_marker {
                         wrap_edit_book_selection(ui.ctx(), text_response.id, &mut text, marker);
                         text_response.request_focus();
                     }
+                    crate::app::scroll_focused_into_view(ui, app.ime_scroll_needed);
                     if !readonly_text {
                         let word_count = text.split_whitespace().count();
                         let char_count = text.chars().count();
@@ -1274,7 +1343,9 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         st.edit_text = text.clone();
     }
     if ui.ctx().input(|i| {
-        i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::S)
+        (i.modifiers.ctrl || i.modifiers.command || i.modifiers.mac_cmd)
+            && !i.modifiers.alt
+            && i.key_pressed(egui::Key::S)
     }) {
         save_clicked = true;
     }
@@ -1981,15 +2052,23 @@ fn library_filter_row_desktop(
             && !st.youtube_picker_open
             && !st.move_open
             && !st.categories_modal_open
+            && !st.mobile_import_open
+            && st.pending_ocr_confirm.is_none()
+            && !app.sidebar_open
+            && !app.quick_translator.open
             && !ui.ctx().egui_wants_keyboard_input()
             && ui.input(|i| {
                 i.key_pressed(egui::Key::Slash)
+                    && !i.modifiers.shift
                     && !i.modifiers.ctrl
                     && !i.modifiers.command
                     && !i.modifiers.alt
             })
         {
             search_resp.request_focus();
+        }
+        if search_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ui.ctx().memory_mut(|m| m.surrender_focus(search_resp.id));
         }
         crate::app::paint_search_slash_badge(ui, search_resp.rect, tokens);
     });
@@ -2696,18 +2775,18 @@ fn show_manage_categories_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut delete_now: Option<String> = None;
     let mut move_req: Option<(String, isize)> = None;
 
-    let screen = ui.ctx().content_rect();
-    let modal_w = (screen.width() - 40.0).clamp(280.0, 440.0);
-    let max_list_h = (screen.height() - 260.0).clamp(140.0, 380.0);
+    let safe = app.modal_safe_rect(ui.ctx());
+    let modal_w = (safe.width() - 32.0).clamp(240.0, 440.0);
+    let max_list_h = (safe.height() - 180.0).clamp(110.0, 380.0);
     egui::Window::new(tr(app, "library.manageCategories", "Manage categories"))
         .id(egui::Id::unique("library-manage-categories-window"))
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .anchor(egui::Align2::CENTER_CENTER, app.modal_center_offset(ui.ctx()))
         .default_width(modal_w)
         .show(ui.ctx(), |ui| {
-            ui.set_width((modal_w - 20.0).max(240.0));
+            ui.set_width((modal_w - 20.0).max(220.0));
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             let add_btn_label = tr(app, "library.addCategory", "Add category");
             let add_btn_w = (ui.fonts_mut(|f| {
@@ -2720,10 +2799,11 @@ fn show_manage_categories_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 .x
             }) + 24.0)
                 .clamp(92.0, 150.0);
-            ui.horizontal(|ui| {
-                let input_w = (ui.available_width() - add_btn_w - 8.0).max(120.0);
+            ui.horizontal_wrapped(|ui| {
+                let input_w = (ui.available_width() - add_btn_w - 8.0).max(110.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut draft)
+                        .id(egui::Id::unique("library-new-category-input"))
                         .hint_text(tr(
                             app,
                             "library.newCategoryPlaceholder",
@@ -2781,10 +2861,11 @@ fn show_manage_categories_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .show(ui, |ui| {
                                     ui.set_width((ui.available_width() - 4.0).max(200.0));
                                     if renaming.as_deref() == Some(cat.as_str()) {
-                                        ui.horizontal(|ui| {
-                                            let input_w = (ui.available_width() - 126.0).max(90.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            let input_w = (ui.available_width() - 126.0).max(100.0);
                                             let r_resp = ui.add(
                                                 egui::TextEdit::singleline(&mut rename_draft)
+                                                    .id(egui::Id::unique(("library-rename-category-input", cat.as_str())))
                                                     .desired_width(input_w),
                                             );
                                             let r_enter = r_resp.lost_focus()
@@ -2818,7 +2899,12 @@ fn show_manage_categories_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             }
                                         });
                                     } else {
-                                        ui.horizontal(|ui| {
+                                        let btn_sz = if cfg!(target_os = "android") || app.compact_layout {
+                                            egui::vec2(32.0, 28.0)
+                                        } else {
+                                            egui::vec2(24.0, 22.0)
+                                        };
+                                        ui.horizontal_wrapped(|ui| {
                                             ui.label(
                                                 egui::RichText::new(cat)
                                                     .strong()
@@ -2835,129 +2921,122 @@ fn show_manage_categories_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     .small()
                                                     .color(tokens.muted),
                                             );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                                    if confirming_delete.as_deref()
-                                                        == Some(cat.as_str())
-                                                    {
-                                                        if ui
-                                                            .button(tr(
-                                                                app,
-                                                                "library.moveCancel",
-                                                                "Cancel",
-                                                            ))
-                                                            .clicked()
-                                                        {
-                                                            confirming_delete = None;
-                                                        }
-                                                        if ui
-                                                            .button(
-                                                                egui::RichText::new(tr(
-                                                                    app,
-                                                                    "library.deleteCategory",
-                                                                    "Delete",
-                                                                ))
-                                                                .color(tokens.red),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            delete_now = Some(cat.clone());
-                                                            confirming_delete = None;
-                                                        }
-                                                    } else {
-                                                        if ui
-                                                            .small_button(
-                                                                egui::RichText::new(tr(
-                                                                    app,
-                                                                    "library.deleteCategory",
-                                                                    "Delete",
-                                                                ))
-                                                                .color(tokens.red),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            if count > 0 {
-                                                                confirming_delete =
-                                                                    Some(cat.clone());
-                                                            } else {
-                                                                delete_now = Some(cat.clone());
-                                                            }
-                                                        }
-                                                        if ui
-                                                            .small_button(tr(
-                                                                app,
-                                                                "library.renameCategory",
-                                                                "Rename",
-                                                            ))
-                                                            .clicked()
-                                                        {
-                                                            renaming = Some(cat.clone());
-                                                            rename_draft = cat.clone();
-                                                            confirming_delete = None;
-                                                        }
-                                                        let down_resp = ui
-                                                            .add_enabled(
-                                                                idx + 1 < cat_len,
-                                                                egui::Button::new("")
-                                                                    .min_size(egui::vec2(
-                                                                        24.0, 22.0,
-                                                                    ))
-                                                                    .fill(tokens.panel_strong),
-                                                            )
-                                                            .on_hover_text(tr(
-                                                                app,
-                                                                "library.moveDown",
-                                                                "Move down",
-                                                            ));
-                                                        crate::svg_assets::paint_icon_at(
-                                                            ui.ctx(),
-                                                            ui.painter(),
-                                                            down_resp.rect.center(),
-                                                            12.0,
-                                                            crate::svg_assets::UiIcon::ChevronDown,
-                                                            if idx + 1 < cat_len {
-                                                                tokens.ink
-                                                            } else {
-                                                                tokens.muted.gamma_multiply(0.5)
-                                                            },
-                                                        );
-                                                        if down_resp.clicked() {
-                                                            move_req = Some((cat.clone(), 1));
-                                                        }
-                                                        let up_resp = ui
-                                                            .add_enabled(
-                                                                idx > 0,
-                                                                egui::Button::new("")
-                                                                    .min_size(egui::vec2(
-                                                                        24.0, 22.0,
-                                                                    ))
-                                                                    .fill(tokens.panel_strong),
-                                                            )
-                                                            .on_hover_text(tr(
-                                                                app,
-                                                                "library.moveUp",
-                                                                "Move up",
-                                                            ));
-                                                        crate::svg_assets::paint_icon_at(
-                                                            ui.ctx(),
-                                                            ui.painter(),
-                                                            up_resp.rect.center(),
-                                                            12.0,
-                                                            crate::svg_assets::UiIcon::ChevronUp,
-                                                            if idx > 0 {
-                                                                tokens.ink
-                                                            } else {
-                                                                tokens.muted.gamma_multiply(0.5)
-                                                            },
-                                                        );
-                                                        if up_resp.clicked() {
-                                                            move_req = Some((cat.clone(), -1));
-                                                        }
-                                                    }
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let up_resp = ui
+                                                .add_enabled(
+                                                    idx > 0,
+                                                    egui::Button::new("")
+                                                        .min_size(btn_sz)
+                                                        .fill(tokens.panel_strong),
+                                                )
+                                                .on_hover_text(tr(
+                                                    app,
+                                                    "library.moveUp",
+                                                    "Move up",
+                                                ));
+                                            crate::svg_assets::paint_icon_at(
+                                                ui.ctx(),
+                                                ui.painter(),
+                                                up_resp.rect.center(),
+                                                12.0,
+                                                crate::svg_assets::UiIcon::ChevronUp,
+                                                if idx > 0 {
+                                                    tokens.ink
+                                                } else {
+                                                    tokens.muted.gamma_multiply(0.5)
                                                 },
                                             );
+                                            if up_resp.clicked() {
+                                                move_req = Some((cat.clone(), -1));
+                                            }
+                                            let down_resp = ui
+                                                .add_enabled(
+                                                    idx + 1 < cat_len,
+                                                    egui::Button::new("")
+                                                        .min_size(btn_sz)
+                                                        .fill(tokens.panel_strong),
+                                                )
+                                                .on_hover_text(tr(
+                                                    app,
+                                                    "library.moveDown",
+                                                    "Move down",
+                                                ));
+                                            crate::svg_assets::paint_icon_at(
+                                                ui.ctx(),
+                                                ui.painter(),
+                                                down_resp.rect.center(),
+                                                12.0,
+                                                crate::svg_assets::UiIcon::ChevronDown,
+                                                if idx + 1 < cat_len {
+                                                    tokens.ink
+                                                } else {
+                                                    tokens.muted.gamma_multiply(0.5)
+                                                },
+                                            );
+                                            if down_resp.clicked() {
+                                                move_req = Some((cat.clone(), 1));
+                                            }
+                                            if confirming_delete.as_deref() == Some(cat.as_str()) {
+                                                if ui
+                                                    .button(
+                                                        egui::RichText::new(tr(
+                                                            app,
+                                                            "library.deleteCategory",
+                                                            "Delete",
+                                                        ))
+                                                        .color(tokens.red),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    delete_now = Some(cat.clone());
+                                                    confirming_delete = None;
+                                                }
+                                                if ui
+                                                    .button(tr(app, "library.moveCancel", "Cancel"))
+                                                    .clicked()
+                                                {
+                                                    confirming_delete = None;
+                                                }
+                                            } else {
+                                                if ui
+                                                    .small_button(tr(
+                                                        app,
+                                                        "library.renameCategory",
+                                                        "Rename",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    renaming = Some(cat.clone());
+                                                    rename_draft = cat.clone();
+                                                    confirming_delete = None;
+                                                    ui.ctx().memory_mut(|m| {
+                                                        m.request_focus(egui::Id::unique((
+                                                            "library-rename-category-input",
+                                                            cat.as_str(),
+                                                        )));
+                                                    });
+                                                }
+                                                if ui
+                                                    .small_button(
+                                                        egui::RichText::new(tr(
+                                                            app,
+                                                            "library.deleteCategory",
+                                                            "Delete",
+                                                        ))
+                                                        .color(tokens.red),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    if count > 0 {
+                                                        confirming_delete = Some(cat.clone());
+                                                    } else {
+                                                        delete_now = Some(cat.clone());
+                                                    }
+                                                }
+                                            }
                                         });
                                     }
                                 });
@@ -3104,19 +3183,44 @@ fn show_import_card(
     });
     ui.add_space(10.0);
 
-    // Android SAF picker outcome (launched from the import button below):
-    // copy the granted URI into files/imports and import it like desktop.
+    // Android SAF picker outcomes: poll BOTH "library-import" and "library-cover"
+    // right here (works in the open mobile import modal AND on tablets >= 1040px!).
     #[cfg(target_os = "android")]
-    if let Some(outcome) = crate::android_jni::poll_document_picker_for("library-import") {
-        match outcome {
-            Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
-                Ok(path) => {
-                    import_picked_file(app, &path);
-                    imported_file_ok = true;
-                }
-                Err(e) => app.set_status(e),
-            },
-            Err(_) => {} // cancelled: silent, like the desktop dialog
+    {
+        if let Some(picked) = crate::android_jni::poll_document_picker_for("library-cover") {
+            match picked {
+                Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
+                    Ok(path) => {
+                        match crate::views::flashcards::encode_uploaded_word_image(&path) {
+                            Ok(data_url) => state_lock().new_cover_url = data_url,
+                            Err(e) => app.set_status(e),
+                        }
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    Err(e) => app.set_status(format!("Could not read cover image: {e}")),
+                },
+                Err(_) => {}
+            }
+        }
+        if let Some(outcome) = crate::android_jni::poll_document_picker_for("library-import") {
+            match outcome {
+                Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
+                    Ok(path) => {
+                        let is_wow = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("lua"));
+                        import_picked_file(app, &path);
+                        // Keep the import form open for text/epub/pdf files so the user can review and submit;
+                        // only close automatically for direct WoW .lua vocabulary import.
+                        if is_wow {
+                            imported_file_ok = true;
+                        }
+                    }
+                    Err(e) => app.set_status(e),
+                },
+                Err(_) => {} // cancelled: silent, like the desktop dialog
+            }
         }
     }
 
@@ -3144,15 +3248,9 @@ fn show_import_card(
             .selected_text(type_label)
             .width(inner_w)
             .show_ui(ui, |ui| {
-                #[cfg(not(target_os = "android"))]
                 let options: &[(&str, &str)] = &[
                     ("files", books_lbl.as_str()),
                     ("youtube", yt_lbl.as_str()),
-                    ("wow", "Import WordHunterWoW (.lua)"),
-                ];
-                #[cfg(target_os = "android")]
-                let options: &[(&str, &str)] = &[
-                    ("files", books_lbl.as_str()),
                     ("wow", "Import WordHunterWoW (.lua)"),
                 ];
                 for &(val, label) in options {
@@ -3176,6 +3274,7 @@ fn show_import_card(
             );
             let yt_resp = ui.add(
                 egui::TextEdit::singleline(&mut st.youtube_url)
+                    .id(egui::Id::unique("library-import-youtube-url"))
                     .hint_text("https://www.youtube.com/watch?v=…")
                     .desired_width(inner_w),
             );
@@ -3309,12 +3408,15 @@ fn show_import_card(
                 }
             }
             ui.add_space(8.0);
+            let import_formats_hint = if cfg!(target_os = "android") {
+                "UTF-8 text (.txt, .md), subtitles (.srt, .vtt, .ass), .epub, and PDFs with text layers are supported."
+            } else {
+                "UTF-8 text, subtitles, .epub, PDFs, and desktop OCR for .jpg, .jpeg, .png, and .webp are supported. MOBI/AZW works when Calibre (ebook-convert) is installed."
+            };
             ui.label(
-                egui::RichText::new(
-                    "UTF-8 text, subtitles, .epub, PDFs, and desktop OCR for .jpg, .jpeg, .png, and .webp are supported. MOBI/AZW works when Calibre (ebook-convert) is installed.",
-                )
-                .small()
-                .color(tokens.muted),
+                egui::RichText::new(import_formats_hint)
+                    .small()
+                    .color(tokens.muted),
             );
             #[cfg(not(target_os = "android"))]
             {
@@ -3352,6 +3454,7 @@ fn show_import_card(
             field_label(ui, tr(app, "import.title", "Title"));
             ui.add(
                 egui::TextEdit::singleline(&mut st.new_title)
+                    .id(egui::Id::unique("library-import-title"))
                     .hint_text(tr(app, "import.titlePlaceholder", "e.g. Lesson 1"))
                     .desired_width(inner_w),
             );
@@ -3359,6 +3462,7 @@ fn show_import_card(
             field_label(ui, tr(app, "import.author", "Author (optional)"));
             ui.add(
                 egui::TextEdit::singleline(&mut st.new_author)
+                    .id(egui::Id::unique("library-import-author"))
                     .hint_text(tr(app, "import.authorPlaceholder", "e.g. Heinrich Böll"))
                     .desired_width(inner_w),
             );
@@ -3366,6 +3470,7 @@ fn show_import_card(
             field_label(ui, tr(app, "import.tags", "Tags (optional)"));
             ui.add(
                 egui::TextEdit::singleline(&mut st.new_tags)
+                    .id(egui::Id::unique("library-import-tags"))
                     .hint_text("e.g. Favorites, Grammar, Vocabulary")
                     .desired_width(inner_w),
             );
@@ -3449,6 +3554,7 @@ fn show_import_card(
             field_label(ui, tr(app, "import.text", "Text"));
             ui.add(
                 egui::TextEdit::multiline(&mut st.new_content)
+                    .id(egui::Id::unique("library-import-content"))
                     .hint_text(tr(
                         app,
                         "import.textPlaceholder",
@@ -3981,15 +4087,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             } else {
                 0.0
             };
+            let safe = app.modal_safe_rect(ui.ctx());
+            let center_off = app.modal_center_offset(ui.ctx());
             let win_resp = egui::Window::new("library-import-modal")
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
                 .movable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(drag_dx, 0.0))
+                .anchor(
+                    egui::Align2::CENTER_CENTER,
+                    egui::vec2(center_off.x + drag_dx, center_off.y),
+                )
                 .fixed_size(egui::vec2(
-                    (screen.width() - 24.0).clamp(280.0, 560.0),
-                    (screen.height() - 48.0).max(320.0),
+                    (safe.width() - 20.0).clamp(240.0, 560.0),
+                    (safe.height() - 24.0).max(200.0),
                 ))
                 .frame(
                     egui::Frame::new()
@@ -4017,6 +4128,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             add_req = a;
                             yt_req = y;
                             close_modal = c;
+                            crate::app::scroll_focused_into_view(ui, app.ime_scroll_needed);
                         });
                 });
             if swipe_allowed {
@@ -4030,7 +4142,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     app.gestures.suppress_clicks(0.30);
                     close_modal = true;
                     ui.ctx().request_repaint();
-                } else if !app.gestures.clicks_suppressed() {
+                } else if !app.gestures.clicks_suppressed()
+                    && !egui::Popup::is_any_open(ui.ctx())
+                {
                     if let Some(inner) = win_resp.as_ref() {
                         let modal_rect = inner.response.rect;
                         let outside_press = ui.ctx().input(|i| {
@@ -4038,7 +4152,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 && i.pointer
                                     .interact_pos()
                                     .or_else(|| i.pointer.press_origin())
-                                    .is_some_and(|pos| !modal_rect.contains(pos))
+                                    .is_some_and(|pos| {
+                                        !modal_rect.contains(pos) && !app.is_in_ime_bar(pos)
+                                    })
                         });
                         if outside_press {
                             close_modal = true;
@@ -4046,7 +4162,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 }
             }
-            if close_modal || add_req.is_some() || yt_req.is_some() {
+            // Only close on explicit close or YouTube request; `add_req` closes
+            // below once non-empty validation passes so users don't lose the modal on error.
+            if close_modal || yt_req.is_some() {
                 state_lock().mobile_import_open = false;
             }
             (add_req, yt_req)
@@ -4439,6 +4557,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         }
     }
+    let any_bg_pending = {
+        let st = state_lock();
+        st.file_import_rx.is_some()
+            || st.wow_translate_rx.is_some()
+            || st.youtube_rx.is_some()
+            || st.youtube_listing_rx.is_some()
+    };
+    if any_bg_pending {
+        ui.ctx().request_repaint_after_secs(0.15);
+    }
 }
 
 enum CardAction {
@@ -4566,6 +4694,7 @@ fn render_books_column(
                         ui.add_space(8.0);
                         let search_resp = ui.add(
                             egui::TextEdit::singleline(&mut st.search)
+                                .id(egui::Id::unique("library-search-input-compact"))
                                 .hint_text(tr(
                                     app,
                                     "library.searchPlaceholder",
@@ -4583,9 +4712,14 @@ fn render_books_column(
                             && !st.youtube_picker_open
                             && !st.move_open
                             && !st.categories_modal_open
+                            && !st.mobile_import_open
+                            && st.pending_ocr_confirm.is_none()
+                            && !app.sidebar_open
+                            && !app.quick_translator.open
                             && !ui.ctx().egui_wants_keyboard_input()
                             && ui.input(|i| {
                                 i.key_pressed(egui::Key::Slash)
+                                    && !i.modifiers.shift
                                     && !i.modifiers.ctrl
                                     && !i.modifiers.command
                                     && !i.modifiers.alt
@@ -4636,6 +4770,7 @@ fn render_books_column(
                             ui.add_space(6.0);
                             let search_resp = ui.add(
                                 egui::TextEdit::singleline(&mut st.search)
+                                    .id(egui::Id::unique("library-search-input-medium"))
                                     .hint_text(tr(
                                         app,
                                         "library.searchPlaceholder",
@@ -4653,9 +4788,14 @@ fn render_books_column(
                                 && !st.youtube_picker_open
                                 && !st.move_open
                                 && !st.categories_modal_open
+                                && !st.mobile_import_open
+                                && st.pending_ocr_confirm.is_none()
+                                && !app.sidebar_open
+                                && !app.quick_translator.open
                                 && !ui.ctx().egui_wants_keyboard_input()
                                 && ui.input(|i| {
                                     i.key_pressed(egui::Key::Slash)
+                                        && !i.modifiers.shift
                                         && !i.modifiers.ctrl
                                         && !i.modifiers.command
                                         && !i.modifiers.alt
@@ -5665,7 +5805,21 @@ fn render_book_cards_grid(
                                             })
                                         };
                                         if let Some(url) = gut_url {
-                                            if ui.button("Project Gutenberg ↗").clicked() {
+                                            let lower_url = url.to_ascii_lowercase();
+                                            let link_lbl = if lower_url.contains("gutenberg.org") {
+                                                "Project Gutenberg ↗"
+                                            } else if lower_url.contains("wikipedia.org") {
+                                                "Wikipedia ↗"
+                                            } else if lower_url.contains("wikinews.org") {
+                                                "Wikinews ↗"
+                                            } else if lower_url.contains("youtube.com")
+                                                || lower_url.contains("youtu.be")
+                                            {
+                                                "YouTube ↗"
+                                            } else {
+                                                "Open source ↗"
+                                            };
+                                            if ui.button(link_lbl).clicked() {
                                                 crate::views::reader::open_url(&url);
                                             }
                                         }

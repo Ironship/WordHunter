@@ -27,8 +27,6 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 const TRANSFER_FORMAT: &str = "wordhunter-native-transfer";
-const TRANSFER_DEFAULT_NAME: &str = "wordhunter-native-transfer.zip";
-const PRODUCTION_DEFAULT_NAME: &str = "wordhunter-desktop-transfer.zip";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingClear {
@@ -116,8 +114,8 @@ fn tr(app: &WordHunterApp, key: &str, fallback: &str) -> String {
 /// forcing it there would push the card past the right edge.
 fn full_width_spacer(ui: &mut egui::Ui) {
     let avail = ui.available_width();
-    if avail >= 320.0 {
-        ui.allocate_exact_size(egui::vec2(avail, 0.0), egui::Sense::hover());
+    if avail > 0.0 {
+        ui.set_width(avail);
     }
 }
 
@@ -435,6 +433,10 @@ fn open_zip_path() -> Option<PathBuf> {
 }
 
 fn clear_words_for_profile(app: &mut WordHunterApp) {
+    if app.load_error.is_some() {
+        app.set_status("Recovery mode is active — clearing data is disabled.");
+        return;
+    }
     let profile = app.data.profile_mut();
     profile.vocab.clear();
     profile.reviews_by_day.clear();
@@ -587,6 +589,11 @@ fn poll_android_pickers(app: &mut WordHunterApp, ctx: &egui::Context) {
         };
         match tag {
             "export-import-native" => {
+                if state_lock().bg_rx.is_some() {
+                    let _ = std::fs::remove_file(&path);
+                    app.set_status("Another import/export job is already running.");
+                    continue;
+                }
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -597,6 +604,7 @@ fn poll_android_pickers(app: &mut WordHunterApp, ctx: &egui::Context) {
                     st.bg_label = format!("Reading {name}…");
                     st.bg_rx = Some(rx);
                 }
+                ctx.request_repaint_after_secs(0.15);
                 std::thread::spawn(move || {
                     let result = std::fs::read(&path)
                         .map_err(|e| e.to_string())
@@ -607,6 +615,11 @@ fn poll_android_pickers(app: &mut WordHunterApp, ctx: &egui::Context) {
                 });
             }
             "export-import-prod" => {
+                if state_lock().bg_rx.is_some() {
+                    let _ = std::fs::remove_file(&path);
+                    app.set_status("Another import/export job is already running.");
+                    continue;
+                }
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -617,6 +630,7 @@ fn poll_android_pickers(app: &mut WordHunterApp, ctx: &egui::Context) {
                     st.bg_label = format!("Reading {name}…");
                     st.bg_rx = Some(rx);
                 }
+                ctx.request_repaint_after_secs(0.15);
                 std::thread::spawn(move || {
                     let result = crate::store::import_production_zip_staged(&path)
                         .map(|(d, r, sd)| (d, r, sd, name));
@@ -855,7 +869,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 p.1.load(std::sync::atomic::Ordering::Relaxed),
             )
         });
-        let busy = st.bg_rx.is_some();
+        let busy = {
+            #[cfg(target_os = "android")]
+            {
+                st.bg_rx.is_some() || !st.android_copy_rx.is_empty()
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                st.bg_rx.is_some()
+            }
+        };
         (st.bg_label.clone(), busy, prog)
     };
     if !bg_label.is_empty() {
@@ -968,63 +991,75 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     };
     let mut confirm_clicked = false;
     let mut cancel_clicked = false;
-    if let Some((name, texts, words, profiles, production)) = pending_info {
-        ui.add_space(6.0);
-        let border_color = if production { tokens.accent } else { tokens.red };
-        let heading_text = if production {
-            "Merge production package?"
-        } else {
-            "Replace current data?"
-        };
-        let confirm_label = if production {
-            "Confirm merge"
-        } else {
-            "Confirm import — replace current data"
-        };
-        egui::Frame::new()
-            .fill(tokens.panel_strong)
-            .stroke(egui::Stroke::new(1.0, border_color))
-            .corner_radius(egui::CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(heading_text)
-                        .strong()
-                        .color(border_color),
-                );
-                if production {
-                    ui.label(format!(
-                        "{name}: {profiles} profiles · {texts} texts · {words} words. {}",
-                        tr(
-                            app,
-                            "transfer.mergeHint",
-                            "Import keeps other data. If the same record exists on both devices, Word Hunter keeps the one with the newer updatedAt stored in YAML."
-                        )
-                    ));
-                } else {
-                    ui.label(format!(
-                        "{name}: {texts} texts · {words} words. Importing replaces all current native data."
-                    ));
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(confirm_label)
-                                    .strong()
-                                    .color(tokens.accent_ink),
+    let merge_hint_label = tr(
+        app,
+        "transfer.mergeHint",
+        "Import keeps other data. If the same record exists on both devices, Word Hunter keeps the one with the newer updatedAt stored in YAML.",
+    );
+    let cancel_btn_label = tr(app, "library.moveCancel", "Cancel");
+    let show_pending_confirm =
+        |ui: &mut egui::Ui,
+         info: &(String, usize, usize, usize, bool),
+         confirm_clicked: &mut bool,
+         cancel_clicked: &mut bool| {
+            let (name, texts, words, profiles, production) = info;
+            ui.add_space(6.0);
+            let border_color = if *production { tokens.accent } else { tokens.red };
+            let heading_text = if *production {
+                "Merge production package?"
+            } else {
+                "Replace current data?"
+            };
+            let confirm_label = if *production {
+                "Confirm merge"
+            } else {
+                "Confirm import — replace current data"
+            };
+            egui::Frame::new()
+                .fill(tokens.panel_strong)
+                .stroke(egui::Stroke::new(1.0, border_color))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    full_width_spacer(ui);
+                    ui.label(
+                        egui::RichText::new(heading_text)
+                            .strong()
+                            .color(border_color),
+                    );
+                    if *production {
+                        ui.label(format!(
+                            "{name}: {profiles} profiles · {texts} texts · {words} words. {merge_hint_label}"
+                        ));
+                    } else {
+                        ui.label(format!(
+                            "{name}: {texts} texts · {words} words. Importing replaces all current native data."
+                        ));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(confirm_label)
+                                        .strong()
+                                        .color(tokens.accent_ink),
+                                )
+                                .fill(tokens.accent),
                             )
-                            .fill(tokens.accent),
-                        )
-                        .clicked()
-                    {
-                        confirm_clicked = true;
-                    }
-                    if ui.button(tr(app, "library.moveCancel", "Cancel")).clicked() {
-                        cancel_clicked = true;
-                    }
+                            .clicked()
+                        {
+                            *confirm_clicked = true;
+                        }
+                        if ui.button(&cancel_btn_label).clicked() {
+                            *cancel_clicked = true;
+                        }
+                    });
                 });
-            });
+        };
+    if let Some(ref info) = pending_info {
+        if !info.4 {
+            show_pending_confirm(ui, info, &mut confirm_clicked, &mut cancel_clicked);
+        }
     }
 
     if export_zip_clicked && !bg_busy {
@@ -1061,7 +1096,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     Ok(()) => {
                         let _ = tx.send(BgExportOutcome::AndroidExportReady {
                             tmp_zip,
-                            default_name: TRANSFER_DEFAULT_NAME.to_string(),
+                            default_name: dated_export_name("wordhunter-native-transfer", "zip"),
                             ok_msg,
                             preclear: None,
                         });
@@ -1077,7 +1112,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
         #[cfg(not(target_os = "android"))]
         {
-            if let Some(path) = save_path(TRANSFER_DEFAULT_NAME, &["zip"]) {
+            let default_name = dated_export_name("wordhunter-native-transfer", "zip");
+            if let Some(path) = save_path(&default_name, &["zip"]) {
                 let data_snap = app.data.clone();
                 let ok_prefix = tr(
                     app,
@@ -1138,62 +1174,6 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         }
     }
 
-    if confirm_clicked {
-        let (pending, production, staged_dir) = {
-            let mut st = state_lock();
-            st.armed = false;
-            let production = std::mem::take(&mut st.pending_production);
-            (st.pending.take(), production, st.pending_staged_dir.take())
-        };
-        if let Some(dir) = staged_dir {
-            if let Some(rdir) = app.store.records_dir() {
-                let live_data_dir = crate::store::live_data_dir_from_records_dir(rdir);
-                crate::store::commit_staged_zip_images_to(&dir, &live_data_dir);
-            } else if let Some(native_dir) = app.store.path().parent() {
-                crate::store::commit_staged_zip_images_to(&dir, native_dir);
-            } else {
-                crate::store::commit_staged_zip_images(&dir);
-            }
-        }
-        if let Some(data) = pending {
-            if production {
-                let summary = crate::store::merge_production_data(&mut app.data, data);
-                app.notify_data_replaced();
-                app.save();
-                app.set_status(format!(
-                    "Merged package: +{} words ({} updated), +{} books ({} updated).",
-                    summary.words_added,
-                    summary.words_updated,
-                    summary.books_added,
-                    summary.books_updated
-                ));
-            } else {
-                let texts = data.texts.len();
-                let words = total_words(&data);
-                let profiles = data.profiles.len();
-                app.data = data;
-                app.notify_data_replaced();
-                app.save();
-                app.set_status(format!(
-                    "Package imported: {profiles} profiles · {texts} texts · {words} words. Previous data replaced."
-                ));
-            }
-        }
-    }
-    if cancel_clicked {
-        let staged_dir = {
-            let mut st = state_lock();
-            st.pending = None;
-            st.pending_production = false;
-            st.armed = false;
-            st.pending_staged_dir.take()
-        };
-        if let Some(dir) = staged_dir {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-        app.set_status(tr(app, "toast.importCancelled", "Import cancelled."));
-    }
-
     ui.add_space(14.0);
 
     // --- Production format (desktop-compatible) -------------------------------
@@ -1243,6 +1223,71 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         });
     });
 
+    if let Some(ref info) = pending_info {
+        if info.4 {
+            show_pending_confirm(ui, info, &mut confirm_clicked, &mut cancel_clicked);
+        }
+    }
+
+    if confirm_clicked {
+        let (pending, production, staged_dir) = {
+            let mut st = state_lock();
+            st.armed = false;
+            let production = std::mem::take(&mut st.pending_production);
+            (st.pending.take(), production, st.pending_staged_dir.take())
+        };
+        if let Some(dir) = staged_dir {
+            if let Some(rdir) = app.store.records_dir() {
+                let live_data_dir = crate::store::live_data_dir_from_records_dir(rdir);
+                crate::store::commit_staged_zip_images_to(&dir, &live_data_dir);
+            } else if let Some(native_dir) = app.store.path().parent() {
+                crate::store::commit_staged_zip_images_to(&dir, native_dir);
+            } else {
+                crate::store::commit_staged_zip_images(&dir);
+            }
+        }
+        if let Some(data) = pending {
+            if production {
+                let summary = crate::store::merge_production_data(&mut app.data, data);
+                app.notify_data_replaced();
+                app.save();
+                app.set_status(format!(
+                    "Merged package: +{} words ({} updated), +{} books ({} updated).",
+                    summary.words_added,
+                    summary.words_updated,
+                    summary.books_added,
+                    summary.books_updated
+                ));
+            } else {
+                let texts = data.texts.len();
+                let words = total_words(&data);
+                let profiles = data.profiles.len();
+                app.data = data;
+                app.reload_locale();
+                app.last_applied_theme = None;
+                app.reader.show_word_panel = app.data.prefs.reader_word_panel_visible;
+                app.notify_data_replaced();
+                app.save();
+                app.set_status(format!(
+                    "Package imported: {profiles} profiles · {texts} texts · {words} words. Previous data replaced."
+                ));
+            }
+        }
+    }
+    if cancel_clicked {
+        let staged_dir = {
+            let mut st = state_lock();
+            st.pending = None;
+            st.pending_production = false;
+            st.armed = false;
+            st.pending_staged_dir.take()
+        };
+        if let Some(dir) = staged_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        app.set_status(tr(app, "toast.importCancelled", "Import cancelled."));
+    }
+
     if export_production_clicked && !bg_busy {
         #[cfg(target_os = "android")]
         {
@@ -1276,7 +1321,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     Ok(count) => {
                         let _ = tx.send(BgExportOutcome::AndroidExportReady {
                             tmp_zip,
-                            default_name: PRODUCTION_DEFAULT_NAME.to_string(),
+                            default_name: dated_export_name("wordhunter-desktop-transfer", "zip"),
                             ok_msg: format!("Exported production ZIP ({count} files)."),
                             preclear: None,
                         });
@@ -1414,7 +1459,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             Ok(count) => {
                                 let _ = tx.send(BgExportOutcome::AndroidExportReady {
                                     tmp_zip,
-                                    default_name: "wordhunter-words.zip".to_string(),
+                                    default_name: dated_export_name("wordhunter-words", "zip"),
                                     ok_msg: format!("Exported words-only ZIP ({count} files)."),
                                     preclear: None,
                                 });
@@ -1455,7 +1500,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
             }
             if ui
-                .add(egui::Button::new("Export profile YAML").fill(tokens.panel_strong))
+                .add_enabled(
+                    !bg_busy,
+                    egui::Button::new("Export profile YAML").fill(tokens.panel_strong),
+                )
                 .clicked()
             {
                 #[cfg(target_os = "android")]
@@ -1548,7 +1596,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         );
         ui.add_space(8.0);
         if ui
-            .add(
+            .add_enabled(
+                !bg_busy,
                 egui::Button::new(tr(
                     app,
                     "transfer.importWow",
@@ -1651,7 +1700,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         );
         ui.add_space(8.0);
         if ui
-            .add(
+            .add_enabled(
+                !bg_busy,
                 egui::Button::new(
                     egui::RichText::new(tr(
                         app,
@@ -1720,6 +1770,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         }
         ui.add_space(8.0);
+        #[cfg_attr(target_os = "android", allow(unused_variables))]
         let target_status = {
             let mut st = state_lock();
             ui.horizontal(|ui| {
@@ -1750,11 +1801,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         };
         ui.add_space(4.0);
         if ui
-            .add(egui::Button::new(tr(
-                app,
-                "settings.importAnkiTsv",
-                "Import from Anki (TSV)",
-            )))
+            .add_enabled(
+                !bg_busy,
+                egui::Button::new(tr(
+                    app,
+                    "settings.importAnkiTsv",
+                    "Import from Anki (TSV)",
+                )),
+            )
             .clicked()
         {
             #[cfg(target_os = "android")]
@@ -1816,7 +1870,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 );
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add(
+                        .add_enabled(
+                            !bg_busy && app.load_error.is_none(),
                             egui::Button::new(
                                 egui::RichText::new("Backup & clear words")
                                     .strong()
@@ -1873,7 +1928,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 );
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add(
+                        .add_enabled(
+                            !bg_busy && app.load_error.is_none(),
                             egui::Button::new(
                                 egui::RichText::new("Backup & clear library")
                                     .strong()
@@ -1926,7 +1982,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 );
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add(
+                        .add_enabled(
+                            !bg_busy && app.load_error.is_none(),
                             egui::Button::new(
                                 egui::RichText::new("Backup & wipe everything")
                                     .strong()
@@ -2043,4 +2100,18 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 });
             });
     });
+    let still_busy = {
+        let st = state_lock();
+        #[cfg(target_os = "android")]
+        {
+            st.bg_rx.is_some() || !st.android_copy_rx.is_empty()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            st.bg_rx.is_some()
+        }
+    };
+    if still_busy {
+        ui.ctx().request_repaint_after_secs(0.15);
+    }
 }

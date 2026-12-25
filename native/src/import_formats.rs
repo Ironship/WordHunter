@@ -1141,8 +1141,8 @@ impl pdf_extract::OutputDev for TlPositionedOutput {
                 0.0,
                 0.0,
                 -1.0,
-                0.0,
-                f64::from(height),
+                -media_box.llx,
+                media_box.ury,
             ),
         });
         Ok(())

@@ -55,7 +55,7 @@ pub extern "system" fn Java_com_wordhunter_app_MainActivity_nativeFlushOnPause(
             crate::store::Store::save_ui_state_to_path(&path, &state);
         }
     }
-    crate::store::flush_global_writer();
+    crate::store::flush_global_writer_bounded(std::time::Duration::from_millis(1500));
 }
 
 /// Seed the VM pointer and the Activity jobject (called from `android_main`
@@ -1640,4 +1640,76 @@ pub fn play_tone_motif(tones: &[(f32, u32)], volume: f32) {
     }
     #[cfg(not(target_os = "android"))]
     let _ = (tones, volume);
+}
+
+#[cfg(target_os = "android")]
+fn call_activity_string_method(method: &jni::strings::JNIStr) -> Option<String> {
+    with_env(|env| -> Result<Option<String>, jni::errors::Error> {
+        use jni::objects::{JObject, JString};
+        let Some(activity_raw) = activity_jobject_raw() else {
+            return Ok(None);
+        };
+        let activity = unsafe { JObject::from_raw(env, activity_raw) };
+        let obj = env
+            .call_method(&activity, method, jni::jni_sig!("()Ljava/lang/String;"), &[])?
+            .l()?;
+        if obj.is_null() {
+            return Ok(None);
+        }
+        let s: JString = unsafe { JString::from_raw(env, obj.as_raw()) };
+        Ok(try_to_string(env, &s).filter(|v| !v.is_empty()))
+    })
+    .ok()
+    .flatten()
+}
+
+/// Drain any queued multi-character / IME / paste strings intercepted by
+/// `MainActivity.dispatchKeyEvent`. Returns `None` when empty.
+pub fn drain_pending_ime_text() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        return call_activity_string_method(jni::jni_str!("drainPendingImeText"));
+    }
+    #[cfg(not(target_os = "android"))]
+    None
+}
+
+/// Read plain text from Android's system `ClipboardManager`.
+/// Only call in response to an explicit user Paste action (avoids Android 12+ access toasts).
+pub fn get_clipboard_text() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        return call_activity_string_method(jni::jni_str!("getClipboardText"));
+    }
+    #[cfg(not(target_os = "android"))]
+    None
+}
+
+/// Write plain text to Android's system `ClipboardManager`.
+pub fn set_clipboard_text(text: &str) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        return with_env(|env| -> Result<bool, jni::errors::Error> {
+            use jni::objects::JObject;
+            use jni::JValue;
+            let Some(activity_raw) = activity_jobject_raw() else {
+                return Ok(false);
+            };
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            let s = env.new_string(text)?;
+            env.call_method(
+                &activity,
+                jni::jni_str!("setClipboardText"),
+                jni::jni_sig!("(Ljava/lang/String;)Z"),
+                &[JValue::Object(&s)],
+            )?
+            .z()
+        })
+        .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = text;
+        false
+    }
 }

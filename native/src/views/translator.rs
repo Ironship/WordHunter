@@ -100,43 +100,6 @@ fn percent_encode(text: &str) -> String {
     out
 }
 
-/// Open a URL with the OS default handler. Local helper (deliberately not
-/// depending on other view modules).
-fn open_url(url: &str) -> bool {
-    let url = url.trim();
-    if !crate::app::is_allowed_external_url(url) {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        std::process::Command::new("rundll32")
-            .arg("url.dll,FileProtocolHandler")
-            .arg(url)
-            .spawn()
-            .is_ok()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open").arg(url).spawn().is_ok()
-    }
-    #[cfg(target_os = "android")]
-    {
-        crate::android_jni::open_url_android(url)
-    }
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(url)
-            .spawn()
-            .is_ok()
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = url;
-        false
-    }
-}
-
 fn lang_combo(ui: &mut egui::Ui, id: &str, current: &str) -> Option<String> {
     let mut picked = None;
     // Flag next to the select, as in production; codes outside the
@@ -292,6 +255,7 @@ fn show_panels(app: &mut WordHunterApp, ui: &mut egui::Ui, tokens: &crate::app::
         .auto_shrink([false, false])
         .show(ui, |ui| {
             show_panels_inner(app, ui, tokens);
+            crate::app::scroll_focused_into_view(ui, app.ime_scroll_needed);
         });
 }
 
@@ -303,7 +267,9 @@ fn show_panels_inner(
     let avail_w = ui.available_width();
     let col_w = avail_w.min(1240.0);
     let pad = ((avail_w - col_w) / 2.0).max(0.0);
-    let rows = if ui.available_height() >= 700.0 {
+    let rows = if app.compact_layout {
+        6
+    } else if ui.available_height() >= 700.0 {
         12
     } else {
         8
@@ -462,6 +428,7 @@ fn show_panels_inner(
                         if is_other_profile {
                             let from_r = ui.add(
                                 egui::TextEdit::singleline(&mut from_draft)
+                                    .id(egui::Id::unique("translator-from-draft"))
                                     .hint_text("src")
                                     .desired_width(48.0),
                             );
@@ -489,6 +456,7 @@ fn show_panels_inner(
                             ui.label("→");
                             let to_r = ui.add(
                                 egui::TextEdit::singleline(&mut to_draft)
+                                    .id(egui::Id::unique("translator-to-draft"))
                                     .hint_text("dst")
                                     .desired_width(48.0),
                             );
@@ -630,6 +598,7 @@ fn show_panels_inner(
                                 }
                             });
                             let edit = egui::TextEdit::multiline(value)
+                                .id(egui::Id::unique("translator-source-input"))
                                 .desired_width(if stacked {
                                     ui.available_width()
                                 } else {
@@ -678,6 +647,7 @@ fn show_panels_inner(
                             let mut read_only = value;
                             ui.add(
                                 egui::TextEdit::multiline(&mut read_only)
+                                    .id(egui::Id::unique("translator-output-ro"))
                                     .desired_width(if stacked {
                                         ui.available_width()
                                     } else {
@@ -809,12 +779,17 @@ fn show_panels_inner(
                         {
                             manual_translate_clicked = true;
                         }
-                        let ai_btn = ui.add_enabled(
-                            ai_configured && !ai_loading && !trimmed.is_empty(),
-                            egui::Button::new(format!(
+                        let ai_btn_label = if cfg!(target_os = "android") || app.compact_layout {
+                            tr(app, "reader.aiExplain", "Explain with AI")
+                        } else {
+                            format!(
                                 "{} [Ctrl+E]",
                                 tr(app, "reader.aiExplain", "Explain with AI")
-                            ))
+                            )
+                        };
+                        let ai_btn = ui.add_enabled(
+                            ai_configured && !ai_loading && !trimmed.is_empty(),
+                            egui::Button::new(ai_btn_label)
                             .fill(tokens.panel_strong)
                             .min_size(egui::vec2(0.0, 34.0)),
                         );
@@ -959,7 +934,7 @@ fn show_panels_inner(
                             } else {
                                 raw_tmpl.replace("{{word}}", &percent_encode(&trimmed))
                             };
-                            if open_url(&url) {
+                            if crate::views::reader::open_url(&url) {
                                 app.set_status("Opened dictionary in browser.");
                             } else {
                                 app.set_status(format!("Could not open browser for: {url}"));
@@ -979,7 +954,7 @@ fn show_panels_inner(
                                 percent_encode(&to_lang),
                                 percent_encode(&trimmed)
                             );
-                            if open_url(&url) {
+                            if crate::views::reader::open_url(&url) {
                                 app.set_status("Opened Google Translate in browser.");
                             } else {
                                 app.set_status(format!("Could not open browser for: {url}"));

@@ -39,6 +39,8 @@ pub struct FlashcardState {
     pub image_picker_loading: bool,
     pub image_picker_error: bool,
     pub image_picker_receiver: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
+    #[cfg(target_os = "android")]
+    pub image_upload_rx: Option<mpsc::Receiver<Result<String, String>>>,
     /// Completed AI explanation whose note write awaits the
     /// Append/Replace/Cancel dialog: `(key, lang, text)`.
     pub ai_note_choice: Option<(String, String, String)>,
@@ -670,6 +672,7 @@ fn image_texture(ui: &mut egui::Ui, url: &str) -> Option<egui::TextureHandle> {
                             let _ = tx.send(decoded);
                         });
                     }
+                    ui.ctx().request_repaint_after_secs(0.15);
                     None
                 }
             }
@@ -873,6 +876,24 @@ pub(crate) fn encode_uploaded_word_image(path: &std::path::Path) -> Result<Strin
     ))
 }
 
+/// Copy an Android SAF image URI off the UI thread and encode it as a
+/// bounded word-image data URL, removing the temporary copy on completion.
+#[cfg(target_os = "android")]
+pub(crate) fn spawn_android_word_image_upload(
+    uri: String,
+) -> mpsc::Receiver<Result<String, String>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = crate::android_jni::copy_picker_uri_to_file(&uri).and_then(|path| {
+            let encoded = encode_uploaded_word_image(&path);
+            let _ = std::fs::remove_file(&path);
+            encoded
+        });
+        let _ = tx.send(res);
+    });
+    rx
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show_image_picker_window(
     ctx: &egui::Context,
@@ -912,17 +933,30 @@ pub(crate) fn show_image_picker_window(
             .unwrap_or(ImagePickerOutcome::None),
         None => ImagePickerOutcome::None,
     };
+    let screen = ctx.content_rect();
+    #[cfg(target_os = "android")]
+    let (inset_top, inset_bot) = {
+        let ins = crate::android_jni::get_insets_px();
+        let ppp = ctx.pixels_per_point().max(1.0);
+        (ins[0] as f32 / ppp, (ins[1].max(ins[4])) as f32 / ppp)
+    };
+    #[cfg(not(target_os = "android"))]
+    let (inset_top, inset_bot) = (0.0f32, 0.0f32);
+    let safe_h = (screen.height() - inset_top - inset_bot).max(200.0);
+    let center_y_off = (inset_top - inset_bot) * 0.5;
+    let picker_w = (screen.width() - 48.0).clamp(240.0, 520.0);
     egui::Window::new(title.to_string())
+        .id(egui::Id::unique("wh-image-picker-modal"))
         .open(open)
         .collapsible(false)
         .resizable(false)
-        .default_width(520.0)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, center_y_off))
+        .default_width(picker_w + 16.0)
         .show(ctx, |ui| {
-            let screen = ui.ctx().content_rect();
-            ui.set_width((screen.width() - 48.0).clamp(240.0, 520.0));
+            ui.set_width(picker_w);
             egui::ScrollArea::vertical()
                 .id_salt("fc-image-picker-scroll")
-                .max_height((screen.height() - 120.0).max(200.0))
+                .max_height((safe_h - 120.0).max(160.0))
                 .show(ui, |ui| {
             if loading {
                 ui.horizontal(|ui| {
@@ -1018,11 +1052,15 @@ fn flashcard_ai_state() -> &'static Mutex<FlashcardAiState> {
 
 /// Reset the flashcard image picker (Cancel / window × / after a pick);
 /// dropping the receiver discards a still-in-flight candidates fetch.
-fn clear_flashcard_image_picker(app: &mut WordHunterApp) {
+pub(crate) fn clear_flashcard_image_picker(app: &mut WordHunterApp) {
     app.flashcards.image_picker_open = false;
     app.flashcards.image_picker_loading = false;
     app.flashcards.image_picker_error = false;
     app.flashcards.image_picker_receiver = None;
+    #[cfg(target_os = "android")]
+    {
+        app.flashcards.image_upload_rx = None;
+    }
     app.flashcards.image_picker_candidates.clear();
     app.flashcards.image_picker_key = None;
     app.flashcards.image_picker_lang = None;
@@ -1461,6 +1499,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             show_column(app, ui, tokens, &session_queue, total_vocab, known_count);
         });
         crate::app::paint_glass_sheen(ui.painter(), card_resp.response.rect, 10, &tokens);
+        crate::app::scroll_focused_into_view(ui, app.ime_scroll_needed);
     });
 }
 
@@ -1938,7 +1977,9 @@ fn show_column(
     // arrows navigate, 1–5 grade when revealed, Ctrl+E explains with AI, I/M/Y actions.
     let typing = ui.ctx().egui_wants_keyboard_input()
         || app.flashcards.image_picker_open
-        || app.flashcards.ai_note_choice.is_some();
+        || app.flashcards.ai_note_choice.is_some()
+        || app.quick_translator.open
+        || app.update_available.is_some();
     let global_ai_req = std::mem::take(&mut app.global_ai_explain_requested);
     let (
         space_pressed,
@@ -2244,12 +2285,13 @@ fn show_column(
                                                                 Some(current_key.clone());
                                                             app.flashcards.inline_translation_draft.clear();
                                                         }
-                                                        let max_w = (ui.available_width() * 0.64).clamp(160.0, 300.0);
-                                                        ui.horizontal(|ui| {
+                                                        let max_w = (ui.available_width() * 0.64).clamp(140.0, 300.0);
+                                                        ui.horizontal_wrapped(|ui| {
                                                             let resp = ui.add(
                                                                 egui::TextEdit::singleline(
                                                                     &mut app.flashcards.inline_translation_draft,
                                                                 )
+                                                                .id(egui::Id::unique("fc-reverse-inline-tx"))
                                                                 .hint_text(hint_tx)
                                                                 .desired_width(max_w),
                                                             );
@@ -2298,38 +2340,53 @@ fn show_column(
                                                 .size()
                                                 .x;
                                             let row_w = word_w + ui.spacing().item_spacing.x + 30.0;
-                                            let lead = ((ui.available_width() - row_w) / 2.0).max(0.0);
-                                            ui.add_space(lead);
-                                            ui.label(
-                                                egui::RichText::new(front.clone())
-                                                    .size(34.0)
-                                                    .strong()
-                                                    .font(crate::app::heading_font(
-                                                        34.0,
-                                                        &app.data.prefs.theme,
-                                                    ))
-                                                    .color(tokens.ink),
-                                            );
-                                            if !reverse {
-                                                let resp = ui.add(
-                                                    egui::Button::new("")
-                                                        .min_size(egui::vec2(30.0, 30.0))
-                                                        .corner_radius(egui::CornerRadius::same(15))
-                                                        .fill(tokens.panel_strong)
-                                                        .stroke(crate::app::glass_card_stroke(&tokens)),
+                                            let avail_front = ui.available_width();
+                                            let show_front = |ui: &mut egui::Ui,
+                                                              card_inner_btn_clicked: &mut bool,
+                                                              speak_request: &mut Option<(String, String)>| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(front.clone())
+                                                            .size(if row_w > avail_front { 26.0 } else { 34.0 })
+                                                            .strong()
+                                                            .font(crate::app::heading_font(
+                                                                if row_w > avail_front { 26.0 } else { 34.0 },
+                                                                &app.data.prefs.theme,
+                                                            ))
+                                                            .color(tokens.ink),
+                                                    )
+                                                    .wrap(),
                                                 );
-                                                paint_speaker_icon(
-                                                    ui.painter(),
-                                                    resp.rect,
-                                                    tokens.muted,
-                                                );
-                                                if resp.on_hover_text("Speak").clicked() {
-                                                    card_inner_btn_clicked = true;
-                                                    speak_request = Some((
-                                                        display_headword.clone(),
-                                                        iso_lang.clone(),
-                                                    ));
+                                                if !reverse {
+                                                    let resp = ui.add(
+                                                        egui::Button::new("")
+                                                            .min_size(egui::vec2(30.0, 30.0))
+                                                            .corner_radius(egui::CornerRadius::same(15))
+                                                            .fill(tokens.panel_strong)
+                                                            .stroke(crate::app::glass_card_stroke(&tokens)),
+                                                    );
+                                                    paint_speaker_icon(
+                                                        ui.painter(),
+                                                        resp.rect,
+                                                        tokens.muted,
+                                                    );
+                                                    if resp.on_hover_text("Speak").clicked() {
+                                                        *card_inner_btn_clicked = true;
+                                                        *speak_request = Some((
+                                                            display_headword.clone(),
+                                                            iso_lang.clone(),
+                                                        ));
+                                                    }
                                                 }
+                                            };
+                                            if row_w > avail_front {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    show_front(ui, &mut card_inner_btn_clicked, &mut speak_request);
+                                                });
+                                            } else {
+                                                let lead = ((avail_front - row_w) / 2.0).max(0.0);
+                                                ui.add_space(lead);
+                                                show_front(ui, &mut card_inner_btn_clicked, &mut speak_request);
                                             }
                                         }
                                     });
@@ -2436,33 +2493,38 @@ fn show_column(
                                     if revealed {
                                         ui.add_space(10.0);
                                         if reverse {
-                                            ui.horizontal(|ui| {
-                                                let word_w = ui
-                                                    .painter()
-                                                    .layout_no_wrap(
-                                                        display_headword.clone(),
-                                                        crate::app::heading_font(
-                                                            22.0,
-                                                            &app.data.prefs.theme,
-                                                        ),
-                                                        tokens.ink,
+                                            let word_w = ui
+                                                .painter()
+                                                .layout_no_wrap(
+                                                    display_headword.clone(),
+                                                    crate::app::heading_font(
+                                                        22.0,
+                                                        &app.data.prefs.theme,
+                                                    ),
+                                                    tokens.ink,
+                                                )
+                                                .size()
+                                                .x;
+                                            let back_row_w =
+                                                word_w + ui.spacing().item_spacing.x + 28.0;
+                                            let avail_back = ui.available_width();
+                                            ui.horizontal_wrapped(|ui| {
+                                                if back_row_w < avail_back {
+                                                    let lead = ((avail_back - back_row_w) / 2.0).max(0.0);
+                                                    ui.add_space(lead);
+                                                }
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(display_headword.clone())
+                                                            .size(22.0)
+                                                            .strong()
+                                                            .font(crate::app::heading_font(
+                                                                22.0,
+                                                                &app.data.prefs.theme,
+                                                            ))
+                                                            .color(tokens.ink),
                                                     )
-                                                    .size()
-                                                    .x;
-                                                let lead = ((ui.available_width()
-                                                    - (word_w + ui.spacing().item_spacing.x + 28.0))
-                                                    / 2.0)
-                                                    .max(0.0);
-                                                ui.add_space(lead);
-                                                ui.label(
-                                                    egui::RichText::new(display_headword.clone())
-                                                        .size(22.0)
-                                                        .strong()
-                                                        .font(crate::app::heading_font(
-                                                            22.0,
-                                                            &app.data.prefs.theme,
-                                                        ))
-                                                        .color(tokens.ink),
+                                                    .wrap(),
                                                 );
                                                 let w_resp = ui.add(
                                                     egui::Button::new("")
@@ -2546,19 +2608,27 @@ fn show_column(
                                                 "vocab.addTranslationPlaceholder",
                                                 "Add translation…",
                                             );
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
                                                 let edit_w =
                                                     (ui.available_width() - 78.0).clamp(110.0, 220.0);
                                                 let resp = ui.add(
                                                     egui::TextEdit::singleline(
                                                         &mut app.flashcards.inline_translation_draft,
                                                     )
+                                                    .id(egui::Id::unique("fc-back-inline-tx"))
                                                     .desired_width(edit_w)
                                                     .hint_text(tx_hint),
                                                 );
+                                                if resp.clicked() || resp.has_focus() || resp.gained_focus() {
+                                                    card_inner_btn_clicked = true;
+                                                }
                                                 let enter = resp.lost_focus()
                                                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                                if ui.button("Save").clicked() || enter {
+                                                let save_btn = ui.button("Save");
+                                                if save_btn.clicked() {
+                                                    card_inner_btn_clicked = true;
+                                                }
+                                                if save_btn.clicked() || enter {
                                                     let t = app
                                                         .flashcards
                                                         .inline_translation_draft
@@ -2703,9 +2773,11 @@ fn show_column(
                     if !revealed
                         && !reverse_missing_tx
                         && !typing
+                        && !app.sidebar_open
                         && !card_inner_btn_clicked
                         && !app.gestures.clicks_suppressed()
                         && !swipe_or_drag_completed
+                        && !egui::Popup::is_any_open(ui.ctx())
                         && tapped_card
                     {
                         toggle_clicked = true;
@@ -2774,8 +2846,8 @@ fn show_column(
                         crate::svg_assets::UiIcon::Eye
                     };
                     if compact_fc {
-                        let half = ((ui.available_width() - 8.0) / 2.0).max(100.0);
-                        ui.horizontal(|ui| {
+                        let half = ((ui.available_width() - 18.0) / 2.0).max(90.0);
+                        ui.horizontal_wrapped(|ui| {
                             if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
@@ -2805,7 +2877,7 @@ fn show_column(
                                 youglish_clicked = true;
                             }
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let ai_resp = action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
@@ -2836,7 +2908,7 @@ fn show_column(
                                 toggle_clicked = true;
                             }
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
@@ -2996,7 +3068,9 @@ fn show_column(
                             let state = flashcard_ai_state()
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if state.for_key.as_deref() == Some(current_key.as_str()) {
+                            if state.for_key.as_deref() == Some(current_key.as_str())
+                                && state.for_lang.as_deref() == Some(lang.as_str())
+                            {
                                 Some((state.loading, state.error.clone(), state.text.clone()))
                             } else {
                                 None
@@ -3052,22 +3126,32 @@ fn show_column(
                         && !app.flashcards.image_picker_loading
                         && !app.flashcards.image_picker_open
                     {
-                        let (tx, rx) = mpsc::channel();
-                        app.flashcards.image_picker_receiver = Some(rx);
-                        app.flashcards.image_picker_loading = true;
                         app.flashcards.image_picker_error = false;
                         app.flashcards.image_picker_candidates.clear();
                         app.flashcards.image_picker_key = Some(current_key.clone());
-                        app.flashcards.image_picker_lang = Some(iso_lang.clone());
+                        app.flashcards.image_picker_lang = Some(lang.clone());
                         app.flashcards.image_picker_word = word.clone();
                         app.flashcards.image_picker_open = true;
-                        let pick_word = word.clone();
-                        let pick_lang = iso_lang.clone();
-                        std::thread::spawn(move || {
-                            let _ =
-                                tx.send(fetch_wikipedia_image_candidates(&pick_word, &pick_lang));
-                        });
-                        ui.ctx().request_repaint_after_secs(0.25);
+                        if app.data.prefs.online_auto_allowed() {
+                            let (tx, rx) = mpsc::channel();
+                            app.flashcards.image_picker_receiver = Some(rx);
+                            app.flashcards.image_picker_loading = true;
+                            let pick_word = word.clone();
+                            let pick_lang = iso_lang.clone();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(fetch_wikipedia_image_candidates(
+                                    &pick_word,
+                                    &pick_lang,
+                                ));
+                            });
+                            ui.ctx().request_repaint_after_secs(0.25);
+                        } else {
+                            app.flashcards.image_picker_receiver = None;
+                            app.flashcards.image_picker_loading = false;
+                            app.set_status(
+                                "Offline-only mode: Wikipedia image search is disabled. You can still upload a local image.",
+                            );
+                        }
                     }
 
                     // "Explain with AI" (production `review-ai.ts`):
@@ -3192,7 +3276,6 @@ fn show_column(
                         ui.add_space(4.0);
                         let gap = ui.spacing().item_spacing.x;
                         let avail = ui.available_width();
-                        let btn_w = ((avail - gap * 4.0) / 5.0).max(44.0);
                         // (fill, text color) per production grade tint.
                         let grades: [(egui::Color32, egui::Color32); 5] = [
                             (tokens.red.gamma_multiply(0.22), tokens.red),
@@ -3201,46 +3284,88 @@ fn show_column(
                             (tokens.green.gamma_multiply(0.20), tokens.green),
                             (tokens.green.gamma_multiply(0.20), tokens.green),
                         ];
-                        ui.columns(5, |cols| {
-                            for (i, col) in cols.iter_mut().enumerate() {
-                                let quality = (i + 1) as i32;
-                                let (fill, fg) = grades[i];
-                                let legend =
-                                    grade_label_text(&app.t(&format!("sm2.grade{quality}")));
-                                col.vertical_centered(|col| {
-                                    if col
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new(quality.to_string())
-                                                    .size(16.0)
-                                                    .strong()
-                                                    .font(crate::app::heading_font(
-                                                        16.0,
-                                                        &app.data.prefs.theme,
-                                                    ))
-                                                    .color(fg),
-                                            )
-                                            .min_size(egui::vec2(btn_w, 40.0))
-                                            .fill(fill)
-                                            .stroke(egui::Stroke::new(1.0, fg.gamma_multiply(0.55))),
+                        let grade_legends: Vec<String> = (1..=5)
+                            .map(|q| grade_label_text(&app.t(&format!("sm2.grade{q}"))))
+                            .collect();
+                        let theme_name = app.data.prefs.theme.clone();
+                        let render_grade_cell = |col: &mut egui::Ui,
+                                                 idx: usize,
+                                                 btn_w: f32,
+                                                 pending_grade: &mut Option<i32>,
+                                                 last_card_dir: &mut i32| {
+                            let quality = (idx + 1) as i32;
+                            let (fill, fg) = grades[idx];
+                            let legend = &grade_legends[idx];
+                            col.vertical_centered(|col| {
+                                if col
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(quality.to_string())
+                                                .size(16.0)
+                                                .strong()
+                                                .font(crate::app::heading_font(16.0, &theme_name))
+                                                .color(fg),
                                         )
-                                        .clicked()
-                                    {
-                                        pending_grade = Some(quality);
-                                        app.flashcards.last_card_dir = 1;
-                                    }
-                                    col.add_space(2.0);
-                                    col.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(format!("{quality} {legend}"))
-                                                .small()
-                                                .color(tokens.muted),
-                                        )
-                                        .wrap(),
+                                        .min_size(egui::vec2(btn_w, 40.0))
+                                        .fill(fill)
+                                        .stroke(egui::Stroke::new(1.0, fg.gamma_multiply(0.55))),
+                                    )
+                                    .clicked()
+                                {
+                                    *pending_grade = Some(quality);
+                                    *last_card_dir = 1;
+                                }
+                                col.add_space(2.0);
+                                col.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("{quality} {legend}"))
+                                            .small()
+                                            .color(tokens.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        };
+                        if avail < 420.0 {
+                            let btn_w3 = ((avail - gap * 2.0) / 3.0).max(52.0);
+                            ui.columns(3, |cols| {
+                                for (i, col) in cols.iter_mut().enumerate() {
+                                    render_grade_cell(
+                                        col,
+                                        i,
+                                        btn_w3,
+                                        &mut pending_grade,
+                                        &mut app.flashcards.last_card_dir,
                                     );
-                                });
-                            }
-                        });
+                                }
+                            });
+                            ui.add_space(6.0);
+                            let btn_w2 = ((avail - gap) / 2.0).max(64.0);
+                            ui.columns(2, |cols| {
+                                for (i, col) in cols.iter_mut().enumerate() {
+                                    render_grade_cell(
+                                        col,
+                                        i + 3,
+                                        btn_w2,
+                                        &mut pending_grade,
+                                        &mut app.flashcards.last_card_dir,
+                                    );
+                                }
+                            });
+                        } else {
+                            let btn_w = ((avail - gap * 4.0) / 5.0).max(44.0);
+                            ui.columns(5, |cols| {
+                                for (i, col) in cols.iter_mut().enumerate() {
+                                    render_grade_cell(
+                                        col,
+                                        i,
+                                        btn_w,
+                                        &mut pending_grade,
+                                        &mut app.flashcards.last_card_dir,
+                                    );
+                                }
+                            });
+                        }
                     }
 
                     // Footer line under the grades: position · next review · algorithm.
@@ -3374,21 +3499,27 @@ fn show_column(
             }
         };
         #[cfg(target_os = "android")]
-        if let Some(picked) = crate::android_jni::poll_document_picker_for("flashcards-word-image")
         {
-            match picked {
-                Ok(uri) => match crate::android_jni::copy_picker_uri_to_file(&uri) {
-                    Ok(path) => {
-                        let encoded = encode_uploaded_word_image(&path);
-                        let _ = std::fs::remove_file(&path);
-                        match encoded {
-                            Ok(url) => apply_word_image(app, url),
-                            Err(e) => app.set_status(e),
-                        }
+            if let Some(rx) = app.flashcards.image_upload_rx.take() {
+                match rx.try_recv() {
+                    Ok(Ok(url)) => apply_word_image(app, url),
+                    Ok(Err(e)) => app.set_status(e),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        app.flashcards.image_upload_rx = Some(rx);
+                        ui.ctx().request_repaint_after_secs(0.15);
                     }
-                    Err(e) => app.set_status(e),
-                },
-                Err(_) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        app.set_status("Image upload disconnected.");
+                    }
+                }
+            }
+            if let Some(picked) =
+                crate::android_jni::poll_document_picker_for("flashcards-word-image")
+            {
+                if let Ok(uri) = picked {
+                    app.flashcards.image_upload_rx = Some(spawn_android_word_image_upload(uri));
+                    ui.ctx().request_repaint_after_secs(0.15);
+                }
             }
         }
         let outcome = show_image_picker_window(

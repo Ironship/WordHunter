@@ -5,6 +5,8 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
@@ -15,19 +17,25 @@ import android.media.AudioFormat;
 import android.media.AudioTrack;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.util.Log;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.util.Locale;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * WordHunter entry activity (declared in [package.metadata.android] of
@@ -70,6 +78,7 @@ public class MainActivity extends NativeActivity {
     private volatile boolean backRequested = false;
     private volatile boolean pauseFlushPending = false;
     private Object backCallback = null;
+    private final ConcurrentLinkedQueue<String> pendingImeText = new ConcurrentLinkedQueue<>();
 
     private final ExecutorService chimeExecutor = Executors.newSingleThreadExecutor();
     private final AtomicInteger chimeGen = new AtomicInteger(0);
@@ -294,11 +303,19 @@ public class MainActivity extends NativeActivity {
             out[1] = Math.min(b, imeThreshold);
             out[4] = b > imeThreshold ? b : 0;
         }
+        boolean changed = insetTop != out[0]
+            || insetBottom != out[1]
+            || insetLeft != out[2]
+            || insetRight != out[3]
+            || insetImeBottom != out[4];
         insetTop = out[0];
         insetBottom = out[1];
         insetLeft = out[2];
         insetRight = out[3];
         insetImeBottom = out[4];
+        if (changed) {
+            try { nativeRequestRepaint(); } catch (UnsatisfiedLinkError ignored) {}
+        }
     }
 
     private void installBackCallback() {
@@ -744,5 +761,108 @@ public class MainActivity extends NativeActivity {
 
     public boolean isTtsReady() {
         return ttsReady;
+    }
+
+    private void enqueueImeText(String text) {
+        if (text == null || text.isEmpty()) return;
+        pendingImeText.add(text);
+        try { nativeRequestRepaint(); } catch (UnsatisfiedLinkError ignored) {}
+    }
+
+    public String drainPendingImeText() {
+        String first = pendingImeText.poll();
+        if (first == null) return "";
+        String next = pendingImeText.poll();
+        if (next == null) return first;
+        StringBuilder sb = new StringBuilder(first);
+        sb.append(next);
+        while ((next = pendingImeText.poll()) != null) {
+            sb.append(next);
+        }
+        return sb.toString();
+    }
+
+    private String readClipboardOnUiThread() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip()) return "";
+            ClipData clip = cm.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) return "";
+            CharSequence seq = clip.getItemAt(0).coerceToText(this);
+            return seq != null ? seq.toString() : "";
+        } catch (Throwable t) {
+            Log.w("WHJNI", "getClipboardText failed", t);
+            return "";
+        }
+    }
+
+    public String getClipboardText() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return readClipboardOnUiThread();
+        }
+        final AtomicReference<String> out = new AtomicReference<>("");
+        final CountDownLatch latch = new CountDownLatch(1);
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    out.set(readClipboardOnUiThread());
+                } finally {
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            latch.await(500, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {}
+        String v = out.get();
+        return v != null ? v : "";
+    }
+
+    public boolean setClipboardText(final String text) {
+        if (text == null) return false;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("Word Hunter", text));
+                    }
+                } catch (Throwable t) {
+                    Log.w("WHJNI", "setClipboardText failed", t);
+                }
+            }
+        });
+        return true;
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event != null) {
+            int action = event.getAction();
+            int keyCode = event.getKeyCode();
+            if (action == KeyEvent.ACTION_MULTIPLE && keyCode == KeyEvent.KEYCODE_UNKNOWN) {
+                String chars = event.getCharacters();
+                if (chars != null && !chars.isEmpty()) {
+                    enqueueImeText(chars);
+                    return true;
+                }
+            } else if (action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_PASTE) {
+                String clip = readClipboardOnUiThread();
+                if (!clip.isEmpty()) {
+                    enqueueImeText(clip);
+                }
+                return true;
+            } else if (action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_UNKNOWN) {
+                int uni = event.getUnicodeChar();
+                if (uni > 0 && !Character.isISOControl(uni)) {
+                    enqueueImeText(new String(Character.toChars(uni)));
+                    return true;
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 }

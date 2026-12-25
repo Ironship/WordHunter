@@ -2095,9 +2095,9 @@ fn process_next_bulk(app: &mut WordHunterApp) {
                     mediawiki_domain(book.source),
                     book.mw_id
                 );
+                let profile_key = app.current_lang();
                 let already = app.data.texts.iter().any(|t| {
-                    (t.language.trim().is_empty()
-                        || t.language.eq_ignore_ascii_case(&learning_language))
+                    text_matches_discover_lang(&t.language, &learning_language, &profile_key)
                         && (t.id == book_id
                             || t.id == book.id
                             || (!t.source_url.is_empty() && t.source_url == src_url))
@@ -2112,14 +2112,15 @@ fn process_next_bulk(app: &mut WordHunterApp) {
                 item,
                 learning_language,
             } => {
-                let book_id = web_article_book_id(&item.url, &learning_language);
+                let canonical_url = canonical_web_url(&item);
+                let book_id = web_article_book_id(&canonical_url, &learning_language);
+                let profile_key = app.current_lang();
                 let already = app.data.texts.iter().any(|t| {
-                    (t.language.trim().is_empty()
-                        || t.language.eq_ignore_ascii_case(&learning_language))
+                    text_matches_discover_lang(&t.language, &learning_language, &profile_key)
                         && (t.id == book_id
-                            || (!item.url.is_empty()
+                            || (!canonical_url.is_empty()
                                 && !t.source_url.is_empty()
-                                && t.source_url == item.url))
+                                && t.source_url == canonical_url))
                 });
                 if already {
                     continue;
@@ -2174,6 +2175,28 @@ fn finish_bulk(app: &mut WordHunterApp) {
     app.set_status(message);
 }
 
+fn text_matches_discover_lang(
+    text_lang: &str,
+    learning_language: &str,
+    profile_key: &str,
+) -> bool {
+    text_lang.trim().is_empty()
+        || text_lang.eq_ignore_ascii_case(learning_language)
+        || text_lang.eq_ignore_ascii_case(profile_key)
+}
+
+fn canonical_web_url(item: &WebArticleItem) -> String {
+    let yt_vid = if !item.video_id.trim().is_empty() {
+        Some(item.video_id.clone())
+    } else {
+        crate::import_formats::extract_youtube_video_id(&item.url)
+    };
+    yt_vid
+        .as_deref()
+        .map(crate::import_formats::canonical_youtube_watch_url)
+        .unwrap_or_else(|| item.url.clone())
+}
+
 fn insert_web_article(
     app: &mut WordHunterApp,
     item: &WebArticleItem,
@@ -2185,13 +2208,11 @@ fn insert_web_article(
     } else {
         crate::import_formats::extract_youtube_video_id(&item.url)
     };
-    let canonical_url = yt_vid
-        .as_deref()
-        .map(crate::import_formats::canonical_youtube_watch_url)
-        .unwrap_or_else(|| item.url.clone());
+    let canonical_url = canonical_web_url(item);
     let book_id = web_article_book_id(&canonical_url, learning_language);
+    let profile_key = app.current_lang();
     if app.data.texts.iter().any(|t| {
-        (t.language.trim().is_empty() || t.language.eq_ignore_ascii_case(learning_language))
+        text_matches_discover_lang(&t.language, learning_language, &profile_key)
             && (t.id == book_id
                 || (!canonical_url.is_empty()
                     && !t.source_url.is_empty()
@@ -2206,7 +2227,6 @@ fn insert_web_article(
         clean_catalog_title(&item.title)
     };
     let now = now_iso();
-    let profile_key = app.current_lang();
     app.data.ensure_profile(&profile_key, &profile_key);
     let is_yt = yt_vid.is_some();
     app.data.texts.push(TextDoc {
@@ -2440,6 +2460,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             st.status.clear();
             st.error_message.clear();
             st.pending_search = None;
+            st.pending_custom_fetch = None;
+            st.pending_download = None;
+            st.custom_results.clear();
+            st.custom_loaded_for = None;
+            st.custom_searched = false;
+            st.custom_error.clear();
             st.last_failed_append = false;
             reset_paging(&mut st);
         }
@@ -2476,9 +2502,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     mediawiki_domain(book.source),
                     book.mw_id
                 );
+                let profile_key = app.current_lang();
                 if app.data.texts.iter().any(|t| {
-                    (t.language.trim().is_empty()
-                        || t.language.eq_ignore_ascii_case(&learning_language))
+                    text_matches_discover_lang(&t.language, &learning_language, &profile_key)
                         && (t.id == book_id
                             || t.id == book.id
                             || (!t.source_url.is_empty() && t.source_url == src_url))
@@ -3011,9 +3037,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     );
                                     if edition_available
                                         && !offline_only
+                                        && !app.sidebar_open
+                                        && !app.quick_translator.open
                                         && !ui.ctx().egui_wants_keyboard_input()
                                         && ui.input(|i| {
                                             i.key_pressed(egui::Key::Slash)
+                                                && !i.modifiers.shift
                                                 && !i.modifiers.ctrl
                                                 && !i.modifiers.command
                                                 && !i.modifiers.alt
@@ -3078,16 +3107,23 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             )
                                             .size()
                                             .x;
-                                        let btn_w = (ftw + 32.0).max(116.0);
-                                        let input_w = (inner_w - btn_w - 8.0).max(100.0);
+                                        let btn_w = (ftw + 32.0).clamp(96.0, (inner_w * 0.48).max(96.0));
+                                        let input_w = (inner_w - btn_w - 8.0).max(80.0);
+                                        let yt_hint = if cfg!(target_os = "android") {
+                                            "https://youtu.be/… or YouTube video URL"
+                                                .to_string()
+                                        } else {
+                                            tr(
+                                                app,
+                                                "discover.youtubePlaceholder",
+                                                "YouTube URL, @channel, playlist, or search…",
+                                            )
+                                        };
                                         let resp = ui.add_enabled(
                                             !offline_only,
                                             egui::TextEdit::singleline(&mut st.youtube_query)
-                                                .hint_text(tr(
-                                                    app,
-                                                    "discover.youtubePlaceholder",
-                                                    "YouTube URL, @channel, playlist, or search…",
-                                                ))
+                                                .id(egui::Id::unique("discover-youtube-input"))
+                                                .hint_text(yt_hint)
                                                 .desired_width(input_w),
                                         );
                                         if !offline_only
@@ -3113,12 +3149,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         }
                                     });
                                     let trimmed_yt = st.youtube_query.trim();
-                                    let is_channel_or_playlist =
-                                        crate::import_formats::is_youtube_url(trimmed_yt)
-                                            && crate::import_formats::extract_youtube_video_id(
-                                                trimmed_yt,
-                                            )
-                                            .is_none();
+                                    let is_channel_or_playlist = !cfg!(target_os = "android")
+                                        && crate::import_formats::is_youtube_url(trimmed_yt)
+                                        && crate::import_formats::extract_youtube_video_id(
+                                            trimmed_yt,
+                                        )
+                                        .is_none();
                                     if is_channel_or_playlist {
                                         ui.add_space(6.0);
                                         ui.horizontal_wrapped(|ui| {
@@ -3126,6 +3162,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             let name_w = (inner_w - 170.0).clamp(140.0, 280.0);
                                             ui.add(
                                                 egui::TextEdit::singleline(&mut st.custom_name)
+                                                    .id(egui::Id::unique("discover-yt-source-name"))
                                                     .hint_text(tr(
                                                         app,
                                                         "discover.customSourceNamePlaceholder",
@@ -3152,6 +3189,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         ui.add_space(6.0);
                                         ui.add(
                                             egui::TextEdit::singleline(&mut st.custom_filter)
+                                                .id(egui::Id::unique("discover-yt-filter"))
                                                 .hint_text(tr(
                                                     app,
                                                     "discover.customFilterPlaceholder",
@@ -3197,11 +3235,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             )
                                             .size()
                                             .x;
-                                        let btn_w = (ftw + 36.0).max(96.0);
-                                        let input_w = (inner_w - btn_w - 8.0).max(100.0);
+                                        let btn_w = (ftw + 36.0).clamp(84.0, (inner_w * 0.45).max(84.0));
+                                        let input_w = (inner_w - btn_w - 8.0).max(80.0);
                                         let resp = ui.add_enabled(
                                             !offline_only,
                                             egui::TextEdit::singleline(&mut st.custom_url)
+                                                .id(egui::Id::unique("discover-custom-url-input"))
                                                 .hint_text(tr(
                                                     app,
                                                     "discover.customUrlPlaceholder",
@@ -3236,6 +3275,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         let name_w = (inner_w - 160.0).clamp(140.0, 280.0);
                                         ui.add(
                                             egui::TextEdit::singleline(&mut st.custom_name)
+                                                .id(egui::Id::unique("discover-custom-source-name"))
                                                 .hint_text(tr(
                                                     app,
                                                     "discover.customSourceNamePlaceholder",
@@ -3262,6 +3302,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         ui.add_space(6.0);
                                         ui.add(
                                             egui::TextEdit::singleline(&mut st.custom_filter)
+                                                .id(egui::Id::unique("discover-custom-filter"))
                                                 .hint_text(tr(
                                                     app,
                                                     "discover.customFilterPlaceholder",
@@ -3329,6 +3370,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         let mut st = state_lock();
                                         ui.add(
                                             egui::TextEdit::singleline(&mut st.custom_filter)
+                                                .id(egui::Id::unique("discover-saved-filter"))
                                                 .hint_text(tr(
                                                     app,
                                                     "discover.customFilterPlaceholder",
@@ -3607,19 +3649,20 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             mediawiki_domain(book.source),
                                             book.mw_id
                                         );
+                                        let profile_key_now = app.current_lang();
                                         let existing_doc_id = app
                                             .data
                                             .texts
                                             .iter()
                                             .find(|t| {
-                                                (t.language.trim().is_empty()
-                                                    || t.language.eq_ignore_ascii_case(
-                                                        &learning_language_now,
-                                                    ))
-                                                    && (t.id == stored_id
-                                                        || t.id == book.id
-                                                        || (!t.source_url.is_empty()
-                                                            && t.source_url == src_url))
+                                                text_matches_discover_lang(
+                                                    &t.language,
+                                                    &learning_language_now,
+                                                    &profile_key_now,
+                                                ) && (t.id == stored_id
+                                                    || t.id == book.id
+                                                    || (!t.source_url.is_empty()
+                                                        && t.source_url == src_url))
                                             })
                                             .map(|t| t.id.clone());
                                         let this_downloading =
@@ -3655,7 +3698,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                             0.0
                                                         }
                                                         + 6.0;
-                                                    let text_w = (card_inner_w - left_w).max(140.0);
+                                                    let text_w = (card_inner_w - left_w).max(96.0);
                                                     ui.allocate_ui_with_layout(
                                                         egui::vec2(cb_size, cb_size),
                                                         egui::Layout::centered_and_justified(
@@ -3828,14 +3871,26 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     state_lock().custom_loaded_for.as_ref() == Some(&active_source);
                                 if !loaded_matches || !custom_searched {
                                     if !is_fetching_custom {
+                                        let empty_desc = if active_source == ActiveSource::YouTube {
+                                            if cfg!(target_os = "android") {
+                                                "Paste a YouTube video URL to fetch its captions and read offline.".to_string()
+                                            } else {
+                                                tr(
+                                                    app,
+                                                    "discover.youtubeDescription",
+                                                    "Paste a YouTube video, @channel, or playlist URL, or search videos to read their captions.",
+                                                )
+                                            }
+                                        } else {
+                                            tr(
+                                                app,
+                                                "discover.customDescription",
+                                                "Paste any web article, plain-text, or RSS/Atom feed URL to read offline, or save favorite sites as reusable sources.",
+                                            )
+                                        };
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(tr(
-                                                    app,
-                                                    "discover.customDescription",
-                                                    "Paste any web article, plain-text, or RSS/Atom feed URL to read offline, or save favorite sites as reusable sources.",
-                                                ))
-                                                .color(tokens.muted),
+                                                egui::RichText::new(empty_desc).color(tokens.muted),
                                             )
                                             .wrap(),
                                         );
@@ -3867,23 +3922,25 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     }
                                     let show_checkbox = custom_is_feed && custom_results.len() > 1;
                                     for item in filtered {
+                                        let canonical_url = canonical_web_url(item);
                                         let book_id = web_article_book_id(
-                                            &item.url,
+                                            &canonical_url,
                                             &learning_language_now,
                                         );
+                                        let profile_key_now = app.current_lang();
                                         let existing_doc_id = app
                                             .data
                                             .texts
                                             .iter()
                                             .find(|t| {
-                                                (t.language.trim().is_empty()
-                                                    || t.language.eq_ignore_ascii_case(
-                                                        &learning_language_now,
-                                                    ))
-                                                    && (t.id == book_id
-                                                        || (!item.url.is_empty()
-                                                            && !t.source_url.is_empty()
-                                                            && t.source_url == item.url))
+                                                text_matches_discover_lang(
+                                                    &t.language,
+                                                    &learning_language_now,
+                                                    &profile_key_now,
+                                                ) && (t.id == book_id
+                                                    || (!canonical_url.is_empty()
+                                                        && !t.source_url.is_empty()
+                                                        && t.source_url == canonical_url))
                                             })
                                             .map(|t| t.id.clone());
                                         let this_downloading =
@@ -3909,11 +3966,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 ui.set_max_width(card_inner_w);
                                                 ui.horizontal_top(|ui| {
                                                     let item_gap = ui.spacing().item_spacing.x;
-                                                    let cover_w = if item.is_youtube {
-                                                        108.0
+                                                    let cover_w: f32 = if item.is_youtube {
+                                                        if card_inner_w < 340.0 {
+                                                            80.0
+                                                        } else {
+                                                            108.0
+                                                        }
                                                     } else {
                                                         64.0
                                                     };
+                                                    let cover_h = (cover_w * 62.0 / 108.0).round();
                                                     let left_w = if show_checkbox {
                                                         cb_size + item_gap
                                                     } else {
@@ -3923,7 +3985,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     } else {
                                                         0.0
                                                     } + 6.0;
-                                                    let text_w = (card_inner_w - left_w).max(140.0);
+                                                    let text_w = (card_inner_w - left_w).max(96.0);
                                                     if show_checkbox {
                                                         ui.allocate_ui_with_layout(
                                                             egui::vec2(cb_size, cb_size),
@@ -3953,7 +4015,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         && !item.cover_url.trim().is_empty()
                                                     {
                                                         let (rect, _) = ui.allocate_exact_size(
-                                                            egui::vec2(108.0, 62.0),
+                                                            egui::vec2(cover_w, cover_h),
                                                             egui::Sense::hover(),
                                                         );
                                                         ui.painter().rect_filled(
@@ -4119,6 +4181,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     &mut remove_added_id,
                                 );
                             }
+                            crate::app::scroll_focused_into_view(ui, app.ime_scroll_needed);
                         });
                 },
             );
@@ -4167,7 +4230,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     } else {
                         st.sort
                     },
-                    if append { st.page } else { 1 },
+                    if append {
+                        st.page.saturating_add(1)
+                    } else {
+                        1
+                    },
                     if append {
                         st.continue_token.clone()
                     } else {
@@ -4253,7 +4320,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 {
                     let mut st = state_lock();
                     st.active_source = target.clone();
-                    if st.custom_loaded_for == Some(ActiveSource::CustomUrl) {
+                    if matches!(
+                        st.custom_loaded_for,
+                        Some(ActiveSource::CustomUrl | ActiveSource::YouTube)
+                    ) {
                         st.custom_loaded_for = Some(target.clone());
                     }
                     st.custom_name.clear();
@@ -4355,6 +4425,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let downloading_label = tr(app, "discover.downloading", "Downloading…");
         start_web_download(item, learning_language, downloading_label);
     }
+    let any_pending_after = {
+        let st = state_lock();
+        st.pending_search.is_some()
+            || st.pending_custom_fetch.is_some()
+            || st.pending_download.is_some()
+    };
+    if any_pending_after {
+        ui.ctx().request_repaint_after_secs(0.1);
+    }
 }
 
 fn paint_meta_badge(ui: &mut egui::Ui, tokens: &crate::app::ThemeTokens, text: &str) {
@@ -4419,13 +4498,13 @@ fn show_added_books_sidebar(
     open_id: &mut Option<String>,
     remove_id: &mut Option<String>,
 ) {
+    let profile_key = app.current_lang();
     let added: Vec<&TextDoc> = app
         .data
         .texts
         .iter()
         .filter(|t| {
-            let lang_ok = t.language.trim().is_empty()
-                || t.language.eq_ignore_ascii_case(learning_language);
+            let lang_ok = text_matches_discover_lang(&t.language, learning_language, &profile_key);
             let is_discover = t.gutenberg_id.is_some()
                 || matches!(
                     t.kind.to_ascii_lowercase().as_str(),

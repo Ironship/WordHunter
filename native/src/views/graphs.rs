@@ -45,6 +45,7 @@ struct AiSummaryState {
     text: Option<String>,
     error: Option<String>,
     for_lang: Option<String>,
+    for_reset_epoch: u64,
     receiver: Option<mpsc::Receiver<Result<crate::app::AiStreamMsg, String>>>,
 }
 
@@ -56,6 +57,7 @@ fn ai_summary_state() -> &'static Mutex<AiSummaryState> {
             text: None,
             error: None,
             for_lang: None,
+            for_reset_epoch: 0,
             receiver: None,
         })
     })
@@ -198,12 +200,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut ai_status_error: Option<String> = None;
     {
         let mut state = ai_summary_state().lock().unwrap_or_else(|e| e.into_inner());
-        if state.for_lang.as_deref() != Some(cur_lang.as_str()) {
+        if state.for_lang.as_deref() != Some(cur_lang.as_str())
+            || state.for_reset_epoch != app.reset_epoch
+        {
             state.text = None;
             state.error = None;
-            if state.receiver.is_none() {
-                state.for_lang = Some(cur_lang.clone());
-            }
+            state.loading = false;
+            state.receiver = None;
+            state.for_lang = Some(cur_lang.clone());
+            state.for_reset_epoch = app.reset_epoch;
         }
         if let Some(rx) = state.receiver.take() {
             match rx.try_recv() {
@@ -418,80 +423,107 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
                     card_frame(&tokens).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         // --- Header: eyebrow/title left, Range dropdown right ----
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    egui::RichText::new(app.t("graphs.eyebrow").to_uppercase())
-                                        .small()
-                                        .strong()
-                                        .color(tokens.muted),
-                                );
-                                ui.label(
-                                    egui::RichText::new(app.t("graphs.heading"))
-                                        .size(22.0)
-                                        .strong()
-                                        .font(crate::app::heading_font(22.0, &app.data.prefs.theme))
-                                        .color(tokens.ink),
+                        let render_range_picker = |ui: &mut egui::Ui,
+                                                   selected_range: &mut GraphRange,
+                                                   app: &mut WordHunterApp,
+                                                   tokens: &crate::app::ThemeTokens| {
+                            ui.label(
+                                egui::RichText::new(app.t("graphs.range"))
+                                    .small()
+                                    .strong()
+                                    .color(tokens.muted),
+                            );
+                            let range_label = match *selected_range {
+                                GraphRange::Recent => app.t("graphs.rangeRecent"),
+                                GraphRange::All => app.t("graphs.rangeAll"),
+                            };
+                            let mut chosen: Option<GraphRange> = None;
+                            egui::ComboBox::from_id_salt("graphs-range")
+                                .selected_text(range_label)
+                                .width(118.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            *selected_range == GraphRange::Recent,
+                                            app.t("graphs.rangeRecent"),
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen = Some(GraphRange::Recent);
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            *selected_range == GraphRange::All,
+                                            app.t("graphs.rangeAll"),
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen = Some(GraphRange::All);
+                                    }
+                                });
+                            if let Some(next) = chosen {
+                                if next != *selected_range {
+                                    *selected_range = next;
+                                    app.data.prefs.graph_range = match next {
+                                        GraphRange::Recent => "recent",
+                                        GraphRange::All => "all",
+                                    }
+                                    .to_string();
+                                    app.save();
+                                }
+                            }
+                        };
+                        if ui.available_width() < 520.0 {
+                            ui.label(
+                                egui::RichText::new(app.t("graphs.eyebrow").to_uppercase())
+                                    .small()
+                                    .strong()
+                                    .color(tokens.muted),
+                            );
+                            ui.label(
+                                egui::RichText::new(app.t("graphs.heading"))
+                                    .size(22.0)
+                                    .strong()
+                                    .font(crate::app::heading_font(22.0, &app.data.prefs.theme))
+                                    .color(tokens.ink),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                render_range_picker(ui, &mut selected_range, app, &tokens);
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(app.t("graphs.eyebrow").to_uppercase())
+                                            .small()
+                                            .strong()
+                                            .color(tokens.muted),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(app.t("graphs.heading"))
+                                            .size(22.0)
+                                            .strong()
+                                            .font(crate::app::heading_font(22.0, &app.data.prefs.theme))
+                                            .color(tokens.ink),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(126.0, 48.0),
+                                            egui::Layout::top_down(egui::Align::Max),
+                                            |ui| {
+                                                render_range_picker(ui, &mut selected_range, app, &tokens);
+                                            },
+                                        );
+                                    },
                                 );
                             });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(126.0, 48.0),
-                                        egui::Layout::top_down(egui::Align::Max),
-                                        |ui| {
-                                            ui.label(
-                                                egui::RichText::new(app.t("graphs.range"))
-                                                    .small()
-                                                    .strong()
-                                                    .color(tokens.muted),
-                                            );
-                                            let range_label = match selected_range {
-                                                GraphRange::Recent => app.t("graphs.rangeRecent"),
-                                                GraphRange::All => app.t("graphs.rangeAll"),
-                                            };
-                                            let mut chosen: Option<GraphRange> = None;
-                                            egui::ComboBox::from_id_salt("graphs-range")
-                                                .selected_text(range_label)
-                                                .width(118.0)
-                                                .show_ui(ui, |ui| {
-                                                    if ui
-                                                        .selectable_label(
-                                                            selected_range == GraphRange::Recent,
-                                                            app.t("graphs.rangeRecent"),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        chosen = Some(GraphRange::Recent);
-                                                    }
-                                                    if ui
-                                                        .selectable_label(
-                                                            selected_range == GraphRange::All,
-                                                            app.t("graphs.rangeAll"),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        chosen = Some(GraphRange::All);
-                                                    }
-                                                });
-                                            if let Some(next) = chosen {
-                                                if next != selected_range {
-                                                    selected_range = next;
-                                                    app.data.prefs.graph_range = match next {
-                                                        GraphRange::Recent => "recent",
-                                                        GraphRange::All => "all",
-                                                    }
-                                                    .to_string();
-                                                    app.save();
-                                                }
-                                            }
-                                        },
-                                    );
-                                },
-                            );
-                        });
+                        }
                         ui.add_space(10.0);
                         ui.separator();
 
@@ -777,10 +809,15 @@ fn ai_summary_section(
         (state.loading, state.text.clone(), state.error.clone())
     };
 
+    let ai_btn_label = if cfg!(target_os = "android") || app.compact_layout {
+        app.t("reader.aiExplain")
+    } else {
+        format!("{} [Ctrl+E]", app.t("reader.aiExplain"))
+    };
     let button = ui.add_enabled(
         configured && !loading,
         egui::Button::new(
-            egui::RichText::new(format!("{} [Ctrl+E]", app.t("reader.aiExplain")))
+            egui::RichText::new(ai_btn_label)
                 .strong()
                 .color(tokens.ink),
         )
@@ -825,6 +862,7 @@ fn ai_summary_section(
             state.text = None;
             state.error = None;
             state.for_lang = Some(cur_lang);
+            state.for_reset_epoch = app.reset_epoch;
         }
         std::thread::spawn(move || {
             crate::app::ai_explain_worker(
@@ -925,6 +963,10 @@ fn cefr_section(
     .id_salt("graphs-cefr-table")
     .show(ui, |ui| {
         ui.add_space(4.0);
+        egui::ScrollArea::horizontal()
+            .id_salt("graphs-cefr-table-h")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
         ui.horizontal(|ui| {
             for (label, w) in [("CEFR", 70.0), ("Threshold", 100.0), ("Known", 90.0), ("Remaining", 100.0)] {
                 ui.allocate_ui_with_layout(
@@ -991,6 +1033,7 @@ fn cefr_section(
                 );
             });
         }
+            });
     });
     let _ = added_by_day;
 }
@@ -1473,17 +1516,24 @@ pub(crate) fn paint_bar_chart(
     );
     let n = bins.len() as f32;
     let slot = plot.width() / n;
-    let bar_w = (slot - if bins.len() > 7 { 4.0 } else { 6.0 }).max(3.0);
+    let gap = if bins.len() > 14 {
+        1.5
+    } else if bins.len() > 7 {
+        3.0
+    } else {
+        6.0
+    };
+    let bar_w = (slot - gap).max(1.5).min(slot);
     let label_step = ((bins.len() as f32 * 52.0) / plot.width().max(1.0))
         .ceil()
         .max(1.0) as usize;
     let mut hovered: Option<usize> = None;
     for (i, bin) in bins.iter().enumerate() {
         let h = (bin.val as f32 / axis_max as f32) * plot.height();
-        let x = plot.min.x + i as f32 * slot + 3.0;
+        let x = plot.min.x + i as f32 * slot + ((slot - bar_w) * 0.5).max(0.0);
         let bar_rect = egui::Rect::from_min_max(
             egui::pos2(x, plot.max.y - h.max(0.5)),
-            egui::pos2(x + bar_w, plot.max.y),
+            egui::pos2((x + bar_w).min(plot.max.x), plot.max.y),
         );
         painter.rect_filled(
             bar_rect,
@@ -1495,7 +1545,7 @@ pub(crate) fn paint_bar_chart(
             },
             bin.color.gamma_multiply(0.85),
         );
-        if bin.val > 0 {
+        if bin.val > 0 && slot >= 18.0 {
             let ly = bar_rect.min.y - 4.0;
             if ly >= plot.min.y + 12.0 {
                 painter.text(
@@ -1803,13 +1853,17 @@ pub(crate) fn due_forecast_bins(
         let mut overdue = 0i64;
         let mut total = 0i64;
         for e in entries {
-            if !srs::is_in_review_queue(e, auto_add_learning_only) || e.next_date.is_empty() {
+            if !srs::is_in_review_queue(e, auto_add_learning_only) {
                 continue;
             }
-            total += 1;
-            let Some(nd) = iso_to_days(&e.next_date) else {
+            let nd = if e.next_date.is_empty() {
+                today_days
+            } else if let Some(d) = iso_to_days(&e.next_date) {
+                d
+            } else {
                 continue;
             };
+            total += 1;
             let delta = nd - today_days;
             if delta < 0 {
                 overdue += 1;

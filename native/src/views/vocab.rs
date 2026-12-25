@@ -70,6 +70,9 @@ struct VocabUiState {
     img_picker_error: bool,
     img_picker_candidates: Vec<String>,
     img_picker_rx: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
+    #[cfg(target_os = "android")]
+    img_upload_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    last_draft_data_rev: u64,
     /// Cached normalized token set + lowercased content for the selected source book.
     source_token_cache: Option<(String, usize, String, std::collections::HashSet<String>, String)>,
     /// `"{lang}:{key}"` of the entry the editor buffers were loaded from.
@@ -117,6 +120,9 @@ impl Default for VocabUiState {
             img_picker_error: false,
             img_picker_candidates: Vec::new(),
             img_picker_rx: None,
+            #[cfg(target_os = "android")]
+            img_upload_rx: None,
+            last_draft_data_rev: 0,
             source_token_cache: None,
             last_synced_key: None,
             armed_delete_key: None,
@@ -420,9 +426,13 @@ fn vocab_search_field(
                 .desired_width(width),
         );
         if !state.editor_open
+            && !state.img_picker_open
+            && !app.sidebar_open
+            && !app.quick_translator.open
             && !ui.ctx().egui_wants_keyboard_input()
             && ui.input(|i| {
                 i.key_pressed(egui::Key::Slash)
+                    && !i.modifiers.shift
                     && !i.modifiers.ctrl
                     && !i.modifiers.command
                     && !i.modifiers.alt
@@ -455,7 +465,9 @@ fn vocab_source_field(
             .and_then(|id| source_books.iter().find(|(bid, _)| bid == id).map(|(_, t)| t.clone()))
             .unwrap_or_else(|| app.t("vocab.allTexts"));
         let mut chosen: Option<Option<String>> = None;
+        let combo_w = ui.available_width().clamp(120.0, 200.0);
         egui::ComboBox::from_id_salt("vocab-source-filter")
+            .width(combo_w)
             .selected_text(selected_label)
             .show_ui(ui, |ui| {
                 if ui
@@ -546,6 +558,8 @@ pub fn try_close_modal_on_back() -> bool {
     let mut state = lock_state();
     if state.img_picker_open {
         state.img_picker_open = false;
+        state.img_picker_loading = false;
+        state.img_picker_rx = None;
         return true;
     }
     if state.editor_confirm_close {
@@ -553,10 +567,15 @@ pub fn try_close_modal_on_back() -> bool {
         return true;
     }
     if state.editor_open {
-        state.editor_open = false;
-        state.adding = false;
-        state.last_synced_key = None;
-        state.clear_editor();
+        let dirty = state.editor_snapshot() != state.editor_original;
+        if dirty {
+            state.editor_confirm_close = true;
+        } else {
+            state.editor_open = false;
+            state.adding = false;
+            state.last_synced_key = None;
+            state.clear_editor();
+        }
         return true;
     }
     false
@@ -615,6 +634,34 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         }
     }
+    #[cfg(target_os = "android")]
+    {
+        if let Some(Ok(uri)) = crate::android_jni::poll_document_picker_for("vocab-word-image") {
+            state.img_upload_rx = Some(
+                crate::views::flashcards::spawn_android_word_image_upload(uri),
+            );
+            ui.ctx().request_repaint_after_secs(0.15);
+        }
+        if let Some(rx) = state.img_upload_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(Ok(data_url)) => {
+                    state.img_upload_rx = None;
+                    state.editor_image_url = data_url;
+                    state.img_picker_open = false;
+                }
+                Ok(Err(e)) => {
+                    state.img_upload_rx = None;
+                    app.set_status(e);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    state.img_upload_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after_secs(0.1);
+                }
+            }
+        }
+    }
     let tokens = crate::app::tokens_for(&app.data.prefs.theme);
 
     // Page title/eyebrow come from the app shell header.
@@ -639,9 +686,25 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         state.source_filter = None;
         state.source_token_cache = None;
         state.inline_tx_drafts.clear();
+        state.inline_tx_debounce = None;
         state.inline_tx_dirty_blur = None;
+        state.armed_delete_key = None;
+        state.editor_open = false;
+        state.adding = false;
+        state.editor_confirm_close = false;
+        state.editor_confirm_delete = false;
+        state.img_picker_open = false;
+        state.img_picker_loading = false;
+        state.img_picker_rx = None;
         state.mobile_card_heights.clear();
         state.cached_sig = None;
+    }
+    if state.last_draft_data_rev != app.data_rev {
+        state.last_draft_data_rev = app.data_rev;
+        let focused = ui.ctx().memory(|m| m.focused());
+        state.inline_tx_drafts.retain(|k, _| {
+            focused == Some(egui::Id::unique(("vocab-inline-tx", k.as_str())))
+        });
     }
     let cache_sig = (
         profile_key.clone(),
@@ -1291,34 +1354,40 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 .inner_margin(egui::Margin::same(10))
                                 .show(ui, |ui| {
                                     ui.set_width(inner_card_w);
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            let word_resp = ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(truncate(&row.headword, 28))
-                                                        .font(crate::app::heading_font(
-                                                            16.0,
-                                                            &app.data.prefs.theme,
-                                                        ))
-                                                        .color(tokens.ink),
-                                                )
-                                                .sense(egui::Sense::click()),
-                                            );
-                                            if ready_for_known {
-                                                ui.label(
-                                                    egui::RichText::new(tr_fallback(
-                                                        app,
-                                                        "vocab.readyForKnown",
-                                                        "Ready for Known",
-                                                    ))
-                                                    .size(10.0)
-                                                    .color(tokens.green),
+                                    ui.horizontal_wrapped(|ui| {
+                                        let word_max_w = (inner_card_w - 110.0).max(110.0);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(word_max_w, 0.0),
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                let word_resp = ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(truncate(&row.headword, 28))
+                                                            .font(crate::app::heading_font(
+                                                                16.0,
+                                                                &app.data.prefs.theme,
+                                                            ))
+                                                            .color(tokens.ink),
+                                                    )
+                                                    .truncate()
+                                                    .sense(egui::Sense::click()),
                                                 );
-                                            }
-                                            if word_resp.clicked() {
-                                                clicked_key = Some(row.key.clone());
-                                            }
-                                        });
+                                                if ready_for_known {
+                                                    ui.label(
+                                                        egui::RichText::new(tr_fallback(
+                                                            app,
+                                                            "vocab.readyForKnown",
+                                                            "Ready for Known",
+                                                        ))
+                                                        .size(10.0)
+                                                        .color(tokens.green),
+                                                    );
+                                                }
+                                                if word_resp.clicked() {
+                                                    clicked_key = Some(row.key.clone());
+                                                }
+                                            },
+                                        );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -1348,9 +1417,16 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         );
                                     });
                                     ui.add_space(6.0);
+                                    let live_tx = app
+                                        .data
+                                        .profiles
+                                        .get(&profile_key)
+                                        .and_then(|p| p.vocab.get(&row.key))
+                                        .map(|e| e.translation.trim())
+                                        .unwrap_or(row.translation.trim());
                                     let draft = inline_tx_drafts_local
                                         .entry(row.key.clone())
-                                        .or_insert_with(|| row.translation.clone());
+                                        .or_insert_with(|| live_tx.to_string());
                                     let tx_frame = if draft.trim().is_empty() {
                                         egui::Frame::new()
                                             .stroke(egui::Stroke::new(1.0, tokens.amber.gamma_multiply(0.6)))
@@ -1362,13 +1438,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             .corner_radius(egui::CornerRadius::same(6))
                                             .inner_margin(egui::Margin::symmetric(6, 4))
                                     };
-                                    let tx_id = ui.make_persistent_id(("vocab-inline-tx", &row.key));
+                                    // Explicit unique ID is immune to ScrollArea row culling auto-ID shifts.
+                                    let tx_id = egui::Id::unique(("vocab-inline-tx", row.key.as_str()));
                                     let tx_resp = tx_frame
                                         .show(ui, |ui| {
                                             ui.add(
-                                                egui::TextEdit::multiline(draft)
+                                                egui::TextEdit::singleline(draft)
                                                     .id(tx_id)
-                                                    .desired_rows(2)
                                                     .frame(egui::Frame::NONE)
                                                     .hint_text(tr_fallback(
                                                         app,
@@ -1382,7 +1458,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     if tx_resp.has_focus() {
                                         inline_tx_focused_key = Some(row.key.clone());
                                     }
-                                    if tx_resp.changed() && draft.trim() != row.translation.trim() {
+                                    if tx_resp.changed() && draft.trim() != live_tx {
                                         next_tx_debounce = Some((
                                             row.key.clone(),
                                             draft.trim().to_string(),
@@ -1391,7 +1467,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         ));
                                     }
                                     if tx_resp.lost_focus() {
-                                        if draft.trim() != row.translation.trim() {
+                                        if draft.trim() != live_tx {
                                             next_tx_debounce = None;
                                             inline_tx_commit =
                                                 Some((row.key.clone(), draft.trim().to_string()));
@@ -1649,43 +1725,49 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 egui::vec2(cols.translation, row_h),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
+                                    let live_tx = app
+                                        .data
+                                        .profiles
+                                        .get(&profile_key)
+                                        .and_then(|p| p.vocab.get(&row.key))
+                                        .map(|e| e.translation.trim())
+                                        .unwrap_or(row.translation.trim());
                                     let draft = inline_tx_drafts_local
                                         .entry(row.key.clone())
-                                        .or_insert_with(|| row.translation.clone());
+                                        .or_insert_with(|| live_tx.to_string());
                                     let is_empty_tx = draft.trim().is_empty();
-                                    let frame = if is_empty_tx {
-                                        egui::Frame::new()
-                                            .stroke(egui::Stroke::new(
+                                    let frame = egui::Frame::new()
+                                        .stroke(if is_empty_tx {
+                                            egui::Stroke::new(
                                                 1.0,
                                                 tokens.amber.gamma_multiply(0.55),
-                                            ))
-                                            .corner_radius(egui::CornerRadius::same(4))
-                                            .inner_margin(egui::Margin::symmetric(5, 3))
-                                    } else {
-                                        egui::Frame::NONE
-                                    };
-                                    let tx_id = ui.make_persistent_id(("vocab-inline-tx", &row.key));
-                                    let tx_resp = frame
-                                        .show(ui, |ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(draft)
-                                                    .id(tx_id)
-                                                    .frame(egui::Frame::NONE)
-                                                    .hint_text(tr_fallback(
-                                                        app,
-                                                        "vocab.addTranslationPlaceholder",
-                                                        "Add translation…",
-                                                    ))
-                                                    .desired_width((cols.translation - 14.0).max(48.0)),
                                             )
+                                        } else {
+                                            egui::Stroke::NONE
                                         })
-                                        .inner;
+                                        .corner_radius(egui::CornerRadius::same(4))
+                                        .inner_margin(egui::Margin::symmetric(5, 3));
+                                    let tx_id = egui::Id::unique(("vocab-inline-tx", row.key.as_str()));
+                                    let frame_resp = frame.show(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(draft)
+                                                .id(tx_id)
+                                                .frame(egui::Frame::NONE)
+                                                .hint_text(tr_fallback(
+                                                    app,
+                                                    "vocab.addTranslationPlaceholder",
+                                                    "Add translation…",
+                                                ))
+                                                .desired_width((cols.translation - 16.0).max(48.0)),
+                                        )
+                                    });
+                                    let tx_resp = frame_resp.inner;
                                     if tx_resp.has_focus() {
                                         inline_tx_focused_key = Some(row.key.clone());
                                     }
                                     let enter = tx_resp.lost_focus()
                                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                    if tx_resp.changed() && draft.trim() != row.translation.trim() {
+                                    if tx_resp.changed() && draft.trim() != live_tx {
                                         next_tx_debounce = Some((
                                             row.key.clone(),
                                             draft.trim().to_string(),
@@ -1694,7 +1776,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         ));
                                     }
                                     if tx_resp.lost_focus() || enter {
-                                        if draft.trim() != row.translation.trim() {
+                                        if draft.trim() != live_tx {
                                             next_tx_debounce = None;
                                             inline_tx_commit =
                                                 Some((row.key.clone(), draft.trim().to_string()));
@@ -1704,7 +1786,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         }
                                     }
                                     ui.add_space(
-                                        (cols.translation - tx_resp.rect.width()).max(0.0),
+                                        (cols.translation - frame_resp.response.rect.width())
+                                            .max(0.0),
                                     );
                                 },
                             );
@@ -2134,6 +2217,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     );
                     let _ = tx.send((tx_lang, tx_key, to_lang, res));
                 });
+                ui.ctx().request_repaint_after_secs(0.1);
             }
         }
     }
@@ -2233,18 +2317,21 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         } else {
             tr_fallback(app, "vocab.editWordTitle", "Edit word")
         };
+        let safe = app.modal_safe_rect(ui.ctx());
+        let modal_w = (safe.width() - 32.0).clamp(240.0, 420.0);
+        let modal_h = (safe.height() - 72.0).max(160.0);
         egui::Window::new(win_title)
+            .id(egui::Id::unique("vocab-editor-modal"))
             .open(&mut modal_open)
             .collapsible(false)
             .resizable(false)
-            .default_width(440.0)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(modal_w + 20.0)
+            .anchor(egui::Align2::CENTER_CENTER, app.modal_center_offset(ui.ctx()))
             .show(ui.ctx(), |ui| {
-                let screen = ui.ctx().content_rect();
-                ui.set_width((screen.width() - 48.0).clamp(260.0, 420.0));
+                ui.set_width(modal_w);
                 egui::ScrollArea::vertical()
                     .id_salt("vocab-editor-modal-scroll")
-                    .max_height((screen.height() - 96.0).max(200.0))
+                    .max_height(modal_h)
                     .show(ui, |ui| {
                 let edit_entry = if state.adding {
                     None
@@ -2255,6 +2342,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ui.label(app.t("vocab.addWordLabel"));
                     ui.add(
                         egui::TextEdit::singleline(&mut state.editor_word)
+                            .id(egui::Id::unique("vocab-editor-word"))
                             .desired_width(ui.available_width()),
                     );
                     ui.add_space(4.0);
@@ -2275,6 +2363,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ui.label(app.t("vocab.addWordLabel"));
                     ui.add(
                         egui::TextEdit::singleline(&mut state.editor_word)
+                            .id(egui::Id::unique("vocab-editor-word"))
                             .desired_width(ui.available_width()),
                     );
                     ui.add_space(6.0);
@@ -2317,6 +2406,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 ui.label(article_label);
                 ui.add(
                     egui::TextEdit::singleline(&mut state.editor_article)
+                        .id(egui::Id::unique("vocab-editor-article"))
                         .hint_text(tr_fallback(
                             app,
                             "reader.articlePlaceholder",
@@ -2327,29 +2417,41 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 ui.label(app.t("vocab.thTranslation"));
                 ui.add(
                     egui::TextEdit::singleline(&mut state.editor_translation)
+                        .id(egui::Id::unique("vocab-editor-translation"))
                         .desired_width(ui.available_width()),
                 );
                 ui.label("Note");
                 ui.add(
                     egui::TextEdit::multiline(&mut state.editor_note)
+                        .id(egui::Id::unique("vocab-editor-note"))
                         .desired_rows(2)
                         .desired_width(ui.available_width()),
                 );
                 ui.label(app.t("vocab.thExample"));
                 ui.add(
                     egui::TextEdit::multiline(&mut state.editor_example)
+                        .id(egui::Id::unique("vocab-editor-example"))
                         .desired_rows(3)
                         .desired_width(ui.available_width()),
                 );
                 ui.label("Image URL");
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let reserve = if cfg!(target_os = "android") {
+                        96.0
+                    } else {
+                        176.0
+                    };
                     ui.add(
                         egui::TextEdit::singleline(&mut state.editor_image_url)
+                            .id(egui::Id::unique("vocab-editor-image-url"))
                             .hint_text("https://…")
-                            .desired_width((ui.available_width() - 128.0).max(120.0)),
+                            .desired_width((ui.available_width() - reserve).max(120.0)),
                     );
                     if ui
-                        .button(tr_fallback(app, "vocab.addImage", "Find"))
+                        .add_enabled(
+                            !state.editor_word.trim().is_empty(),
+                            egui::Button::new(tr_fallback(app, "vocab.addImage", "Find")),
+                        )
                         .clicked()
                     {
                         open_img_picker = true;
@@ -2473,23 +2575,33 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     });
                 }
+                crate::app::scroll_focused_into_view(ui, app.ime_scroll_needed);
                     });
             });
     }
     if open_img_picker && !state.editor_word.trim().is_empty() {
-        state.img_picker_open = true;
-        state.img_picker_loading = true;
-        state.img_picker_error = false;
-        state.img_picker_candidates.clear();
-        let query = state.editor_word.trim().to_string();
-        let q_lang = iso_lang.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        state.img_picker_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::views::flashcards::fetch_wikipedia_image_candidates(
-                &query, &q_lang,
-            ));
-        });
+        if app.data.prefs.offline_only {
+            state.img_picker_open = true;
+            state.img_picker_loading = false;
+            state.img_picker_error = false;
+            state.img_picker_candidates.clear();
+            app.set_status("Offline-only mode: online image search is off. You can still upload your own image.");
+        } else {
+            state.img_picker_open = true;
+            state.img_picker_loading = true;
+            state.img_picker_error = false;
+            state.img_picker_candidates.clear();
+            let query = state.editor_word.trim().to_string();
+            let q_lang = iso_lang.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            state.img_picker_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::views::flashcards::fetch_wikipedia_image_candidates(
+                    &query, &q_lang,
+                ));
+            });
+            ui.ctx().request_repaint_after_secs(0.1);
+        }
     }
     if state.img_picker_open {
         let mut open = state.img_picker_open;
@@ -2526,13 +2638,21 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         Err(e) => app.set_status(e),
                     }
                 }
+                #[cfg(target_os = "android")]
+                {
+                    if !crate::android_jni::open_document_picker_for("vocab-word-image", "image/*") {
+                        app.set_status("Could not open the image picker.");
+                    }
+                }
             }
             crate::views::flashcards::ImagePickerOutcome::None => {}
         }
     }
     if state.editor_open && !state.img_picker_open {
         let (ctrl_s, plain_enter) = ui.ctx().input(|i| {
-            let cs = i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::S);
+            let cs = (i.modifiers.ctrl || i.modifiers.command || i.modifiers.mac_cmd)
+                && !i.modifiers.alt
+                && i.key_pressed(egui::Key::S);
             let pe = !i.modifiers.ctrl
                 && !i.modifiers.alt
                 && !i.modifiers.shift
@@ -2662,6 +2782,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         } else {
             tokenizer::vocabulary_word_key(&new_word, &iso_lang)
         };
+        if !new_word.is_empty() && new_key.is_empty() {
+            app.set_status("Enter a valid word.");
+            return;
+        }
         let article = state.editor_article.trim().to_string();
         let translation = state.editor_translation.clone();
         let note = state.editor_note.clone();

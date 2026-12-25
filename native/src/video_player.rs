@@ -566,13 +566,30 @@ mod desktop {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         no_window(&mut v_cmd);
-        let mut v_child = v_cmd
-            .spawn()
-            .map_err(|e| format!("Failed to start ffmpeg video: {e}"))?;
-        let mut v_stdout = v_child
-            .stdout
-            .take()
-            .ok_or_else(|| "ffmpeg video stdout unavailable".to_string())?;
+        let cleanup_audio = || {
+            clock.stopped.store(true, Ordering::Release);
+            let _ = audio_tx().send(AudioCmd::Stop);
+            if let Some(mut c) = audio_child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        };
+        let mut v_child = match v_cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                cleanup_audio();
+                return Err(format!("Failed to start ffmpeg video: {e}"));
+            }
+        };
+        let mut v_stdout = match v_child.stdout.take() {
+            Some(s) => s,
+            None => {
+                let _ = v_child.kill();
+                let _ = v_child.wait();
+                cleanup_audio();
+                return Err("ffmpeg video stdout unavailable".to_string());
+            }
+        };
         if let Some(v_se) = v_child.stderr.take() {
             spawn_stderr_drain(v_se, Arc::clone(&v_stderr_buf), "wh-video-v-err");
         }
@@ -608,7 +625,9 @@ mod desktop {
                     }
 
                     loop {
-                        if v_clock.stopped.load(Ordering::Acquire) {
+                        if v_clock.stopped.load(Ordering::Acquire)
+                            || v_clock.eof_reached.load(Ordering::Acquire)
+                        {
                             return;
                         }
                         if v_clock.paused.load(Ordering::Acquire) {
@@ -978,6 +997,13 @@ mod desktop {
     }
 
     pub fn seek(ctx: &egui::Context, video_id: &str, target_secs: f64) {
+        if !ffmpeg_available() {
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            st.error = Some("ffmpeg is required for inline video playback.".to_string());
+            st.error_for = Some(video_id.to_string());
+            ctx.request_repaint();
+            return;
+        }
         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
         let target = target_secs.max(0.0);
         let was_paused = st
@@ -1072,7 +1098,7 @@ mod android {
         VideoSnapshot {
             video_id: Some(video_id.to_string()),
             position_secs: saved_pos.max(0.0),
-            ffmpeg_missing: true,
+            ffmpeg_missing: false,
             aspect: 16.0 / 9.0,
             speed: 1.0,
             volume: 1.0,

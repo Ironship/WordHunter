@@ -278,13 +278,14 @@ pub fn synthesize_with_config(
     let (audio, timings) = match res {
         Ok(ok) => ok,
         Err(err) if engine == "edge" => {
-            // Graceful offline/network fallback to local OS speech (do NOT cache under edge| key).
+            // Graceful offline/network fallback to local OS speech (do NOT cache under edge| key,
+            // and do NOT pass Edge Neural voice IDs like "de-DE-KatjaNeural" to macOS `say`/Linux `espeak-ng`).
             is_fallback = true;
             synthesize_os_native(
                 text,
                 lang,
                 tts_rate_factor(&config.rate_preset),
-                config.voice_overrides.get(lang).map(String::as_str),
+                None,
             )
             .map_err(|_| err)?
         }
@@ -1252,7 +1253,11 @@ mod audio_worker {
         if let Ok(mut guard) = active_proc().lock() {
             if let Some(mut child) = guard.take() {
                 let _ = child.kill();
-                let _ = child.wait();
+                let _ = std::thread::Builder::new()
+                    .name("wh-tts-reap".to_string())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
             }
         }
     }

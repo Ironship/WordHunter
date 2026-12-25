@@ -19,6 +19,7 @@ fn section<F: FnOnce(&mut egui::Ui)>(
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(
                 egui::RichText::new(app.t(eyebrow_key))
                     .small()
@@ -55,59 +56,6 @@ fn para(ui: &mut egui::Ui, tokens: &ThemeTokens, app: &WordHunterApp, key: &str)
             .color(tokens.muted),
     );
     ui.add_space(8.0);
-}
-
-fn open_url(url: &str) -> bool {
-    let url = url.trim();
-    if !crate::app::is_allowed_external_url(url) {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        std::process::Command::new("rundll32")
-            .arg("url.dll,FileProtocolHandler")
-            .arg(url)
-            .spawn()
-            .is_ok()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open").arg(url).spawn().is_ok()
-    }
-    #[cfg(target_os = "android")]
-    {
-        crate::android_jni::open_url_android(url)
-    }
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(url)
-            .spawn()
-            .is_ok()
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = url;
-        false
-    }
-}
-
-fn link_bullet(
-    ui: &mut egui::Ui,
-    tokens: &ThemeTokens,
-    label: &str,
-    url: &str,
-) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new(format!("•  {label}")).size(13.5).color(tokens.ink));
-        if ui
-            .link(egui::RichText::new(url).size(13.5).color(tokens.accent))
-            .clicked()
-        {
-            let _ = open_url(url);
-        }
-    });
-    ui.add_space(2.0);
 }
 
 fn bullets(ui: &mut egui::Ui, tokens: &ThemeTokens, app: &WordHunterApp, keys: &[&str]) {
@@ -305,6 +253,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     .size(13.5)
                                     .color(tokens.ink),
                             );
+                            #[cfg(not(target_os = "android"))]
                             ui.label(
                                 egui::RichText::new("•  TTS engines: 4-tier speech support — Edge Neural (online), Piper neural (.onnx offline), OpenAI-compatible endpoint (e.g. Kokoro), and OS native speech (WinRT / Android / say / espeak-ng).")
                                     .size(13.5)
@@ -388,6 +337,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         },
                     );
 
+                    let mut open_failed_url: Option<String> = None;
                     section(
                         ui,
                         app,
@@ -395,30 +345,49 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         "help.contactEyebrow",
                         "help.contactTitle",
                         |ui| {
-                            link_bullet(
-                                ui,
-                                &tokens,
-                                "GitHub:",
-                                "https://github.com/Ironship/WordHunter",
-                            );
-                            link_bullet(
-                                ui,
-                                &tokens,
-                                "Discussions:",
-                                "https://github.com/Ironship/WordHunter/discussions",
-                            );
-                            link_bullet(
-                                ui,
-                                &tokens,
-                                "Issues:",
-                                "https://github.com/Ironship/WordHunter/issues",
-                            );
-                            link_bullet(
-                                ui,
-                                &tokens,
-                                "License (AGPL-3.0-or-later):",
-                                "https://github.com/Ironship/WordHunter/blob/main/LICENSE",
-                            );
+                            for (label, short, url) in [
+                                (
+                                    "GitHub:",
+                                    "github.com/Ironship/WordHunter",
+                                    "https://github.com/Ironship/WordHunter",
+                                ),
+                                (
+                                    "Discussions:",
+                                    "GitHub Discussions",
+                                    "https://github.com/Ironship/WordHunter/discussions",
+                                ),
+                                (
+                                    "Issues:",
+                                    "GitHub Issues",
+                                    "https://github.com/Ironship/WordHunter/issues",
+                                ),
+                                (
+                                    "License (AGPL-3.0-or-later):",
+                                    "LICENSE",
+                                    "https://github.com/Ironship/WordHunter/blob/main/LICENSE",
+                                ),
+                            ] {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("•  {label}"))
+                                            .size(13.5)
+                                            .color(tokens.ink),
+                                    );
+                                    if ui
+                                        .link(
+                                            egui::RichText::new(short)
+                                                .size(13.5)
+                                                .color(tokens.accent),
+                                        )
+                                        .on_hover_text(url)
+                                        .clicked()
+                                        && !crate::views::reader::open_url(url)
+                                    {
+                                        open_failed_url = Some(url.to_string());
+                                    }
+                                });
+                                ui.add_space(2.0);
+                            }
                             bullets(
                                 ui,
                                 &tokens,
@@ -440,6 +409,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             });
                         },
                     );
+                    if let Some(url) = open_failed_url {
+                        app.set_status(format!("Could not open link: {url}"));
+                    }
                 });
             });
         });

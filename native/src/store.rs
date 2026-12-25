@@ -154,6 +154,9 @@ fn spawn_writer_thread() -> mpsc::Sender<WriterMsg> {
                     } => {
                         if let Err(e) = apply_live_ops(&root, ops, Some(&cache)) {
                             eprintln!("background live save failed: {e}");
+                            // Invalidate optimistic fingerprints so the next save retries instead of dropping writes.
+                            *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            record_bg_save_error(format!("Background save failed: {e}"));
                         }
                         if let Some(meta) = local_meta {
                             if let Err(e) = save_local_meta(&meta) {
@@ -180,6 +183,7 @@ fn spawn_writer_thread() -> mpsc::Sender<WriterMsg> {
                         if let Ok(text) = serde_yaml_ng::to_string(&*data) {
                             if let Err(e) = write_file_atomic(&path, &text) {
                                 eprintln!("background save failed for {}: {e}", path.display());
+                                record_bg_save_error(format!("Save failed: {e}"));
                             }
                         }
                         for other in deferred_ops {
@@ -190,14 +194,21 @@ fn spawn_writer_thread() -> mpsc::Sender<WriterMsg> {
                                     local_meta,
                                     cache,
                                 } => {
-                                    let _ = apply_live_ops(&root, ops, Some(&cache));
+                                    if let Err(e) = apply_live_ops(&root, ops, Some(&cache)) {
+                                        eprintln!("background live save failed: {e}");
+                                        *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                        record_bg_save_error(format!("Background save failed: {e}"));
+                                    }
                                     if let Some(m) = local_meta {
                                         let _ = save_local_meta(&m);
                                     }
                                 }
                                 WriterMsg::SingleFile { path: dp, data: dd } => {
                                     if let Ok(text) = serde_yaml_ng::to_string(&*dd) {
-                                        let _ = write_file_atomic(&dp, &text);
+                                        if let Err(e) = write_file_atomic(&dp, &text) {
+                                            eprintln!("background save failed for {}: {e}", dp.display());
+                                            record_bg_save_error(format!("Save failed: {e}"));
+                                        }
                                     }
                                 }
                                 WriterMsg::Flush(ack) => deferred_flushes.push(ack),
@@ -217,6 +228,10 @@ fn spawn_writer_thread() -> mpsc::Sender<WriterMsg> {
 }
 
 pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_bytes_atomic_inner(path, bytes, true)
+}
+
+fn write_bytes_atomic_inner(path: &Path, bytes: &[u8], fsync: bool) -> Result<(), String> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static BIN_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -240,7 +255,9 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String
         }
         let mut file = opts.open(&tmp_path)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        if fsync {
+            file.sync_all()?;
+        }
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -280,6 +297,24 @@ pub struct StoreDiagnostics {
 }
 
 static DIAGNOSTICS: OnceLock<Mutex<StoreDiagnostics>> = OnceLock::new();
+static PENDING_BG_SAVE_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn record_bg_save_error(msg: String) {
+    diagnostics_lock().last_error = Some(msg.clone());
+    *PENDING_BG_SAVE_ERROR
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(msg);
+}
+
+/// Take the latest unsurfaced background writer error (if any) so the UI can warn the user.
+pub fn take_bg_save_error() -> Option<String> {
+    PENDING_BG_SAVE_ERROR
+        .get()?
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
 
 fn diagnostics_lock() -> std::sync::MutexGuard<'static, StoreDiagnostics> {
     DIAGNOSTICS
@@ -583,16 +618,20 @@ pub struct Store {
 
 static GLOBAL_WRITER: OnceLock<Mutex<Option<mpsc::Sender<WriterMsg>>>> = OnceLock::new();
 
-pub fn flush_global_writer() {
+pub fn flush_global_writer_bounded(timeout: std::time::Duration) {
     if let Some(cell) = GLOBAL_WRITER.get() {
         let tx_opt = cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(tx) = tx_opt {
             let (ack_tx, ack_rx) = mpsc::channel();
             if tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
-                let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(10));
+                let _ = ack_rx.recv_timeout(timeout);
             }
         }
     }
+}
+
+pub fn flush_global_writer() {
+    flush_global_writer_bounded(std::time::Duration::from_secs(10));
 }
 
 impl Store {
@@ -1655,7 +1694,7 @@ impl Store {
 
     pub fn save_ui_state_to_path(path: &Path, state: &PersistedUiState) {
         if let Ok(text) = serde_json::to_string(state) {
-            let _ = write_file_atomic(path, &text);
+            let _ = write_bytes_atomic_inner(path, text.as_bytes(), false);
         }
     }
 
@@ -1983,7 +2022,7 @@ fn hash_text_doc(text: &TextDoc) -> u64 {
     text.level.hash(&mut h);
     text.tags.hash(&mut h);
     hash_str_sampled(&text.cover_url, &mut h);
-    hash_str_sampled(&text.content, &mut h);
+    text.content.hash(&mut h);
     text.kind.hash(&mut h);
     text.created_at.hash(&mut h);
     text.updated_at.hash(&mut h);
@@ -2000,8 +2039,16 @@ fn hash_text_doc(text: &TextDoc) -> u64 {
     for p in &text.pdf_ocr_pages {
         p.image_name.hash(&mut h);
         p.corrected_text.hash(&mut h);
-        p.text.len().hash(&mut h);
+        p.bounds_version.hash(&mut h);
+        p.text.hash(&mut h);
         p.words.len().hash(&mut h);
+        for w in &p.words {
+            w.text.hash(&mut h);
+            w.x.to_bits().hash(&mut h);
+            w.y.to_bits().hash(&mut h);
+            w.width.to_bits().hash(&mut h);
+            w.height.to_bits().hash(&mut h);
+        }
         p.lines.len().hash(&mut h);
     }
     h.finish()
@@ -2947,7 +2994,9 @@ fn parse_records_dir_full(
                         } else {
                             raw_name.trim().to_string()
                         };
-                        let api_key = {
+                        let api_key = if drop_device_secrets {
+                            String::new()
+                        } else {
                             let k = get_str("apiKey");
                             if k.is_empty() {
                                 get_str("api_key")
@@ -4028,13 +4077,23 @@ fn export_production_zip_inner(
         )?;
         entries += 1;
     }
-    for (name, value) in pref_export_records(&data.prefs) {
+    for (name, mut value) in pref_export_records(&data.prefs) {
         // Production transfer packages never carry device secrets
-        // (`is_device_secret`: pref keys ending in "apikey" — DeepL / AI
-        // keys belong to the device they were entered on). The live
+        // (`is_device_secret`: pref keys ending in "apikey" and per-profile
+        // `apiKey` fields inside `aiExplanationProfiles`). The live
         // records mirror below keeps them; only the ZIP strips them.
         if name.to_ascii_lowercase().ends_with("apikey") {
             continue;
+        }
+        if name == "aiExplanationProfiles" {
+            if let Value::Sequence(seq) = &mut value {
+                for item in seq.iter_mut() {
+                    if let Value::Mapping(map) = item {
+                        map.insert("apiKey".into(), String::new().into());
+                        map.remove(Value::from("api_key"));
+                    }
+                }
+            }
         }
         let key = format!("pref:{name}");
         let envelope = export_envelope(&key, "pref", value, now_millis());
