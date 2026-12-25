@@ -37,6 +37,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.3.0" date="2026-12-25">
+      <description>
+        <ul>
+          <li>Upgrade desktop OCR to PP-OCRv6 (oar-ocr) with embedded PDFium page rendering, column-aware reading order, word-level CTC bounding boxes, and optional larger PP-OCRv6 Medium and PP-DocLayoutV4 downloads</li>
+          <li>Add on-device Android OCR powered by MNN (PP-OCRv5 Mobile language packs plus optional universal 50-language PP-OCRv6 Small and Medium packs) for offline image and scanned PDF imports</li>
+          <li>Add offline neural translation on Android powered by Mozilla Firefox Translations (Bergamot / slimt) with 111 downloadable language pairs, automatic English pivoting, and low-memory eviction</li>
+          <li>Add Settings -> OCR & Scans controls on desktop and Android (model tier, quality preset, GPU/CPU device, rotation correction, layout detection, and model downloads) and fix Android Reader navigation drawer tap blocking and YouTube subtitle downloads</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.2.9" date="2026-12-25">
       <description>
         <ul>

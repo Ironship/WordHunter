@@ -1,0 +1,6 @@
+Word Hunter 1.3.0
+
+- On-device Android OCR (MNN + PP-OCRv5 packs, plus optional 50-language PP-OCRv6 Small/Medium) for offline scans and PDFs
+- Offline Android translation via Mozilla Bergamot (111 downloadable language pairs, automatic English pivot)
+- New Settings -> OCR & Scans options for quality, rotation, and optional higher-accuracy models
+- Fixed Android Reader navigation menu taps being blocked and YouTube subtitle downloads failing with empty caption tracks
