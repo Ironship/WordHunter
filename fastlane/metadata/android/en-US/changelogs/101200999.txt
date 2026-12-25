@@ -1,0 +1,7 @@
+Word Hunter 1.2.9
+
+Word Hunter 1.2.9
+
+- Pocket Reader options sheet (A-/A+, page jump, Focus mode), Speak/Copy sentence, touch phrase bar, inline YouTube cue pills, and OCR box Pan tool
+- Background Read-Aloud queue, silent Stop notification, Android TTS voice picker, Share-to-WordHunter (ACTION_SEND), LAN Ollama/LM Studio, and UI Scale
+- Full YouTube Discover (search/channels/playlists) without yt-dlp, PDF covers & async SAF imports, touch chart tooltips, and Vocabulary/touch target polish

@@ -37,6 +37,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.2.9" date="2026-12-25">
+      <description>
+        <ul>
+          <li>Add Pocket Reader options sheet (font size, page jump, toggles, Focus mode), Speak/Copy sentence buttons, touch phrase expansion bar, inline phone YouTube cue pills, and Pan tool + larger handles in the OCR box editor</li>
+          <li>Add background-resilient Android Read-Aloud queue with silent BroadcastReceiver Stop, Android TTS voice picker, ACTION_SEND Share integration, LAN Wi-Fi Ollama/LM Studio support, tablet safe-area insets, and Android UI Scale slider</li>
+          <li>Add pure-Rust YouTube search, channel, and playlist discovery with Innertube caption fallback (unlocking full YouTube Discover on Android without yt-dlp)</li>
+          <li>Persist Android PDF covers/page-1 PNGs with Transfer ZIP safety, clean up managed PDF imports, switch Library SAF copies to async, add Edit Book image insertion, enable touch tooltips across all charts, and polish Vocabulary/Flashcards/Translator touch targets</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.2.8" date="2026-12-25">
       <description>
         <ul>
