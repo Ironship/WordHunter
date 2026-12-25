@@ -65,12 +65,18 @@ fi
 for req in \
   "$OCR_RUNTIME_SRC/bin/wordhunter-paddleocr" \
   "$OCR_RUNTIME_SRC/bin/libpdfium.so" \
+  "$OCR_RUNTIME_SRC/bin/libwebgpu_dawn.so" \
   "$OCR_RUNTIME_SRC/models/pp-ocrv6_small_det.onnx"; do
   if [[ ! -s "$req" ]]; then
     echo "Bundled Linux OCR runtime is missing required file: $req (run src-tauri/ocr-runtime/prepare-runtime.sh first)" >&2
     exit 1
   fi
 done
+if ldd "$OCR_RUNTIME_SRC/bin/wordhunter-paddleocr" | grep -q "not found"; then
+  echo "Bundled Linux OCR runner has unresolved shared library dependencies!" >&2
+  ldd "$OCR_RUNTIME_SRC/bin/wordhunter-paddleocr" >&2
+  exit 1
+fi
 
 # --- .deb package ---
 DEB_ROOT="$WORK_DIR/deb-root"
@@ -106,7 +112,7 @@ Section: education
 Priority: optional
 Architecture: amd64
 Maintainer: Word Hunter maintainers <maintainers@wordhunter.app>
-Depends: libc6, libgcc-s1, libstdc++6, libasound2, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, libwayland-cursor0, libwayland-egl1, libgl1, libfontconfig1
+Depends: libc6, libgcc-s1, libstdc++6, libasound2t64 | libasound2, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, libwayland-cursor0, libwayland-egl1, libgl1, libfontconfig1
 Installed-Size: ${INSTALLED_SIZE}
 Homepage: https://github.com/Ironship/WordHunter
 Description: Word Hunter — local-first reader and vocabulary trainer
