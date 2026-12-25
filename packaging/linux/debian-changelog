@@ -1,3 +1,12 @@
+word-hunter (1.2.8) unstable; urgency=medium
+
+  * Fix Android soft keyboard immediately closing on tap and enable real system clipboard Paste/Copy/Cut across Translator, Discover, Settings, Vocabulary, Library, Flashcards, and Reader (#303)
+  * Auto-scroll focused inputs, expand the Pocket Word Sheet, and keep modals and toasts inside safe viewport bounds above the Android keyboard
+  * Fix YouTube subtitle cue-to-paragraph synchronization, non-polluting Reader Find navigation, Android tablet touch scrolling, and Reader modal/shortcut guards
+  * Add an explicit Stay offline toggle in Settings, fix UI scale slider drag, mask/reveal API keys, strip AI profile API keys from transfer ZIPs, and prevent background write failures from silently dropping data
+
+ -- Word Hunter maintainers <maintainers@wordhunter.app>  Fri, 25 Dec 2026 12:00:00 +0000
+
 word-hunter (1.2.7) unstable; urgency=medium
 
   * Fix upward bounding-box shift on covers and scanned pages in hybrid PDFs.

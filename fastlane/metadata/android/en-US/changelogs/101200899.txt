@@ -1,0 +1,5 @@
+Word Hunter 1.2.8
+
+- Fixed Android text input and soft keyboard closing immediately on tap (#303)
+- Added real Android system clipboard integration with a quick Paste / All / Copy / Cut / Done bar above the keyboard
+- Improved mobile layout, scrolling above the keyboard, YouTube subtitle sync, offline-only toggle, and stability across all views

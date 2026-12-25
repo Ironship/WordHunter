@@ -37,6 +37,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.2.8" date="2026-12-25">
+      <description>
+        <ul>
+          <li>Fix Android soft keyboard immediately closing on tap and enable real system clipboard Paste/Copy/Cut across Translator, Discover, Settings, Vocabulary, Library, Flashcards, and Reader (#303)</li>
+          <li>Auto-scroll focused inputs, expand the Pocket Word Sheet, and keep modals and toasts inside safe viewport bounds above the Android keyboard</li>
+          <li>Fix YouTube subtitle cue-to-paragraph synchronization, non-polluting Reader Find navigation, Android tablet touch scrolling, and Reader modal/shortcut guards</li>
+          <li>Add an explicit Stay offline toggle in Settings, fix UI scale slider drag, mask/reveal API keys, strip AI profile API keys from transfer ZIPs, and prevent background write failures from silently dropping data</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.2.7" date="2026-12-22">
       <description>
         <ul>
