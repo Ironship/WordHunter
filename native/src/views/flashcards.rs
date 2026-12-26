@@ -2002,7 +2002,12 @@ fn show_column(
         || app.flashcards.image_picker_open
         || app.flashcards.ai_note_choice.is_some()
         || app.quick_translator.open
-        || app.update_available.is_some();
+        || app.update_available.is_some()
+        || app.show_onboarding;
+    let overlay_or_transition_blocked = typing
+        || app.sidebar_open
+        || app.drawer_was_open_this_frame
+        || app.view_switched_this_frame;
     let global_ai_req = std::mem::take(&mut app.global_ai_explain_requested);
     let (
         space_pressed,
@@ -2030,10 +2035,10 @@ fn show_column(
         };
         let m = &input.modifiers;
         let cmd = m.ctrl || m.mac_cmd || m.command;
-        let plain = !cmd && !m.alt && !typing;
+        let plain = !cmd && !m.alt && !overlay_or_transition_blocked;
         (
             input.key_pressed(egui::Key::Space) && plain,
-            input.key_pressed(egui::Key::Space) && cmd && !m.alt && !typing,
+            input.key_pressed(egui::Key::Space) && cmd && !m.alt && !overlay_or_transition_blocked,
             input.key_pressed(egui::Key::Enter) && plain,
             input.key_pressed(egui::Key::ArrowLeft) && plain,
             input.key_pressed(egui::Key::ArrowRight) && plain,
@@ -2149,30 +2154,34 @@ fn show_column(
     let allow_desktop_ptr_swipe = !cfg!(target_os = "android")
         && !ui.ctx().input(|i| i.any_touches())
         && !app.gestures.clicks_suppressed();
-    let ptr_drag_dx: f32 = if !typing && !app.sidebar_open && allow_desktop_ptr_swipe {
+    let ptr_drag_dx: f32 = if !overlay_or_transition_blocked && allow_desktop_ptr_swipe {
+        let drag_pair = ui.ctx().input(|i| {
+            if i.pointer.primary_down() {
+                i.pointer.press_origin().zip(i.pointer.latest_pos())
+            } else {
+                None
+            }
+        });
         app.flashcards
             .last_card_rect
-            .and_then(|r| {
-                ui.ctx().input(|i| {
-                    if i.pointer.primary_down() {
-                        if let (Some(orig), Some(cur)) = (i.pointer.press_origin(), i.pointer.latest_pos()) {
-                            if r.contains(orig) {
-                                let dx = cur.x - orig.x;
-                                let dy = cur.y - orig.y;
-                                if dx.abs() > 10.0 && dx.abs() > dy.abs() * 1.15 {
-                                    return Some(dx);
-                                }
-                            }
-                        }
+            .zip(drag_pair)
+            .and_then(|(r, (orig, cur))| {
+                if r.intersect(ui.clip_rect()).contains(orig)
+                    && ui.ctx().layer_id_at(orig) == Some(ui.layer_id())
+                {
+                    let dx = cur.x - orig.x;
+                    let dy = cur.y - orig.y;
+                    if dx.abs() > 10.0 && dx.abs() > dy.abs() * 1.15 {
+                        return Some(dx);
                     }
-                    None
-                })
+                }
+                None
             })
             .unwrap_or(0.0)
     } else {
         0.0
     };
-    let raw_drag_dx = if !typing && !app.sidebar_open {
+    let raw_drag_dx = if !overlay_or_transition_blocked {
         let touch_dx = app
             .flashcards
             .last_card_rect
@@ -2705,18 +2714,24 @@ fn show_column(
                             pill_color,
                         );
                     }
-                    if !typing && !app.sidebar_open {
+                    let visible_card_rect = base_card_rect.intersect(ui.clip_rect());
+                    if !overlay_or_transition_blocked {
                         let ptr_release_dx = if allow_desktop_ptr_swipe {
-                            ui.ctx().input(|i| {
+                            let release_pair = ui.ctx().input(|i| {
                                 if i.pointer.primary_released() {
-                                    if let (Some(orig), Some(cur)) = (i.pointer.press_origin(), i.pointer.latest_pos()) {
-                                        if base_card_rect.contains(orig) {
-                                            let dx = cur.x - orig.x;
-                                            let dy = cur.y - orig.y;
-                                            if dy.abs() <= 90.0 && dx.abs() > 72.0 && dx.abs() > dy.abs() * 1.25 {
-                                                return Some(dx);
-                                            }
-                                        }
+                                    i.pointer.press_origin().zip(i.pointer.latest_pos())
+                                } else {
+                                    None
+                                }
+                            });
+                            release_pair.and_then(|(orig, cur)| {
+                                if visible_card_rect.contains(orig)
+                                    && ui.ctx().layer_id_at(orig) == Some(ui.layer_id())
+                                {
+                                    let dx = cur.x - orig.x;
+                                    let dy = cur.y - orig.y;
+                                    if dy.abs() <= 90.0 && dx.abs() > 72.0 && dx.abs() > dy.abs() * 1.25 {
+                                        return Some(dx);
                                     }
                                 }
                                 None
@@ -2763,16 +2778,22 @@ fn show_column(
                         .gestures
                         .completed()
                         .is_some_and(|c| c.max_travel > 14.0);
-                    let tapped_card = ui.input(|i| {
-                        i.pointer.primary_clicked()
-                            && i.pointer
-                                .interact_pos()
-                                .is_some_and(|pos| base_card_rect.contains(pos))
+                    let tap_event = ui.input(|i| {
+                        if i.pointer.primary_clicked() {
+                            Some((i.pointer.interact_pos(), i.pointer.press_origin()))
+                        } else {
+                            None
+                        }
+                    });
+                    let tapped_card = tap_event.is_some_and(|(pos_opt, orig_opt)| {
+                        pos_opt.is_some_and(|pos| {
+                            visible_card_rect.contains(pos)
+                                && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+                        }) && orig_opt.is_none_or(|orig| visible_card_rect.contains(orig))
                     });
                     if !revealed
                         && !reverse_missing_tx
-                        && !typing
-                        && !app.sidebar_open
+                        && !overlay_or_transition_blocked
                         && !card_inner_btn_clicked
                         && !app.gestures.clicks_suppressed()
                         && !swipe_or_drag_completed
@@ -2840,13 +2861,8 @@ fn show_column(
                         .loading;
                     let ai_label = tr(app, "reader.aiExplain", "Explain with AI");
                     let mut ai_disabled_tapped = false;
-                    let ai_tap_blocked = typing
-                        || app.sidebar_open
-                        || app.gestures.clicks_suppressed()
-                        || app.quick_translator.open
-                        || app.update_available.is_some()
-                        || app.flashcards.image_picker_open
-                        || app.flashcards.ai_note_choice.is_some();
+                    let ai_tap_blocked = overlay_or_transition_blocked
+                        || app.gestures.clicks_suppressed();
                     let toggle_icon = if app.flashcards.revealed {
                         crate::svg_assets::UiIcon::EyeOff
                     } else {

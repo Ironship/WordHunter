@@ -1194,6 +1194,13 @@ pub struct WordHunterApp {
     android_ime_bar_rect: Option<egui::Rect>,
     /// Compact-layout drawer state (hamburger) — ignored on desktop widths.
     pub sidebar_open: bool,
+    /// True whenever the compact drawer was open at any point during this frame
+    /// (including the frame it closed via nav tap, scrim tap, swipe, or Back),
+    /// so views underneath never receive the closing click.
+    pub(crate) drawer_was_open_this_frame: bool,
+    /// True on the exact frame `self.view` transitioned to a new view,
+    /// preventing same-frame click-through or stale key activation in the new view.
+    pub(crate) view_switched_this_frame: bool,
     /// Single source of truth for compact (Pocket) layout shared across views.
     pub(crate) compact_layout: bool,
     /// Tracks narrow-desktop band (`720 <= window_w < 1080`) for auto-collapsing sidebar.
@@ -1202,7 +1209,7 @@ pub struct WordHunterApp {
     runtime_sidebar_override: Option<bool>,
     /// First-run language onboarding (Android/Pocket only, production
     /// `showLanguageOnboardingIfNeeded`): true until dismissed once.
-    show_onboarding: bool,
+    pub(crate) show_onboarding: bool,
     onboarding_locale_draft: String,
     onboarding_lang_draft: String,
     /// Non-empty when `store.load()` failed; blocks destructive saves until user acts.
@@ -2215,6 +2222,8 @@ impl WordHunterApp {
             #[cfg(target_os = "android")]
             android_ime_bar_rect: None,
             sidebar_open: false,
+            drawer_was_open_this_frame: false,
+            view_switched_this_frame: false,
             compact_layout: false,
             last_narrow_desktop: None,
             runtime_sidebar_override: None,
@@ -3125,6 +3134,10 @@ impl WordHunterApp {
     }
 
     pub fn goto(&mut self, view: View) {
+        if view != self.view && (view == View::Flashcards || self.view == View::Flashcards) {
+            self.flashcards.revealed = false;
+            self.flashcards.last_card_rect = None;
+        }
         if view != View::Reader {
             self.flush_reader_debounced_saves();
             self.stop_reader_media();
@@ -3683,7 +3696,10 @@ impl WordHunterApp {
                         self.selected_text_id = resolve_selected_text_for_lang(&self.data, &lang);
                     }
                     self.goto(view);
-                    self.sidebar_open = false;
+                    if self.sidebar_open {
+                        self.sidebar_open = false;
+                        self.gestures.suppress_clicks(0.18);
+                    }
                 }
                 ui.add_space(5.0);
             }
@@ -3796,7 +3812,10 @@ impl WordHunterApp {
                     tokens.sidebar_ink,
                 );
                 if qt_resp.clicked() {
-                    self.sidebar_open = false;
+                    if self.sidebar_open {
+                        self.sidebar_open = false;
+                        self.gestures.suppress_clicks(0.18);
+                    }
                     self.open_quick_translator(None);
                 }
             }
@@ -4344,6 +4363,8 @@ impl eframe::App for WordHunterApp {
         crate::tts::set_status_sound_volume(self.data.prefs.status_sound_volume);
         self.handle_shortcuts(&ctx);
         self.gestures.begin_frame(&ctx);
+        let sidebar_open_before = self.sidebar_open;
+        self.view_switched_this_frame = false;
         // Compact (Pocket-like) layout below this width: hamburger drawer
         // overlay instead of the desktop sidebar. Stored on `self` so views
         // (especially Reader) use the exact same viewport breakpoint.
@@ -4761,10 +4782,12 @@ impl eframe::App for WordHunterApp {
                         && !self.gestures.clicks_suppressed()
                     {
                         self.sidebar_open = false;
+                        self.gestures.suppress_clicks(0.18);
                     }
                 }
             }
         }
+        self.drawer_was_open_this_frame = sidebar_open_before || self.sidebar_open;
 
         // Compact (Pocket) layout navigates via the hamburger drawer in
         // the header, mirroring the production Android app — there is no
@@ -5584,7 +5607,7 @@ impl eframe::App for WordHunterApp {
                         Some(3) => {
                             self.data.prefs.privacy_choice_made = true;
                             self.save();
-                            self.view = View::Settings;
+                            self.goto(View::Settings);
                         }
                         _ => {}
                     }
@@ -5598,8 +5621,13 @@ impl eframe::App for WordHunterApp {
                         self.flush_reader_debounced_saves();
                         self.stop_reader_media();
                     }
+                    if self.view == View::Flashcards || self.last_animated_view == View::Flashcards {
+                        self.flashcards.revealed = false;
+                        self.flashcards.last_card_rect = None;
+                    }
                     self.last_animated_view = self.view;
                     self.view_transition_at = anim_now;
+                    self.view_switched_this_frame = true;
                 }
                 let view_dur = crate::anim::dur(crate::anim::MED_DUR);
                 let v_t = if view_dur <= 0.0 {
