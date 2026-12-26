@@ -37,6 +37,14 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.3.1" date="2026-12-26">
+      <description>
+        <ul>
+          <li>Fix Flashcards immediately revealing the first card's answer when switching tabs on Android Pocket and compact desktop windows (#304), and reset revealed answer state when switching tabs on desktop and mobile</li>
+          <li>Compact the Android Pocket top bar and make the mobile Library header scrollable in a single row so more books fit on screen</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.3.0" date="2026-12-25">
       <description>
         <ul>
