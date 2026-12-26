@@ -561,46 +561,6 @@ pub(crate) fn paint_glass_sheen(
 ) {
 }
 
-fn add_radial_glow(
-    mesh: &mut egui::Mesh,
-    center: egui::Pos2,
-    radius: f32,
-    r: u8,
-    g: u8,
-    b: u8,
-    alpha: u8,
-) {
-    let segs = 36usize;
-    let base = mesh.vertices.len() as u32;
-    let mid_r = radius * 0.42;
-    let mid_a = ((alpha as f32) * 0.42).round() as u8;
-    mesh.colored_vertex(center, egui::Color32::from_rgba_unmultiplied(r, g, b, alpha));
-    for i in 0..segs {
-        let ang = (i as f32 / segs as f32) * std::f32::consts::TAU;
-        let (sin_a, cos_a) = ang.sin_cos();
-        mesh.colored_vertex(
-            egui::pos2(center.x + cos_a * mid_r, center.y + sin_a * mid_r),
-            egui::Color32::from_rgba_unmultiplied(r, g, b, mid_a),
-        );
-    }
-    for i in 0..segs {
-        let ang = (i as f32 / segs as f32) * std::f32::consts::TAU;
-        let (sin_a, cos_a) = ang.sin_cos();
-        mesh.colored_vertex(
-            egui::pos2(center.x + cos_a * radius, center.y + sin_a * radius),
-            egui::Color32::from_rgba_unmultiplied(r, g, b, 0),
-        );
-    }
-    let mid_start = base + 1;
-    let out_start = mid_start + segs as u32;
-    for i in 0..segs as u32 {
-        let next = (i + 1) % segs as u32;
-        mesh.add_triangle(base, mid_start + i, mid_start + next);
-        mesh.add_triangle(mid_start + i, out_start + i, out_start + next);
-        mesh.add_triangle(mid_start + i, out_start + next, mid_start + next);
-    }
-}
-
 static OS_GLASS_BLUR_SUPPORTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -612,120 +572,200 @@ pub(crate) fn os_glass_blur_supported() -> bool {
     OS_GLASS_BLUR_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[derive(Clone, Default)]
+struct CachedGlassBackdrop {
+    key: (u8, bool, u8, i32),
+    texture: Option<egui::TextureHandle>,
+}
+
+fn bake_kde_glass_backdrop_image(
+    backdrop_id: u8,
+    opaque_mode: bool,
+    veil_pct: u8,
+    aspect: f32,
+) -> egui::ColorImage {
+    let (tex_w, tex_h) = if aspect >= 1.0 {
+        (160usize, ((160.0 / aspect).round() as usize).clamp(64, 160))
+    } else {
+        (((160.0 * aspect).round() as usize).clamp(64, 160), 160usize)
+    };
+    let (base_a, orb_scale, wash_hi, wash_mid): (f32, f32, f32, f32) = if opaque_mode {
+        (1.0, 1.0, 16.0 / 255.0, 6.0 / 255.0)
+    } else {
+        let t = ((veil_pct as f32 / 100.0 - 0.20) / 0.80).clamp(0.0, 1.0);
+        let veil = 0.36 + t * 0.54;
+        (veil, 0.28 + t * 0.28, 10.0 / 255.0, 4.0 / 255.0)
+    };
+    let rgb = |hex: u32| -> [f32; 3] {
+        [
+            ((hex >> 16) & 0xFF) as f32 / 255.0,
+            ((hex >> 8) & 0xFF) as f32 / 255.0,
+            (hex & 0xFF) as f32 / 255.0,
+        ]
+    };
+    let (c_tl, c_tr, c_br, c_bl, orbs): (
+        [f32; 3],
+        [f32; 3],
+        [f32; 3],
+        [f32; 3],
+        [(f32, f32, f32, f32, f32, f32, f32); 4],
+    ) = match backdrop_id {
+        1 => (
+            // Ocean
+            rgb(0x05111f),
+            rgb(0x061b2c),
+            rgb(0x041522),
+            rgb(0x07122a),
+            [
+                (0.14, 0.16, 0.56, 0x29 as f32 / 255.0, 0x80 as f32 / 255.0, 0xb9 as f32 / 255.0, 126.0 / 255.0),
+                (0.86, 0.18, 0.52, 0x4c as f32 / 255.0, 0xc9 as f32 / 255.0, 0xf0 as f32 / 255.0, 102.0 / 255.0),
+                (0.80, 0.86, 0.52, 0x16 as f32 / 255.0, 0xa0 as f32 / 255.0, 0x85 as f32 / 255.0, 86.0 / 255.0),
+                (0.20, 0.82, 0.46, 0x1e as f32 / 255.0, 0x3a as f32 / 255.0, 0x8a as f32 / 255.0, 102.0 / 255.0),
+            ],
+        ),
+        2 => (
+            // Dusk
+            rgb(0x0e081a),
+            rgb(0x180a1f),
+            rgb(0x0b0d1f),
+            rgb(0x110722),
+            [
+                (0.15, 0.16, 0.56, 0x84 as f32 / 255.0, 0x5e as f32 / 255.0, 0xf7 as f32 / 255.0, 124.0 / 255.0),
+                (0.84, 0.18, 0.52, 0xe0 as f32 / 255.0, 0x6c as f32 / 255.0, 0x9f as f32 / 255.0, 100.0 / 255.0),
+                (0.78, 0.86, 0.52, 0x3d as f32 / 255.0, 0xae as f32 / 255.0, 0xe9 as f32 / 255.0, 92.0 / 255.0),
+                (0.22, 0.82, 0.46, 0x5f as f32 / 255.0, 0x3d as f32 / 255.0, 0xc4 as f32 / 255.0, 98.0 / 255.0),
+            ],
+        ),
+        _ => (
+            // Aurora (default KDE Plasma Breeze)
+            rgb(0x050e1c),
+            rgb(0x061726),
+            rgb(0x0b0e21),
+            rgb(0x051226),
+            [
+                (0.14, 0.16, 0.56, 0x3d as f32 / 255.0, 0xae as f32 / 255.0, 0xe9 as f32 / 255.0, 124.0 / 255.0),
+                (0.84, 0.18, 0.52, 0x1c as f32 / 255.0, 0xdc as f32 / 255.0, 0x9a as f32 / 255.0, 86.0 / 255.0),
+                (0.78, 0.86, 0.54, 0x7c as f32 / 255.0, 0x5c as f32 / 255.0, 0xff as f32 / 255.0, 104.0 / 255.0),
+                (0.22, 0.82, 0.44, 0x1d as f32 / 255.0, 0x99 as f32 / 255.0, 0xf3 as f32 / 255.0, 82.0 / 255.0),
+            ],
+        ),
+    };
+
+    let w_f = aspect.max(0.25);
+    let h_f = 1.0_f32;
+    let diag = (w_f * w_f + h_f * h_f).sqrt();
+    let inv_w = 1.0 / (tex_w.saturating_sub(1).max(1) as f32);
+    let inv_h = 1.0 / (tex_h.saturating_sub(1).max(1) as f32);
+    let mut pixels = vec![0u8; tex_w * tex_h * 4];
+
+    for y in 0..tex_h {
+        let v = y as f32 * inv_h;
+        for x in 0..tex_w {
+            let u = x as f32 * inv_w;
+            let b_r = (c_tl[0] * (1.0 - u) + c_tr[0] * u) * (1.0 - v)
+                + (c_bl[0] * (1.0 - u) + c_br[0] * u) * v;
+            let b_g = (c_tl[1] * (1.0 - u) + c_tr[1] * u) * (1.0 - v)
+                + (c_bl[1] * (1.0 - u) + c_br[1] * u) * v;
+            let b_b = (c_tl[2] * (1.0 - u) + c_tr[2] * u) * (1.0 - v)
+                + (c_bl[2] * (1.0 - u) + c_br[2] * u) * v;
+
+            // Premultiplied RGBA accumulator (matches GPU `GL_ONE, GL_ONE_MINUS_SRC_ALPHA`).
+            let mut pr = b_r * base_a;
+            let mut pg = b_g * base_a;
+            let mut pb = b_b * base_a;
+            let mut pa = base_a;
+
+            let px = u * w_f;
+            let py = v * h_f;
+            for (fx, fy, fr, r, g, b, a) in orbs {
+                let dx = px - fx * w_f;
+                let dy = py - fy * h_f;
+                let rad = fr * diag;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist < rad {
+                    let norm = dist / rad;
+                    let falloff = if norm <= 0.42 {
+                        1.0 - (norm / 0.42) * 0.58
+                    } else {
+                        0.42 * (1.0 - (norm - 0.42) / 0.58)
+                    };
+                    let sa = (a * orb_scale * falloff).clamp(0.0, 1.0);
+                    let inv = 1.0 - sa;
+                    pr = r * sa + pr * inv;
+                    pg = g * sa + pg * inv;
+                    pb = b * sa + pb * inv;
+                    pa = sa + pa * inv;
+                }
+            }
+
+            // Subtle diagonal frosted light wash.
+            let wa = ((wash_hi * (1.0 - u) + wash_mid * u) * (1.0 - v)).clamp(0.0, 1.0);
+            if wa > 0.0 {
+                let inv = 1.0 - wa;
+                pr = (220.0 / 255.0) * wa + pr * inv;
+                pg = (244.0 / 255.0) * wa + pg * inv;
+                pb = 1.0 * wa + pb * inv;
+                pa = wa + pa * inv;
+            }
+
+            let idx = (y * tex_w + x) * 4;
+            pixels[idx] = (pr.clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels[idx + 1] = (pg.clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels[idx + 2] = (pb.clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels[idx + 3] = (pa.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    egui::ColorImage::from_rgba_premultiplied([tex_w, tex_h], &pixels)
+}
+
 /// GPU multi-ring KDE Plasma aurora wallpaper rendered beneath translucent glass panels.
-/// On desktop with OS compositor blur (Windows DX12 Acrylic / macOS / Linux wgpu),
-/// renders a translucent tinted veil over the transparent clear buffer.
-/// On Android, Windows Glow/OpenGL, or non-DX12 backends without OS blur, renders
-/// the rich opaque KDE Aurora/Ocean/Dusk backdrop so sharp unblurred text never bleeds through.
+/// Baked once per `(backdrop_id, opaque_mode, veil_pct, aspect_bucket)` into a small
+/// bilinear-filtered GPU texture so every frame draws 1 single textured quad (1x fill rate)
+/// instead of 6 overlapping full-screen alpha-blended meshes on mobile tile GPUs.
 fn paint_kde_glass_backdrop(
     ctx: &egui::Context,
     rect: egui::Rect,
     backdrop_id: u8,
     window_opacity: f32,
 ) {
-    let painter = ctx.layer_painter(egui::LayerId::background());
     let w = rect.width().max(1.0);
     let h = rect.height().max(1.0);
-    let diag = (w * w + h * h).sqrt();
-    let (base_a, orb_scale, wash_hi, wash_mid): (u8, f32, u8, u8) =
-        if cfg!(target_os = "android") || !os_glass_blur_supported() || window_opacity >= 0.995 {
-            (255, 1.0, 16, 6)
+    let opaque_mode =
+        cfg!(target_os = "android") || !os_glass_blur_supported() || window_opacity >= 0.995;
+    let veil_pct = if opaque_mode {
+        100u8
+    } else {
+        (window_opacity.clamp(0.20, 1.0) * 100.0).round() as u8
+    };
+    let aspect = (w / h).clamp(0.35, 3.0);
+    let aspect_bucket = (aspect * 4.0).round() as i32;
+    let key = (backdrop_id, opaque_mode, veil_pct, aspect_bucket);
+    let cache_id = egui::Id::unique("wh-kde-glass-backdrop-tex");
+    let cached = ctx.data_mut(|d| {
+        let entry = d.get_temp_mut_or_default::<CachedGlassBackdrop>(cache_id);
+        if entry.key == key {
+            entry.texture.clone()
         } else {
-            let t = ((window_opacity.clamp(0.20, 1.0) - 0.20) / 0.80).clamp(0.0, 1.0);
-            let veil = 0.36 + t * 0.54;
-            ((veil * 255.0).round() as u8, 0.28 + t * 0.28, 10, 4)
-        };
-    let with_a = |hex: u32| {
-        let r = ((hex >> 16) & 0xFF) as u8;
-        let g = ((hex >> 8) & 0xFF) as u8;
-        let b = (hex & 0xFF) as u8;
-        egui::Color32::from_rgba_unmultiplied(r, g, b, base_a)
+            None
+        }
+    });
+    let tex = match cached {
+        Some(t) => t,
+        None => {
+            let img = bake_kde_glass_backdrop_image(backdrop_id, opaque_mode, veil_pct, aspect);
+            let handle =
+                ctx.load_texture("wh-kde-glass-backdrop", img, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| {
+                let entry = d.get_temp_mut_or_default::<CachedGlassBackdrop>(cache_id);
+                entry.key = key;
+                entry.texture = Some(handle.clone());
+            });
+            handle
+        }
     };
-    let (c_tl, c_tr, c_br, c_bl, orbs): (
-        egui::Color32,
-        egui::Color32,
-        egui::Color32,
-        egui::Color32,
-        [(f32, f32, f32, u8, u8, u8, u8); 4],
-    ) = match backdrop_id {
-        1 => (
-            // Ocean
-            with_a(0x05111f),
-            with_a(0x061b2c),
-            with_a(0x041522),
-            with_a(0x07122a),
-            [
-                (0.14, 0.16, 0.56, 0x29, 0x80, 0xb9, 126),
-                (0.86, 0.18, 0.52, 0x4c, 0xc9, 0xf0, 102),
-                (0.80, 0.86, 0.52, 0x16, 0xa0, 0x85, 86),
-                (0.20, 0.82, 0.46, 0x1e, 0x3a, 0x8a, 102),
-            ],
-        ),
-        2 => (
-            // Dusk
-            with_a(0x0e081a),
-            with_a(0x180a1f),
-            with_a(0x0b0d1f),
-            with_a(0x110722),
-            [
-                (0.15, 0.16, 0.56, 0x84, 0x5e, 0xf7, 124),
-                (0.84, 0.18, 0.52, 0xe0, 0x6c, 0x9f, 100),
-                (0.78, 0.86, 0.52, 0x3d, 0xae, 0xe9, 92),
-                (0.22, 0.82, 0.46, 0x5f, 0x3d, 0xc4, 98),
-            ],
-        ),
-        _ => (
-            // Aurora (default KDE Plasma Breeze)
-            with_a(0x050e1c),
-            with_a(0x061726),
-            with_a(0x0b0e21),
-            with_a(0x051226),
-            [
-                (0.14, 0.16, 0.56, 0x3d, 0xae, 0xe9, 124),
-                (0.84, 0.18, 0.52, 0x1c, 0xdc, 0x9a, 86),
-                (0.78, 0.86, 0.54, 0x7c, 0x5c, 0xff, 104),
-                (0.22, 0.82, 0.44, 0x1d, 0x99, 0xf3, 82),
-            ],
-        ),
-    };
-    let mut base = egui::Mesh::default();
-    base.colored_vertex(rect.left_top(), c_tl);
-    base.colored_vertex(rect.right_top(), c_tr);
-    base.colored_vertex(rect.right_bottom(), c_br);
-    base.colored_vertex(rect.left_bottom(), c_bl);
-    base.add_triangle(0, 1, 2);
-    base.add_triangle(0, 2, 3);
-    painter.add(base);
-
-    let mut glow = egui::Mesh::default();
-    for (fx, fy, fr, r, g, b, a) in orbs {
-        let scaled_a = ((a as f32) * orb_scale).round().clamp(0.0, 255.0) as u8;
-        add_radial_glow(
-            &mut glow,
-            egui::pos2(rect.left() + fx * w, rect.top() + fy * h),
-            fr * diag,
-            r,
-            g,
-            b,
-            scaled_a,
-        );
-    }
-    painter.add(glow);
-
-    // Subtle diagonal frosted light wash.
-    let mut wash = egui::Mesh::default();
-    let w_hi = egui::Color32::from_rgba_unmultiplied(220, 244, 255, wash_hi);
-    let w_zero = egui::Color32::TRANSPARENT;
-    wash.colored_vertex(rect.left_top(), w_hi);
-    wash.colored_vertex(
-        rect.right_top(),
-        egui::Color32::from_rgba_unmultiplied(220, 244, 255, wash_mid),
-    );
-    wash.colored_vertex(rect.right_bottom(), w_zero);
-    wash.colored_vertex(rect.left_bottom(), w_zero);
-    wash.add_triangle(0, 1, 2);
-    wash.add_triangle(0, 2, 3);
-    painter.add(wash);
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    painter.image(tex.id(), rect, uv, egui::Color32::WHITE);
 }
 
 static SYSTEM_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -1192,6 +1232,10 @@ pub struct WordHunterApp {
     android_ime_bar_height: f32,
     #[cfg(target_os = "android")]
     android_ime_bar_rect: Option<egui::Rect>,
+    #[cfg(target_os = "android")]
+    android_last_pause_snap: Option<(View, Option<String>, u64, String)>,
+    #[cfg(target_os = "android")]
+    android_last_pause_snap_at: Option<std::time::Instant>,
     /// Compact-layout drawer state (hamburger) — ignored on desktop widths.
     pub sidebar_open: bool,
     /// True whenever the compact drawer was open at any point during this frame
@@ -2221,6 +2265,10 @@ impl WordHunterApp {
             android_ime_bar_height: 0.0,
             #[cfg(target_os = "android")]
             android_ime_bar_rect: None,
+            #[cfg(target_os = "android")]
+            android_last_pause_snap: None,
+            #[cfg(target_os = "android")]
+            android_last_pause_snap_at: None,
             sidebar_open: false,
             drawer_was_open_this_frame: false,
             view_switched_this_frame: false,
@@ -4291,11 +4339,25 @@ impl eframe::App for WordHunterApp {
                 }
             }
 
-            self.ui_state.active_view = self.view.as_str().to_string();
-            self.ui_state.current_text_id = self.selected_text_id.clone();
-            self.ui_state.pdf_zoom = self.reader.pdf_zoom;
-            self.ui_state.pdf_view_mode = self.reader.pdf_view_mode.clone();
-            crate::android_jni::update_pause_ui_snapshot(&self.store, &self.ui_state);
+            let snap_key = (
+                self.view,
+                self.selected_text_id.clone(),
+                self.reader.pdf_zoom.to_bits(),
+                self.reader.pdf_view_mode.clone(),
+            );
+            let snap_stale = self.android_last_pause_snap.as_ref() != Some(&snap_key)
+                || self
+                    .android_last_pause_snap_at
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2));
+            if snap_stale {
+                self.ui_state.active_view = self.view.as_str().to_string();
+                self.ui_state.current_text_id = self.selected_text_id.clone();
+                self.ui_state.pdf_zoom = self.reader.pdf_zoom;
+                self.ui_state.pdf_view_mode = self.reader.pdf_view_mode.clone();
+                crate::android_jni::update_pause_ui_snapshot(&self.store, &self.ui_state);
+                self.android_last_pause_snap = Some(snap_key);
+                self.android_last_pause_snap_at = Some(std::time::Instant::now());
+            }
             if crate::android_jni::consume_pause_flush() {
                 self.flush_reader_debounced_saves();
                 self.store.save_ui_state(&self.ui_state);

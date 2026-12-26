@@ -212,8 +212,18 @@ impl TouchGestureState {
             self.primary = None;
         }
         self.multi_touch_active = self.active_touches.len() >= 2 || has_multi_touch;
-        if self.primary.is_some() {
-            ctx.request_repaint();
+        // Avoid unconditional `request_repaint()` while a finger is down: winit already
+        // repaints on every TouchPhase::Move event, and busy-repainting fills Android's
+        // EGL swapchain queue (2-3 frames of drag lag) while polluting egui's 100ms
+        // pointer velocity history with duplicate stationary samples. Schedule only a
+        // single wakeup for stationary long-press detection (`reader.rs`).
+        if let Some(p) = self.primary.as_ref() {
+            if !p.multi_touch_tainted && p.max_travel < 12.0 {
+                let elapsed = now - p.start_time;
+                if elapsed < 0.42 {
+                    ctx.request_repaint_after_secs((0.42 - elapsed).max(0.02) as f32);
+                }
+            }
         }
     }
 

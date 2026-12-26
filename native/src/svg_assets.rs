@@ -278,9 +278,13 @@ pub fn theme_icon(theme: &str) -> UiIcon {
 }
 
 fn load_icon_texture(ctx: &egui::Context, icon: UiIcon) -> Option<egui::TextureHandle> {
-    let cached = ctx.data(|d| {
-        d.get_temp::<SvgTextureCache>(svg_cache_id())
-            .and_then(|c| c.icons.get(&icon).cloned())
+    // Borrow in-place via `data_mut` so we never deep-clone `SvgTextureCache`
+    // (its icons/flags/covers HashMaps) on every icon draw call.
+    let cached = ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<SvgTextureCache>(svg_cache_id())
+            .icons
+            .get(&icon)
+            .cloned()
     });
     if let Some(entry) = cached {
         return entry;
@@ -345,9 +349,11 @@ pub fn inline_icon(
 /// once at HiDPI resolution (`66×45` px) and cached as a GPU texture.
 pub fn paint_svg_flag(ctx: &egui::Context, painter: &egui::Painter, rect: egui::Rect, code: &str) {
     let (norm_code, svg_bytes) = flag_svg_bytes(code);
-    let cached = ctx.data(|d| {
-        d.get_temp::<SvgTextureCache>(svg_cache_id())
-            .and_then(|c| c.flags.get(norm_code).cloned())
+    let cached = ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<SvgTextureCache>(svg_cache_id())
+            .flags
+            .get(norm_code)
+            .cloned()
     });
     let texture = match cached {
         Some(entry) => entry,

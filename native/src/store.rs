@@ -1751,6 +1751,8 @@ impl Store {
     pub fn save_ui_state(&self, state: &PersistedUiState) {
         let path = ui_state_path(&self.path, self.records_dir.as_deref());
         Self::save_ui_state_to_path(&path, state);
+        #[cfg(target_os = "android")]
+        crate::android_jni::update_pause_ui_snapshot(self, state);
     }
 }
 

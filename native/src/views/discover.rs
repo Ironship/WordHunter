@@ -12,11 +12,11 @@ use eframe::egui;
 use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::net::IpAddr;
 use std::sync::mpsc::Receiver;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// Upper bound for a downloaded MediaWiki article's plain text.
 const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
@@ -222,7 +222,7 @@ struct DiscoverState {
     active_source: ActiveSource,
     sort: DiscoverSort,
     // MediaWiki search state
-    results: Vec<MediaWikiBook>,
+    results: Arc<Vec<MediaWikiBook>>,
     results_source: Option<MediaWikiSource>,
     searched: bool,
     status: String,
@@ -240,7 +240,7 @@ struct DiscoverState {
     custom_url: String,
     custom_name: String,
     custom_filter: String,
-    custom_results: Vec<WebArticleItem>,
+    custom_results: Arc<Vec<WebArticleItem>>,
     custom_loaded_for: Option<ActiveSource>,
     custom_is_feed: bool,
     custom_feed_url: Option<String>,
@@ -259,6 +259,8 @@ struct DiscoverState {
     bulk_failed: usize,
     bulk_failed_pending: bool,
     confirm_remove_id: Option<String>,
+    card_heights: HashMap<String, f32>,
+    card_heights_sig: (i32, bool),
 }
 
 fn reset_paging(st: &mut DiscoverState) {
@@ -1969,7 +1971,7 @@ fn start_mediawiki_search(
     st.pending_append = append;
     if !append {
         reset_paging(&mut st);
-        st.results.clear();
+        st.results = Arc::new(Vec::new());
         st.results_source = Some(source);
         st.searched = false;
     }
@@ -1991,7 +1993,7 @@ fn start_custom_fetch(url: String, target: ActiveSource, learning_language: Stri
     let mut st = state_lock();
     st.pending_custom_fetch = Some(rx);
     st.custom_loaded_for = Some(target);
-    st.custom_results.clear();
+    st.custom_results = Arc::new(Vec::new());
     st.custom_is_feed = false;
     st.custom_feed_url = None;
     st.custom_searched = false;
@@ -2036,7 +2038,11 @@ fn bulk_selection_key_web(item_id: &str) -> String {
 fn start_bulk(app: &mut WordHunterApp) {
     let (selected, results, web_results) = {
         let st = state_lock();
-        (st.selected.clone(), st.results.clone(), st.custom_results.clone())
+        (
+            st.selected.clone(),
+            Arc::clone(&st.results),
+            Arc::clone(&st.custom_results),
+        )
     };
     if selected.is_empty() {
         return;
@@ -2300,8 +2306,8 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
                     continue_token,
                 } = outcome;
                 if append {
-                    let mut seen: HashSet<String> = st
-                        .results
+                    let results_mut = Arc::make_mut(&mut st.results);
+                    let mut seen: HashSet<String> = results_mut
                         .iter()
                         .map(|book| {
                             if book.mw_id.is_empty() {
@@ -2318,11 +2324,11 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
                             book.mw_id.clone()
                         };
                         if seen.insert(key) {
-                            st.results.push(book);
+                            results_mut.push(book);
                         }
                     }
                 } else {
-                    st.results = fresh;
+                    st.results = Arc::new(fresh);
                 }
                 st.page = page;
                 st.has_more = has_more;
@@ -2349,7 +2355,7 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
                 if st.pending_append {
                     st.pending_append = false;
                 } else {
-                    st.results.clear();
+                    st.results = Arc::new(Vec::new());
                     st.searched = true;
                 }
                 let msg = format!(
@@ -2382,14 +2388,14 @@ fn poll_pending(app: &WordHunterApp) -> Option<DownloadOutcome> {
                 if st.custom_name.trim().is_empty() && !st.custom_source_label.is_empty() {
                     st.custom_name = st.custom_source_label.clone();
                 }
-                st.custom_results = outcome.items;
+                st.custom_results = Arc::new(outcome.items);
                 st.custom_searched = true;
                 st.custom_error.clear();
                 st.status = format!("{} · {}", st.custom_results.len(), st.custom_source_label);
             }
             Ok(Err(e)) => {
                 let mut st = state_lock();
-                st.custom_results.clear();
+                st.custom_results = Arc::new(Vec::new());
                 st.custom_searched = true;
                 let msg = format!(
                     "{} {e}",
@@ -2459,7 +2465,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         if st.last_lang != language {
             st.last_lang = language.clone();
             st.selected.clear();
-            st.results.clear();
+            st.results = Arc::new(Vec::new());
             st.results_source = None;
             st.searched = false;
             st.status.clear();
@@ -2467,7 +2473,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             st.pending_search = None;
             st.pending_custom_fetch = None;
             st.pending_download = None;
-            st.custom_results.clear();
+            st.custom_results = Arc::new(Vec::new());
             st.custom_loaded_for = None;
             st.custom_searched = false;
             st.custom_error.clear();
@@ -2527,7 +2533,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             let mut st = state_lock();
                             st.custom_loaded_for = Some(ActiveSource::CustomUrl);
                             st.custom_searched = true;
-                            st.custom_results.clear();
+                            st.custom_results = Arc::new(Vec::new());
                             st.custom_error = e;
                         }
                     }
@@ -2728,15 +2734,17 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         custom_filter_val,
         selected_snapshot,
         downloading_id,
+        mut card_heights,
+        mut card_heights_sig,
     ) = {
-        let st = state_lock();
+        let mut st = state_lock();
         (
-            st.results.clone(),
+            Arc::clone(&st.results),
             st.searched,
             st.results_source,
             st.has_more,
             st.error_message.clone(),
-            st.custom_results.clone(),
+            Arc::clone(&st.custom_results),
             st.custom_searched,
             st.custom_is_feed,
             st.custom_feed_url.clone(),
@@ -2744,8 +2752,26 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             st.custom_filter.clone(),
             st.selected.clone(),
             st.downloading_id.clone(),
+            std::mem::take(&mut st.card_heights),
+            st.card_heights_sig,
         )
     };
+    let h_sig = ((main_w / 16.0).round() as i32, app.data.prefs.show_covers);
+    if h_sig != card_heights_sig {
+        card_heights.clear();
+        card_heights_sig = h_sig;
+    }
+    let add_label_cached = tr(app, "discover.add", "Add");
+    let add_label_font = egui::FontId::proportional(14.0);
+    let add_label_w = ui
+        .painter()
+        .layout_no_wrap(
+            add_label_cached.clone(),
+            add_label_font.clone(),
+            tokens.accent_ink,
+        )
+        .size()
+        .x;
 
     ui.allocate_ui_with_layout(
         egui::vec2(avail_discover, avail_h),
@@ -2759,7 +2785,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             let has_loaded_results = (active_mw.is_some() && !results.is_empty())
                 || (active_mw.is_none() && !custom_results.is_empty());
             let mut render_main_column =
-                |ui: &mut egui::Ui, col_w: f32, wrap_results_in_scroll: bool| {
+                |ui: &mut egui::Ui,
+                 col_w: f32,
+                 wrap_results_in_scroll: bool,
+                 outer_viewport: Option<(egui::Rect, f32)>| {
                     let card_margin = if compact_discover {
                         egui::Margin::symmetric(10, 8)
                     } else {
@@ -3621,7 +3650,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ui.add_space(if compact_discover { 8.0 } else { 10.0 });
 
                     // --- Results body (inner ScrollArea on desktop; outer ScrollArea on mobile) ---
-                    let mut render_results_inner = |ui: &mut egui::Ui| {
+                    let mut render_results_inner =
+                        |ui: &mut egui::Ui, viewport: egui::Rect, scroll_origin_y: f32| {
+                            const CARD_GAP: f32 = 10.0;
+                            const OVERSCAN: f32 = 280.0;
                             let card_inner_w = if compact_discover {
                                 (col_w - 26.0)
                                     .min((ui.available_width() - 22.0).max(200.0))
@@ -3696,177 +3728,202 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         ));
                                     }
                                 } else {
-                                    for book in &results {
-                                        let stored_id = mediawiki_book_id(
-                                            book.source,
-                                            &book.api_lang,
-                                            &book.mw_id,
-                                            &learning_language_now,
-                                        );
-                                        let src_url = format!(
-                                            "https://{}.{}/?curid={}",
-                                            book.api_lang,
-                                            mediawiki_domain(book.source),
-                                            book.mw_id
-                                        );
-                                        let profile_key_now = app.current_lang();
-                                        let existing_doc_id = app
-                                            .data
-                                            .texts
-                                            .iter()
-                                            .find(|t| {
-                                                text_matches_discover_lang(
-                                                    &t.language,
-                                                    &learning_language_now,
-                                                    &profile_key_now,
-                                                ) && (t.id == stored_id
-                                                    || t.id == book.id
-                                                    || (!t.source_url.is_empty()
-                                                        && t.source_url == src_url))
-                                            })
-                                            .map(|t| t.id.clone());
-                                        let this_downloading =
-                                            downloading_id.as_deref() == Some(book.id.as_str());
-                                        let source_name = mediawiki_source_name(app, book.source);
-                                        let sel_key = bulk_selection_key_mw(&book.id);
-                                        let mut checked = selected_snapshot.contains(&sel_key);
-                                        let has_cover = app.data.prefs.show_covers
-                                            && !book.cover_url.trim().is_empty();
-                                        let cb_size = if cfg!(target_os = "android") {
-                                            42.0
-                                        } else {
-                                            26.0
-                                        };
-                                        let badge_text = format!("{source_name} · {}", book.api_lang);
-                                        egui::Frame::new()
-                                            .fill(tokens.panel)
-                                            .stroke(crate::app::glass_card_stroke(&tokens))
-                                            .corner_radius(egui::CornerRadius::same(
-                                                if tokens.glass { 10 } else { 8 },
-                                            ))
-                                            .inner_margin(egui::Margin::same(14))
-                                            .show(ui, |ui| {
-                                                ui.set_width(card_inner_w);
-                                                ui.set_max_width(card_inner_w);
-                                                ui.horizontal_top(|ui| {
-                                                    let item_gap = ui.spacing().item_spacing.x;
-                                                    let left_w = cb_size
-                                                        + item_gap
-                                                        + if has_cover {
-                                                            64.0 + 12.0 + item_gap
-                                                        } else {
-                                                            0.0
-                                                        }
-                                                        + 6.0;
-                                                    let text_w = (card_inner_w - left_w).max(96.0);
-                                                    ui.allocate_ui_with_layout(
-                                                        egui::vec2(cb_size, cb_size),
-                                                        egui::Layout::centered_and_justified(
-                                                            egui::Direction::LeftToRight,
-                                                        ),
-                                                        |ui| {
-                                                            if ui.checkbox(&mut checked, "").changed()
-                                                            {
-                                                                let mut st = state_lock();
-                                                                if checked {
-                                                                    st.selected
-                                                                        .insert(sel_key.clone());
-                                                                } else {
-                                                                    st.selected.remove(&sel_key);
-                                                                }
-                                                            }
-                                                        },
-                                                    );
-                                                    draw_cover_tile(
-                                                        ui,
-                                                        &book.cover_url,
-                                                        app.data.prefs.show_covers,
-                                                    );
-                                                    ui.add_space(6.0);
-                                                    ui.vertical(|ui| {
-                                                        ui.set_width(text_w);
-                                                        ui.set_max_width(text_w);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(
-                                                                    if book.title.trim().is_empty() {
-                                                                        "—".to_string()
+                                    let profile_key_now = app.current_lang();
+                                    ui.scope(|ui| {
+                                        let orig_spacing = ui.spacing().item_spacing;
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        for book in results.iter() {
+                                            let cache_key = format!("mw:{}", book.id);
+                                            let est_h = card_heights
+                                                .get(&cache_key)
+                                                .copied()
+                                                .unwrap_or(176.0);
+                                            let row_top = ui.cursor().top() - scroll_origin_y;
+                                            let visible = row_top + est_h >= viewport.top() - OVERSCAN
+                                                && row_top <= viewport.bottom() + OVERSCAN;
+                                            if !visible {
+                                                ui.add_space(est_h + CARD_GAP);
+                                                continue;
+                                            }
+                                            let stored_id = mediawiki_book_id(
+                                                book.source,
+                                                &book.api_lang,
+                                                &book.mw_id,
+                                                &learning_language_now,
+                                            );
+                                            let src_url = format!(
+                                                "https://{}.{}/?curid={}",
+                                                book.api_lang,
+                                                mediawiki_domain(book.source),
+                                                book.mw_id
+                                            );
+                                            let existing_doc_id = app
+                                                .data
+                                                .texts
+                                                .iter()
+                                                .find(|t| {
+                                                    text_matches_discover_lang(
+                                                        &t.language,
+                                                        &learning_language_now,
+                                                        &profile_key_now,
+                                                    ) && (t.id == stored_id
+                                                        || t.id == book.id
+                                                        || (!t.source_url.is_empty()
+                                                            && t.source_url == src_url))
+                                                })
+                                                .map(|t| t.id.clone());
+                                            let this_downloading =
+                                                downloading_id.as_deref() == Some(book.id.as_str());
+                                            let source_name = mediawiki_source_name(app, book.source);
+                                            let sel_key = bulk_selection_key_mw(&book.id);
+                                            let mut checked = selected_snapshot.contains(&sel_key);
+                                            let has_cover = app.data.prefs.show_covers
+                                                && !book.cover_url.trim().is_empty();
+                                            let cb_size = if cfg!(target_os = "android") {
+                                                42.0
+                                            } else {
+                                                26.0
+                                            };
+                                            let badge_text = format!("{source_name} · {}", book.api_lang);
+                                            let actual_h = ui
+                                                .push_id(&cache_key, |ui| {
+                                                    ui.spacing_mut().item_spacing = orig_spacing;
+                                                    let resp = egui::Frame::new()
+                                                        .fill(tokens.panel)
+                                                        .stroke(crate::app::glass_card_stroke(&tokens))
+                                                        .corner_radius(egui::CornerRadius::same(
+                                                            if tokens.glass { 10 } else { 8 },
+                                                        ))
+                                                        .inner_margin(egui::Margin::same(14))
+                                                        .show(ui, |ui| {
+                                                            ui.set_width(card_inner_w);
+                                                            ui.set_max_width(card_inner_w);
+                                                            ui.horizontal_top(|ui| {
+                                                                let item_gap = ui.spacing().item_spacing.x;
+                                                                let left_w = cb_size
+                                                                    + item_gap
+                                                                    + if has_cover {
+                                                                        64.0 + 12.0 + item_gap
                                                                     } else {
-                                                                        book.title.clone()
+                                                                        0.0
+                                                                    }
+                                                                    + 6.0;
+                                                                let text_w = (card_inner_w - left_w).max(96.0);
+                                                                ui.allocate_ui_with_layout(
+                                                                    egui::vec2(cb_size, cb_size),
+                                                                    egui::Layout::centered_and_justified(
+                                                                        egui::Direction::LeftToRight,
+                                                                    ),
+                                                                    |ui| {
+                                                                        if ui.checkbox(&mut checked, "").changed()
+                                                                        {
+                                                                            let mut st = state_lock();
+                                                                            if checked {
+                                                                                st.selected
+                                                                                    .insert(sel_key.clone());
+                                                                            } else {
+                                                                                st.selected.remove(&sel_key);
+                                                                            }
+                                                                        }
                                                                     },
-                                                                )
-                                                                .strong()
-                                                                .font(crate::app::heading_font(
-                                                                    16.0,
-                                                                    &app.data.prefs.theme,
-                                                                ))
-                                                                .size(16.0)
-                                                                .color(tokens.ink),
-                                                            )
-                                                            .wrap(),
-                                                        );
-                                                        ui.add_space(3.0);
-                                                        paint_meta_badge(ui, &tokens, &badge_text);
-                                                        if !book.summary.is_empty() {
-                                                            ui.add_space(5.0);
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(
-                                                                        book.summary.clone(),
-                                                                    )
-                                                                    .small()
-                                                                    .color(tokens.muted),
-                                                                )
-                                                                .wrap(),
-                                                            );
-                                                        }
-                                                        ui.add_space(8.0);
-                                                        ui.horizontal_wrapped(|ui| {
-                                                            if let Some(doc_id) = existing_doc_id {
-                                                                ui.add_enabled(
-                                                                    false,
-                                                                    egui::Button::new(tr(
-                                                                        app,
-                                                                        "discover.added",
-                                                                        "In library",
-                                                                    )),
                                                                 );
-                                                                if ui
-                                                                    .button(tr(
-                                                                        app,
-                                                                        "discover.open",
-                                                                        "Open",
-                                                                    ))
-                                                                    .clicked()
-                                                                {
-                                                                    open_added_id = Some(doc_id);
-                                                                }
-                                                            } else if this_downloading {
-                                                                ui.add_enabled(
-                                                                    false,
-                                                                    egui::Button::new(tr(
-                                                                        app,
-                                                                        "discover.downloading",
-                                                                        "Downloading…",
-                                                                    )),
+                                                                draw_cover_tile(
+                                                                    ui,
+                                                                    &book.cover_url,
+                                                                    app.data.prefs.show_covers,
                                                                 );
-                                                            } else if paint_add_button(
-                                                                ui,
-                                                                &tokens,
-                                                                app,
-                                                                !is_downloading && !offline_only,
-                                                            ) {
-                                                                download_mw_request = Some((
-                                                                    book.clone(),
-                                                                    learning_language_now.clone(),
-                                                                ));
-                                                            }
+                                                                ui.add_space(6.0);
+                                                                ui.vertical(|ui| {
+                                                                    ui.set_width(text_w);
+                                                                    ui.set_max_width(text_w);
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(
+                                                                                if book.title.trim().is_empty() {
+                                                                                    "—"
+                                                                                } else {
+                                                                                    book.title.as_str()
+                                                                                },
+                                                                            )
+                                                                            .strong()
+                                                                            .font(crate::app::heading_font(
+                                                                                16.0,
+                                                                                &app.data.prefs.theme,
+                                                                            ))
+                                                                            .size(16.0)
+                                                                            .color(tokens.ink),
+                                                                        )
+                                                                        .wrap(),
+                                                                    );
+                                                                    ui.add_space(3.0);
+                                                                    paint_meta_badge(ui, &tokens, &badge_text);
+                                                                    if !book.summary.is_empty() {
+                                                                        ui.add_space(5.0);
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(
+                                                                                    &book.summary,
+                                                                                )
+                                                                                .small()
+                                                                                .color(tokens.muted),
+                                                                            )
+                                                                            .wrap(),
+                                                                        );
+                                                                    }
+                                                                    ui.add_space(8.0);
+                                                                    ui.horizontal_wrapped(|ui| {
+                                                                        if let Some(doc_id) = existing_doc_id {
+                                                                            ui.add_enabled(
+                                                                                false,
+                                                                                egui::Button::new(tr(
+                                                                                    app,
+                                                                                    "discover.added",
+                                                                                    "In library",
+                                                                                )),
+                                                                            );
+                                                                            if ui
+                                                                                .button(tr(
+                                                                                    app,
+                                                                                    "discover.open",
+                                                                                    "Open",
+                                                                                ))
+                                                                                .clicked()
+                                                                            {
+                                                                                open_added_id = Some(doc_id);
+                                                                            }
+                                                                        } else if this_downloading {
+                                                                            ui.add_enabled(
+                                                                                false,
+                                                                                egui::Button::new(tr(
+                                                                                    app,
+                                                                                    "discover.downloading",
+                                                                                    "Downloading…",
+                                                                                )),
+                                                                            );
+                                                                        } else if paint_add_button(
+                                                                            ui,
+                                                                            &tokens,
+                                                                            &add_label_cached,
+                                                                            &add_label_font,
+                                                                            add_label_w,
+                                                                            !is_downloading && !offline_only,
+                                                                        ) {
+                                                                            download_mw_request = Some((
+                                                                                book.clone(),
+                                                                                learning_language_now.clone(),
+                                                                            ));
+                                                                        }
+                                                                    });
+                                                                });
+                                                            });
                                                         });
-                                                    });
-                                                });
-                                            });
-                                        ui.add_space(10.0);
-                                    }
+                                                    resp.response.rect.height()
+                                                })
+                                                .inner;
+                                            card_heights.insert(cache_key, actual_h.max(48.0));
+                                            ui.add_space(CARD_GAP);
+                                        }
+                                    });
                                     if has_more {
                                         if ui
                                             .add_enabled(
@@ -3977,248 +4034,278 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         ));
                                     }
                                     let show_checkbox = custom_is_feed && custom_results.len() > 1;
-                                    for item in filtered {
-                                        let canonical_url = canonical_web_url(item);
-                                        let book_id = web_article_book_id(
-                                            &canonical_url,
-                                            &learning_language_now,
-                                        );
-                                        let profile_key_now = app.current_lang();
-                                        let existing_doc_id = app
-                                            .data
-                                            .texts
-                                            .iter()
-                                            .find(|t| {
-                                                text_matches_discover_lang(
-                                                    &t.language,
-                                                    &learning_language_now,
-                                                    &profile_key_now,
-                                                ) && (t.id == book_id
-                                                    || (!canonical_url.is_empty()
-                                                        && !t.source_url.is_empty()
-                                                        && t.source_url == canonical_url))
-                                            })
-                                            .map(|t| t.id.clone());
-                                        let this_downloading =
-                                            downloading_id.as_deref() == Some(item.id.as_str());
-                                        let sel_key = bulk_selection_key_web(&item.id);
-                                        let mut checked = selected_snapshot.contains(&sel_key);
-                                        let has_cover = app.data.prefs.show_covers
-                                            && !item.cover_url.trim().is_empty();
-                                        let cb_size = if cfg!(target_os = "android") {
-                                            42.0
-                                        } else {
-                                            26.0
-                                        };
-                                        egui::Frame::new()
-                                            .fill(tokens.panel)
-                                            .stroke(crate::app::glass_card_stroke(&tokens))
-                                            .corner_radius(egui::CornerRadius::same(
-                                                if tokens.glass { 10 } else { 8 },
-                                            ))
-                                            .inner_margin(egui::Margin::same(14))
-                                            .show(ui, |ui| {
-                                                ui.set_width(card_inner_w);
-                                                ui.set_max_width(card_inner_w);
-                                                ui.horizontal_top(|ui| {
-                                                    let item_gap = ui.spacing().item_spacing.x;
-                                                    let cover_w: f32 = if item.is_youtube {
-                                                        if card_inner_w < 340.0 {
-                                                            80.0
-                                                        } else {
-                                                            108.0
-                                                        }
-                                                    } else {
-                                                        64.0
-                                                    };
-                                                    let cover_h = (cover_w * 62.0 / 108.0).round();
-                                                    let left_w = if show_checkbox {
-                                                        cb_size + item_gap
-                                                    } else {
-                                                        0.0
-                                                    } + if has_cover {
-                                                        cover_w + 12.0 + item_gap
-                                                    } else {
-                                                        0.0
-                                                    } + 6.0;
-                                                    let text_w = (card_inner_w - left_w).max(96.0);
-                                                    if show_checkbox {
-                                                        ui.allocate_ui_with_layout(
-                                                            egui::vec2(cb_size, cb_size),
-                                                            egui::Layout::centered_and_justified(
-                                                                egui::Direction::LeftToRight,
-                                                            ),
-                                                            |ui| {
-                                                                if ui
-                                                                    .checkbox(&mut checked, "")
-                                                                    .changed()
-                                                                {
-                                                                    let mut st = state_lock();
-                                                                    if checked {
-                                                                        st.selected.insert(
-                                                                            sel_key.clone(),
-                                                                        );
+                                    let profile_key_now = app.current_lang();
+                                    ui.scope(|ui| {
+                                        let orig_spacing = ui.spacing().item_spacing;
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        for item in filtered {
+                                            let cache_key = format!("web:{}", item.id);
+                                            let est_h = card_heights
+                                                .get(&cache_key)
+                                                .copied()
+                                                .unwrap_or(176.0);
+                                            let row_top = ui.cursor().top() - scroll_origin_y;
+                                            let visible = row_top + est_h >= viewport.top() - OVERSCAN
+                                                && row_top <= viewport.bottom() + OVERSCAN;
+                                            if !visible {
+                                                ui.add_space(est_h + CARD_GAP);
+                                                continue;
+                                            }
+                                            let canonical_url = canonical_web_url(item);
+                                            let book_id = web_article_book_id(
+                                                &canonical_url,
+                                                &learning_language_now,
+                                            );
+                                            let existing_doc_id = app
+                                                .data
+                                                .texts
+                                                .iter()
+                                                .find(|t| {
+                                                    text_matches_discover_lang(
+                                                        &t.language,
+                                                        &learning_language_now,
+                                                        &profile_key_now,
+                                                    ) && (t.id == book_id
+                                                        || (!canonical_url.is_empty()
+                                                            && !t.source_url.is_empty()
+                                                            && t.source_url == canonical_url))
+                                                })
+                                                .map(|t| t.id.clone());
+                                            let this_downloading =
+                                                downloading_id.as_deref() == Some(item.id.as_str());
+                                            let sel_key = bulk_selection_key_web(&item.id);
+                                            let mut checked = selected_snapshot.contains(&sel_key);
+                                            let has_cover = app.data.prefs.show_covers
+                                                && !item.cover_url.trim().is_empty();
+                                            let cb_size = if cfg!(target_os = "android") {
+                                                42.0
+                                            } else {
+                                                26.0
+                                            };
+                                            let actual_h = ui
+                                                .push_id(&cache_key, |ui| {
+                                                    ui.spacing_mut().item_spacing = orig_spacing;
+                                                    let resp = egui::Frame::new()
+                                                        .fill(tokens.panel)
+                                                        .stroke(crate::app::glass_card_stroke(&tokens))
+                                                        .corner_radius(egui::CornerRadius::same(
+                                                            if tokens.glass { 10 } else { 8 },
+                                                        ))
+                                                        .inner_margin(egui::Margin::same(14))
+                                                        .show(ui, |ui| {
+                                                            ui.set_width(card_inner_w);
+                                                            ui.set_max_width(card_inner_w);
+                                                            ui.horizontal_top(|ui| {
+                                                                let item_gap = ui.spacing().item_spacing.x;
+                                                                let cover_w: f32 = if item.is_youtube {
+                                                                    if card_inner_w < 340.0 {
+                                                                        80.0
                                                                     } else {
-                                                                        st.selected
-                                                                            .remove(&sel_key);
+                                                                        108.0
                                                                     }
+                                                                } else {
+                                                                    64.0
+                                                                };
+                                                                let cover_h = (cover_w * 62.0 / 108.0).round();
+                                                                let left_w = if show_checkbox {
+                                                                    cb_size + item_gap
+                                                                } else {
+                                                                    0.0
+                                                                } + if has_cover {
+                                                                    cover_w + 12.0 + item_gap
+                                                                } else {
+                                                                    0.0
+                                                                } + 6.0;
+                                                                let text_w = (card_inner_w - left_w).max(96.0);
+                                                                if show_checkbox {
+                                                                    ui.allocate_ui_with_layout(
+                                                                        egui::vec2(cb_size, cb_size),
+                                                                        egui::Layout::centered_and_justified(
+                                                                            egui::Direction::LeftToRight,
+                                                                        ),
+                                                                        |ui| {
+                                                                            if ui
+                                                                                .checkbox(&mut checked, "")
+                                                                                .changed()
+                                                                            {
+                                                                                let mut st = state_lock();
+                                                                                if checked {
+                                                                                    st.selected.insert(
+                                                                                        sel_key.clone(),
+                                                                                    );
+                                                                                } else {
+                                                                                    st.selected
+                                                                                        .remove(&sel_key);
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                    );
                                                                 }
-                                                            },
-                                                        );
-                                                    }
-                                                    if item.is_youtube
-                                                        && app.data.prefs.show_covers
-                                                        && !item.cover_url.trim().is_empty()
-                                                    {
-                                                        let (rect, _) = ui.allocate_exact_size(
-                                                            egui::vec2(cover_w, cover_h),
-                                                            egui::Sense::hover(),
-                                                        );
-                                                        ui.painter().rect_filled(
-                                                            rect,
-                                                            egui::CornerRadius::same(6),
-                                                            egui::Color32::from_white_alpha(12),
-                                                        );
-                                                        crate::views::flashcards::paint_cover_image(
-                                                            ui,
-                                                            &item.cover_url,
-                                                            rect,
-                                                        );
-                                                        ui.add_space(12.0);
-                                                    } else {
-                                                        draw_cover_tile(
-                                                            ui,
-                                                            &item.cover_url,
-                                                            app.data.prefs.show_covers,
-                                                        );
-                                                    }
-                                                    ui.add_space(6.0);
-                                                    ui.vertical(|ui| {
-                                                        ui.set_width(text_w);
-                                                        ui.set_max_width(text_w);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(&item.title)
-                                                                    .strong()
-                                                                    .font(crate::app::heading_font(
-                                                                        16.0,
-                                                                        &app.data.prefs.theme,
-                                                                    ))
-                                                                    .size(16.0)
-                                                                    .color(tokens.ink),
-                                                            )
-                                                            .wrap(),
-                                                        );
-                                                        ui.add_space(3.0);
-                                                        ui.horizontal_wrapped(|ui| {
-                                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                                            if item.is_youtube {
-                                                                paint_meta_badge(
-                                                                    ui, &tokens, "YouTube",
-                                                                );
-                                                            }
-                                                            paint_meta_badge(
-                                                                ui,
-                                                                &tokens,
-                                                                &item.source_label,
-                                                            );
-                                                            if let Some(dur) = item.duration_secs {
-                                                                paint_meta_badge(
-                                                                    ui,
-                                                                    &tokens,
-                                                                    &format_yt_duration(dur),
-                                                                );
-                                                            }
-                                                            if item.word_count > 0 {
-                                                                let wc_txt = tr_fmt(
-                                                                    app,
-                                                                    "discover.customWords",
-                                                                    "{n} words",
-                                                                    &[(
-                                                                        "n",
-                                                                        &item.word_count.to_string(),
-                                                                    )],
-                                                                );
-                                                                paint_meta_badge(
-                                                                    ui, &tokens, &wc_txt,
-                                                                );
-                                                            }
-                                                        });
-                                                        if !item.summary.is_empty() {
-                                                            ui.add_space(5.0);
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(
-                                                                        &item.summary,
-                                                                    )
-                                                                    .small()
-                                                                    .color(tokens.muted),
-                                                                )
-                                                                .wrap(),
-                                                            );
-                                                        }
-                                                        ui.add_space(8.0);
-                                                        ui.horizontal_wrapped(|ui| {
-                                                            if let Some(doc_id) = existing_doc_id {
-                                                                ui.add_enabled(
-                                                                    false,
-                                                                    egui::Button::new(tr(
-                                                                        app,
-                                                                        "discover.added",
-                                                                        "In library",
-                                                                    )),
-                                                                );
-                                                                if ui
-                                                                    .button(tr(
-                                                                        app,
-                                                                        "discover.open",
-                                                                        "Open",
-                                                                    ))
-                                                                    .clicked()
+                                                                if item.is_youtube
+                                                                    && app.data.prefs.show_covers
+                                                                    && !item.cover_url.trim().is_empty()
                                                                 {
-                                                                    open_added_id = Some(doc_id);
+                                                                    let (rect, _) = ui.allocate_exact_size(
+                                                                        egui::vec2(cover_w, cover_h),
+                                                                        egui::Sense::hover(),
+                                                                    );
+                                                                    ui.painter().rect_filled(
+                                                                        rect,
+                                                                        egui::CornerRadius::same(6),
+                                                                        egui::Color32::from_white_alpha(12),
+                                                                    );
+                                                                    crate::views::flashcards::paint_cover_image(
+                                                                        ui,
+                                                                        &item.cover_url,
+                                                                        rect,
+                                                                    );
+                                                                    ui.add_space(12.0);
+                                                                } else {
+                                                                    draw_cover_tile(
+                                                                        ui,
+                                                                        &item.cover_url,
+                                                                        app.data.prefs.show_covers,
+                                                                    );
                                                                 }
-                                                            } else if this_downloading {
-                                                                ui.add_enabled(
-                                                                    false,
-                                                                    egui::Button::new(tr(
-                                                                        app,
-                                                                        "discover.downloading",
-                                                                        "Downloading…",
-                                                                    )),
-                                                                );
-                                                            } else if !item.is_feed_item {
-                                                                if let Some(full) =
-                                                                    item.full_text.clone()
-                                                                {
-                                                                    if paint_add_button(
-                                                                        ui, &tokens, app, true,
-                                                                    ) {
-                                                                        add_inline_web = Some((
-                                                                            item.clone(),
-                                                                            full,
-                                                                            learning_language_now
-                                                                                .clone(),
-                                                                        ));
+                                                                ui.add_space(6.0);
+                                                                ui.vertical(|ui| {
+                                                                    ui.set_width(text_w);
+                                                                    ui.set_max_width(text_w);
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(&item.title)
+                                                                                .strong()
+                                                                                .font(crate::app::heading_font(
+                                                                                    16.0,
+                                                                                    &app.data.prefs.theme,
+                                                                                ))
+                                                                                .size(16.0)
+                                                                                .color(tokens.ink),
+                                                                        )
+                                                                        .wrap(),
+                                                                    );
+                                                                    ui.add_space(3.0);
+                                                                    ui.horizontal_wrapped(|ui| {
+                                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                                        if item.is_youtube {
+                                                                            paint_meta_badge(
+                                                                                ui, &tokens, "YouTube",
+                                                                            );
+                                                                        }
+                                                                        paint_meta_badge(
+                                                                            ui,
+                                                                            &tokens,
+                                                                            &item.source_label,
+                                                                        );
+                                                                        if let Some(dur) = item.duration_secs {
+                                                                            paint_meta_badge(
+                                                                                ui,
+                                                                                &tokens,
+                                                                                &format_yt_duration(dur),
+                                                                            );
+                                                                        }
+                                                                        if item.word_count > 0 {
+                                                                            let wc_txt = tr_fmt(
+                                                                                app,
+                                                                                "discover.customWords",
+                                                                                "{n} words",
+                                                                                &[(
+                                                                                    "n",
+                                                                                    &item.word_count.to_string(),
+                                                                                )],
+                                                                            );
+                                                                            paint_meta_badge(
+                                                                                ui, &tokens, &wc_txt,
+                                                                            );
+                                                                        }
+                                                                    });
+                                                                    if !item.summary.is_empty() {
+                                                                        ui.add_space(5.0);
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(
+                                                                                    &item.summary,
+                                                                                )
+                                                                                .small()
+                                                                                .color(tokens.muted),
+                                                                            )
+                                                                            .wrap(),
+                                                                        );
                                                                     }
-                                                                }
-                                                            } else if paint_add_button(
-                                                                ui,
-                                                                &tokens,
-                                                                app,
-                                                                !is_downloading && !offline_only,
-                                                            ) {
-                                                                download_web_request = Some((
-                                                                    item.clone(),
-                                                                    learning_language_now.clone(),
-                                                                ));
-                                                            }
+                                                                    ui.add_space(8.0);
+                                                                    ui.horizontal_wrapped(|ui| {
+                                                                        if let Some(doc_id) = existing_doc_id {
+                                                                            ui.add_enabled(
+                                                                                false,
+                                                                                egui::Button::new(tr(
+                                                                                    app,
+                                                                                    "discover.added",
+                                                                                    "In library",
+                                                                                )),
+                                                                            );
+                                                                            if ui
+                                                                                .button(tr(
+                                                                                    app,
+                                                                                    "discover.open",
+                                                                                    "Open",
+                                                                                ))
+                                                                                .clicked()
+                                                                            {
+                                                                                open_added_id = Some(doc_id);
+                                                                            }
+                                                                        } else if this_downloading {
+                                                                            ui.add_enabled(
+                                                                                false,
+                                                                                egui::Button::new(tr(
+                                                                                    app,
+                                                                                    "discover.downloading",
+                                                                                    "Downloading…",
+                                                                                )),
+                                                                            );
+                                                                        } else if !item.is_feed_item {
+                                                                            if let Some(full) =
+                                                                                item.full_text.clone()
+                                                                            {
+                                                                                if paint_add_button(
+                                                                                    ui,
+                                                                                    &tokens,
+                                                                                    &add_label_cached,
+                                                                                    &add_label_font,
+                                                                                    add_label_w,
+                                                                                    true,
+                                                                                ) {
+                                                                                    add_inline_web = Some((
+                                                                                        item.clone(),
+                                                                                        full,
+                                                                                        learning_language_now
+                                                                                            .clone(),
+                                                                                    ));
+                                                                                }
+                                                                            }
+                                                                        } else if paint_add_button(
+                                                                            ui,
+                                                                            &tokens,
+                                                                            &add_label_cached,
+                                                                            &add_label_font,
+                                                                            add_label_w,
+                                                                            !is_downloading && !offline_only,
+                                                                        ) {
+                                                                            download_web_request = Some((
+                                                                                item.clone(),
+                                                                                learning_language_now.clone(),
+                                                                            ));
+                                                                        }
+                                                                    });
+                                                                });
+                                                            });
                                                         });
-                                                    });
-                                                });
-                                            });
-                                        ui.add_space(10.0);
-                                    }
+                                                    resp.response.rect.height()
+                                                })
+                                                .inner;
+                                            card_heights.insert(cache_key, actual_h.max(48.0));
+                                            ui.add_space(CARD_GAP);
+                                        }
+                                    });
                                 }
                             }
 
@@ -4236,6 +4323,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     narrow_w,
                                     0.0,
                                     false,
+                                    Some((viewport, scroll_origin_y)),
+                                    &mut card_heights,
                                     &learning_language_now,
                                     &mut open_added_id,
                                     &mut remove_added_id,
@@ -4250,23 +4339,32 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             .min_scrolled_height(results_h)
                             .max_height(results_h)
                             .auto_shrink([false, false])
-                            .show(ui, render_results_inner);
-                    } else {
-                        render_results_inner(ui);
+                            .show_viewport(ui, |ui, viewport| {
+                                let scroll_origin_y = ui.cursor().top();
+                                render_results_inner(ui, viewport, scroll_origin_y);
+                            });
+                    } else if let Some((viewport, scroll_origin_y)) = outer_viewport {
+                        render_results_inner(ui, viewport, scroll_origin_y);
                     }
                 };
             if compact_discover {
                 egui::ScrollArea::vertical()
                     .id_salt("discover-mobile-scroll")
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                    .show_viewport(ui, |ui, viewport| {
+                        let scroll_origin_y = ui.cursor().top();
                         let mobile_w = (main_w - 4.0).max(240.0);
                         ui.allocate_ui_with_layout(
                             egui::vec2(mobile_w, 0.0),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.set_max_width(mobile_w);
-                                render_main_column(ui, mobile_w, false);
+                                render_main_column(
+                                    ui,
+                                    mobile_w,
+                                    false,
+                                    Some((viewport, scroll_origin_y)),
+                                );
                             },
                         );
                     });
@@ -4275,7 +4373,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     egui::vec2(main_w, avail_h),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        render_main_column(ui, main_w, true);
+                        render_main_column(ui, main_w, true, None);
                     },
                 );
             }
@@ -4293,6 +4391,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             sidebar_w,
                             avail_h,
                             true,
+                            None,
+                            &mut card_heights,
                             &learning_language_now,
                             &mut open_added_id,
                             &mut remove_added_id,
@@ -4302,6 +4402,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         },
     );
+
+    {
+        let mut st = state_lock();
+        st.card_heights = card_heights;
+        st.card_heights_sig = card_heights_sig;
+    }
 
     // --- Deferred actions outside UI closures ------------------------------
     let retry_append = {
@@ -4442,7 +4548,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             let mut st = state_lock();
             st.confirm_remove_source_id = None;
             st.active_source = ActiveSource::Wikipedia;
-            st.custom_results.clear();
+            st.custom_results = Arc::new(Vec::new());
             st.custom_loaded_for = None;
             st.custom_searched = false;
             st.custom_error.clear();
@@ -4471,7 +4577,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         let mut st = state_lock();
                         st.custom_loaded_for = Some(target);
                         st.custom_searched = true;
-                        st.custom_results.clear();
+                        st.custom_results = Arc::new(Vec::new());
                         st.custom_error = e;
                     }
                 }
@@ -4544,16 +4650,11 @@ fn paint_meta_badge(ui: &mut egui::Ui, tokens: &crate::app::ThemeTokens, text: &
 fn paint_add_button(
     ui: &mut egui::Ui,
     tokens: &crate::app::ThemeTokens,
-    app: &WordHunterApp,
+    add_label: &str,
+    afont: &egui::FontId,
+    atw: f32,
     enabled: bool,
 ) -> bool {
-    let add_label = tr(app, "discover.add", "Add");
-    let afont = egui::FontId::proportional(14.0);
-    let atw = ui
-        .painter()
-        .layout_no_wrap(add_label.clone(), afont.clone(), tokens.accent_ink)
-        .size()
-        .x;
     let btn_w = (atw + 40.0).max(96.0);
     let aresp = ui.add_enabled(
         enabled,
@@ -4574,7 +4675,7 @@ fn paint_add_button(
         egui::pos2(astart + 20.0, aresp.rect.center().y),
         egui::Align2::LEFT_CENTER,
         add_label,
-        afont,
+        afont.clone(),
         tokens.accent_ink,
     );
     aresp.clicked()
@@ -4588,6 +4689,8 @@ fn show_added_books_sidebar(
     container_w: f32,
     max_h: f32,
     scrollable: bool,
+    outer_viewport: Option<(egui::Rect, f32)>,
+    card_heights: &mut HashMap<String, f32>,
     learning_language: &str,
     open_id: &mut Option<String>,
     remove_id: &mut Option<String>,
@@ -4652,112 +4755,142 @@ fn show_added_books_sidebar(
                 inner_w
             };
             let item_inner_w = (item_outer_w - 18.0).max(120.0);
-            let mut render_items = |ui: &mut egui::Ui| {
-                for doc in &added {
-                    let armed = confirm_id.as_deref() == Some(doc.id.as_str());
-                    let has_cover =
-                        app.data.prefs.show_covers && !doc.cover_url.trim().is_empty();
-                    egui::Frame::new()
-                        .fill(tokens.panel_strong)
-                        .stroke(crate::app::glass_card_stroke(tokens))
-                        .corner_radius(egui::CornerRadius::same(6))
-                        .inner_margin(egui::Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.set_width(item_inner_w);
-                            ui.set_max_width(item_inner_w);
-                            ui.horizontal_top(|ui| {
-                                let gap = ui.spacing().item_spacing.x;
-                                let cover_space = if has_cover {
-                                    34.0 + 6.0 + gap
-                                } else {
-                                    0.0
-                                };
-                                let text_w = (item_inner_w - cover_space).max(80.0);
-                                if has_cover {
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(34.0, 48.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    crate::views::flashcards::paint_cover_image(
-                                        ui,
-                                        &doc.cover_url,
-                                        rect,
-                                    );
-                                    ui.add_space(6.0);
-                                }
-                                ui.vertical(|ui| {
-                                    ui.set_width(text_w);
-                                    ui.set_max_width(text_w);
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&doc.title)
-                                                .strong()
-                                                .small()
-                                                .color(tokens.ink),
-                                        )
-                                        .truncate(),
-                                    );
-                                    if !doc.author.trim().is_empty() {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&doc.author)
-                                                    .size(11.0)
-                                                    .color(tokens.muted),
-                                            )
-                                            .truncate(),
-                                        );
-                                    }
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        if armed {
-                                            if ui
-                                                .small_button(
-                                                    egui::RichText::new(tr_confirm(app))
-                                                        .color(tokens.red),
-                                                )
-                                                .clicked()
-                                            {
-                                                *remove_id = Some(doc.id.clone());
-                                            }
-                                            if ui.small_button(tr_cancel(app)).clicked() {
-                                                state_lock().confirm_remove_id = None;
-                                            }
-                                        } else {
-                                            if ui
-                                                .small_button(tr(app, "discover.open", "Open"))
-                                                .clicked()
-                                            {
-                                                *open_id = Some(doc.id.clone());
-                                            }
-                                            if ui
-                                                .small_button(
-                                                    egui::RichText::new(tr(
-                                                        app,
-                                                        "discover.remove",
-                                                        "Remove",
-                                                    ))
-                                                    .color(tokens.red),
-                                                )
-                                                .clicked()
-                                            {
-                                                state_lock().confirm_remove_id =
-                                                    Some(doc.id.clone());
-                                            }
-                                        }
-                                    });
-                                });
-                            });
-                        });
-                    ui.add_space(6.0);
-                }
-            };
+            let open_lbl = tr(app, "discover.open", "Open");
+            let remove_lbl = tr(app, "discover.remove", "Remove");
+            let mut render_items =
+                |ui: &mut egui::Ui, viewport: egui::Rect, scroll_origin_y: f32| {
+                    const ITEM_GAP: f32 = 6.0;
+                    const OVERSCAN: f32 = 220.0;
+                    ui.scope(|ui| {
+                        let orig_spacing = ui.spacing().item_spacing;
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for doc in &added {
+                            let cache_key = format!("added:{}", doc.id);
+                            let est_h = card_heights.get(&cache_key).copied().unwrap_or(82.0);
+                            let row_top = ui.cursor().top() - scroll_origin_y;
+                            let visible = row_top + est_h >= viewport.top() - OVERSCAN
+                                && row_top <= viewport.bottom() + OVERSCAN;
+                            if !visible {
+                                ui.add_space(est_h + ITEM_GAP);
+                                continue;
+                            }
+                            let armed = confirm_id.as_deref() == Some(doc.id.as_str());
+                            let has_cover =
+                                app.data.prefs.show_covers && !doc.cover_url.trim().is_empty();
+                            let actual_h = ui
+                                .push_id(&cache_key, |ui| {
+                                    ui.spacing_mut().item_spacing = orig_spacing;
+                                    let resp = egui::Frame::new()
+                                        .fill(tokens.panel_strong)
+                                        .stroke(crate::app::glass_card_stroke(tokens))
+                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .inner_margin(egui::Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.set_width(item_inner_w);
+                                            ui.set_max_width(item_inner_w);
+                                            ui.horizontal_top(|ui| {
+                                                let gap = ui.spacing().item_spacing.x;
+                                                let cover_space = if has_cover {
+                                                    34.0 + 6.0 + gap
+                                                } else {
+                                                    0.0
+                                                };
+                                                let text_w = (item_inner_w - cover_space).max(80.0);
+                                                if has_cover {
+                                                    let (rect, _) = ui.allocate_exact_size(
+                                                        egui::vec2(34.0, 48.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    crate::views::flashcards::paint_cover_image(
+                                                        ui,
+                                                        &doc.cover_url,
+                                                        rect,
+                                                    );
+                                                    ui.add_space(6.0);
+                                                }
+                                                ui.vertical(|ui| {
+                                                    ui.set_width(text_w);
+                                                    ui.set_max_width(text_w);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&doc.title)
+                                                                .strong()
+                                                                .small()
+                                                                .color(tokens.ink),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    if !doc.author.trim().is_empty() {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&doc.author)
+                                                                    .size(11.0)
+                                                                    .color(tokens.muted),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    }
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        if armed {
+                                                            if ui
+                                                                .small_button(
+                                                                    egui::RichText::new(tr_confirm(
+                                                                        app,
+                                                                    ))
+                                                                    .color(tokens.red),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                *remove_id = Some(doc.id.clone());
+                                                            }
+                                                            if ui
+                                                                .small_button(tr_cancel(app))
+                                                                .clicked()
+                                                            {
+                                                                state_lock().confirm_remove_id =
+                                                                    None;
+                                                            }
+                                                        } else {
+                                                            if ui.small_button(&open_lbl).clicked()
+                                                            {
+                                                                *open_id = Some(doc.id.clone());
+                                                            }
+                                                            if ui
+                                                                .small_button(
+                                                                    egui::RichText::new(
+                                                                        &remove_lbl,
+                                                                    )
+                                                                    .color(tokens.red),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                state_lock().confirm_remove_id =
+                                                                    Some(doc.id.clone());
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                            });
+                                        });
+                                    resp.response.rect.height()
+                                })
+                                .inner;
+                            card_heights.insert(cache_key, actual_h.max(40.0));
+                            ui.add_space(ITEM_GAP);
+                        }
+                    });
+                };
             if scrollable {
                 egui::ScrollArea::vertical()
                     .id_salt("discover-added-sidebar-scroll")
                     .max_height((max_h - 110.0).max(160.0))
-                    .show(ui, render_items);
-            } else {
-                render_items(ui);
+                    .show_viewport(ui, |ui, viewport| {
+                        let origin = ui.cursor().top();
+                        render_items(ui, viewport, origin);
+                    });
+            } else if let Some((viewport, origin)) = outer_viewport {
+                render_items(ui, viewport, origin);
             }
         });
 }

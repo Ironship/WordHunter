@@ -44,7 +44,9 @@ struct LibraryState {
     move_target_lang: String,
     stats_cache: HashMap<(String, u64, String), CachedCardStats>,
     cached_rows_sig: Option<(String, u64, String, String, String, String, bool, String, u64)>,
-    cached_rows: Vec<RowData>,
+    cached_rows: std::sync::Arc<Vec<RowData>>,
+    row_heights: HashMap<String, f32>,
+    row_heights_sig: (i32, usize, bool, bool, u8),
     file_import_rx: Option<mpsc::Receiver<BgFileImportOutcome>>,
     file_import_label: String,
     file_import_started: Option<std::time::Instant>,
@@ -4214,27 +4216,27 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let cached_hit = {
         let st = state_lock();
         if st.cached_rows_sig.as_ref() == Some(&rows_sig) {
-            Some(st.cached_rows.clone())
+            Some(std::sync::Arc::clone(&st.cached_rows))
         } else {
             None
         }
     };
-    let archived_ids: std::collections::HashSet<String> = app
-        .data
-        .profile()
-        .map(|p| p.archived_book_ids.iter().cloned().collect())
-        .unwrap_or_default();
-    let hidden_builtin_ids: std::collections::HashSet<String> = app
-        .data
-        .profile()
-        .map(|p| p.hidden_built_in_books.iter().cloned().collect())
-        .unwrap_or_default();
-    let untitled = tr(app, "library.untitled", "Untitled");
     let empty_msg = tr(app, "library.empty", "No texts match.");
 
-    let rows: Vec<RowData> = if let Some(hit) = cached_hit {
+    let rows: std::sync::Arc<Vec<RowData>> = if let Some(hit) = cached_hit {
         hit
     } else {
+        let archived_ids: std::collections::HashSet<String> = app
+            .data
+            .profile()
+            .map(|p| p.archived_book_ids.iter().cloned().collect())
+            .unwrap_or_default();
+        let hidden_builtin_ids: std::collections::HashSet<String> = app
+            .data
+            .profile()
+            .map(|p| p.hidden_built_in_books.iter().cloned().collect())
+            .unwrap_or_default();
+        let untitled = tr(app, "library.untitled", "Untitled");
         let data_rev = app.data_rev;
         let compute_stats = |id: &str,
                              language: &str,
@@ -4487,8 +4489,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 ord
             }
         });
+        let built = std::sync::Arc::new(built);
         st.cached_rows_sig = Some(rows_sig);
-        st.cached_rows = built.clone();
+        st.cached_rows = std::sync::Arc::clone(&built);
         built
     };
 
@@ -5487,10 +5490,20 @@ fn render_books_column(
     let has_narrowing_filter =
         !query.trim().is_empty() || level_eff != "all" || archive_eff != "active";
 
+    let (mut row_heights, mut row_heights_sig, confirming_delete) = {
+        let mut st = state_lock();
+        (
+            std::mem::take(&mut st.row_heights),
+            st.row_heights_sig,
+            st.confirming_delete.clone(),
+        )
+    };
+
     egui::ScrollArea::vertical()
         .id_salt("library-books-scroll")
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .show_viewport(ui, |ui, viewport| {
+            let scroll_origin_y = ui.cursor().top();
             let scroll_inner_w = if compact {
                 (ui.available_width() - 4.0).max(240.0)
             } else {
@@ -5515,6 +5528,17 @@ fn render_books_column(
             } else {
                 2
             };
+            let h_sig = (
+                (scroll_inner_w / 16.0).round() as i32,
+                num_columns,
+                app.data.prefs.show_covers,
+                app.data.prefs.show_card_stats,
+                compact as u8,
+            );
+            if h_sig != row_heights_sig {
+                row_heights.clear();
+                row_heights_sig = h_sig;
+            }
 
             if grouping_active {
                 let mut rendered_any_group = false;
@@ -5563,6 +5587,10 @@ fn render_books_column(
                                 num_columns,
                                 &group_rows,
                                 false,
+                                viewport,
+                                scroll_origin_y,
+                                &mut row_heights,
+                                confirming_delete.as_deref(),
                                 actions,
                             );
                         }
@@ -5601,6 +5629,10 @@ fn render_books_column(
                             num_columns,
                             &uncat_rows,
                             false,
+                            viewport,
+                            scroll_origin_y,
+                            &mut row_heights,
+                            confirming_delete.as_deref(),
                             actions,
                         );
                     }
@@ -5681,11 +5713,21 @@ fn render_books_column(
                         num_columns,
                         &filtered_rows,
                         active_cat_filter.is_empty(),
+                        viewport,
+                        scroll_origin_y,
+                        &mut row_heights,
+                        confirming_delete.as_deref(),
                         actions,
                     );
                 }
             }
         });
+
+    {
+        let mut st = state_lock();
+        st.row_heights = row_heights;
+        st.row_heights_sig = row_heights_sig;
+    }
 
     if ui_state_dirty {
         app.store.save_ui_state(&app.ui_state);
@@ -5782,592 +5824,561 @@ fn render_book_cards_grid(
     num_columns: usize,
     grid_rows: &[&RowData],
     show_category_badge: bool,
+    viewport: egui::Rect,
+    scroll_origin_y: f32,
+    row_heights: &mut HashMap<String, f32>,
+    confirming_delete: Option<&str>,
     actions: &mut Vec<CardAction>,
 ) {
     let categories_snapshot = &app.ui_state.library_categories;
-    ui.allocate_ui(egui::vec2(scroll_inner_w, 0.0), |ui| {
-        ui.set_max_width(scroll_inner_w);
-        let col_gap = ui.spacing().item_spacing.x;
-        let col_w = ((scroll_inner_w - col_gap * (num_columns.saturating_sub(1) as f32))
-            / num_columns as f32)
-            .max(200.0);
-        ui.columns(num_columns, |columns| {
-            for (col_offset, ui) in columns.iter_mut().enumerate().take(num_columns) {
-                ui.set_max_width(col_w);
-                for (_index, row) in grid_rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| i % num_columns == col_offset)
-                {
-                    let armed = {
-                        let st = state_lock();
-                        st.confirming_delete.as_deref() == Some(row.id.as_str())
+    let read_label = tr(app, "library.read", "Read");
+    let read_font = egui::FontId::proportional(14.5);
+    let read_label_w = ui
+        .painter()
+        .layout_no_wrap(read_label.clone(), read_font.clone(), tokens.accent_ink)
+        .size()
+        .x;
+    let total_words_lbl = tr(app, "library.totalWordsLabel", "word occurrences");
+    let unique_words_lbl = tr(app, "library.uniqueWordsLabel", "unique words");
+    let archived_lbl = tr(app, "library.archivedTag", "Archive");
+    let remove_confirm_lbl = tr(app, "library.removeConfirmButton", "Confirm delete?");
+    let cancel_lbl = tr(app, "library.moveCancel", "Cancel");
+
+    let render_single_card = |ui: &mut egui::Ui, row: &RowData, col_w: f32, orig_spacing: egui::Vec2, actions: &mut Vec<CardAction>| {
+        ui.push_id(&row.id, |ui| {
+            ui.spacing_mut().item_spacing = orig_spacing;
+            let armed = confirming_delete == Some(row.id.as_str());
+            let current_cat = app.ui_state.book_category(&row.id);
+            let card_inner_w = (col_w - 32.0).max(160.0);
+            let book_card_resp = crate::app::card_frame(tokens, 8, egui::Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width(card_inner_w);
+                    ui.set_max_width(card_inner_w);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    let has_cover =
+                        app.data.prefs.show_covers && !row.cover_url.trim().is_empty();
+                    let cover_size = if compact {
+                        egui::vec2(68.0, 100.0)
+                    } else {
+                        egui::vec2(84.0, 126.0)
                     };
-                    let current_cat = app.ui_state.book_category(&row.id);
-                    let card_inner_w = (col_w - 32.0).max(160.0);
-                    let book_card_resp = crate::app::card_frame(tokens, 8, egui::Margin::same(16))
-                        .show(ui, |ui| {
-                            ui.set_width(card_inner_w);
-                            ui.set_max_width(card_inner_w);
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                            let has_cover = app.data.prefs.show_covers
-                                && !row.cover_url.trim().is_empty();
-                            let cover_size = if compact {
-                                egui::vec2(68.0, 100.0)
+                    let text_col_w = if has_cover {
+                        (card_inner_w - cover_size.x - 12.0 - ui.spacing().item_spacing.x)
+                            .max(120.0)
+                    } else {
+                        card_inner_w
+                    };
+                    ui.horizontal_top(|ui| {
+                        if has_cover {
+                            let (cover_rect, _) =
+                                ui.allocate_exact_size(cover_size, egui::Sense::hover());
+                            if let Some(svg_path) = row.cover_url.strip_prefix("builtin-svg:") {
+                                crate::svg_assets::paint_svg_cover_lazy(
+                                    ui.ctx(),
+                                    ui.painter(),
+                                    cover_rect,
+                                    svg_path,
+                                    || crate::starter_books::cover_svg_bytes(svg_path),
+                                );
                             } else {
-                                egui::vec2(84.0, 126.0)
-                            };
-                            let text_col_w = if has_cover {
-                                (card_inner_w - cover_size.x - 12.0 - ui.spacing().item_spacing.x)
-                                    .max(120.0)
-                            } else {
-                                card_inner_w
-                            };
-                            ui.horizontal_top(|ui| {
-                                if has_cover {
-                                    let (cover_rect, _) =
-                                        ui.allocate_exact_size(cover_size, egui::Sense::hover());
-                                    if let Some(svg_path) =
-                                        row.cover_url.strip_prefix("builtin-svg:")
-                                    {
-                                        if let Some(svg_bytes) =
-                                            crate::starter_books::cover_svg_bytes(svg_path)
-                                        {
-                                            crate::svg_assets::paint_svg_cover(
-                                                ui.ctx(),
-                                                ui.painter(),
-                                                cover_rect,
-                                                svg_path,
-                                                &svg_bytes,
-                                            );
+                                crate::views::flashcards::paint_cover_image(
+                                    ui,
+                                    &row.cover_url,
+                                    cover_rect,
+                                );
+                            }
+                            ui.add_space(12.0);
+                        }
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(text_col_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_max_width(text_col_w);
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                                let show_level = !row.level.trim().is_empty()
+                                    && !row.level.trim().eq_ignore_ascii_case("custom");
+                                let has_gut = row.gutenberg_id.is_some();
+                                let show_cat = show_category_badge && current_cat.is_some();
+                                if show_level || has_gut || show_cat || !row.tags.is_empty() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
+                                        if show_level {
+                                            egui::Frame::new()
+                                                .fill(tokens.panel_strong)
+                                                .stroke(crate::app::glass_card_stroke(tokens))
+                                                .corner_radius(egui::CornerRadius::same(4))
+                                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(&row.level)
+                                                            .size(11.0)
+                                                            .strong()
+                                                            .color(tokens.ink),
+                                                    );
+                                                });
                                         }
-                                    } else {
-                                        crate::views::flashcards::paint_cover_image(
-                                            ui,
-                                            &row.cover_url,
-                                            cover_rect,
-                                        );
-                                    }
-                                    ui.add_space(12.0);
-                                }
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(text_col_w, 0.0),
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        ui.set_max_width(text_col_w);
-                                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                                        let show_level = !row.level.trim().is_empty()
-                                            && !row.level.trim().eq_ignore_ascii_case("custom");
-                                        let has_gut = row.gutenberg_id.is_some();
-                                        let show_cat =
-                                            show_category_badge && current_cat.is_some();
-                                        if show_level || has_gut || show_cat || !row.tags.is_empty()
-                                        {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.spacing_mut().item_spacing =
-                                                    egui::vec2(5.0, 3.0);
-                                                if show_level {
-                                                    egui::Frame::new()
-                                                        .fill(tokens.panel_strong)
-                                                        .stroke(crate::app::glass_card_stroke(
-                                                            tokens,
-                                                        ))
-                                                        .corner_radius(egui::CornerRadius::same(4))
-                                                        .inner_margin(egui::Margin::symmetric(8, 2))
-                                                        .show(ui, |ui| {
-                                                            ui.label(
-                                                                egui::RichText::new(
-                                                                    row.level.clone(),
-                                                                )
-                                                                .size(11.0)
+                                        if show_cat {
+                                            if let Some(cat) = current_cat {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new(cat)
+                                                                .size(10.5)
                                                                 .strong()
-                                                                .color(tokens.ink),
-                                                            );
-                                                        });
-                                                }
-                                                if show_cat {
-                                                    if let Some(cat) = current_cat {
-                                                        if ui
-                                                            .add(
-                                                                egui::Button::new(
-                                                                    egui::RichText::new(cat)
-                                                                        .size(10.5)
-                                                                        .strong()
-                                                                        .color(tokens.accent),
-                                                                )
-                                                                .fill(
-                                                                    tokens
-                                                                        .accent
-                                                                        .gamma_multiply(0.14),
-                                                                )
-                                                                .stroke(egui::Stroke::new(
-                                                                    1.0,
-                                                                    tokens
-                                                                        .accent
-                                                                        .gamma_multiply(0.45),
-                                                                ))
-                                                                .corner_radius(
-                                                                    egui::CornerRadius::same(4),
-                                                                )
-                                                                .min_size(egui::vec2(0.0, 20.0)),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            actions.push(
-                                                                CardAction::FilterCategory(
-                                                                    cat.to_string(),
-                                                                ),
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                                if let Some(gid) = row.gutenberg_id {
-                                                    egui::Frame::new()
+                                                                .color(tokens.accent),
+                                                        )
                                                         .fill(tokens.accent.gamma_multiply(0.14))
                                                         .stroke(egui::Stroke::new(
                                                             1.0,
-                                                            tokens.accent.gamma_multiply(0.5),
+                                                            tokens.accent.gamma_multiply(0.45),
                                                         ))
                                                         .corner_radius(egui::CornerRadius::same(4))
-                                                        .inner_margin(egui::Margin::symmetric(6, 2))
-                                                        .show(ui, |ui| {
-                                                            ui.label(
-                                                                egui::RichText::new(format!(
-                                                                    "Gutenberg #{gid}"
-                                                                ))
-                                                                .size(10.5)
-                                                                .color(tokens.accent),
-                                                            );
-                                                        });
-                                                }
-                                                for tag in row.tags.iter().take(4) {
-                                                    egui::Frame::new()
-                                                        .fill(tokens.panel_strong)
-                                                        .corner_radius(egui::CornerRadius::same(4))
-                                                        .inner_margin(egui::Margin::symmetric(6, 2))
-                                                        .show(ui, |ui| {
-                                                            ui.label(
-                                                                egui::RichText::new(tag)
-                                                                    .size(10.5)
-                                                                    .color(tokens.muted),
-                                                            );
-                                                        });
-                                                }
-                                            });
-                                            ui.add_space(4.0);
-                                        }
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(row.title.clone())
-                                                    .strong()
-                                                    .font(crate::app::heading_font(
-                                                        16.5,
-                                                        &app.data.prefs.theme,
-                                                    ))
-                                                    .size(16.5)
-                                                    .color(tokens.ink),
-                                            )
-                                            .wrap(),
-                                        );
-                                        let sub = if !row.author.trim().is_empty() {
-                                            row.author.clone()
-                                        } else {
-                                            row.kind.clone()
-                                        };
-                                        if !sub.trim().is_empty() {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(sub)
-                                                        .size(13.0)
-                                                        .color(tokens.muted),
-                                                )
-                                                .wrap(),
-                                            );
-                                        }
-                                        if row.archived {
-                                            ui.label(
-                                                egui::RichText::new(tr(
-                                                    app,
-                                                    "library.archivedTag",
-                                                    "Archive",
-                                                ))
-                                                .small()
-                                                .color(tokens.muted)
-                                                .background_color(tokens.panel_strong),
-                                            );
-                                        }
-                                        if !row.description.is_empty() {
-                                            ui.add_space(4.0);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(row.description.clone())
-                                                        .size(13.5)
-                                                        .color(tokens.muted),
-                                                )
-                                                .wrap(),
-                                            );
-                                        }
-                                        ui.add_space(6.0);
-                                        if app.data.prefs.show_card_stats {
-                                            let stats_mode =
-                                                app.data.prefs.card_stats_mode.as_str();
-                                            let stat_locale = app.data.prefs.locale.as_str();
-                                            let stat_theme = app.data.prefs.theme.as_str();
-                                            ui.columns(3, |cols| {
-                                                stat_label(
-                                                    &mut cols[0],
-                                                    row.known_pct,
-                                                    row.known_count,
-                                                    stats_mode,
-                                                    stat_locale,
-                                                    stat_theme,
-                                                    "known/ignored",
-                                                    tokens.green,
-                                                    tokens.muted,
-                                                );
-                                                stat_label(
-                                                    &mut cols[1],
-                                                    row.learning_pct,
-                                                    row.learning_count,
-                                                    stats_mode,
-                                                    stat_locale,
-                                                    stat_theme,
-                                                    "learning",
-                                                    tokens.blue,
-                                                    tokens.muted,
-                                                );
-                                                stat_label(
-                                                    &mut cols[2],
-                                                    row.new_pct,
-                                                    row.new_count,
-                                                    stats_mode,
-                                                    stat_locale,
-                                                    stat_theme,
-                                                    "new",
-                                                    tokens.amber,
-                                                    tokens.muted,
-                                                );
-                                            });
-                                            ui.add_space(4.0);
-                                            ui.separator();
-                                            ui.add_space(2.0);
-                                            ui.columns(2, |cols| {
-                                                cols[0].vertical(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(format_count(
-                                                            row.words,
-                                                            stat_locale,
-                                                        ))
-                                                        .font(crate::app::heading_font(
-                                                            14.5,
-                                                            stat_theme,
-                                                        ))
-                                                        .color(tokens.ink),
-                                                    );
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(tr(
-                                                                app,
-                                                                "library.totalWordsLabel",
-                                                                "word occurrences",
-                                                            ))
-                                                            .size(11.5)
-                                                            .color(tokens.muted),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                });
-                                                cols[1].vertical(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(format_count(
-                                                            row.unique_words,
-                                                            stat_locale,
-                                                        ))
-                                                        .font(crate::app::heading_font(
-                                                            14.5,
-                                                            stat_theme,
-                                                        ))
-                                                        .color(tokens.ink),
-                                                    );
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(tr(
-                                                                app,
-                                                                "library.uniqueWordsLabel",
-                                                                "unique words",
-                                                            ))
-                                                            .size(11.5)
-                                                            .color(tokens.muted),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                });
-                                            });
-                                            ui.add_space(4.0);
-                                            paint_segmented_bar(
-                                                ui,
-                                                row.known_pct,
-                                                row.learning_pct,
-                                                tokens,
-                                            );
-                                        }
-                                    },
-                                );
-                            });
-                            ui.add_space(10.0);
-                            // Footer: Read button + overflow menu strictly on ONE row.
-                            ui.horizontal(|ui| {
-                                if armed {
-                                    ui.vertical(|ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(format!(
-                                                    "Remove '{}'?",
-                                                    row.title
-                                                ))
-                                                .small()
-                                                .strong()
-                                                .color(tokens.ink),
-                                            )
-                                            .wrap(),
-                                        );
-                                        ui.horizontal(|ui| {
-                                            let half = ((card_inner_w - 8.0) / 2.0).max(80.0);
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        egui::RichText::new(tr(
-                                                            app,
-                                                            "library.removeConfirmButton",
-                                                            "Confirm delete?",
-                                                        ))
-                                                        .color(tokens.red),
+                                                        .min_size(egui::vec2(0.0, 20.0)),
                                                     )
-                                                    .min_size(egui::vec2(half, 36.0)),
-                                                )
-                                                .clicked()
-                                            {
-                                                actions.push(CardAction::DeleteConfirm(
-                                                    row.id.clone(),
-                                                    row.is_builtin,
-                                                ));
+                                                    .clicked()
+                                                {
+                                                    actions.push(CardAction::FilterCategory(
+                                                        cat.to_string(),
+                                                    ));
+                                                }
                                             }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(tr(
-                                                        app,
-                                                        "library.moveCancel",
-                                                        "Cancel",
-                                                    ))
-                                                    .min_size(egui::vec2(half, 36.0)),
+                                        }
+                                        if let Some(gid) = row.gutenberg_id {
+                                            egui::Frame::new()
+                                                .fill(tokens.accent.gamma_multiply(0.14))
+                                                .stroke(egui::Stroke::new(
+                                                    1.0,
+                                                    tokens.accent.gamma_multiply(0.5),
+                                                ))
+                                                .corner_radius(egui::CornerRadius::same(4))
+                                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "Gutenberg #{gid}"
+                                                        ))
+                                                        .size(10.5)
+                                                        .color(tokens.accent),
+                                                    );
+                                                });
+                                        }
+                                        for tag in row.tags.iter().take(4) {
+                                            egui::Frame::new()
+                                                .fill(tokens.panel_strong)
+                                                .corner_radius(egui::CornerRadius::same(4))
+                                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(tag)
+                                                            .size(10.5)
+                                                            .color(tokens.muted),
+                                                    );
+                                                });
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&row.title)
+                                            .strong()
+                                            .font(crate::app::heading_font(
+                                                16.5,
+                                                &app.data.prefs.theme,
+                                            ))
+                                            .size(16.5)
+                                            .color(tokens.ink),
+                                    )
+                                    .wrap(),
+                                );
+                                let sub = if !row.author.trim().is_empty() {
+                                    row.author.as_str()
+                                } else {
+                                    row.kind.as_str()
+                                };
+                                if !sub.trim().is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(sub)
+                                                .size(13.0)
+                                                .color(tokens.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                if row.archived {
+                                    ui.label(
+                                        egui::RichText::new(&archived_lbl)
+                                            .small()
+                                            .color(tokens.muted)
+                                            .background_color(tokens.panel_strong),
+                                    );
+                                }
+                                if !row.description.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&row.description)
+                                                .size(13.5)
+                                                .color(tokens.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                ui.add_space(6.0);
+                                if app.data.prefs.show_card_stats {
+                                    let stats_mode = app.data.prefs.card_stats_mode.as_str();
+                                    let stat_locale = app.data.prefs.locale.as_str();
+                                    let stat_theme = app.data.prefs.theme.as_str();
+                                    ui.columns(3, |cols| {
+                                        stat_label(
+                                            &mut cols[0],
+                                            row.known_pct,
+                                            row.known_count,
+                                            stats_mode,
+                                            stat_locale,
+                                            stat_theme,
+                                            "known/ignored",
+                                            tokens.green,
+                                            tokens.muted,
+                                        );
+                                        stat_label(
+                                            &mut cols[1],
+                                            row.learning_pct,
+                                            row.learning_count,
+                                            stats_mode,
+                                            stat_locale,
+                                            stat_theme,
+                                            "learning",
+                                            tokens.blue,
+                                            tokens.muted,
+                                        );
+                                        stat_label(
+                                            &mut cols[2],
+                                            row.new_pct,
+                                            row.new_count,
+                                            stats_mode,
+                                            stat_locale,
+                                            stat_theme,
+                                            "new",
+                                            tokens.amber,
+                                            tokens.muted,
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.separator();
+                                    ui.add_space(2.0);
+                                    ui.columns(2, |cols| {
+                                        cols[0].vertical(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format_count(
+                                                    row.words,
+                                                    stat_locale,
+                                                ))
+                                                .font(crate::app::heading_font(14.5, stat_theme))
+                                                .color(tokens.ink),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&total_words_lbl)
+                                                        .size(11.5)
+                                                        .color(tokens.muted),
                                                 )
-                                                .clicked()
-                                            {
-                                                actions.push(CardAction::DeleteCancel(
-                                                    row.id.clone(),
-                                                ));
-                                            }
+                                                .wrap(),
+                                            );
+                                        });
+                                        cols[1].vertical(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format_count(
+                                                    row.unique_words,
+                                                    stat_locale,
+                                                ))
+                                                .font(crate::app::heading_font(14.5, stat_theme))
+                                                .color(tokens.ink),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&unique_words_lbl)
+                                                        .size(11.5)
+                                                        .color(tokens.muted),
+                                                )
+                                                .wrap(),
+                                            );
                                         });
                                     });
-                                } else {
-                                    let menu_size = if cfg!(target_os = "android") {
-                                        44.0
-                                    } else {
-                                        38.0
-                                    };
-                                    let read_width =
-                                        (card_inner_w - menu_size - 10.0).max(90.0);
-                                    let read_resp = ui.add(
-                                        egui::Button::new("")
-                                            .fill(tokens.accent)
-                                            .min_size(egui::vec2(read_width, 38.0)),
+                                    ui.add_space(4.0);
+                                    paint_segmented_bar(
+                                        ui,
+                                        row.known_pct,
+                                        row.learning_pct,
+                                        tokens,
                                     );
-                                    let read_label = tr(app, "library.read", "Read");
-                                    let rfont = egui::FontId::proportional(14.5);
-                                    let rtw = ui
-                                        .painter()
-                                        .layout_no_wrap(
-                                            read_label.clone(),
-                                            rfont.clone(),
-                                            tokens.accent_ink,
-                                        )
-                                        .size()
-                                        .x;
-                                    let rstart =
-                                        read_resp.rect.center().x - (15.0 + 7.0 + rtw) * 0.5;
-                                    crate::svg_assets::paint_icon_at(
-                                        ui.ctx(),
-                                        ui.painter(),
-                                        egui::pos2(rstart + 7.5, read_resp.rect.center().y),
-                                        15.0,
-                                        crate::svg_assets::UiIcon::Play,
-                                        tokens.accent_ink,
-                                    );
-                                    ui.painter().text(
-                                        egui::pos2(rstart + 22.0, read_resp.rect.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        read_label,
-                                        rfont,
-                                        tokens.accent_ink,
-                                    );
-                                    if read_resp.clicked() {
-                                        actions.push(CardAction::Open(row.id.clone()));
-                                    }
-                                    let menu_resp = ui
+                                }
+                            },
+                        );
+                    });
+                    ui.add_space(10.0);
+                    // Footer: Read button + overflow menu strictly on ONE row.
+                    ui.horizontal(|ui| {
+                        if armed {
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("Remove '{}'?", row.title))
+                                            .small()
+                                            .strong()
+                                            .color(tokens.ink),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.horizontal(|ui| {
+                                    let half = ((card_inner_w - 8.0) / 2.0).max(80.0);
+                                    if ui
                                         .add(
-                                            egui::Button::new("")
-                                                .fill(tokens.panel_strong)
-                                                .stroke(crate::app::glass_card_stroke(tokens))
-                                                .min_size(egui::vec2(menu_size, 38.0)),
+                                            egui::Button::new(
+                                                egui::RichText::new(&remove_confirm_lbl)
+                                                    .color(tokens.red),
+                                            )
+                                            .min_size(egui::vec2(half, 36.0)),
                                         )
-                                        .on_hover_text("More actions");
-                                    crate::svg_assets::paint_icon_at(
-                                        ui.ctx(),
-                                        ui.painter(),
-                                        menu_resp.rect.center(),
-                                        18.0,
-                                        crate::svg_assets::UiIcon::MoreHorizontal,
-                                        tokens.ink,
-                                    );
-                                    egui::Popup::menu(&menu_resp).show(|ui| {
-                                        ui.set_min_width(160.0);
-                                        ui.menu_button(
-                                            tr(app, "library.assignCategory", "Set category"),
-                                            |ui| {
-                                                let none_lbl =
-                                                    tr(app, "library.categoryNone", "No category");
-                                                let none_txt = if current_cat.is_none() {
-                                                    format!("✓ {none_lbl}")
+                                        .clicked()
+                                    {
+                                        actions.push(CardAction::DeleteConfirm(
+                                            row.id.clone(),
+                                            row.is_builtin,
+                                        ));
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(&cancel_lbl)
+                                                .min_size(egui::vec2(half, 36.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(CardAction::DeleteCancel(row.id.clone()));
+                                    }
+                                });
+                            });
+                        } else {
+                            let menu_size = if cfg!(target_os = "android") {
+                                44.0
+                            } else {
+                                38.0
+                            };
+                            let read_width = (card_inner_w - menu_size - 10.0).max(90.0);
+                            let read_resp = ui.add(
+                                egui::Button::new("")
+                                    .fill(tokens.accent)
+                                    .min_size(egui::vec2(read_width, 38.0)),
+                            );
+                            let rstart =
+                                read_resp.rect.center().x - (15.0 + 7.0 + read_label_w) * 0.5;
+                            crate::svg_assets::paint_icon_at(
+                                ui.ctx(),
+                                ui.painter(),
+                                egui::pos2(rstart + 7.5, read_resp.rect.center().y),
+                                15.0,
+                                crate::svg_assets::UiIcon::Play,
+                                tokens.accent_ink,
+                            );
+                            ui.painter().text(
+                                egui::pos2(rstart + 22.0, read_resp.rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                &read_label,
+                                read_font.clone(),
+                                tokens.accent_ink,
+                            );
+                            if read_resp.clicked() {
+                                actions.push(CardAction::Open(row.id.clone()));
+                            }
+                            let menu_resp = ui
+                                .add(
+                                    egui::Button::new("")
+                                        .fill(tokens.panel_strong)
+                                        .stroke(crate::app::glass_card_stroke(tokens))
+                                        .min_size(egui::vec2(menu_size, 38.0)),
+                                )
+                                .on_hover_text("More actions");
+                            crate::svg_assets::paint_icon_at(
+                                ui.ctx(),
+                                ui.painter(),
+                                menu_resp.rect.center(),
+                                18.0,
+                                crate::svg_assets::UiIcon::MoreHorizontal,
+                                tokens.ink,
+                            );
+                            egui::Popup::menu(&menu_resp).show(|ui| {
+                                ui.set_min_width(160.0);
+                                ui.menu_button(
+                                    tr(app, "library.assignCategory", "Set category"),
+                                    |ui| {
+                                        let none_lbl =
+                                            tr(app, "library.categoryNone", "No category");
+                                        let none_txt = if current_cat.is_none() {
+                                            format!("✓ {none_lbl}")
+                                        } else {
+                                            none_lbl
+                                        };
+                                        if ui.button(none_txt).clicked() {
+                                            actions.push(CardAction::SetCategory(
+                                                row.id.clone(),
+                                                row.title.clone(),
+                                                None,
+                                            ));
+                                            ui.close();
+                                        }
+                                        if !categories_snapshot.is_empty() {
+                                            ui.separator();
+                                            for cat in categories_snapshot {
+                                                let label = if current_cat == Some(cat.as_str()) {
+                                                    format!("✓ {cat}")
                                                 } else {
-                                                    none_lbl
+                                                    cat.clone()
                                                 };
-                                                if ui.button(none_txt).clicked() {
+                                                if ui.button(label).clicked() {
                                                     actions.push(CardAction::SetCategory(
                                                         row.id.clone(),
                                                         row.title.clone(),
-                                                        None,
+                                                        Some(cat.clone()),
                                                     ));
                                                     ui.close();
                                                 }
-                                                if !categories_snapshot.is_empty() {
-                                                    ui.separator();
-                                                    for cat in categories_snapshot {
-                                                        let label = if current_cat
-                                                            == Some(cat.as_str())
-                                                        {
-                                                            format!("✓ {cat}")
-                                                        } else {
-                                                            cat.clone()
-                                                        };
-                                                        if ui.button(label).clicked() {
-                                                            actions.push(CardAction::SetCategory(
-                                                                row.id.clone(),
-                                                                row.title.clone(),
-                                                                Some(cat.clone()),
-                                                            ));
-                                                            ui.close();
-                                                        }
-                                                    }
-                                                }
-                                                ui.separator();
-                                                if ui
-                                                    .button(format!(
-                                                        "+ {}…",
-                                                        tr(
-                                                            app,
-                                                            "library.manageCategories",
-                                                            "Manage categories",
-                                                        )
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    actions.push(CardAction::OpenManageCategories);
-                                                    ui.close();
-                                                }
-                                            },
-                                        );
+                                            }
+                                        }
                                         ui.separator();
-                                        let archive_label = if row.archived {
-                                            tr(app, "library.unarchiveTitle", "Unarchive")
-                                        } else {
-                                            tr(app, "library.archiveTitle", "Archive")
-                                        };
-                                        if ui.button(archive_label).clicked() {
-                                            actions.push(CardAction::Archive(
-                                                row.id.clone(),
-                                                row.archived,
-                                            ));
-                                        }
-                                        let gut_url = if !row.page_url.trim().is_empty() {
-                                            Some(row.page_url.clone())
-                                        } else {
-                                            row.gutenberg_id.map(|id| {
-                                                format!("https://www.gutenberg.org/ebooks/{id}")
-                                            })
-                                        };
-                                        if let Some(url) = gut_url {
-                                            let lower_url = url.to_ascii_lowercase();
-                                            let link_lbl = if lower_url.contains("gutenberg.org") {
-                                                "Project Gutenberg ↗"
-                                            } else if lower_url.contains("wikipedia.org") {
-                                                "Wikipedia ↗"
-                                            } else if lower_url.contains("wikinews.org") {
-                                                "Wikinews ↗"
-                                            } else if lower_url.contains("youtube.com")
-                                                || lower_url.contains("youtu.be")
-                                            {
-                                                "YouTube ↗"
-                                            } else {
-                                                "Open source ↗"
-                                            };
-                                            if ui.button(link_lbl).clicked() {
-                                                crate::views::reader::open_url(&url);
-                                            }
-                                        }
-                                        if !row.is_builtin {
-                                            if ui
-                                                .button(tr(app, "editBook.title", "Edit book"))
-                                                .clicked()
-                                            {
-                                                actions.push(CardAction::Edit(row.id.clone()));
-                                            }
-                                            if ui
-                                                .button(tr(
-                                                    app,
-                                                    "library.moveBook",
-                                                    "Move book…",
-                                                ))
-                                                .clicked()
-                                            {
-                                                actions.push(CardAction::Move(row.id.clone()));
-                                            }
-                                        }
                                         if ui
-                                            .button(
-                                                egui::RichText::new(if row.is_builtin {
-                                                    "Hide book"
-                                                } else {
-                                                    "Delete"
-                                                })
-                                                .color(tokens.red),
-                                            )
+                                            .button(format!(
+                                                "+ {}…",
+                                                tr(
+                                                    app,
+                                                    "library.manageCategories",
+                                                    "Manage categories",
+                                                )
+                                            ))
                                             .clicked()
                                         {
-                                            actions.push(CardAction::DeleteArm(row.id.clone()));
+                                            actions.push(CardAction::OpenManageCategories);
+                                            ui.close();
                                         }
-                                    });
+                                    },
+                                );
+                                ui.separator();
+                                let archive_label = if row.archived {
+                                    tr(app, "library.unarchiveTitle", "Unarchive")
+                                } else {
+                                    tr(app, "library.archiveTitle", "Archive")
+                                };
+                                if ui.button(archive_label).clicked() {
+                                    actions.push(CardAction::Archive(row.id.clone(), row.archived));
+                                }
+                                let gut_url = if !row.page_url.trim().is_empty() {
+                                    Some(row.page_url.clone())
+                                } else {
+                                    row.gutenberg_id.map(|id| {
+                                        format!("https://www.gutenberg.org/ebooks/{id}")
+                                    })
+                                };
+                                if let Some(url) = gut_url {
+                                    let lower_url = url.to_ascii_lowercase();
+                                    let link_lbl = if lower_url.contains("gutenberg.org") {
+                                        "Project Gutenberg ↗"
+                                    } else if lower_url.contains("wikipedia.org") {
+                                        "Wikipedia ↗"
+                                    } else if lower_url.contains("wikinews.org") {
+                                        "Wikinews ↗"
+                                    } else if lower_url.contains("youtube.com")
+                                        || lower_url.contains("youtu.be")
+                                    {
+                                        "YouTube ↗"
+                                    } else {
+                                        "Open source ↗"
+                                    };
+                                    if ui.button(link_lbl).clicked() {
+                                        crate::views::reader::open_url(&url);
+                                    }
+                                }
+                                if !row.is_builtin {
+                                    if ui.button(tr(app, "editBook.title", "Edit book")).clicked() {
+                                        actions.push(CardAction::Edit(row.id.clone()));
+                                    }
+                                    if ui
+                                        .button(tr(app, "library.moveBook", "Move book…"))
+                                        .clicked()
+                                    {
+                                        actions.push(CardAction::Move(row.id.clone()));
+                                    }
+                                }
+                                if ui
+                                    .button(
+                                        egui::RichText::new(if row.is_builtin {
+                                            "Hide book"
+                                        } else {
+                                            "Delete"
+                                        })
+                                        .color(tokens.red),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(CardAction::DeleteArm(row.id.clone()));
                                 }
                             });
-                        });
-                    crate::app::paint_glass_sheen(
-                        ui.painter(),
-                        book_card_resp.response.rect,
-                        10,
-                        tokens,
-                    );
-                    ui.add_space(16.0);
-                }
+                        }
+                    });
+                });
+            crate::app::paint_glass_sheen(ui.painter(), book_card_resp.response.rect, 10, tokens);
+            book_card_resp.response.rect.height()
+        })
+        .inner
+    };
+
+    ui.allocate_ui(egui::vec2(scroll_inner_w, 0.0), |ui| {
+        ui.set_max_width(scroll_inner_w);
+        let orig_spacing = ui.spacing().item_spacing;
+        let col_gap = orig_spacing.x;
+        let col_w = ((scroll_inner_w - col_gap * (num_columns.saturating_sub(1) as f32))
+            / num_columns as f32)
+            .max(200.0);
+        let fallback_h = if app.data.prefs.show_card_stats {
+            296.0
+        } else {
+            188.0
+        };
+        const ROW_GAP: f32 = 16.0;
+        const OVERSCAN: f32 = 280.0;
+        ui.spacing_mut().item_spacing.y = 0.0;
+
+        for row_chunk in grid_rows.chunks(num_columns) {
+            let row_key = &row_chunk[0].id;
+            let est_h = row_heights.get(row_key).copied().unwrap_or(fallback_h);
+            let row_top = ui.cursor().top() - scroll_origin_y;
+            let visible = row_top + est_h >= viewport.top() - OVERSCAN
+                && row_top <= viewport.bottom() + OVERSCAN;
+            if !visible {
+                ui.add_space(est_h + ROW_GAP);
+                continue;
             }
-        });
+            let actual_h = if num_columns == 1 {
+                render_single_card(ui, row_chunk[0], col_w, orig_spacing, actions)
+            } else {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = col_gap;
+                    for row in row_chunk {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(col_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_max_width(col_w);
+                                render_single_card(ui, row, col_w, orig_spacing, actions);
+                            },
+                        );
+                    }
+                })
+                .response
+                .rect
+                .height()
+            };
+            row_heights.insert(row_key.clone(), actual_h.max(48.0));
+            ui.add_space(ROW_GAP);
+        }
     });
 }
