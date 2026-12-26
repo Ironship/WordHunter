@@ -827,8 +827,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     static SCROLL_TO_SECTION: OnceLock<Mutex<Option<&'static str>>> = OnceLock::new();
     let jump_slot = SCROLL_TO_SECTION.get_or_init(|| Mutex::new(None));
     let active_jump: Option<&'static str>;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+    let render_jump_pills = |ui: &mut egui::Ui| {
+        let pill_h = if app.compact_layout { 26.0 } else { 28.0 };
+        let font_sz = if app.compact_layout { 12.0 } else { 12.5 };
         for (id, key) in [
             ("appearance", "settings.appearanceEyebrow"),
             ("reader", "settings.readerEyebrow"),
@@ -843,21 +844,38 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 .add(
                     egui::Button::new(
                         egui::RichText::new(label)
-                            .font(crate::app::semibold_font(12.5, tokens.name))
+                            .font(crate::app::semibold_font(font_sz, tokens.name))
                             .color(tokens.ink),
                     )
                     .fill(crate::app::glass_control_fill(&tokens, false, false))
                     .stroke(crate::app::glass_control_stroke(&tokens, false, false))
                     .corner_radius(egui::CornerRadius::same(14))
-                    .min_size(egui::vec2(0.0, 28.0)),
+                    .min_size(egui::vec2(0.0, pill_h)),
                 )
                 .clicked()
             {
                 *jump_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
             }
         }
-    });
-    ui.add_space(6.0);
+    };
+    if app.compact_layout {
+        egui::ScrollArea::horizontal()
+            .id_salt("settings-jump-pills-scroll")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
+                    render_jump_pills(ui);
+                });
+            });
+        ui.add_space(4.0);
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            render_jump_pills(ui);
+        });
+        ui.add_space(6.0);
+    }
     active_jump = jump_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
     egui::ScrollArea::vertical()
         .id_salt("settings-scroll")

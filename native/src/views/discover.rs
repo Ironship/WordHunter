@@ -2755,16 +2755,22 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             if discover_pad > 0.0 {
                 ui.add_space(discover_pad);
             }
-            ui.allocate_ui_with_layout(
-                egui::vec2(main_w, avail_h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    let inner_w = (main_w - 30.0).max(200.0);
+            let compact_discover = app.compact_layout && !show_added_sidebar;
+            let has_loaded_results = (active_mw.is_some() && !results.is_empty())
+                || (active_mw.is_none() && !custom_results.is_empty());
+            let mut render_main_column =
+                |ui: &mut egui::Ui, col_w: f32, wrap_results_in_scroll: bool| {
+                    let card_margin = if compact_discover {
+                        egui::Margin::symmetric(10, 8)
+                    } else {
+                        egui::Margin::same(14)
+                    };
+                    let inner_w = (col_w - if compact_discover { 22.0 } else { 30.0 }).max(200.0);
                     egui::Frame::new()
                         .fill(tokens.panel)
                         .stroke(crate::app::glass_card_stroke(&tokens))
                         .corner_radius(egui::CornerRadius::same(if tokens.glass { 10 } else { 8 }))
-                        .inner_margin(egui::Margin::same(14))
+                        .inner_margin(card_margin)
                         .show(ui, |ui| {
                             ui.set_width(inner_w);
                             ui.set_max_width(inner_w);
@@ -2791,8 +2797,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             ui.label(
                                 egui::RichText::new(heading)
                                     .strong()
-                                    .font(crate::app::heading_font(17.0, &app.data.prefs.theme))
-                                    .size(17.0)
+                                    .font(crate::app::heading_font(
+                                        if compact_discover { 15.5 } else { 17.0 },
+                                        &app.data.prefs.theme,
+                                    ))
+                                    .size(if compact_discover { 15.5 } else { 17.0 })
                                     .color(tokens.ink),
                             );
                             let info_text = match &active_source {
@@ -2817,7 +2826,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     .map(|s| s.url.clone())
                                     .unwrap_or_default(),
                             };
-                            if !info_text.is_empty() {
+                            if !info_text.is_empty() && !(compact_discover && has_loaded_results) {
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(info_text).small().color(tokens.muted),
@@ -3594,7 +3603,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     {
                                         start_bulk(app);
                                     }
-                                    if sel_count == 0 {
+                                    if sel_count == 0 && !compact_discover {
                                         ui.label(
                                             egui::RichText::new(tr(
                                                 app,
@@ -3609,19 +3618,19 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             }
                         });
 
-                    ui.add_space(10.0);
+                    ui.add_space(if compact_discover { 8.0 } else { 10.0 });
 
-                    // --- Results ScrollArea (full remaining height, zero clipping) ---
-                    let results_h = ui.available_height().max(180.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("discover-results-scroll")
-                        .min_scrolled_height(results_h)
-                        .max_height(results_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let card_inner_w = (main_w - 44.0)
-                                .min((ui.available_width() - 32.0).max(200.0))
-                                .max(200.0);
+                    // --- Results body (inner ScrollArea on desktop; outer ScrollArea on mobile) ---
+                    let mut render_results_inner = |ui: &mut egui::Ui| {
+                            let card_inner_w = if compact_discover {
+                                (col_w - 26.0)
+                                    .min((ui.available_width() - 22.0).max(200.0))
+                                    .max(200.0)
+                            } else {
+                                (col_w - 44.0)
+                                    .min((ui.available_width() - 32.0).max(200.0))
+                                    .max(200.0)
+                            };
                             if let Some(current_mw) = active_mw {
                                 if !error_banner.is_empty() && !is_searching {
                                     egui::Frame::new()
@@ -4214,8 +4223,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             }
 
                             if !show_added_sidebar {
-                                ui.add_space(12.0);
-                                let narrow_w = (ui.available_width() - 12.0).max(200.0);
+                                ui.add_space(10.0);
+                                let narrow_w = if compact_discover {
+                                    (col_w - 2.0).max(200.0)
+                                } else {
+                                    (ui.available_width() - 12.0).max(200.0)
+                                };
                                 show_added_books_sidebar(
                                     app,
                                     ui,
@@ -4229,9 +4242,43 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 );
                             }
                             crate::app::scroll_focused_into_view(ui, app.ime_scroll_needed);
-                        });
-                },
-            );
+                    };
+                    if wrap_results_in_scroll {
+                        let results_h = ui.available_height().max(180.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("discover-results-scroll")
+                            .min_scrolled_height(results_h)
+                            .max_height(results_h)
+                            .auto_shrink([false, false])
+                            .show(ui, render_results_inner);
+                    } else {
+                        render_results_inner(ui);
+                    }
+                };
+            if compact_discover {
+                egui::ScrollArea::vertical()
+                    .id_salt("discover-mobile-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mobile_w = (main_w - 4.0).max(240.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(mobile_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_max_width(mobile_w);
+                                render_main_column(ui, mobile_w, false);
+                            },
+                        );
+                    });
+            } else {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(main_w, avail_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        render_main_column(ui, main_w, true);
+                    },
+                );
+            }
 
             if show_added_sidebar {
                 ui.add_space(sidebar_gap);

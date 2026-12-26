@@ -62,6 +62,8 @@ struct VocabUiState {
     mobile_card_heights: std::collections::HashMap<String, f32>,
     mobile_card_width_bucket: i32,
     mobile_card_rev: u64,
+    /// Whether the collapsible mobile filter/export drawer in the Vocabulary header is expanded.
+    mobile_filters_open: bool,
     /// Pending background auto-translation worker triggered by quick status click.
     auto_tx_rx: Option<std::sync::mpsc::Receiver<(String, String, String, Result<String, String>)>>,
     /// Wikipedia image picker state inside the Vocab edit/add modal.
@@ -114,6 +116,7 @@ impl Default for VocabUiState {
             mobile_card_heights: std::collections::HashMap::new(),
             mobile_card_width_bucket: 0,
             mobile_card_rev: 0,
+            mobile_filters_open: false,
             auto_tx_rx: None,
             img_picker_open: false,
             img_picker_loading: false,
@@ -541,6 +544,95 @@ fn vocab_source_field(
     });
 }
 
+/// Render the 4 status filter checkboxes (`New`, `Learning`, `Known`, `Ignored`).
+fn vocab_status_filter_chips(
+    ui: &mut egui::Ui,
+    app: &WordHunterApp,
+    tokens: &crate::app::ThemeTokens,
+    state: &mut VocabUiState,
+    compact: bool,
+) {
+    let font_sz = if compact { 12.0 } else { 13.0 };
+    let box_sz = if compact { 14.0 } else { 15.0 };
+    let box_inset = if compact { 13.0 } else { 16.0 };
+    let text_gap = if compact { 6.0 } else { 7.0 };
+    let trail_pad = if compact { 14.0 } else { 18.0 };
+    let check_sz = if compact { 10.0 } else { 11.0 };
+    let chip_h = if compact {
+        28.0
+    } else if cfg!(target_os = "android") {
+        36.0
+    } else {
+        30.0
+    };
+    for status in VocabStatus::all() {
+        let checked = state.status_filter.contains(&status);
+        let label = status_label(app, status);
+        let font = crate::app::semibold_font(font_sz, &app.data.prefs.theme);
+        let text_w = ui
+            .painter()
+            .layout_no_wrap(label.clone(), font.clone(), tokens.ink)
+            .size()
+            .x;
+        let chip_w = box_sz + text_gap + text_w + trail_pad;
+        let resp = ui.add(
+            egui::Button::new("")
+                .fill(if checked {
+                    tokens.accent.gamma_multiply(0.14)
+                } else {
+                    tokens.panel_strong
+                })
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    if checked {
+                        tokens.accent.gamma_multiply(0.75)
+                    } else {
+                        tokens.line
+                    },
+                ))
+                .corner_radius(egui::CornerRadius::same(6))
+                .min_size(egui::vec2(chip_w, chip_h)),
+        );
+        let box_rect = egui::Rect::from_center_size(
+            egui::pos2(resp.rect.left() + box_inset, resp.rect.center().y),
+            egui::vec2(box_sz, box_sz),
+        );
+        if checked {
+            ui.painter()
+                .rect_filled(box_rect, egui::CornerRadius::same(3), tokens.accent);
+            crate::svg_assets::paint_icon_at(
+                ui.ctx(),
+                ui.painter(),
+                box_rect.center(),
+                check_sz,
+                crate::svg_assets::UiIcon::Check,
+                tokens.accent_ink,
+            );
+        } else {
+            ui.painter().rect_stroke(
+                box_rect,
+                egui::CornerRadius::same(3),
+                egui::Stroke::new(1.2, tokens.muted),
+                egui::StrokeKind::Inside,
+            );
+        }
+        ui.painter().text(
+            egui::pos2(box_rect.right() + text_gap, resp.rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font,
+            if checked { tokens.ink } else { tokens.muted },
+        );
+        if resp.clicked() {
+            if checked {
+                state.status_filter.retain(|s| *s != status);
+            } else if !state.status_filter.contains(&status) {
+                state.status_filter.push(status);
+            }
+        }
+    }
+}
+
 /// Responsive table column widths for the word list: derived from the
 /// card's content width so the row (word/status/translation/example/
 /// actions) always fits without overflowing into clipped or off-screen
@@ -963,7 +1055,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
 
     // --- Full-height word-list card (matches pc-word-base.png) -------------
-    let vocab_card = crate::app::card_frame(&tokens, 8, egui::Margin::same(16))
+    let compact_vocab = app.compact_layout || ui.available_width() < 560.0;
+    let vocab_margin = if compact_vocab {
+        egui::Margin::symmetric(10, 8)
+    } else {
+        egui::Margin::same(16)
+    };
+    let vocab_card = crate::app::card_frame(&tokens, 8, vocab_margin)
         .show(ui, |ui| {
             let mut title_block = |ui: &mut egui::Ui| {
                 ui.label(
@@ -985,6 +1083,155 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .color(tokens.muted),
                 );
             };
+            if compact_vocab {
+                let filters_active = state.source_filter.is_some()
+                    || state.status_filter.len() < VocabStatus::all().len();
+                let export_txt_tip =
+                    tr_fallback(app, "vocab.exportTxt", "Export visible words to TXT");
+                let export_anki_tip =
+                    tr_fallback(app, "vocab.exportAnki", "Export visible words to Anki (TSV)");
+                // Single compact top row: inline Search + [v] Filters/Export + [+] Add word
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let controls_w = 32.0 + 32.0 + 14.0;
+                    let search_w = (ui.available_width() - controls_w).max(110.0);
+                    let search_id = ui.make_persistent_id("vocab-search-input");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut state.search)
+                            .id(search_id)
+                            .hint_text(app.t("vocab.searchPlaceholder"))
+                            .margin(egui::Margin {
+                                left: 8,
+                                right: 8,
+                                top: 5,
+                                bottom: 5,
+                            })
+                            .desired_width(search_w),
+                    );
+                    if !state.editor_open
+                        && !state.img_picker_open
+                        && !app.sidebar_open
+                        && !app.quick_translator.open
+                        && !ui.ctx().egui_wants_keyboard_input()
+                        && ui.input(|i| {
+                            i.key_pressed(egui::Key::Slash)
+                                && !i.modifiers.shift
+                                && !i.modifiers.ctrl
+                                && !i.modifiers.command
+                                && !i.modifiers.alt
+                        })
+                    {
+                        resp.request_focus();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("+")
+                                        .size(18.0)
+                                        .strong()
+                                        .color(tokens.accent_ink),
+                                )
+                                .fill(tokens.accent)
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .min_size(egui::vec2(32.0, 32.0)),
+                            )
+                            .on_hover_text(app.t("vocab.addWord"))
+                            .clicked()
+                        {
+                            add_word_clicked = true;
+                        }
+                        let filter_fill = if filters_active {
+                            tokens.accent.gamma_multiply(0.18)
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        };
+                        let filter_stroke = if filters_active {
+                            egui::Stroke::new(1.0, tokens.accent.gamma_multiply(0.75))
+                        } else {
+                            crate::app::glass_card_stroke(&tokens)
+                        };
+                        let chevron_resp = ui
+                            .add(
+                                egui::Button::new("")
+                                    .corner_radius(egui::CornerRadius::same(16))
+                                    .min_size(egui::vec2(32.0, 32.0))
+                                    .fill(filter_fill)
+                                    .stroke(filter_stroke),
+                            )
+                            .on_hover_text("Filters");
+                        crate::svg_assets::paint_icon_at(
+                            ui.ctx(),
+                            ui.painter(),
+                            chevron_resp.rect.center(),
+                            15.0,
+                            if state.mobile_filters_open {
+                                crate::svg_assets::UiIcon::ChevronUp
+                            } else {
+                                crate::svg_assets::UiIcon::ChevronDown
+                            },
+                            if filters_active {
+                                tokens.accent
+                            } else {
+                                tokens.ink
+                            },
+                        );
+                        if chevron_resp.clicked() {
+                            state.mobile_filters_open = !state.mobile_filters_open;
+                        }
+                    });
+                });
+                if state.mobile_filters_open {
+                    ui.add_space(6.0);
+                    vocab_source_field(ui, app, &tokens, &mut state, &source_titles);
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+                        vocab_status_filter_chips(ui, app, &tokens, &mut state, true);
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{total_filtered} / {total}"))
+                                .small()
+                                .color(tokens.muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if icon_pill_button(
+                                ui,
+                                tokens.panel_strong,
+                                tokens.line,
+                                tokens.ink,
+                                crate::svg_assets::UiIcon::Cards,
+                                "Anki",
+                                30.0,
+                            )
+                            .on_hover_text(&export_anki_tip)
+                            .clicked()
+                            {
+                                export_anki_clicked = true;
+                            }
+                            if icon_pill_button(
+                                ui,
+                                tokens.panel_strong,
+                                tokens.line,
+                                tokens.ink,
+                                crate::svg_assets::UiIcon::FileText,
+                                "TXT",
+                                30.0,
+                            )
+                            .on_hover_text(&export_txt_tip)
+                            .clicked()
+                            {
+                                export_txt_clicked = true;
+                            }
+                        });
+                    });
+                }
+                ui.add_space(6.0);
+            } else {
             if ui.available_width() < 980.0 {
                 ui.vertical(|ui| {
                     title_block(ui);
@@ -1207,80 +1454,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                    for status in VocabStatus::all() {
-                        let checked = state.status_filter.contains(&status);
-                        let label = status_label(app, status);
-                        let font = crate::app::semibold_font(13.0, &app.data.prefs.theme);
-                        let text_w = ui
-                            .painter()
-                            .layout_no_wrap(label.clone(), font.clone(), tokens.ink)
-                            .size()
-                            .x;
-                        let chip_w = 15.0 + 7.0 + text_w + 18.0;
-                        let chip_h = if cfg!(target_os = "android") {
-                            36.0
-                        } else {
-                            30.0
-                        };
-                        let resp = ui.add(
-                            egui::Button::new("")
-                                .fill(if checked {
-                                    tokens.accent.gamma_multiply(0.14)
-                                } else {
-                                    tokens.panel_strong
-                                })
-                                .stroke(egui::Stroke::new(
-                                    1.0,
-                                    if checked {
-                                        tokens.accent.gamma_multiply(0.75)
-                                    } else {
-                                        tokens.line
-                                    },
-                                ))
-                                .corner_radius(egui::CornerRadius::same(6))
-                                .min_size(egui::vec2(chip_w, chip_h)),
-                        );
-                        let box_rect = egui::Rect::from_center_size(
-                            egui::pos2(resp.rect.left() + 16.0, resp.rect.center().y),
-                            egui::vec2(15.0, 15.0),
-                        );
-                        if checked {
-                            ui.painter().rect_filled(
-                                box_rect,
-                                egui::CornerRadius::same(3),
-                                tokens.accent,
-                            );
-                            crate::svg_assets::paint_icon_at(
-                                ui.ctx(),
-                                ui.painter(),
-                                box_rect.center(),
-                                11.0,
-                                crate::svg_assets::UiIcon::Check,
-                                tokens.accent_ink,
-                            );
-                        } else {
-                            ui.painter().rect_stroke(
-                                box_rect,
-                                egui::CornerRadius::same(3),
-                                egui::Stroke::new(1.2, tokens.muted),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        ui.painter().text(
-                            egui::pos2(box_rect.right() + 7.0, resp.rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            label,
-                            font,
-                            if checked { tokens.ink } else { tokens.muted },
-                        );
-                        if resp.clicked() {
-                            if checked {
-                                state.status_filter.retain(|s| *s != status);
-                            } else if !state.status_filter.contains(&status) {
-                                state.status_filter.push(status);
-                            }
-                        }
-                    }
+                    vocab_status_filter_chips(ui, app, &tokens, &mut state, false);
                     ui.label(
                         egui::RichText::new(format!("{total_filtered} / {total} words"))
                             .small()
@@ -1310,6 +1484,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
             });
             ui.add_space(8.0);
+            }
 
             let avail_w_vocab = ui.available_width();
             let mobile_cards = avail_w_vocab < 560.0;
