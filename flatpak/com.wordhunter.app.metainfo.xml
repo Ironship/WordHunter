@@ -37,6 +37,15 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.3.2" date="2026-12-26">
+      <description>
+        <ul>
+          <li>Scroll the Discover search card together with results on phones with tighter padding and flush card alignment</li>
+          <li>Compact the mobile Vocabulary header into a single-row search bar with a quick add button and collapsible Source/Status/Export filters</li>
+          <li>Replace multi-row wrapped Settings section jump pills on phones with a single horizontal swipeable strip</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.3.1" date="2026-12-26">
       <description>
         <ul>

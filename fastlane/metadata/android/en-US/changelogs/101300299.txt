@@ -1,0 +1,5 @@
+Word Hunter 1.3.2
+
+- Discover: search card now scrolls away with results on phones with tighter padding and aligned cards
+- Vocabulary: compact single-row search bar with quick + button and collapsible filters (Source, status chips, TXT/Anki)
+- Settings: section jump buttons now fit on a single swipeable horizontal row
