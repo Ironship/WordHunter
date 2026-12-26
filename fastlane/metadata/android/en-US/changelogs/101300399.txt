@@ -1,0 +1,5 @@
+Word Hunter 1.3.3
+
+- Much smoother, instant touch scrolling on Android (fixed touch repaint lag and per-frame UI-state cloning)
+- Library & Discover now cull offscreen cards for smooth 60 FPS scrolling even with large book lists and search results
+- Eliminated per-icon SVG cache cloning and cached the KDE Glass aurora backdrop texture for lower GPU load

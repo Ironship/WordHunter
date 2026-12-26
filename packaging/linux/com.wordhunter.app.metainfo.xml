@@ -37,6 +37,15 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.3.3" date="2026-12-26">
+      <description>
+        <ul>
+          <li>Eliminate sluggish rubber-band scrolling lag on Android by removing unconditional per-frame touch repaints and per-frame UI-state cloning</li>
+          <li>Add viewport culling and cached card heights to Library and Discover so scrolling stays smooth at 60 FPS even with large book lists and search results</li>
+          <li>Stop deep-cloning the SVG icon texture cache on every icon draw and bake the KDE Glass aurora backdrop into a cached GPU texture</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.3.2" date="2026-12-26">
       <description>
         <ul>
