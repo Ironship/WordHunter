@@ -138,7 +138,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             ],
                         );
                         ui.label(
-                            egui::RichText::new("•  Ctrl+Shift+M — Open Quick Translator popup anywhere · F5 — Reload from disk")
+                            egui::RichText::new(format!(
+                                "•  Alt+Q / Ctrl+Shift+M — {} · F5 — Reload from disk",
+                                app.t_or("topbar.quickTranslator", "Quick Translator")
+                            ))
                                 .size(13.5)
                                 .color(tokens.ink),
                         );

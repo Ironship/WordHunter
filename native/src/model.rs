@@ -1012,7 +1012,7 @@ pub struct AiExplanationProfile {
     pub model: String,
     #[serde(default)]
     pub api_key: String,
-    #[serde(default)]
+    #[serde(default = "default_ai_explanation_effort")]
     pub effort: String,
 }
 
@@ -1098,8 +1098,8 @@ pub struct Prefs {
     #[serde(default)]
     pub translation_target_language: String,
     /// AI reasoning effort: "" (do not send) or minimal/low/medium/
-    /// high/max (production `aiExplanationEffort`).
-    #[serde(default)]
+    /// high/max (production `aiExplanationEffort`, default "minimal").
+    #[serde(default = "default_ai_explanation_effort")]
     pub ai_explanation_effort: String,
     /// Cached AI model list from endpoint discovery (production
     /// `aiExplanationModelsCache`), preserved opaquely.
@@ -1650,6 +1650,10 @@ pub fn normalize_ocr_engine(raw: &str) -> &'static str {
         _ => "auto",
     }
 }
+pub fn default_ai_explanation_effort() -> String {
+    "minimal".to_string()
+}
+
 fn default_color_new() -> String {
     "#ff6b6b".to_string()
 }
@@ -1771,7 +1775,7 @@ impl Default for Prefs {
             review_upcoming_visible: false,
             translation_source_language: String::new(),
             translation_target_language: String::new(),
-            ai_explanation_effort: String::new(),
+            ai_explanation_effort: default_ai_explanation_effort(),
             ai_explanation_models_cache: None,
             word_detection_algorithm: "modern".to_string(),
             ui_scale: 100.0,

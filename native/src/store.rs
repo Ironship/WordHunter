@@ -3051,13 +3051,17 @@ fn parse_records_dir_full(
                                 k
                             }
                         };
+                        let effort = match map.get(Value::from("effort")).and_then(|v| v.as_str()) {
+                            Some(s) => s.to_string(),
+                            None => crate::model::default_ai_explanation_effort(),
+                        };
                         profiles.push(crate::model::AiExplanationProfile {
                             id,
                             name,
                             endpoint,
                             model: get_str("model"),
                             api_key,
-                            effort: get_str("effort"),
+                            effort,
                         });
                     }
                     data.prefs.ai_profiles = profiles;

@@ -3030,7 +3030,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             String::new(),
                             String::new(),
                             String::new(),
-                            String::new(),
+                            crate::model::default_ai_explanation_effort(),
                         );
                         active_id = app.data.prefs.ai_profiles[active_idx].id.clone();
                         let created_name = app.data.prefs.ai_profiles[active_idx].name.clone();
@@ -3312,7 +3312,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         ollama_ep.to_string(),
                                                         String::new(),
                                                         String::new(),
-                                                        String::new(),
+                                                        crate::model::default_ai_explanation_effort(),
                                                     );
                                                     let cr_name = app.data.prefs.ai_profiles
                                                         [new_idx]
@@ -3488,7 +3488,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                 picked.endpoint.clone(),
                                                                 first_model,
                                                                 String::new(),
-                                                                String::new(),
+                                                                crate::model::default_ai_explanation_effort(),
                                                             );
                                                         let cr_name = app.data.prefs.ai_profiles
                                                             [new_idx]
@@ -3701,6 +3701,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 .collect();
                                             let mut enter_pick = false;
                                             let mut search_has_focus = false;
+                                            let mut search_changed = false;
                                             ui.horizontal_wrapped(|ui| {
                                                 let search_w = (ui.available_width() - 180.0)
                                                     .clamp(160.0, 300.0);
@@ -3715,9 +3716,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                         )),
                                                 );
                                                 search_has_focus = search_resp.has_focus();
-                                                if search_resp.gained_focus()
-                                                    || search_resp.changed()
-                                                {
+                                                search_changed = search_resp.changed();
+                                                if search_resp.gained_focus() || search_changed {
                                                     *picker_open = true;
                                                 }
                                                 if search_resp.lost_focus()
@@ -3778,7 +3778,29 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             if show_results {
                                                 ui.add_space(4.0);
                                                 let list_w =
-                                                    ui.available_width().clamp(180.0, 520.0);
+                                                    ui.available_width().clamp(180.0, 560.0);
+                                                let touch_list = app.compact_layout
+                                                    || app.data.prefs.touch_controls;
+                                                let row_h = if touch_list { 34.0 } else { 26.0 };
+                                                let row_gap = if touch_list { 3.0 } else { 2.0 };
+                                                let max_list_h = if app.compact_layout {
+                                                    240.0
+                                                } else {
+                                                    300.0
+                                                };
+                                                let total_rows_h = if filtered.is_empty() {
+                                                    32.0
+                                                } else {
+                                                    filtered.len() as f32 * row_h
+                                                        + filtered.len().saturating_sub(1) as f32
+                                                            * row_gap
+                                                };
+                                                let desired_list_h = total_rows_h.min(max_list_h);
+                                                let bar_vis = if total_rows_h > max_list_h + 1.0 {
+                                                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+                                                } else {
+                                                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                                                };
                                                 egui::Frame::new()
                                                     .fill(crate::app::glass_input_fill(&tokens))
                                                     .stroke(crate::app::glass_card_stroke(&tokens))
@@ -3786,38 +3808,73 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                     .inner_margin(egui::Margin::same(6))
                                                     .show(ui, |ui| {
                                                         ui.set_width(list_w - 12.0);
-                                                        egui::ScrollArea::vertical()
+                                                        ui.spacing_mut().item_spacing.y = row_gap;
+                                                        let mut scroll = egui::ScrollArea::vertical()
                                                             .id_salt("settings-ai-model-results")
-                                                            .max_height(180.0)
+                                                            .min_scrolled_height(desired_list_h)
+                                                            .max_height(max_list_h)
                                                             .auto_shrink([false, true])
-                                                            .show(ui, |ui| {
-                                                                if filtered.is_empty() {
-                                                                    muted_note(
-                                                                        ui,
-                                                                        tokens,
-                                                                        tr(
-                                                                            app,
-                                                                            "settings.aiModelsNoResults",
-                                                                            "No models match this search.",
-                                                                        ),
-                                                                    );
-                                                                } else {
+                                                            .scroll_bar_visibility(bar_vis);
+                                                        if search_changed {
+                                                            scroll = scroll.vertical_scroll_offset(0.0);
+                                                        }
+                                                        if filtered.is_empty() {
+                                                            scroll.show(ui, |ui| {
+                                                                muted_note(
+                                                                    ui,
+                                                                    tokens,
+                                                                    tr(
+                                                                        app,
+                                                                        "settings.aiModelsNoResults",
+                                                                        "No models match this search.",
+                                                                    ),
+                                                                );
+                                                            });
+                                                        } else {
+                                                            scroll.show_rows(
+                                                                ui,
+                                                                row_h,
+                                                                filtered.len(),
+                                                                |ui, row_range| {
+                                                                    ui.spacing_mut().item_spacing.y =
+                                                                        row_gap;
+                                                                    ui.spacing_mut().button_padding =
+                                                                        if touch_list {
+                                                                            egui::vec2(10.0, 6.0)
+                                                                        } else {
+                                                                            egui::vec2(8.0, 3.0)
+                                                                        };
+                                                                    ui.spacing_mut()
+                                                                        .interact_size
+                                                                        .y = row_h;
                                                                     ui.with_layout(
                                                                         egui::Layout::top_down_justified(
                                                                             egui::Align::Min,
                                                                         ),
                                                                         |ui| {
-                                                                            for m in &filtered {
-                                                                                if ui
-                                                                                    .selectable_label(
-                                                                                        *buf == *m,
-                                                                                        m,
+                                                                            for m in &filtered
+                                                                                [row_range]
+                                                                            {
+                                                                                let resp = ui
+                                                                                    .add(
+                                                                                        egui::Button::selectable(
+                                                                                            *buf == *m,
+                                                                                            egui::RichText::new(m)
+                                                                                                .size(13.5),
+                                                                                        )
+                                                                                        .min_size(
+                                                                                            egui::vec2(
+                                                                                                0.0,
+                                                                                                row_h,
+                                                                                            ),
+                                                                                        )
+                                                                                        .truncate(),
                                                                                     )
+                                                                                    .on_hover_text(m)
                                                                                     .on_hover_cursor(
                                                                                         egui::CursorIcon::PointingHand,
-                                                                                    )
-                                                                                    .clicked()
-                                                                                {
+                                                                                    );
+                                                                                if resp.clicked() {
                                                                                     picked = Some(
                                                                                         m.clone(),
                                                                                     );
@@ -3825,8 +3882,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                                             }
                                                                         },
                                                                     );
-                                                                }
-                                                            });
+                                                                },
+                                                            );
+                                                        }
                                                     });
                                             }
                                             if picked.is_none() && enter_pick {

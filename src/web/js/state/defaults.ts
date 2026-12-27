@@ -97,7 +97,7 @@ export function createDefaultPreferences(): WhPreferences {
       aiExplanationApiKey: "",
       aiExplanationModel: "deepseek-v4-flash",
       aiExplanationModelsCache: null,
-      aiExplanationEffort: "",
+      aiExplanationEffort: "minimal",
       aiExplanationAutoTrigger: false,
       ankiExportStatuses: ["learning"],
       wordDetectionAlgorithm: "modern",

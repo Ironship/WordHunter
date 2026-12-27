@@ -1304,7 +1304,7 @@ pub struct WordHunterApp {
     pub update_available: Option<String>,
     /// URL received via Android `ACTION_SEND` share intent, consumed by Discover view.
     pub pending_shared_url: Option<String>,
-    /// Quick Translator popup state (`Ctrl+Shift+M` globally; `M` in Reader when offline/Argos).
+    /// Quick Translator popup state (`Alt+Q` / `Ctrl+Shift+M`; `M` in Reader when offline/Argos).
     pub quick_translator: QuickTranslatorState,
     /// KDE Breeze gliding sidebar active-row indicator position.
     nav_indicator_y: crate::anim::Tween,
@@ -3211,16 +3211,20 @@ impl WordHunterApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        // Universal Ctrl+E (AI explain), Ctrl+Shift+M (Quick Translator), and Ctrl+Shift+T (theme).
-        let (ai_explain_key, quick_tx_key, esc_key, cycle_theme_key) = ctx.input(|i| {
+        // Universal Ctrl+E (AI explain), Ctrl+Shift+M / Alt+Q (Quick Translator), and Ctrl+Shift+T (theme).
+        let (ai_explain_key, quick_tx_key, alt_q_key, esc_key, cycle_theme_key) = ctx.input(|i| {
             let cmd = i.modifiers.ctrl || i.modifiers.mac_cmd || i.modifiers.command;
             let ai = cmd && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::E);
             let qtx = cmd && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::M);
+            let alt_q =
+                i.modifiers.alt && !cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Q);
             let esc = i.key_pressed(egui::Key::Escape);
             let theme_k = cmd && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::T);
-            (ai, qtx, esc, theme_k)
+            (ai, qtx, alt_q, esc, theme_k)
         });
-        if quick_tx_key {
+        if quick_tx_key
+            || (alt_q_key && (self.quick_translator.open || !ctx.egui_wants_keyboard_input()))
+        {
             if self.quick_translator.open {
                 self.close_quick_translator();
             } else {
@@ -3749,6 +3753,220 @@ impl WordHunterApp {
                         self.gestures.suppress_clicks(0.18);
                     }
                 }
+                if view == View::Translator {
+                    // Quick Translator indented sub-tab directly under Translator:
+                    // uses smaller typography and fits within the fixed sidebar width.
+                    let translator_bottom = rect.max.y;
+                    let qt_label = self.t_or("topbar.quickTranslator", "Quick Translator");
+                    let qt_open = self.quick_translator.open;
+                    let sub_h = if compact { 36.0 } else { 30.0 };
+                    // Tighten gap under Translator from default 10px to 4px so the
+                    // sub-tab visually groups with its parent tab.
+                    let target_top = translator_bottom + 4.0;
+                    let cur_top = ui.cursor().top();
+                    if cur_top > target_top {
+                        ui.add_space(target_top - cur_top);
+                    }
+                    let (row_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), sub_h),
+                        egui::Sense::hover(),
+                    );
+                    let sub_indent = 34.0_f32;
+                    let sub_rect = egui::Rect::from_min_max(
+                        egui::pos2(row_rect.min.x + sub_indent, row_rect.min.y),
+                        row_rect.max,
+                    );
+                    let qt_resp = ui
+                        .interact(
+                            sub_rect,
+                            ui.scope_id().with("nav-quick-translator"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let qt_resp = if !cfg!(target_os = "android") {
+                        qt_resp.on_hover_text(format!("{qt_label} (Alt+Q)"))
+                    } else {
+                        qt_resp
+                    };
+                    let qt_h = crate::anim::hover_t(
+                        ui.ctx(),
+                        ui.scope_id().with("nav-quick-translator-hover"),
+                        qt_resp.hovered(),
+                    );
+                    let painter = ui.painter().clone();
+                    // Subtle tree branch connector aligned under Translator's icon.
+                    let branch_x = row_rect.min.x + 26.0;
+                    let branch_color = if qt_open {
+                        tokens.accent.gamma_multiply(0.65)
+                    } else {
+                        tokens.sidebar_ink.gamma_multiply(0.24)
+                    };
+                    let branch_stroke = egui::Stroke::new(1.25, branch_color);
+                    painter.line_segment(
+                        [
+                            egui::pos2(branch_x, translator_bottom),
+                            egui::pos2(branch_x, sub_rect.center().y),
+                        ],
+                        branch_stroke,
+                    );
+                    painter.line_segment(
+                        [
+                            egui::pos2(branch_x, sub_rect.center().y),
+                            egui::pos2(sub_rect.min.x - 2.0, sub_rect.center().y),
+                        ],
+                        branch_stroke,
+                    );
+                    let sub_radius = egui::CornerRadius::same(if tokens.glass { 7 } else { 5 });
+                    if qt_open {
+                        let open_border = if tokens.glass {
+                            egui::Color32::from_rgba_unmultiplied(130, 220, 255, 115)
+                        } else {
+                            egui::Color32::from_white_alpha(48)
+                        };
+                        painter.rect_filled(
+                            sub_rect,
+                            sub_radius,
+                            tokens.sidebar_active.gamma_multiply(0.85),
+                        );
+                        painter.rect_stroke(
+                            sub_rect,
+                            sub_radius,
+                            egui::Stroke::new(1.0, open_border),
+                            egui::StrokeKind::Inside,
+                        );
+                        let accent_bar = egui::Rect::from_center_size(
+                            egui::pos2(sub_rect.min.x + 1.5, sub_rect.center().y),
+                            egui::vec2(2.5, 16.0),
+                        );
+                        painter.rect_filled(
+                            accent_bar,
+                            egui::CornerRadius::same(2),
+                            tokens.accent,
+                        );
+                    } else if qt_h > 0.005 {
+                        painter.rect_filled(
+                            sub_rect,
+                            sub_radius,
+                            tokens.sidebar_active.gamma_multiply(0.45 * qt_h),
+                        );
+                    }
+                    let sub_ink = if qt_open {
+                        tokens.sidebar_ink
+                    } else {
+                        crate::anim::lerp_color(
+                            tokens.sidebar_ink.gamma_multiply(0.80),
+                            tokens.sidebar_ink,
+                            qt_h,
+                        )
+                    };
+                    crate::svg_assets::paint_icon_at(
+                        ui.ctx(),
+                        &painter,
+                        egui::pos2(sub_rect.min.x + 12.0, sub_rect.center().y),
+                        12.5,
+                        crate::svg_assets::UiIcon::NavTranslator,
+                        if qt_open {
+                            tokens.accent
+                        } else {
+                            sub_ink.gamma_multiply(0.88)
+                        },
+                    );
+                    let show_chip = !compact && !cfg!(target_os = "android");
+                    let chip_left = if show_chip {
+                        let qt_shortcut = "Alt+Q";
+                        let chip_font = egui::FontId::proportional(9.5);
+                        let chip_galley =
+                            painter.layout_no_wrap(qt_shortcut.to_string(), chip_font.clone(), tokens.muted);
+                        let chip_width = chip_galley.size().x + 10.0;
+                        let chip_rect = egui::Rect::from_min_max(
+                            egui::pos2(
+                                sub_rect.right() - 8.0 - chip_width,
+                                sub_rect.center().y - 8.0,
+                            ),
+                            egui::pos2(sub_rect.right() - 8.0, sub_rect.center().y + 8.0),
+                        );
+                        painter.rect_filled(
+                            chip_rect,
+                            egui::CornerRadius::same(if tokens.glass { 5 } else { 4 }),
+                            if tokens.glass {
+                                glass_keycap_fill(tokens)
+                            } else {
+                                egui::Color32::from_white_alpha(24)
+                            },
+                        );
+                        if tokens.glass {
+                            painter.rect_stroke(
+                                chip_rect,
+                                egui::CornerRadius::same(5),
+                                glass_card_stroke(tokens),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        painter.text(
+                            chip_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            qt_shortcut,
+                            chip_font,
+                            tokens.muted,
+                        );
+                        chip_rect.left() - 4.0
+                    } else {
+                        sub_rect.right() - 8.0
+                    };
+                    let text_x = sub_rect.min.x + 23.0;
+                    let avail_text_w = (chip_left - text_x).max(20.0);
+                    let base_sz = if compact { 13.0 } else { 12.0 };
+                    let make_font = |sz: f32| {
+                        if qt_open {
+                            crate::app::semibold_font(sz, &self.data.prefs.theme)
+                        } else {
+                            egui::FontId::proportional(sz)
+                        }
+                    };
+                    let mut chosen_sz = base_sz;
+                    for &candidate in &[base_sz, 11.0, 10.5] {
+                        if candidate > base_sz {
+                            continue;
+                        }
+                        let g = painter.layout_no_wrap(
+                            qt_label.clone(),
+                            make_font(candidate),
+                            sub_ink,
+                        );
+                        chosen_sz = candidate;
+                        if g.size().x <= avail_text_w {
+                            break;
+                        }
+                    }
+                    let mut job = egui::text::LayoutJob::single_section(
+                        qt_label.clone(),
+                        egui::TextFormat {
+                            font_id: make_font(chosen_sz),
+                            color: sub_ink,
+                            ..Default::default()
+                        },
+                    );
+                    job.wrap = egui::text::TextWrapping {
+                        max_width: avail_text_w,
+                        max_rows: 1,
+                        break_anywhere: true,
+                        overflow_character: Some('…'),
+                    };
+                    let text_galley = painter.layout_job(job);
+                    let text_y = sub_rect.center().y - text_galley.size().y * 0.5;
+                    painter.galley(egui::pos2(text_x, text_y), text_galley, sub_ink);
+                    if qt_resp.clicked() {
+                        if self.sidebar_open {
+                            self.sidebar_open = false;
+                            self.gestures.suppress_clicks(0.18);
+                            self.open_quick_translator(None);
+                        } else if self.quick_translator.open {
+                            self.close_quick_translator();
+                        } else {
+                            self.open_quick_translator(None);
+                        }
+                    }
+                }
                 ui.add_space(5.0);
             }
             if let Some(sr) = selected_rect {
@@ -3792,80 +4010,6 @@ impl WordHunterApp {
                         tokens.accent,
                     ),
                 );
-            }
-            ui.add_space(4.0);
-            // Quick Translator popup action button (reachable from drawer on phones and sidebar on tablets/desktop).
-            {
-                let qt_label = self.t_or("topbar.quickTranslator", "Quick Translator");
-                let (qt_rect, qt_resp) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 38.0),
-                    egui::Sense::click(),
-                );
-                let qt_resp = qt_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                let qt_resp = if !cfg!(target_os = "android") {
-                    qt_resp.on_hover_text(format!("{qt_label} (Ctrl+Shift+M)"))
-                } else {
-                    qt_resp
-                };
-                let qt_h = crate::anim::hover_t(
-                    ui.ctx(),
-                    ui.scope_id().with("nav-quick-translator-hover"),
-                    qt_resp.hovered(),
-                );
-                let qt_fill = crate::anim::lerp_color(
-                    if tokens.glass {
-                        glass_subpanel_fill(tokens)
-                    } else {
-                        egui::Color32::from_white_alpha(14)
-                    },
-                    tokens.sidebar_active.gamma_multiply(0.65),
-                    qt_h,
-                );
-                let qt_stroke = if tokens.glass {
-                    glass_card_stroke(tokens)
-                } else {
-                    egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28))
-                };
-                let painter = ui.painter();
-                painter.rect_filled(
-                    qt_rect,
-                    egui::CornerRadius::same(if tokens.glass { 8 } else { 6 }),
-                    qt_fill,
-                );
-                painter.rect_stroke(
-                    qt_rect,
-                    egui::CornerRadius::same(if tokens.glass { 8 } else { 6 }),
-                    qt_stroke,
-                    egui::StrokeKind::Inside,
-                );
-                crate::svg_assets::paint_icon_at(
-                    ui.ctx(),
-                    painter,
-                    qt_rect.min + egui::vec2(22.0, qt_rect.height() * 0.5),
-                    16.0,
-                    crate::svg_assets::UiIcon::NavTranslator,
-                    tokens.sidebar_ink,
-                );
-                let text_clip = painter.with_clip_rect(
-                    painter.clip_rect().intersect(egui::Rect::from_min_max(
-                        egui::pos2(qt_rect.min.x + 42.0, qt_rect.min.y),
-                        egui::pos2(qt_rect.max.x - 8.0, qt_rect.max.y),
-                    )),
-                );
-                text_clip.text(
-                    qt_rect.min + egui::vec2(44.0, qt_rect.height() * 0.5),
-                    egui::Align2::LEFT_CENTER,
-                    &qt_label,
-                    crate::app::semibold_font(13.5, &self.data.prefs.theme),
-                    tokens.sidebar_ink,
-                );
-                if qt_resp.clicked() {
-                    if self.sidebar_open {
-                        self.sidebar_open = false;
-                        self.gestures.suppress_clicks(0.18);
-                    }
-                    self.open_quick_translator(None);
-                }
             }
             if !compact && footer_t > 0.002 {
                 let (words, known, learning, new_words) = self.topbar_vocab_counts();
@@ -5063,14 +5207,12 @@ impl eframe::App for WordHunterApp {
                         .replace("{n}", &words.to_string());
                     let reload_tip = self.t_or("topbar.reload", "Reload data (F5)");
                     let theme_tip = self.t_or("topbar.themeToggle", "Switch theme (Ctrl+Shift+T)");
-                    let quick_tx_tip = self.t_or(
-                        "topbar.quickTranslator",
-                        if cfg!(target_os = "android") {
-                            "Quick Translator"
-                        } else {
-                            "Quick Translator (Ctrl+Shift+M)"
-                        },
-                    );
+                    let qt_base = self.t_or("topbar.quickTranslator", "Quick Translator");
+                    let quick_tx_tip = if cfg!(target_os = "android") {
+                        qt_base
+                    } else {
+                        format!("{qt_base} (Alt+Q)")
+                    };
                     let known_tip = self.t("topbar.knownTooltip");
                     let learning_tip = self.t("topbar.learningTooltip");
                     let new_tip = self.t("topbar.newTooltip");

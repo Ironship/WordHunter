@@ -19728,16 +19728,50 @@ fn show_word_panel(
                             }
                         });
                         ui.add_space(4.0);
-                        for quality in 1..=5 {
-                            let raw = &grade_labels[(quality - 1) as usize];
-                            let meaning = raw
-                                .trim_start_matches(|c: char| c.is_ascii_digit() || c.is_whitespace() || matches!(c, '—' | '–' | '-'))
-                                .trim();
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(quality.to_string()).small().strong().color(tokens.ink));
-                                ui.label(egui::RichText::new(meaning).small().color(tokens.muted));
-                            });
-                        }
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.5;
+                            ui.spacing_mut().interact_size.y = 0.0;
+                            let num_font =
+                                crate::app::semibold_font(11.0, &app.data.prefs.theme);
+                            let text_font = egui::FontId::proportional(11.0);
+                            let wrap_w = ui.available_width().max(120.0);
+                            for quality in 1..=5 {
+                                let raw = &grade_labels[(quality - 1) as usize];
+                                let meaning = raw
+                                    .trim_start_matches(|c: char| {
+                                        c.is_ascii_digit()
+                                            || c.is_whitespace()
+                                            || matches!(c, '—' | '–' | '-')
+                                    })
+                                    .trim();
+                                let g_color = match quality {
+                                    1 | 2 => tokens.red,
+                                    3 => tokens.amber,
+                                    _ => tokens.green,
+                                };
+                                let mut job = LayoutJob::default();
+                                job.wrap.max_width = wrap_w;
+                                job.append(
+                                    &quality.to_string(),
+                                    0.0,
+                                    TextFormat {
+                                        font_id: num_font.clone(),
+                                        color: g_color,
+                                        ..Default::default()
+                                    },
+                                );
+                                job.append(
+                                    &format!(" – {meaning}"),
+                                    0.0,
+                                    TextFormat {
+                                        font_id: text_font.clone(),
+                                        color: tokens.muted,
+                                        ..Default::default()
+                                    },
+                                );
+                                ui.add(egui::Label::new(job).wrap());
+                            }
+                        });
                     }
                     ui.add_space(6.0);
                 }
