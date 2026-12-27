@@ -37,6 +37,15 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.3.5" date="2026-12-27">
+      <description>
+        <ul>
+          <li>Force genuine PP-OCRv6 execution (--force-ocr) during whole-book PDF OCR regeneration instead of reusing broken embedded PDF text layers, with automatic fallback when embedded text layers are corrupted</li>
+          <li>Strip embedded form-feed characters across OCR runner, importers, store loading, and manual edits to prevent page-to-overlay desynchronization (missing overlays and cross-column underlines), with automatic self-healing for existing books</li>
+          <li>Atomically refresh cached page images when aspect ratios change on OCR regeneration, prefer fresh PDF renders on aspect-ratio mismatch, keep stored record text synced, and increase multi-page desktop OCR timeout to 60 minutes</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.3.4" date="2026-12-27">
       <description>
         <ul>

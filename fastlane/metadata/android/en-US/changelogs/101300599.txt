@@ -1,0 +1,5 @@
+Word Hunter 1.3.5
+
+- Fix PDF OCR regeneration to always run PP-OCRv6 (--force-ocr) instead of reusing corrupted embedded PDF text layers
+- Strip embedded form-feed characters that caused page/overlay desynchronization, with automatic self-healing for existing books
+- Refresh mismatched cached page images, sync updated record text on OCR edits/regeneration, and extend desktop multi-page OCR timeout to 60 minutes
