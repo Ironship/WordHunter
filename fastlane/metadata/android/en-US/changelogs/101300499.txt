@@ -1,0 +1,6 @@
+Word Hunter 1.3.4
+
+- AI explanations: Dismiss & Regenerate buttons (Ctrl+E regenerates), editable initial prompt, 5 built-in styles + custom styles, minimal default effort, expanded model list
+- Wikipedia importer now embeds inline images with clickable italic captions
+- OCR presets (Accurate, Default, Fast) & PDF OCR regeneration for whole book or single page with quality selector
+- Offline privacy toggle switch, Quick Translator sub-tab (Alt+Q), Pocket underline controls, and full 10-language button localization

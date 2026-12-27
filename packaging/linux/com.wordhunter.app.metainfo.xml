@@ -37,6 +37,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.3.4" date="2026-12-27">
+      <description>
+        <ul>
+          <li>Add AI explanation styles (5 built-in presets + custom styles), editable initial prompt, Dismiss and Regenerate actions (Ctrl+E regenerates), minimal default reasoning effort, and expanded model picker</li>
+          <li>Embed Wikipedia and Wikinews inline photos with italic clickable captions during article import</li>
+          <li>Add OCR presets (Accurate, Default, Fast) at the top of OCR Settings and per-page or whole-book PDF OCR regeneration with selectable quality on desktop and Android</li>
+          <li>Replace one-way offline privacy button with a two-way toggle switch, move Quick Translator to an indented sub-tab with Alt+Q, make SM-2 rating legends compact, add underline controls to Pocket Reader options, and complete a full 10-language UI button i18n audit</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.3.3" date="2026-12-26">
       <description>
         <ul>
