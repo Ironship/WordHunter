@@ -3175,7 +3175,25 @@ fn refresh_cached_page_image_if_mismatched(cached_path: &Path, fresh_png_path: &
     let old_ratio = f64::from(old_w) / f64::from(old_h);
     let new_ratio = f64::from(new_w) / f64::from(new_h);
     if ((old_ratio - new_ratio).abs() / new_ratio.max(0.001)) > 0.02 {
-        let _ = std::fs::copy(fresh_png_path, cached_path);
+        // Atomic replace via sibling temp file so the UI image loader never
+        // observes a half-written PNG while regenerating in the background.
+        let tmp_name = format!(
+            ".{}.tmp.{}.png",
+            cached_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("page"),
+            std::process::id()
+        );
+        let tmp_path = cached_path.with_file_name(tmp_name);
+        if std::fs::copy(fresh_png_path, &tmp_path).is_ok() {
+            if std::fs::rename(&tmp_path, cached_path).is_err() {
+                let _ = std::fs::remove_file(cached_path);
+                if std::fs::rename(&tmp_path, cached_path).is_err() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+            }
+        }
     }
 }
 

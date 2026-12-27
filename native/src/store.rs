@@ -840,6 +840,27 @@ impl Store {
         Ok(data)
     }
 
+    /// Clear the cached pre-existing `data["text"]` for an OCR text record so
+    /// the next save writes the freshly regenerated/edited page text into the
+    /// record file instead of preserving stale pre-regeneration text.
+    pub fn invalidate_text_raw_cache(&self, id: &str, kind: &str, language: &str) {
+        let key = if kind == "book" {
+            format!("book:{language}:{id}")
+        } else {
+            format!("text:{id}")
+        };
+        if let Some(cache) = self
+            .live_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            if let Some(entry) = cache.entries.get_mut(&key) {
+                entry.raw_text = None;
+            }
+        }
+    }
+
     /// Non-blocking save: computes only changed record fingerprints in memory
     /// (< 0.2 ms in live mode, zero full-book YAML serialization on UI thread)
     /// and dispatches writes to the dedicated background writer thread.

@@ -2507,20 +2507,28 @@ fn native_text_layer_looks_corrupted(
 
     // Broken scanned-PDF invisible layers frequently fuse words across table
     // columns into single absurdly wide body-text boxes (e.g. >55% of page width
-    // at normal body-font height). Large display headings are excluded via height.
+    // at normal body-font height). Exclude large display headings (via height),
+    // long URLs, and punctuation-only horizontal rules.
     if image_width > 0 {
         let max_w = image_width as f32;
         let body_max_h = max_w * 0.04;
         let mut wide_fused = 0usize;
         for w in words {
-            if w.height < body_max_h && w.width > max_w * 0.72 {
+            if w.height >= body_max_h || w.width <= max_w * 0.55 {
+                continue;
+            }
+            if !w.text.chars().any(char::is_alphanumeric)
+                || w.text.contains("://")
+                || w.text.starts_with("www.")
+            {
+                continue;
+            }
+            if w.width > max_w * 0.72 {
                 return true;
             }
-            if w.height < body_max_h && w.width > max_w * 0.55 {
-                wide_fused += 1;
-                if wide_fused >= 2 {
-                    return true;
-                }
+            wide_fused += 1;
+            if wide_fused >= 2 {
+                return true;
             }
         }
     }

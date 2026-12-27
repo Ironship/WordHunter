@@ -2934,7 +2934,7 @@ impl WordHunterApp {
                     } => match result {
                         Ok((mut new_page, engine)) => {
                             let idx = page_1based.saturating_sub(1) as usize;
-                            let mut applied = false;
+                            let mut applied_meta: Option<(String, String)> = None;
                             if let Some(doc) = self.data.text_mut(&text_id) {
                                 let mut segments: Vec<String> = doc
                                     .content
@@ -2975,9 +2975,11 @@ impl WordHunterApp {
                                     doc.pdf_ocr_engine = engine;
                                 }
                                 doc.updated_at = crate::model::now_iso();
-                                applied = true;
+                                applied_meta = Some((doc.kind.clone(), doc.language.clone()));
                             }
-                            if applied {
+                            if let Some((doc_kind, doc_lang)) = applied_meta {
+                                self.store
+                                    .invalidate_text_raw_cache(&text_id, &doc_kind, &doc_lang);
                                 crate::views::reader::invalidate_book_images(&text_id);
                                 if self.selected_text_id.as_deref() == Some(text_id.as_str()) {
                                     self.reader.clear_selection_and_caches();
@@ -3018,7 +3020,7 @@ impl WordHunterApp {
                     } => match result {
                         Ok((new_content, mut new_pages, engine)) => {
                             let page_count = new_pages.len().max(1);
-                            let mut applied = false;
+                            let mut applied_meta: Option<(String, String)> = None;
                             if let Some(doc) = self.data.text_mut(&text_id) {
                                 for (i, page) in new_pages.iter_mut().enumerate() {
                                     page.text =
@@ -3035,9 +3037,11 @@ impl WordHunterApp {
                                     doc.pdf_ocr_engine = engine;
                                 }
                                 doc.updated_at = crate::model::now_iso();
-                                applied = true;
+                                applied_meta = Some((doc.kind.clone(), doc.language.clone()));
                             }
-                            if applied {
+                            if let Some((doc_kind, doc_lang)) = applied_meta {
+                                self.store
+                                    .invalidate_text_raw_cache(&text_id, &doc_kind, &doc_lang);
                                 crate::views::reader::invalidate_book_images(&text_id);
                                 if self.selected_text_id.as_deref() == Some(text_id.as_str()) {
                                     self.reader.clear_selection_and_caches();

@@ -4328,6 +4328,9 @@ fn persist_pdf_ocr_page_edit(
         };
     }
     doc.updated_at = crate::model::now_iso();
+    let (doc_kind, doc_lang) = (doc.kind.clone(), doc.language.clone());
+    app.store
+        .invalidate_text_raw_cache(text_id, &doc_kind, &doc_lang);
     app.reader.doc_cache = None;
     app.reader.para_layout_cache = None;
     app.save();
@@ -7656,6 +7659,9 @@ fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         };
                     }
                     doc.updated_at = crate::model::now_iso();
+                    let (doc_kind, doc_lang) = (doc.kind.clone(), doc.language.clone());
+                    app.store
+                        .invalidate_text_raw_cache(text_id, &doc_kind, &doc_lang);
                     saved = true;
                 }
             }
