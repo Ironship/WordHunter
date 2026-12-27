@@ -1847,8 +1847,9 @@ impl Drop for OcrCancelGuard {
 fn run_tesseract_pdf_import(
     path: &Path,
     lang: &str,
+    dpi: u32,
 ) -> Result<(String, Vec<PdfOcrPage>, String), String> {
-    let pages = tesseract_pdf_pages(path, lang)?;
+    let pages = tesseract_pdf_pages_with_dpi(path, lang, dpi)?;
     let text = pages
         .iter()
         .map(|page| page.text.clone())
@@ -1888,22 +1889,55 @@ fn run_tesseract_image_import(
     Ok((text, vec![page], "tesseract".to_string()))
 }
 
-/// Desktop only: prefers bundled PaddleOCR runner (`wordhunter-paddleocr`),
-/// falling back to system pdftoppm + tesseract on non-cancel errors (or trying
-/// Tesseract first when `cfg.engine == "tesseract"`).
+/// Optional per-job overrides for OCR regeneration (leave fields `None` to inherit
+/// the user's current OCR settings).
+#[derive(Clone, Debug, Default)]
+pub struct OcrRegenOverrides {
+    pub quality: Option<String>,
+    pub model_tier: Option<String>,
+    pub angle: Option<bool>,
+    pub layout: Option<bool>,
+}
+
 #[cfg(not(target_os = "android"))]
-pub fn pdf_ocr_import(
+fn effective_desktop_ocr_cfg(overrides: &OcrRegenOverrides) -> DesktopOcrRuntimeConfig {
+    let mut cfg = desktop_ocr_config();
+    if let Some(q) = overrides.quality.as_deref() {
+        cfg.quality = crate::model::normalize_ocr_quality(q).to_string();
+    }
+    if let Some(tier) = overrides.model_tier.as_deref() {
+        cfg.model_tier = crate::model::normalize_ocr_model_tier(tier).to_string();
+    }
+    if let Some(angle) = overrides.angle {
+        cfg.angle = angle;
+    }
+    if let Some(layout) = overrides.layout {
+        cfg.layout = layout;
+    }
+    cfg
+}
+
+#[cfg(not(target_os = "android"))]
+fn pdf_ocr_dpi_for_quality(quality: &str) -> u32 {
+    match crate::model::normalize_ocr_quality(quality) {
+        "fast" => 140,
+        "high" => 240,
+        _ => 180,
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn pdf_ocr_import_with_cfg(
     path: &Path,
     lang: &str,
+    cfg: &DesktopOcrRuntimeConfig,
 ) -> Result<(String, Vec<PdfOcrPage>, String), String> {
-    reset_ocr_cancel();
-    let _guard = OcrCancelGuard;
-    let cfg = desktop_ocr_config();
     let prefer_tesseract = cfg.engine == "tesseract";
+    let tess_dpi = pdf_ocr_dpi_for_quality(&cfg.quality);
     let mut primary_err: Option<String> = None;
 
     if prefer_tesseract && tesseract_available() && pdftoppm_available() {
-        match run_tesseract_pdf_import(path, lang) {
+        match run_tesseract_pdf_import(path, lang, tess_dpi) {
             Ok(result) => return Ok(result),
             Err(e) if e == "OCR cancelled." => return Err(e),
             Err(e) => primary_err = Some(e),
@@ -1911,7 +1945,7 @@ pub fn pdf_ocr_import(
     }
 
     if let Some(runner) = find_paddle_runner() {
-        match run_paddle_runner(&runner, path, 0, lang) {
+        match run_paddle_runner_with_cfg(&runner, path, 0, lang, cfg) {
             Ok(pages) => {
                 let text = pages
                     .iter()
@@ -1933,28 +1967,18 @@ pub fn pdf_ocr_import(
     }
 
     if !prefer_tesseract && tesseract_available() && pdftoppm_available() {
-        return run_tesseract_pdf_import(path, lang);
+        return run_tesseract_pdf_import(path, lang, tess_dpi);
     }
 
     Err(primary_err.unwrap_or_else(|| OCR_TOOLS_NOT_FOUND.to_string()))
 }
 
 #[cfg(not(target_os = "android"))]
-pub fn pdf_ocr_text(path: &Path, lang: &str) -> Result<String, String> {
-    pdf_ocr_import(path, lang).map(|(text, _pages, _engine)| text)
-}
-
-/// OCR a single image (JPG/PNG/WebP) to plain text plus its word-box
-/// page. Prefers PaddleOCR runner, falling back to Tesseract on non-cancel error
-/// (or trying Tesseract first when `cfg.engine == "tesseract"`).
-#[cfg(not(target_os = "android"))]
-pub fn image_ocr_import(
+fn image_ocr_import_with_cfg(
     path: &Path,
     lang: &str,
+    cfg: &DesktopOcrRuntimeConfig,
 ) -> Result<(String, Vec<PdfOcrPage>, String), String> {
-    reset_ocr_cancel();
-    let _guard = OcrCancelGuard;
-    let cfg = desktop_ocr_config();
     let prefer_tesseract = cfg.engine == "tesseract";
     let mut primary_err: Option<String> = None;
 
@@ -1967,7 +1991,7 @@ pub fn image_ocr_import(
     }
 
     if let Some(runner) = find_paddle_runner() {
-        match run_paddle_runner(&runner, path, 1, lang) {
+        match run_paddle_runner_with_cfg(&runner, path, 1, lang, cfg) {
             Ok(pages) => {
                 let text = pages
                     .iter()
@@ -1995,11 +2019,197 @@ pub fn image_ocr_import(
     Err(primary_err.unwrap_or_else(|| OCR_TOOLS_NOT_FOUND.to_string()))
 }
 
+/// Desktop only: prefers bundled PaddleOCR runner (`wordhunter-paddleocr`),
+/// falling back to system pdftoppm + tesseract on non-cancel errors (or trying
+/// Tesseract first when `cfg.engine == "tesseract"`).
+#[cfg(not(target_os = "android"))]
+pub fn pdf_ocr_import(
+    path: &Path,
+    lang: &str,
+) -> Result<(String, Vec<PdfOcrPage>, String), String> {
+    reset_ocr_cancel();
+    let _guard = OcrCancelGuard;
+    let cfg = desktop_ocr_config();
+    pdf_ocr_import_with_cfg(path, lang, &cfg)
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn pdf_ocr_text(path: &Path, lang: &str) -> Result<String, String> {
+    pdf_ocr_import(path, lang).map(|(text, _pages, _engine)| text)
+}
+
+/// OCR a single image (JPG/PNG/WebP) to plain text plus its word-box
+/// page. Prefers PaddleOCR runner, falling back to Tesseract on non-cancel error
+/// (or trying Tesseract first when `cfg.engine == "tesseract"`).
+#[cfg(not(target_os = "android"))]
+pub fn image_ocr_import(
+    path: &Path,
+    lang: &str,
+) -> Result<(String, Vec<PdfOcrPage>, String), String> {
+    reset_ocr_cancel();
+    let _guard = OcrCancelGuard;
+    let cfg = desktop_ocr_config();
+    image_ocr_import_with_cfg(path, lang, &cfg)
+}
+
 /// OCR a single image (JPG/PNG/WebP) to plain text. Desktop only; see
 /// [`pdf_ocr_text`] for the tool chain.
 #[cfg(not(target_os = "android"))]
 pub fn image_ocr_text(path: &Path, lang: &str) -> Result<String, String> {
     image_ocr_import(path, lang).map(|(text, _pages, _engine)| text)
+}
+
+/// Regenerate OCR for a single page of an already-imported PDF or image book,
+/// applying optional per-job quality / model-tier / angle / layout overrides.
+#[cfg(not(target_os = "android"))]
+pub fn pdf_ocr_single_page_with_overrides(
+    pdf_path: Option<&Path>,
+    fallback_image_path: Option<&Path>,
+    page_1based: u32,
+    lang: &str,
+    overrides: &OcrRegenOverrides,
+) -> Result<(PdfOcrPage, String), String> {
+    reset_ocr_cancel();
+    let _guard = OcrCancelGuard;
+    let cfg = effective_desktop_ocr_cfg(overrides);
+    pdf_ocr_single_page_desktop_inner(pdf_path, fallback_image_path, page_1based, lang, &cfg)
+}
+
+#[cfg(not(target_os = "android"))]
+fn pdf_ocr_single_page_desktop_inner(
+    pdf_path: Option<&Path>,
+    fallback_image_path: Option<&Path>,
+    page_1based: u32,
+    lang: &str,
+    cfg: &DesktopOcrRuntimeConfig,
+) -> Result<(PdfOcrPage, String), String> {
+    if is_ocr_cancelled() {
+        return Err("OCR cancelled.".to_string());
+    }
+    let dpi = pdf_ocr_dpi_for_quality(&cfg.quality);
+    if let Some(pdf) = pdf_path.filter(|p| p.is_file()) {
+        let pdf_str = pdf.to_string_lossy();
+        let png_bytes = render_pdf_page_png(&pdf_str, page_1based.max(1), dpi)?;
+        if is_ocr_cancelled() {
+            return Err("OCR cancelled.".to_string());
+        }
+        let tmp = TempDir::new("ocr-single-page")?;
+        let png_path = tmp.path().join("page.png");
+        std::fs::write(&png_path, &png_bytes)
+            .map_err(|e| format!("Could not write temporary page image: {e}"))?;
+        let (_text, mut pages, engine) = image_ocr_import_with_cfg(&png_path, lang, cfg)?;
+        let page = pages
+            .drain(..)
+            .next()
+            .ok_or_else(|| "OCR did not return page data".to_string())?;
+        return Ok((page, engine));
+    }
+    if let Some(img) = fallback_image_path.filter(|p| p.is_file()) {
+        let (_text, mut pages, engine) = image_ocr_import_with_cfg(img, lang, cfg)?;
+        let page = pages
+            .drain(..)
+            .next()
+            .ok_or_else(|| "OCR did not return page data".to_string())?;
+        return Ok((page, engine));
+    }
+    Err(
+        "Source PDF file and cached page image are unavailable for OCR regeneration."
+            .to_string(),
+    )
+}
+
+/// Regenerate OCR for an entire already-imported PDF or image book. Uses the
+/// original `.pdf` file when available, or falls back to cached page images on
+/// disk (synced books or photo-imported books).
+#[cfg(not(target_os = "android"))]
+pub fn pdf_ocr_regenerate_book_with_overrides(
+    pdf_path: Option<&Path>,
+    fallback_page_images: &[Option<PathBuf>],
+    lang: &str,
+    overrides: &OcrRegenOverrides,
+) -> Result<(String, Vec<PdfOcrPage>, String), String> {
+    reset_ocr_cancel();
+    let _guard = OcrCancelGuard;
+    let cfg = effective_desktop_ocr_cfg(overrides);
+    if let Some(pdf) = pdf_path.filter(|p| {
+        p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    }) {
+        return pdf_ocr_import_with_cfg(pdf, lang, &cfg);
+    }
+    if fallback_page_images
+        .iter()
+        .any(|p| p.as_deref().is_some_and(Path::is_file))
+    {
+        let mut out_pages = Vec::with_capacity(fallback_page_images.len());
+        let mut last_engine = String::new();
+        for (idx, img_opt) in fallback_page_images.iter().enumerate() {
+            if is_ocr_cancelled() {
+                return Err("OCR cancelled.".to_string());
+            }
+            if let Some(img_path) = img_opt.as_deref().filter(|p| p.is_file()) {
+                match image_ocr_import_with_cfg(img_path, lang, &cfg) {
+                    Ok((_text, mut pages, engine)) => {
+                        if let Some(page) = pages.drain(..).next() {
+                            out_pages.push(page);
+                        } else {
+                            out_pages.push(PdfOcrPage {
+                                image_name: String::new(),
+                                width: 0.0,
+                                height: 0.0,
+                                text: String::new(),
+                                corrected_text: None,
+                                words: Vec::new(),
+                                lines: Vec::new(),
+                                bounds_version: String::new(),
+                            });
+                        }
+                        last_engine = engine;
+                    }
+                    Err(e) if e == "OCR cancelled." => return Err(e),
+                    Err(e) if e.contains("did not find readable text") => {
+                        out_pages.push(PdfOcrPage {
+                            image_name: String::new(),
+                            width: 0.0,
+                            height: 0.0,
+                            text: String::new(),
+                            corrected_text: None,
+                            words: Vec::new(),
+                            lines: Vec::new(),
+                            bounds_version: String::new(),
+                        });
+                    }
+                    Err(e) => return Err(format!("Page {}: {e}", idx + 1)),
+                }
+            } else {
+                out_pages.push(PdfOcrPage {
+                    image_name: String::new(),
+                    width: 0.0,
+                    height: 0.0,
+                    text: String::new(),
+                    corrected_text: None,
+                    words: Vec::new(),
+                    lines: Vec::new(),
+                    bounds_version: String::new(),
+                });
+            }
+        }
+        let full_text = out_pages
+            .iter()
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>()
+            .join(PDF_PAGE_SEPARATOR);
+        if full_text.trim().is_empty() {
+            return Err("OCR did not find readable text in this book".to_string());
+        }
+        return Ok((full_text, out_pages, last_engine));
+    }
+    Err(
+        "Source PDF file and cached page images are unavailable for OCR regeneration."
+            .to_string(),
+    )
 }
 
 /// On-device Android PDF OCR via `PdfRenderer` + MNN PP-OCRv5 Mobile FP16.
@@ -2034,6 +2244,128 @@ pub fn image_ocr_import(
 #[cfg(target_os = "android")]
 pub fn image_ocr_text(path: &Path, lang: &str) -> Result<String, String> {
     image_ocr_import(path, lang).map(|(text, _pages, _engine)| text)
+}
+
+/// Regenerate OCR for a single page of an already-imported PDF or image book on Android.
+#[cfg(target_os = "android")]
+pub fn pdf_ocr_single_page_with_overrides(
+    pdf_path: Option<&Path>,
+    fallback_image_path: Option<&Path>,
+    page_1based: u32,
+    lang: &str,
+    overrides: &OcrRegenOverrides,
+) -> Result<(PdfOcrPage, String), String> {
+    reset_ocr_cancel();
+    let _guard = OcrCancelGuard;
+    crate::android_ocr::pdf_ocr_single_page_android_with_options(
+        pdf_path,
+        fallback_image_path,
+        page_1based,
+        lang,
+        overrides.quality.as_deref(),
+        overrides.model_tier.as_deref(),
+    )
+}
+
+/// Regenerate OCR for an entire already-imported PDF or image book on Android.
+#[cfg(target_os = "android")]
+pub fn pdf_ocr_regenerate_book_with_overrides(
+    pdf_path: Option<&Path>,
+    fallback_page_images: &[Option<std::path::PathBuf>],
+    lang: &str,
+    overrides: &OcrRegenOverrides,
+) -> Result<(String, Vec<PdfOcrPage>, String), String> {
+    reset_ocr_cancel();
+    let _guard = OcrCancelGuard;
+    if let Some(pdf) = pdf_path.filter(|p| {
+        p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    }) {
+        return crate::android_ocr::pdf_ocr_import_android_with_options(
+            pdf,
+            lang,
+            overrides.quality.as_deref(),
+            overrides.model_tier.as_deref(),
+        );
+    }
+    if fallback_page_images
+        .iter()
+        .any(|p| p.as_deref().is_some_and(Path::is_file))
+    {
+        let mut out_pages = Vec::with_capacity(fallback_page_images.len());
+        let mut last_engine = String::new();
+        for (idx, img_opt) in fallback_page_images.iter().enumerate() {
+            if is_ocr_cancelled() {
+                return Err("OCR cancelled.".to_string());
+            }
+            if let Some(img_path) = img_opt.as_deref().filter(|p| p.is_file()) {
+                match crate::android_ocr::image_ocr_import_android_with_options(
+                    img_path,
+                    lang,
+                    overrides.quality.as_deref(),
+                    overrides.model_tier.as_deref(),
+                ) {
+                    Ok((_text, mut pages, engine)) => {
+                        if let Some(page) = pages.drain(..).next() {
+                            out_pages.push(page);
+                        } else {
+                            out_pages.push(PdfOcrPage {
+                                image_name: String::new(),
+                                width: 0.0,
+                                height: 0.0,
+                                text: String::new(),
+                                corrected_text: None,
+                                words: Vec::new(),
+                                lines: Vec::new(),
+                                bounds_version: String::new(),
+                            });
+                        }
+                        last_engine = engine;
+                    }
+                    Err(e) if e == "OCR cancelled." => return Err(e),
+                    Err(e) if e.contains("did not find readable text") => {
+                        out_pages.push(PdfOcrPage {
+                            image_name: String::new(),
+                            width: 0.0,
+                            height: 0.0,
+                            text: String::new(),
+                            corrected_text: None,
+                            words: Vec::new(),
+                            lines: Vec::new(),
+                            bounds_version: String::new(),
+                        });
+                    }
+                    Err(e) => return Err(format!("Page {}: {e}", idx + 1)),
+                }
+            } else {
+                out_pages.push(PdfOcrPage {
+                    image_name: String::new(),
+                    width: 0.0,
+                    height: 0.0,
+                    text: String::new(),
+                    corrected_text: None,
+                    words: Vec::new(),
+                    lines: Vec::new(),
+                    bounds_version: String::new(),
+                });
+            }
+        }
+        let full_text = out_pages
+            .iter()
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>()
+            .join(PDF_PAGE_SEPARATOR);
+        if full_text.trim().is_empty() {
+            return Err("OCR did not find readable text in this book".to_string());
+        }
+        return Ok((full_text, out_pages, last_engine));
+    }
+    Err(
+        "Source PDF file and cached page images are unavailable for OCR regeneration."
+            .to_string(),
+    )
 }
 
 /// Render one PDF page (`page_1based`) to PNG bytes at `dpi`.
@@ -2438,9 +2770,13 @@ fn tesseract_once(
 }
 
 #[cfg(not(target_os = "android"))]
-fn tesseract_pdf_pages(path: &Path, lang: &str) -> Result<Vec<PdfOcrPage>, String> {
+fn tesseract_pdf_pages_with_dpi(
+    path: &Path,
+    lang: &str,
+    dpi: u32,
+) -> Result<Vec<PdfOcrPage>, String> {
     let tmp = TempDir::new("ocr-pdf")?;
-    tesseract_pdf_pages_inner(path, tmp.path(), lang)
+    tesseract_pdf_pages_inner(path, tmp.path(), lang, dpi)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -2448,13 +2784,14 @@ fn tesseract_pdf_pages_inner(
     path: &Path,
     tmp: &Path,
     lang: &str,
+    dpi: u32,
 ) -> Result<Vec<PdfOcrPage>, String> {
     let prefix = tmp.join("page");
     let mut command = Command::new(pdftoppm_bin());
     command
         .arg("-png")
         .arg("-r")
-        .arg("200")
+        .arg(dpi.to_string())
         .arg("-l")
         .arg(MAX_OCR_PAGES.to_string())
         .arg("--")
@@ -2785,11 +3122,12 @@ fn paddle_models_dir(runner: &Path) -> Option<PathBuf> {
 /// Tries `--device auto` first and retries on the CPU like production does
 /// (without production's job deadlines/cancellation).
 #[cfg(not(target_os = "android"))]
-fn run_paddle_runner(
+fn run_paddle_runner_with_cfg(
     runner: &Path,
     input: &Path,
     max_pages: u64,
     lang: &str,
+    cfg: &DesktopOcrRuntimeConfig,
 ) -> Result<Vec<PdfOcrPage>, String> {
     let tmp = TempDir::new("paddleocr")?;
     let capped_pages = if max_pages == 0 {
@@ -2797,7 +3135,7 @@ fn run_paddle_runner(
     } else {
         max_pages.min(MAX_OCR_PAGES as u64)
     };
-    run_paddle_runner_inner(runner, input, capped_pages, lang, tmp.path())
+    run_paddle_runner_inner(runner, input, capped_pages, lang, tmp.path(), cfg)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -2879,6 +3217,7 @@ fn run_paddle_runner_inner(
     max_pages: u64,
     lang: &str,
     tmp: &Path,
+    cfg: &DesktopOcrRuntimeConfig,
 ) -> Result<Vec<PdfOcrPage>, String> {
     let pages_dir = tmp.join("pages");
     std::fs::create_dir_all(&pages_dir).map_err(|e| e.to_string())?;
@@ -2886,7 +3225,6 @@ fn run_paddle_runner_inner(
     let runner_lang = paddle_runner_lang(&ocr_lang_base(lang));
     let models_dir = paddle_models_dir(runner);
     let extra_models_dir = crate::store::desktop_ocr_models_dir().ok();
-    let cfg = desktop_ocr_config();
 
     let (render_width, ocr_max_side) = match cfg.quality.as_str() {
         "fast" => (1280, 1280),

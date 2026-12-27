@@ -1217,10 +1217,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 .add_enabled(
                     !bg_busy,
                     egui::Button::new(
-                        egui::RichText::new("Export production ZIP")
-                            .strong()
-                            .font(crate::app::heading_font(13.0, &app.data.prefs.theme))
-                            .color(tokens.accent_ink),
+                        egui::RichText::new(tr(
+                            app,
+                            "transfer.exportProductionZip",
+                            "Export production ZIP",
+                        ))
+                        .strong()
+                        .font(crate::app::heading_font(13.0, &app.data.prefs.theme))
+                        .color(tokens.accent_ink),
                     )
                     .fill(tokens.accent),
                 )
@@ -1231,7 +1235,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             if ui
                 .add_enabled(
                     !bg_busy,
-                    egui::Button::new("Import production ZIP").fill(tokens.panel_strong),
+                    egui::Button::new(tr(
+                        app,
+                        "transfer.importProductionZip",
+                        "Import production ZIP",
+                    ))
+                    .fill(tokens.panel_strong),
                 )
                 .clicked()
             {
@@ -1529,7 +1538,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             if ui
                 .add_enabled(
                     !bg_busy,
-                    egui::Button::new("Export profile YAML").fill(tokens.panel_strong),
+                    egui::Button::new(tr(
+                        app,
+                        "transfer.exportProfileYaml",
+                        "Export profile YAML",
+                    ))
+                    .fill(tokens.panel_strong),
                 )
                 .clicked()
             {
@@ -1900,9 +1914,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .add_enabled(
                             !bg_busy && app.load_error.is_none(),
                             egui::Button::new(
-                                egui::RichText::new("Backup & clear words")
-                                    .strong()
-                                    .color(tokens.accent_ink),
+                                egui::RichText::new(tr(
+                                    app,
+                                    "transfer.backupClearWords",
+                                    "Backup & clear words",
+                                ))
+                                .strong()
+                                .color(tokens.accent_ink),
                             )
                             .fill(tokens.red),
                         )
@@ -1958,9 +1976,13 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .add_enabled(
                             !bg_busy && app.load_error.is_none(),
                             egui::Button::new(
-                                egui::RichText::new("Backup & clear library")
-                                    .strong()
-                                    .color(tokens.accent_ink),
+                                egui::RichText::new(tr(
+                                    app,
+                                    "transfer.backupClearLibrary",
+                                    "Backup & clear library",
+                                ))
+                                .strong()
+                                .color(tokens.accent_ink),
                             )
                             .fill(tokens.red),
                         )
@@ -2004,17 +2026,25 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             ui.add_space(4.0);
             if armed_now == Some(PendingClear::Everything) {
                 ui.label(
-                    egui::RichText::new("Delete ALL local words and books across every language?")
-                        .color(tokens.red),
+                    egui::RichText::new(tr(
+                        app,
+                        "transfer.confirmClearEverything",
+                        "Delete ALL local words and books across every language?",
+                    ))
+                    .color(tokens.red),
                 );
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
                             !bg_busy && app.load_error.is_none(),
                             egui::Button::new(
-                                egui::RichText::new("Backup & wipe everything")
-                                    .strong()
-                                    .color(tokens.accent_ink),
+                                egui::RichText::new(tr(
+                                    app,
+                                    "transfer.backupWipeEverything",
+                                    "Backup & wipe everything",
+                                ))
+                                .strong()
+                                .color(tokens.accent_ink),
                             )
                             .fill(tokens.red),
                         )

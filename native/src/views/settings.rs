@@ -432,6 +432,113 @@ fn ai_delete_armed_profile_id() -> &'static Mutex<Option<String>> {
     ARMED.get_or_init(|| Mutex::new(None))
 }
 
+fn ai_style_name_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+fn ai_style_prompt_draft() -> &'static Mutex<Option<String>> {
+    static DRAFT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    DRAFT.get_or_init(|| Mutex::new(None))
+}
+
+fn ai_style_delete_armed_id() -> &'static Mutex<Option<String>> {
+    static ARMED: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    ARMED.get_or_init(|| Mutex::new(None))
+}
+
+fn clear_ai_style_drafts() {
+    *ai_style_name_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *ai_style_prompt_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *ai_style_delete_armed_id().lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn ai_style_display_name(app: &WordHunterApp, style: &crate::model::AiExplanationStyle) -> String {
+    if !style.name.trim().is_empty() {
+        return style.name.trim().to_string();
+    }
+    match style.id.as_str() {
+        "balanced" => tr(app, "settings.aiStyleBalanced", "Standard"),
+        "grammar" => tr(app, "settings.aiStyleGrammar", "Grammar"),
+        "etymology" => tr(app, "settings.aiStyleEtymology", "Etymology & trivia"),
+        "usage" => tr(app, "settings.aiStyleUsage", "Examples & usage"),
+        "brief" => tr(app, "settings.aiStyleBrief", "Short & simple"),
+        _ => tr(app, "settings.aiStyleCustom", "Custom style"),
+    }
+}
+
+fn commit_active_ai_style_drafts(app: &mut WordHunterApp) {
+    let idx = app.data.prefs.ensure_ai_explanation_styles();
+    let draft_name = ai_style_name_draft()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let draft_prompt = ai_style_prompt_draft()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let cur_style = app.data.prefs.ai_explanation_styles[idx].clone();
+    let localized_builtin = ai_style_display_name(
+        app,
+        &crate::model::AiExplanationStyle {
+            id: cur_style.id.clone(),
+            name: String::new(),
+            prompt: String::new(),
+            builtin: cur_style.builtin,
+        },
+    );
+    let prompt = draft_prompt.unwrap_or(cur_style.prompt);
+    let raw_name = draft_name.unwrap_or(cur_style.name);
+    let trimmed_name = raw_name.trim().to_string();
+    let stored_name = if cur_style.builtin && (trimmed_name.is_empty() || trimmed_name == localized_builtin) {
+        String::new()
+    } else {
+        trimmed_name
+    };
+    let s = &mut app.data.prefs.ai_explanation_styles[idx];
+    s.name = stored_name;
+    s.prompt = prompt;
+}
+
+/// Animated sliding pill toggle switch for binary settings.
+fn toggle_switch(ui: &mut egui::Ui, tokens: &ThemeTokens, on: &mut bool) -> egui::Response {
+    let desired_size = egui::vec2(44.0, 24.0);
+    let (rect, mut response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
+        let radius = rect.height() * 0.5;
+        let off_fill = if tokens.glass {
+            crate::app::glass_control_fill(tokens, response.hovered(), false)
+        } else {
+            tokens.panel_strong
+        };
+        let track_fill = crate::anim::lerp_color(off_fill, tokens.accent, how_on);
+        let track_stroke = if *on {
+            egui::Stroke::new(1.0, tokens.accent)
+        } else {
+            crate::app::glass_control_stroke(tokens, response.hovered(), false)
+        };
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(radius.round() as u8), track_fill);
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::same(radius.round() as u8),
+            track_stroke,
+            egui::StrokeKind::Inside,
+        );
+        let knob_r = radius - 3.0;
+        let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        let knob_color = if *on { tokens.accent_ink } else { tokens.ink };
+        ui.painter()
+            .circle_filled(egui::pos2(knob_x, rect.center().y), knob_r, knob_color);
+    }
+    response
+}
+
 fn clear_ai_profile_drafts() {
     *ai_profile_name_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
     *ai_endpoint_draft().lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -3964,10 +4071,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             {
                                                 ai_save_enter = true;
                                             }
-                                            if ui
-                                                .button(if show_key { "Hide" } else { "Show" })
-                                                .clicked()
-                                            {
+                                            let show_lbl = if show_key {
+                                                app.t("vocab.reviewHide")
+                                            } else {
+                                                app.t("vocab.reviewShow")
+                                            };
+                                            if ui.button(show_lbl).clicked() {
                                                 show_key = !show_key;
                                                 ui.ctx().data_mut(|d| d.insert_temp(show_id, show_key));
                                             }
@@ -4043,6 +4152,403 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         app.save();
                                         app.set_status(app.t("settings.aiSaved"));
                                     }
+                                }
+                            });
+                        });
+
+                    ui.add_space(10.0);
+                    // --- AI explanation styles & editable initial prompt ---
+                    let mut active_style_idx = app.data.prefs.ensure_ai_explanation_styles();
+                    let mut active_style_id =
+                        app.data.prefs.ai_explanation_styles[active_style_idx].id.clone();
+                    muted_note(
+                        ui,
+                        tokens,
+                        tr(
+                            app,
+                            "settings.aiStylesTitle",
+                            "Explanation style & initial prompt",
+                        ),
+                    );
+                    ui.add_space(2.0);
+                    let styles_snapshot = app.data.prefs.ai_explanation_styles.clone();
+                    let new_style_tip = tr(app, "settings.aiStyleNew", "New style");
+                    let default_style_name_fmt =
+                        tr(app, "settings.aiStyleDefaultName", "Style {n}");
+                    let mut style_tab_to_select: Option<String> = None;
+                    let mut create_new_style = false;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        for s in &styles_snapshot {
+                            let is_active = s.id == active_style_id;
+                            let disp_name = truncate_chars(&ai_style_display_name(app, s), 26);
+                            let label_text = if is_active {
+                                egui::RichText::new(disp_name)
+                                    .font(crate::app::semibold_font(12.5, tokens.name))
+                                    .color(tokens.ink)
+                            } else {
+                                egui::RichText::new(disp_name)
+                                    .size(12.5)
+                                    .color(tokens.muted)
+                            };
+                            let fill = if is_active {
+                                tokens.accent.gamma_multiply(0.22)
+                            } else {
+                                crate::app::glass_control_fill(&tokens, false, false)
+                            };
+                            let stroke = if is_active {
+                                egui::Stroke::new(1.2, tokens.accent)
+                            } else {
+                                crate::app::glass_control_stroke(&tokens, false, false)
+                            };
+                            let resp = ui
+                                .add(
+                                    egui::Button::new(label_text)
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(egui::CornerRadius::same(8))
+                                        .min_size(egui::vec2(0.0, 28.0)),
+                                )
+                                .on_hover_text(truncate_chars(s.prompt.trim(), 160))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.clicked() && !is_active {
+                                style_tab_to_select = Some(s.id.clone());
+                            }
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("+")
+                                        .font(crate::app::semibold_font(14.0, tokens.name))
+                                        .color(tokens.ink),
+                                )
+                                .fill(crate::app::glass_control_fill(&tokens, false, false))
+                                .stroke(crate::app::glass_control_stroke(&tokens, false, false))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .min_size(egui::vec2(28.0, 28.0)),
+                            )
+                            .on_hover_text(&new_style_tip)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            create_new_style = true;
+                        }
+                    });
+                    if let Some(target_id) = style_tab_to_select {
+                        commit_active_ai_style_drafts(app);
+                        if app.data.prefs.select_ai_explanation_style(&target_id) {
+                            clear_ai_style_drafts();
+                            app.save();
+                            active_style_idx = app.data.prefs.ensure_ai_explanation_styles();
+                            active_style_id =
+                                app.data.prefs.ai_explanation_styles[active_style_idx].id.clone();
+                            let sw_name = ai_style_display_name(
+                                app,
+                                &app.data.prefs.ai_explanation_styles[active_style_idx],
+                            );
+                            app.set_status(
+                                tr(
+                                    app,
+                                    "settings.aiStyleSwitched",
+                                    "Active AI style: {name}",
+                                )
+                                .replace("{name}", &sw_name),
+                            );
+                        }
+                    } else if create_new_style {
+                        commit_active_ai_style_drafts(app);
+                        let custom_count = app
+                            .data
+                            .prefs
+                            .ai_explanation_styles
+                            .iter()
+                            .filter(|s| !s.builtin)
+                            .count()
+                            + 1;
+                        let base_name =
+                            default_style_name_fmt.replace("{n}", &custom_count.to_string());
+                        active_style_idx =
+                            app.data.prefs.add_ai_explanation_style(base_name, String::new());
+                        active_style_id =
+                            app.data.prefs.ai_explanation_styles[active_style_idx].id.clone();
+                        let cr_name = ai_style_display_name(
+                            app,
+                            &app.data.prefs.ai_explanation_styles[active_style_idx],
+                        );
+                        clear_ai_style_drafts();
+                        app.save();
+                        app.set_status(
+                            tr(app, "settings.aiStyleCreated", "Created AI style: {name}")
+                                .replace("{name}", &cr_name),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(crate::app::glass_input_fill(&tokens))
+                        .stroke(crate::app::glass_card_stroke(&tokens))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.push_id(("ai-style-body", active_style_id.as_str()), |ui| {
+                                let cur_style =
+                                    app.data.prefs.ai_explanation_styles[active_style_idx].clone();
+                                let cur_display_name = ai_style_display_name(app, &cur_style);
+                                let default_prompt_for_id =
+                                    crate::model::default_ai_explanation_style_prompt(&cur_style.id);
+                                let mut style_name_typed = String::new();
+                                let mut style_prompt_typed = String::new();
+                                let mut dup_style_clicked = false;
+                                let mut del_style_clicked = false;
+                                let mut reset_style_clicked = false;
+                                let mut save_style_clicked = false;
+
+                                stacked_row(
+                                    ui,
+                                    tokens,
+                                    &tr(app, "settings.aiStyleName", "Style name"),
+                                    |ui| {
+                                        let armed = ai_style_delete_armed_id()
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .as_deref()
+                                            == Some(active_style_id.as_str());
+                                        let mut draft = ai_style_name_draft()
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let buf = draft
+                                            .get_or_insert_with(|| cur_display_name.clone());
+                                        ui.horizontal_wrapped(|ui| {
+                                            let reserve = 240.0;
+                                            let field_w = (ui.available_width() - reserve)
+                                                .clamp(140.0, 280.0)
+                                                .min(ui.available_width().max(120.0));
+                                            ui.add(
+                                                egui::TextEdit::singleline(buf)
+                                                    .id(egui::Id::unique((
+                                                        "settings-ai-style-name",
+                                                        active_style_id.as_str(),
+                                                    )))
+                                                    .desired_width(field_w)
+                                                    .hint_text(tr(
+                                                        app,
+                                                        "settings.aiStyleNamePlaceholder",
+                                                        "e.g. Grammar focus, Etymology",
+                                                    )),
+                                            );
+                                            style_name_typed = buf.clone();
+                                            if ui
+                                                .button(tr(
+                                                    app,
+                                                    "settings.aiProfileDuplicate",
+                                                    "Duplicate",
+                                                ))
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                dup_style_clicked = true;
+                                            }
+                                            if cur_style.builtin {
+                                                let modified = !cur_style.name.trim().is_empty()
+                                                    || default_prompt_for_id.is_some_and(|dp| {
+                                                        cur_style.prompt.trim() != dp.trim()
+                                                    });
+                                                if ui
+                                                    .add_enabled(
+                                                        modified,
+                                                        egui::Button::new(tr(
+                                                            app,
+                                                            "settings.aiStyleReset",
+                                                            "Reset default",
+                                                        )),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    reset_style_clicked = true;
+                                                }
+                                            } else {
+                                                let del_btn = if armed {
+                                                    egui::Button::new(
+                                                        egui::RichText::new(tr(
+                                                            app,
+                                                            "settings.aiProfileDeleteConfirm",
+                                                            "Confirm delete",
+                                                        ))
+                                                        .color(tokens.red),
+                                                    )
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0,
+                                                        tokens.red.gamma_multiply(0.75),
+                                                    ))
+                                                } else {
+                                                    egui::Button::new(tr(
+                                                        app,
+                                                        "settings.aiProfileDelete",
+                                                        "Delete",
+                                                    ))
+                                                };
+                                                if ui
+                                                    .add(del_btn)
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    del_style_clicked = true;
+                                                }
+                                            }
+                                        });
+                                        drop(draft);
+                                    },
+                                );
+
+                                stacked_row(
+                                    ui,
+                                    tokens,
+                                    &tr(app, "settings.aiInitialPrompt", "Initial prompt"),
+                                    |ui| {
+                                        let mut draft = ai_style_prompt_draft()
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let buf = draft
+                                            .get_or_insert_with(|| cur_style.prompt.clone());
+                                        ui.add(
+                                            egui::TextEdit::multiline(buf)
+                                                .id(egui::Id::unique((
+                                                    "settings-ai-style-prompt",
+                                                    active_style_id.as_str(),
+                                                )))
+                                                .desired_rows(4)
+                                                .desired_width(ui.available_width())
+                                                .hint_text(tr(
+                                                    app,
+                                                    "settings.aiInitialPromptPlaceholder",
+                                                    "Paste instructions for the AI explainer (optional placeholders: {word}, {context}, {language}, {reply_lang})…",
+                                                )),
+                                        );
+                                        style_prompt_typed = buf.clone();
+                                        drop(draft);
+                                    },
+                                );
+                                muted_note(
+                                    ui,
+                                    tokens,
+                                    tr(
+                                        app,
+                                        "settings.aiInitialPromptHint",
+                                        "Optional placeholders: {word}, {context}, {language}, {reply_lang}. Plain instructions work without placeholders too.",
+                                    ),
+                                );
+                                ui.add_space(6.0);
+                                if ui
+                                    .button(app.t("editBook.save"))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    save_style_clicked = true;
+                                }
+
+                                if dup_style_clicked {
+                                    commit_active_ai_style_drafts(app);
+                                    let src_idx = app.data.prefs.ensure_ai_explanation_styles();
+                                    let src = app.data.prefs.ai_explanation_styles[src_idx].clone();
+                                    let src_name = ai_style_display_name(app, &src);
+                                    let new_idx = app.data.prefs.add_ai_explanation_style(
+                                        format!("{src_name} 2"),
+                                        src.prompt,
+                                    );
+                                    let new_name = ai_style_display_name(
+                                        app,
+                                        &app.data.prefs.ai_explanation_styles[new_idx],
+                                    );
+                                    clear_ai_style_drafts();
+                                    app.save();
+                                    app.set_status(
+                                        tr(
+                                            app,
+                                            "settings.aiStyleCreated",
+                                            "Created AI style: {name}",
+                                        )
+                                        .replace("{name}", &new_name),
+                                    );
+                                    ui.ctx().request_repaint();
+                                } else if reset_style_clicked {
+                                    if app
+                                        .data
+                                        .prefs
+                                        .reset_ai_explanation_style_to_default(&active_style_id)
+                                    {
+                                        clear_ai_style_drafts();
+                                        app.save();
+                                        app.set_status(tr(
+                                            app,
+                                            "settings.aiStyleResetDone",
+                                            "Restored default prompt.",
+                                        ));
+                                        ui.ctx().request_repaint();
+                                    }
+                                } else if del_style_clicked {
+                                    let is_blank = cur_style.prompt.trim().is_empty();
+                                    let mut armed_guard = ai_style_delete_armed_id()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if is_blank
+                                        || armed_guard.as_deref()
+                                            == Some(active_style_id.as_str())
+                                    {
+                                        *armed_guard = None;
+                                        drop(armed_guard);
+                                        if app
+                                            .data
+                                            .prefs
+                                            .delete_ai_explanation_style(&active_style_id)
+                                        {
+                                            clear_ai_style_drafts();
+                                            app.save();
+                                            app.set_status(
+                                                tr(
+                                                    app,
+                                                    "settings.aiStyleDeleted",
+                                                    "Deleted AI style: {name}",
+                                                )
+                                                .replace("{name}", &cur_display_name),
+                                            );
+                                            ui.ctx().request_repaint();
+                                        }
+                                    } else {
+                                        *armed_guard = Some(active_style_id.clone());
+                                    }
+                                } else if save_style_clicked {
+                                    let idx = app.data.prefs.ensure_ai_explanation_styles();
+                                    let localized_default = ai_style_display_name(
+                                        app,
+                                        &crate::model::AiExplanationStyle {
+                                            id: cur_style.id.clone(),
+                                            name: String::new(),
+                                            prompt: String::new(),
+                                            builtin: cur_style.builtin,
+                                        },
+                                    );
+                                    let trimmed = style_name_typed.trim().to_string();
+                                    let stored_name = if cur_style.builtin
+                                        && (trimmed.is_empty() || trimmed == localized_default)
+                                    {
+                                        String::new()
+                                    } else if trimmed.is_empty() {
+                                        cur_display_name
+                                    } else {
+                                        trimmed
+                                    };
+                                    let s = &mut app.data.prefs.ai_explanation_styles[idx];
+                                    s.name = stored_name;
+                                    s.prompt = style_prompt_typed;
+                                    clear_ai_style_drafts();
+                                    app.save();
+                                    app.set_status(tr(
+                                        app,
+                                        "settings.aiStyleSaved",
+                                        "AI explanation style saved.",
+                                    ));
                                 }
                             });
                         });
@@ -4549,7 +5055,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 tx_save_enter = true;
                             }
-                            if ui.button(if show_key { "Hide" } else { "Show" }).clicked() {
+                            let show_lbl = if show_key {
+                                app.t("vocab.reviewHide")
+                            } else {
+                                app.t("vocab.reviewShow")
+                            };
+                            if ui.button(show_lbl).clicked() {
                                 show_key = !show_key;
                                 ui.ctx().data_mut(|d| d.insert_temp(show_id, show_key));
                             }
@@ -4750,12 +5261,36 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     label_row(
                         ui,
                         tokens,
-                        &tr(app, "privacy.offlineChoice", "Offline-only mode"),
+                        &tr(
+                            app,
+                            "settings.privacyOfflinePreset",
+                            "Offline privacy mode",
+                        ),
                         |ui| {
                             let mut off = app.data.prefs.offline_only;
-                            if ui.checkbox(&mut off, "").changed() {
+                            if toggle_switch(ui, &tokens, &mut off).changed() {
                                 app.data.prefs.offline_only = off;
                                 app.data.prefs.privacy_choice_made = true;
+                                if off {
+                                    app.data.prefs.auto_translate_words = false;
+                                    app.data.prefs.use_edge_tts = false;
+                                    app.data.prefs.tts_engine = "system".to_string();
+                                    app.data.prefs.auto_tts_on_word_focus = false;
+                                    app.data.prefs.auto_tts_on_flashcard_open = false;
+                                    app.data.prefs.ai_explanation_auto_trigger = false;
+                                    app.data.prefs.disable_update_check = true;
+                                } else {
+                                    app.data.prefs.auto_translate_words = true;
+                                    app.data.prefs.use_edge_tts = true;
+                                    if app.data.prefs.tts_engine == "system"
+                                        && !cfg!(target_os = "android")
+                                    {
+                                        app.data.prefs.tts_engine = "edge".to_string();
+                                    }
+                                    app.data.prefs.auto_tts_on_word_focus = true;
+                                    app.data.prefs.auto_tts_on_flashcard_open = true;
+                                    app.data.prefs.disable_update_check = false;
+                                }
                                 crate::app::sync_ocr_runtime_prefs(&app.data.prefs);
                                 app.save();
                                 app.set_status(if off {
@@ -4770,28 +5305,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             }
                         },
                     );
-                    ui.add_space(4.0);
-                    if ui
-                        .button(tr(
+                    muted_note(
+                        ui,
+                        tokens,
+                        tr(
                             app,
-                            "settings.privacyOfflinePreset",
-                            "Apply offline privacy preset",
-                        ))
-                        .clicked()
-                    {
-                        app.data.prefs.auto_translate_words = false;
-                        app.data.prefs.offline_only = true;
-                        app.data.prefs.use_edge_tts = false;
-                        app.data.prefs.tts_engine = "system".to_string();
-                        app.data.prefs.auto_tts_on_word_focus = false;
-                        app.data.prefs.auto_tts_on_flashcard_open = false;
-                        app.data.prefs.ai_explanation_auto_trigger = false;
-                        app.data.prefs.disable_update_check = true;
-                        app.data.prefs.privacy_choice_made = true;
-                        crate::app::sync_ocr_runtime_prefs(&app.data.prefs);
-                        app.save();
-                        app.set_status(app.privacy_offline_applied_msg());
-                    }
+                            "settings.privacyOfflineToggleHint",
+                            "When enabled, disables automatic online translation, Edge TTS, automatic speech, AI auto-explanations, and update checks. Turn off to restore online features.",
+                        ),
+                    );
                 },
             );
 
@@ -4903,6 +5425,152 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let pack_busy = dl_active_id.is_some() || del_busy;
                     if pack_busy || gpu_probing {
                         ui.ctx().request_repaint_after_secs(0.2);
+                    }
+
+                    // Quick OCR presets at top of section: Accurate / Default / Fast
+                    {
+                        let cur_tier_p =
+                            crate::model::normalize_ocr_model_tier(&app.data.prefs.ocr_model_tier);
+                        let cur_quality_p =
+                            crate::model::normalize_ocr_quality(&app.data.prefs.ocr_quality);
+                        let cur_engine_p =
+                            crate::model::normalize_ocr_engine(&app.data.prefs.ocr_engine);
+                        let is_accurate = cur_tier_p == "medium"
+                            && cur_quality_p == "high"
+                            && cur_engine_p == "auto"
+                            && app.data.prefs.ocr_angle
+                            && app.data.prefs.ocr_layout;
+                        let is_default = cur_tier_p != "medium"
+                            && cur_quality_p == "balanced"
+                            && cur_engine_p == "auto"
+                            && !app.data.prefs.ocr_angle
+                            && !app.data.prefs.ocr_layout;
+                        let is_fast = cur_tier_p != "medium"
+                            && cur_quality_p == "fast"
+                            && cur_engine_p == "auto"
+                            && !app.data.prefs.ocr_angle
+                            && !app.data.prefs.ocr_layout;
+
+                        let presets: [(&str, bool, String, String); 3] = [
+                            (
+                                "accurate",
+                                is_accurate,
+                                tr(app, "settings.ocrPresetAccurate", "Accurate"),
+                                tr(
+                                    app,
+                                    "settings.ocrPresetAccurateDesc",
+                                    "PP-OCRv6 Medium, high resolution, line rotation correction & PP-DocLayoutV4.",
+                                ),
+                            ),
+                            (
+                                "default",
+                                is_default,
+                                tr(app, "settings.ocrPresetDefault", "Default"),
+                                tr(
+                                    app,
+                                    "settings.ocrPresetDefaultDesc",
+                                    "Balanced speed and accuracy (PP-OCRv6 Small, balanced resolution).",
+                                ),
+                            ),
+                            (
+                                "fast",
+                                is_fast,
+                                tr(app, "settings.ocrPresetFast", "Fast"),
+                                tr(
+                                    app,
+                                    "settings.ocrPresetFastDesc",
+                                    "Lightest and fastest mode (PP-OCRv6 Small, fast resolution, minimal extra passes).",
+                                ),
+                            ),
+                        ];
+
+                        ui.label(
+                            egui::RichText::new(tr(
+                                app,
+                                "settings.ocrPresetLabel",
+                                "OCR preset",
+                            ))
+                            .strong()
+                            .color(tokens.ink),
+                        );
+                        ui.add_space(4.0);
+                        let mut picked_preset: Option<(&str, String)> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                            for (code, active, label, desc) in &presets {
+                                let fill = if *active {
+                                    tokens.accent.gamma_multiply(0.22)
+                                } else {
+                                    crate::app::glass_control_fill(&tokens, false, false)
+                                };
+                                let stroke = if *active {
+                                    egui::Stroke::new(1.2, tokens.accent)
+                                } else {
+                                    crate::app::glass_control_stroke(&tokens, false, false)
+                                };
+                                let text_col = tokens.ink;
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(label)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(text_col),
+                                )
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .min_size(egui::vec2(96.0, 32.0));
+                                if ui.add(btn).on_hover_text(desc).clicked() {
+                                    picked_preset = Some((*code, label.clone()));
+                                }
+                            }
+                        });
+                        muted_note(
+                            ui,
+                            tokens,
+                            tr(
+                                app,
+                                "settings.ocrPresetHint",
+                                "Pick a quick profile or customize individual OCR options below.",
+                            ),
+                        );
+                        if let Some((code, label)) = picked_preset {
+                            match code {
+                                "accurate" => {
+                                    app.data.prefs.ocr_model_tier = "medium".to_string();
+                                    app.data.prefs.ocr_quality = "high".to_string();
+                                    app.data.prefs.ocr_engine = "auto".to_string();
+                                    app.data.prefs.ocr_angle = true;
+                                    app.data.prefs.ocr_layout = true;
+                                }
+                                "fast" => {
+                                    app.data.prefs.ocr_model_tier = "small".to_string();
+                                    app.data.prefs.ocr_quality = "fast".to_string();
+                                    app.data.prefs.ocr_engine = "auto".to_string();
+                                    app.data.prefs.ocr_angle = false;
+                                    app.data.prefs.ocr_layout = false;
+                                }
+                                _ => {
+                                    app.data.prefs.ocr_model_tier = "small".to_string();
+                                    app.data.prefs.ocr_quality = "balanced".to_string();
+                                    app.data.prefs.ocr_engine = "auto".to_string();
+                                    app.data.prefs.ocr_angle = false;
+                                    app.data.prefs.ocr_layout = false;
+                                }
+                            }
+                            crate::app::sync_ocr_runtime_prefs(&app.data.prefs);
+                            app.save();
+                            app.set_status(
+                                tr(
+                                    app,
+                                    "settings.ocrPresetApplied",
+                                    "Applied OCR preset: {preset}",
+                                )
+                                .replace("{preset}", &label),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
                     }
 
                     ui.horizontal_wrapped(|ui| {
@@ -5470,6 +6138,125 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     let ocr_pack_busy = dl_active_id.is_some() || del_busy;
                     if ocr_pack_busy {
                         ui.ctx().request_repaint_after_secs(0.2);
+                    }
+
+                    // Quick OCR presets at top of section: Accurate / Default / Fast
+                    {
+                        let cur_tier_p =
+                            crate::model::normalize_ocr_model_tier(&app.data.prefs.ocr_model_tier);
+                        let cur_quality_p =
+                            crate::model::normalize_ocr_quality(&app.data.prefs.ocr_quality);
+                        let is_accurate = cur_tier_p == "medium" && cur_quality_p == "high";
+                        let is_default = matches!(cur_tier_p, "small" | "v6_small")
+                            && cur_quality_p == "balanced";
+                        let is_fast = cur_tier_p == "small" && cur_quality_p == "fast";
+
+                        let presets: [(&str, bool, String, String); 3] = [
+                            (
+                                "accurate",
+                                is_accurate,
+                                app.t_or("settings.ocrPresetAccurate", "Accurate"),
+                                app.t_or(
+                                    "settings.ocrPresetAccurateAndroidDesc",
+                                    "PP-OCRv6 Medium with high-resolution scan detail.",
+                                ),
+                            ),
+                            (
+                                "default",
+                                is_default,
+                                app.t_or("settings.ocrPresetDefault", "Default"),
+                                app.t_or(
+                                    "settings.ocrPresetDefaultDesc",
+                                    "Balanced speed and accuracy.",
+                                ),
+                            ),
+                            (
+                                "fast",
+                                is_fast,
+                                app.t_or("settings.ocrPresetFast", "Fast"),
+                                app.t_or(
+                                    "settings.ocrPresetFastAndroidDesc",
+                                    "Compact PP-OCRv5 Mobile with fast scan resolution.",
+                                ),
+                            ),
+                        ];
+
+                        ui.label(
+                            egui::RichText::new(app.t_or("settings.ocrPresetLabel", "OCR preset"))
+                                .strong()
+                                .color(tokens.ink),
+                        );
+                        ui.add_space(4.0);
+                        let mut picked_preset: Option<(&str, String)> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                            for (code, active, label, desc) in &presets {
+                                let fill = if *active {
+                                    tokens.accent.gamma_multiply(0.22)
+                                } else {
+                                    crate::app::glass_control_fill(&tokens, false, false)
+                                };
+                                let stroke = if *active {
+                                    egui::Stroke::new(1.2, tokens.accent)
+                                } else {
+                                    crate::app::glass_control_stroke(&tokens, false, false)
+                                };
+                                let text_col = tokens.ink;
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(label)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(text_col),
+                                )
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .min_size(egui::vec2(88.0, 36.0));
+                                if ui.add(btn).on_hover_text(desc).clicked() {
+                                    picked_preset = Some((*code, label.clone()));
+                                }
+                            }
+                        });
+                        muted_note(
+                            ui,
+                            tokens,
+                            app.t_or(
+                                "settings.ocrPresetHint",
+                                "Pick a quick profile or customize individual OCR options below.",
+                            ),
+                        );
+                        if let Some((code, label)) = picked_preset {
+                            match code {
+                                "accurate" => {
+                                    app.data.prefs.ocr_model_tier = "medium".to_string();
+                                    app.data.prefs.ocr_quality = "high".to_string();
+                                }
+                                "fast" => {
+                                    app.data.prefs.ocr_model_tier = "small".to_string();
+                                    app.data.prefs.ocr_quality = "fast".to_string();
+                                }
+                                _ => {
+                                    app.data.prefs.ocr_model_tier = if crate::android_ocr::is_tier_pack_installed("v6_small") {
+                                        "v6_small".to_string()
+                                    } else {
+                                        "small".to_string()
+                                    };
+                                    app.data.prefs.ocr_quality = "balanced".to_string();
+                                }
+                            }
+                            crate::app::sync_ocr_runtime_prefs(&app.data.prefs);
+                            app.save();
+                            app.set_status(
+                                app.t_or(
+                                    "settings.ocrPresetApplied",
+                                    "Applied OCR preset: {preset}",
+                                )
+                                .replace("{preset}", &label),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
                     }
 
                     muted_note(

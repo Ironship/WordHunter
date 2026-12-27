@@ -10,7 +10,9 @@
     "unhandledPromise": "Необроблене відхилення Promise: {reason}",
     "startupFailed": "Word Hunter не зміг завершити запуск",
     "retry": "Повторити",
-    "startupFailedDetail": "Додаток не зміг завантажити дані. Деталі в консолі."
+    "startupFailedDetail": "Додаток не зміг завантажити дані. Деталі в консолі.",
+    "retryReload": "Повторити завантаження",
+    "startFreshAnyway": "Все одно почати заново"
   },
   "nav": {
     "library": "Бібліотека",
@@ -62,7 +64,8 @@
     "hideTopbar": "Сховати верхню панель (Ctrl+Shift+H)",
     "showTopbar": "Показати верхню панель (Ctrl+Shift+H)",
     "exitFocusShowTopbar": "Вийти з режиму фокусування та показати верхню панель (Ctrl+Shift+H / Esc)",
-    "quickTranslator": "Швидкий перекладач"
+    "quickTranslator": "Швидкий перекладач",
+    "reload": "Перезавантажити дані (F5)"
   },
   "onboarding": {
     "languageEyebrow": "Word Hunter Pocket",
@@ -145,7 +148,10 @@
     "assignCategory": "Призначити категорію",
     "moveUp": "Перемістити вгору",
     "moveDown": "Перемістити вниз",
-    "shortcut": {}
+    "shortcut": {},
+    "hideBook": "Приховати книгу",
+    "moreActions": "Більше дій",
+    "openSource": "Відкрити джерело"
   },
   "import": {
     "eyebrow": "Власний текст",
@@ -215,7 +221,14 @@
     "ocrCoverageCovered": "Вбудовані моделі OCR підтримують цю мову (китайська, англійська, японська, латинська, східнослов’янська та грецька писемність) для сканованих PDF і зображень.",
     "ocrCoverageWarning": "{lang} може не повністю підтримуватися вбудованими моделями OCR. У сканованих PDF і зображеннях можуть губитися літери; додайте відповідну модель PaddleOCR (див. src-tauri/ocr-runtime/README.md) або використайте PDF із текстовим шаром.",
     "androidFormatsHint": "Підтримуються текст UTF-8 (.txt, .md), субтитри (.srt, .vtt, .ass), .epub, PDF (текстовий шар і скани) та зображення (.jpg, .jpeg, .png, .webp) з локальним OCR.",
-    "androidOcrNote": "Локальний PP-OCRv5 автоматично завантажує невеликий мовний пакет (~6–10 МБ) під час першого імпорту скана PDF або зображення (керування в Налаштуваннях)."
+    "androidOcrNote": "Локальний PP-OCRv5 автоматично завантажує невеликий мовний пакет (~6–10 МБ) під час першого імпорту скана PDF або зображення (керування в Налаштуваннях).",
+    "chooseFiles": "Вибрати файли…",
+    "downloadCaptions": "Завантажити",
+    "modeWow": "Імпорт WordHunterWoW (.lua)",
+    "youtubeBtn": "Імпортувати субтитри YouTube",
+    "youtubeFetching": "Завантаження субтитрів…",
+    "youtubeListing": "Пошук доріжок субтитрів…",
+    "youtubeTitle": "Субтитри YouTube"
   },
   "reader": {
     "title": "Читалка",
@@ -390,7 +403,28 @@
     "phraseUnsaved": "Вибрана фраза (не збережена)",
     "phraseSpeak": "Озвучити",
     "phraseSaveLearning": "Зберегти (Вивчаю)",
-    "phraseSaveTranslate": "Зберегти й перекласти"
+    "phraseSaveTranslate": "Зберегти й перекласти",
+    "aiAsking": "Запит до ШІ…",
+    "aiCancelled": "Пояснення ШІ скасовано.",
+    "aiDismiss": "Відхилити",
+    "aiRegenerate": "Згенерувати знову",
+    "aiRejected": "Пояснення ШІ відхилено.",
+    "bookmarkAddHere": "Додати тут",
+    "bookmarkJumpToPage": "Перейти на сторінку {page}",
+    "bookmarkPageNum": "Сторінка {page}",
+    "bookmarksEmptyHint": "У цій книзі ще немає закладок. Введіть назву вище та натисніть «Додати тут».",
+    "closeWordPanel": "Закрити панель слова",
+    "decreaseFontTip": "Зменшити шрифт (Ctrl+-)",
+    "deleteWordBody": "Видалити «{word}» зі словника? Переклад, нотатка, приклади та прогрес повторень буде втрачено.",
+    "deleteWordTitle": "Видалити слово?",
+    "findInTextTip": "Пошук у тексті (Ctrl+F)",
+    "increaseFontTip": "Збільшити шрифт (Ctrl++)",
+    "readAloud": "Читати вголос",
+    "scrollTop": "Догори",
+    "stopReading": "Зупинити читання",
+    "videoMute": "Вимкнути звук",
+    "videoOpenYoutube": "Торкніться, щоб відкрити відео на YouTube",
+    "videoUnmute": "Увімкнути звук"
   },
   "vocab": {
     "eyebrow": "Ваші слова",
@@ -474,7 +508,10 @@
     "confirmDeleteWord": "Видалити це слово та прогрес його вивчення?",
     "wordRequired": "Спочатку введіть слово.",
     "noResults": "Немає результатів для поточного фільтра.",
-    "wordExists": "Це слово вже є у вашій колекції."
+    "wordExists": "Це слово вже є у вашій колекції.",
+    "editWordHeading": "Редагувати слово",
+    "reverseMissingTranslation": "Ще немає перекладу — додайте нижче перед показом:",
+    "uploadImageBtn": "Завантажити…"
   },
   "discover": {
     "eyebrow": "Онлайн-ресурси",
@@ -999,7 +1036,43 @@
     "ocrAndroidLargerModelsHeading": "Додаткові більші моделі (PP-OCRv6, 50 мов)",
     "ocrAndroidLargerModelsHint": "Універсальна PP-OCRv6 підвищує точність для латиниці, німецької, польської, японської та китайської. Для кирилиці, грецької, арабської й корейської її сильніший детектор автоматично поєднується з вашим пакетом писемності.",
     "ocrAndroidV6SmallLabel": "PP-OCRv6 Small (50 мов)",
-    "ocrAndroidV6MediumLabel": "PP-OCRv6 Medium — Висока точність (50 мов)"
+    "ocrAndroidV6MediumLabel": "PP-OCRv6 Medium — Висока точність (50 мов)",
+    "aiInitialPrompt": "Початковий промпт",
+    "aiInitialPromptHint": "Необов'язкові змінні: {word}, {context}, {language}, {reply_lang}. Звичайні інструкції працюють і без змінних.",
+    "aiInitialPromptPlaceholder": "Вставте інструкції для пояснень ШІ (необов'язкові змінні: {word}, {context}, {language}, {reply_lang})…",
+    "aiStyleBalanced": "Збалансований",
+    "aiStyleBrief": "Коротко й просто",
+    "aiStyleCreated": "Створено стиль ШІ: {name}",
+    "aiStyleCustom": "Власний стиль",
+    "aiStyleDefaultName": "Власний стиль {n}",
+    "aiStyleDeleted": "Видалено стиль ШІ: {name}",
+    "aiStyleEtymology": "Етимологія і цікавинки",
+    "aiStyleGrammar": "Граматика",
+    "aiStyleName": "Назва стилю",
+    "aiStyleNamePlaceholder": "напр. Граматика, Етимологія",
+    "aiStyleNew": "Новий стиль",
+    "aiStyleReset": "Скинути за замовчуванням",
+    "aiStyleResetDone": "Відновлено стандартний промпт.",
+    "aiStyleSaved": "Стиль пояснень ШІ збережено.",
+    "aiStyleSwitched": "Активний стиль ШІ: {name}",
+    "aiStyleUsage": "Приклади та вживання",
+    "aiStylesTitle": "Стиль пояснень і початковий промпт",
+    "clearEverything": "Очистити все",
+    "clearEverythingHint": "Видаляє всі слова, книги, закладки та позиції читання з усіх мовних профілів після створення резервної копії.",
+    "clearEverythingTitle": "Очистити все",
+    "ocrPackDeleting": "Видалення пакета OCR…",
+    "ocrPresetAccurate": "Точний",
+    "ocrPresetAccurateAndroidDesc": "PP-OCRv6 Medium із високою роздільною здатністю сканування.",
+    "ocrPresetAccurateDesc": "PP-OCRv6 Medium, висока роздільна здатність, корекція нахилу рядків і PP-DocLayoutV4.",
+    "ocrPresetApplied": "Застосовано пресет OCR: {preset}",
+    "ocrPresetDefault": "Типовий",
+    "ocrPresetDefaultDesc": "Збалансовані швидкість і точність (PP-OCRv6 Small, середня роздільна здатність).",
+    "ocrPresetFast": "Швидкий",
+    "ocrPresetFastAndroidDesc": "Компактний PP-OCRv5 Mobile зі швидкою роздільною здатністю.",
+    "ocrPresetFastDesc": "Найлегший і найшвидший режим (PP-OCRv6 Small, швидка роздільна здатність, без зайвих проходів).",
+    "ocrPresetHint": "Оберіть готовий пресет або налаштуйте окремі параметри OCR нижче.",
+    "ocrPresetLabel": "Пресет OCR",
+    "privacyOfflineToggleHint": "Коли ввімкнено, вимикає автопереклад онлайн, Edge TTS, автоозвучення, автопояснення ШІ та перевірку оновлень. Вимкніть, щоб відновити онлайн-функції."
   },
   "translator": {
     "sizeMb": "≈{size} МБ",
@@ -1033,7 +1106,10 @@
     "copyDone": "Скопійовано в буфер обміну.",
     "errorPairNotConfigured": "Мовну пару перекладу не налаштовано.",
     "noOfflinePack": "Немає офлайн-пакета для {from}→{to}.",
-    "installOfflinePack": "Встановити офлайн-пакет ({from}→{to})"
+    "installOfflinePack": "Встановити офлайн-пакет ({from}→{to})",
+    "copyTranslation": "Копіювати переклад",
+    "openGoogleTranslate": "Відкрити Google Перекладач",
+    "translateBtn": "Перекласти"
   },
   "help": {
     "eyebrow": "Довідка",
@@ -1202,7 +1278,14 @@
     "phaseFinalizing": "Завершення пакета",
     "httpError": "Помилка HTTP {status}",
     "exportWriteTimeout": "Експорт завершився за тайм-аутом під час запису",
-    "genericError": "Сталася несподівана помилка під час передачі"
+    "genericError": "Сталася несподівана помилка під час передачі",
+    "backupClearLibrary": "Бекап і очистити бібліотеку",
+    "backupClearWords": "Бекап і очистити слова",
+    "backupWipeEverything": "Бекап і видалити все",
+    "confirmClearEverything": "Видалити ВСІ локальні слова та книги в усіх мовах?",
+    "exportProductionZip": "Експорт ZIP (класичний)",
+    "exportProfileYaml": "Експорт профілю YAML",
+    "importProductionZip": "Імпорт ZIP (класичний)"
   },
   "toast": {
     "wordRemoved": "Слово вилучено зі списку.",
@@ -1323,7 +1406,10 @@
     "privacyOnlineConfirmed": "Онлайн-функції дозволено; їх можна будь-коли вимкнути в налаштуваннях.",
     "exitedFocusMode": "Режим фокусу вимкнено",
     "sharedUrlOpening": "Відкриття спільного посилання в Огляді…",
-    "privacyOfflineAppliedAndroid": "Застосовано офлайн-профіль приватності: онлайн-переклад, автоозвучення та перевірка оновлень вимкнені."
+    "privacyOfflineAppliedAndroid": "Застосовано офлайн-профіль приватності: онлайн-переклад, автоозвучення та перевірка оновлень вимкнені.",
+    "bookUpdated": "Книгу оновлено.",
+    "reloaded": "Дані перезавантажено",
+    "wowAutoTranslated": "Автоматично перекладено {count} слів з імпорту WordHunterWoW."
   },
   "languages": {
     "pl": "Польська",
@@ -1437,7 +1523,8 @@
     "tomorrow": "Завтра",
     "dataTableSummary": "Показати таблицю даних",
     "noEaseData": "Коефіцієнт легкості записується для карток SM-2. Поточні картки використовують FSRS, що відстежує стабільність і складність.",
-    "currentLevelEstimate": "Оцінка рівня CEFR: {level} ({lang})"
+    "currentLevelEstimate": "Оцінка рівня CEFR: {level} ({lang})",
+    "openLibrary": "Відкрити Бібліотеку"
   },
   "bookActions": {
     "fullTextSuffix": "(повний текст)"
@@ -1472,5 +1559,45 @@
     "offlineChoice": "Лише офлайн",
     "onlineChoice": "Залишити онлайн-функції",
     "reviewSettings": "Налаштування"
+  },
+  "common": {
+    "clear": "Очистити"
+  },
+  "flashcards": {
+    "clickToSave": "Натисніть, щоб зберегти",
+    "dirForeignToNative": "Іноземна → Рідна",
+    "dirNativeToForeign": "Рідна → Іноземна",
+    "exitPracticeAhead": "Вийти з дострокового повторення",
+    "openReader": "Відкрити Читалку",
+    "readSentence": "Озвучити речення",
+    "selectImage": "Вибрати",
+    "sessionStats": "Повторено: {reviewed} · Запам'ятовано: {pct}%",
+    "swipeAgain": "✗ Знову (1)",
+    "swipeGood": "✓ Добре (4)",
+    "swipeGrade": "Свайп: Оцінка",
+    "swipeModeTooltip": "Перемкнути дію свайпу після показу відповіді",
+    "swipeNav": "Свайп: Навігація"
+  },
+  "ocrRegen": {
+    "bookNotFound": "Книгу не знайдено.",
+    "cancelled": "Повторне розпізнавання OCR скасовано.",
+    "doneBook": "OCR оновлено для всіх {pages} сторінок ({quality}).",
+    "donePage": "OCR оновлено для сторінки {page} ({quality}).",
+    "hint": "Повторно запускає OCR з обраною якістю без зміни глобальних налаштувань. Зручно, якщо окрема сторінка складна для розпізнавання.",
+    "menuBtn": "Повторити OCR…",
+    "pageLabel": "Номер сторінки",
+    "qualityBalanced": "Збалансована",
+    "qualityHigh": "Висока деталізація",
+    "qualityLabel": "Якість OCR",
+    "running": "Виконання OCR… ({secs}с)",
+    "scopeLabel": "Обсяг",
+    "scopeSinglePage": "Одна сторінка",
+    "scopeWholeBook": "Уся книга",
+    "startBtn": "Повторити OCR",
+    "title": "Повторити OCR",
+    "useMediumModel": "Використати PP-OCRv6 Medium (висока точність)"
+  },
+  "quickTranslator": {
+    "placeholder": "Введіть слово або фразу…"
   }
 }

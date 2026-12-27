@@ -1306,6 +1306,8 @@ pub struct WordHunterApp {
     pub pending_shared_url: Option<String>,
     /// Quick Translator popup state (`Alt+Q` / `Ctrl+Shift+M`; `M` in Reader when offline/Argos).
     pub quick_translator: QuickTranslatorState,
+    /// Shared OCR regeneration modal state (callable from Reader & Library on Desktop & Android).
+    pub ocr_regen: OcrRegenState,
     /// KDE Breeze gliding sidebar active-row indicator position.
     nav_indicator_y: crate::anim::Tween,
     /// Last view rendered for Kirigami-style entrance transition.
@@ -1326,6 +1328,55 @@ pub struct QuickTranslatorState {
     pub rx: Option<Receiver<Result<String, String>>>,
     pub focus_input: bool,
     pub gen: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OcrRegenScope {
+    #[default]
+    SinglePage,
+    WholeBook,
+}
+
+enum OcrRegenJobResult {
+    SinglePage {
+        text_id: String,
+        page_1based: u32,
+        quality: String,
+        result: Result<(crate::model::PdfOcrPage, String), String>,
+    },
+    WholeBook {
+        text_id: String,
+        quality: String,
+        result: Result<(String, Vec<crate::model::PdfOcrPage>, String), String>,
+    },
+}
+
+pub(crate) fn can_regenerate_ocr_for_doc(doc: &crate::model::TextDoc) -> bool {
+    !doc.pdf_ocr_pages.is_empty()
+        || doc
+            .source_path
+            .trim()
+            .to_ascii_lowercase()
+            .ends_with(".pdf")
+}
+
+#[derive(Default)]
+pub struct OcrRegenState {
+    pub open: bool,
+    pub text_id: String,
+    pub book_title: String,
+    pub total_pages: u32,
+    pub scope: OcrRegenScope,
+    pub page: u32,
+    pub page_input: String,
+    pub quality: String,
+    pub use_medium_model: bool,
+    pub correct_angle: bool,
+    pub use_layout: bool,
+    pub busy: bool,
+    pub started_at: Option<std::time::Instant>,
+    pub error: Option<String>,
+    rx: Option<Receiver<OcrRegenJobResult>>,
 }
 
 /// Interface locales shipped by production (order from
@@ -2307,6 +2358,7 @@ impl WordHunterApp {
             update_available: None,
             pending_shared_url: None,
             quick_translator: QuickTranslatorState::default(),
+            ocr_regen: OcrRegenState::default(),
             nav_indicator_y: crate::anim::Tween::new(0.0),
             last_animated_view: restored_view,
             view_transition_at: -10.0,
@@ -2465,6 +2517,31 @@ impl WordHunterApp {
                 entry.updated_at = crate::model::now_iso();
             }
             self.save();
+        }
+    }
+
+    /// Remove a rejected AI explanation block from an entry's note if present.
+    pub fn dismiss_ai_explanation_from_note(&mut self, lang: &str, key: &str, text: &str) -> bool {
+        let updated = self
+            .data
+            .profiles
+            .get(lang)
+            .and_then(|profile| profile.vocab.get(key))
+            .and_then(|entry| crate::model::remove_ai_note_block(&entry.note, text));
+        if let Some(new_note) = updated {
+            if let Some(entry) = self
+                .data
+                .profiles
+                .get_mut(lang)
+                .and_then(|profile| profile.vocab.get_mut(key))
+            {
+                entry.note = new_note;
+                entry.updated_at = crate::model::now_iso();
+            }
+            self.save();
+            true
+        } else {
+            false
         }
     }
 
@@ -2683,6 +2760,589 @@ impl WordHunterApp {
         self.quick_translator.gen = self.quick_translator.gen.wrapping_add(1);
     }
 
+    pub fn open_ocr_regen_modal(&mut self, text_id: &str, preferred_page: Option<u32>) {
+        let Some(doc) = self.data.text(text_id).cloned() else {
+            return;
+        };
+        if self.ocr_regen.busy {
+            self.ocr_regen.open = true;
+            return;
+        }
+        let seg_count = doc.content.split('\u{C}').count();
+        let total_pages = doc.pdf_ocr_pages.len().max(seg_count).max(1) as u32;
+        let page = preferred_page.unwrap_or(1).clamp(1, total_pages);
+        let default_scope = if preferred_page.is_some() || total_pages == 1 {
+            OcrRegenScope::SinglePage
+        } else {
+            OcrRegenScope::WholeBook
+        };
+        let default_quality = if preferred_page.is_some() {
+            "high".to_string()
+        } else {
+            crate::model::normalize_ocr_quality(&self.data.prefs.ocr_quality).to_string()
+        };
+        self.ocr_regen.open = true;
+        self.ocr_regen.text_id = doc.id;
+        self.ocr_regen.book_title = doc.title;
+        self.ocr_regen.total_pages = total_pages;
+        self.ocr_regen.scope = default_scope;
+        self.ocr_regen.page = page;
+        self.ocr_regen.page_input = page.to_string();
+        self.ocr_regen.quality = default_quality;
+        self.ocr_regen.use_medium_model =
+            crate::model::normalize_ocr_model_tier(&self.data.prefs.ocr_model_tier) == "medium";
+        self.ocr_regen.correct_angle = self.data.prefs.ocr_angle;
+        self.ocr_regen.use_layout = self.data.prefs.ocr_layout;
+        self.ocr_regen.error = None;
+    }
+
+    fn start_ocr_regen(&mut self) {
+        if self.ocr_regen.busy {
+            return;
+        }
+        sync_ocr_runtime_prefs(&self.data.prefs);
+        let text_id = self.ocr_regen.text_id.clone();
+        let Some(doc) = self.data.text(&text_id).cloned() else {
+            self.ocr_regen.error = Some(self.t_or("ocrRegen.bookNotFound", "Book not found."));
+            return;
+        };
+        let lang = if doc.language.trim().is_empty() {
+            self.current_lang()
+        } else {
+            doc.language.clone()
+        };
+        let pdf_path = {
+            let trimmed = doc.source_path.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let pb = std::path::PathBuf::from(trimmed);
+                pb.is_file().then_some(pb)
+            }
+        };
+        let native_dir = self.store.path().parent().map(std::path::Path::to_path_buf);
+        let fallback_images: Vec<Option<std::path::PathBuf>> = doc
+            .pdf_ocr_pages
+            .iter()
+            .map(|p| {
+                let name = p.image_name.trim();
+                if name.is_empty() {
+                    None
+                } else {
+                    native_dir
+                        .as_deref()
+                        .and_then(|d| crate::store::book_image_path(d, &doc.id, name))
+                        .filter(|path| path.is_file())
+                }
+            })
+            .collect();
+
+        let quality = crate::model::normalize_ocr_quality(&self.ocr_regen.quality).to_string();
+        let model_tier = if self.ocr_regen.use_medium_model {
+            Some("medium".to_string())
+        } else if cfg!(target_os = "android") {
+            let pref_tier =
+                crate::model::normalize_ocr_model_tier(&self.data.prefs.ocr_model_tier);
+            if pref_tier == "medium" {
+                Some("small".to_string())
+            } else {
+                Some(pref_tier.to_string())
+            }
+        } else {
+            Some("small".to_string())
+        };
+        let overrides = crate::import_formats::OcrRegenOverrides {
+            quality: Some(quality.clone()),
+            model_tier,
+            angle: Some(self.ocr_regen.correct_angle),
+            layout: Some(self.ocr_regen.use_layout),
+        };
+        let scope = self.ocr_regen.scope;
+        let page_1based = self.ocr_regen.page.clamp(1, self.ocr_regen.total_pages.max(1));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ocr_regen.busy = true;
+        self.ocr_regen.started_at = Some(std::time::Instant::now());
+        self.ocr_regen.error = None;
+        self.ocr_regen.rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let outcome = match scope {
+                OcrRegenScope::SinglePage => {
+                    let page_idx = page_1based.saturating_sub(1) as usize;
+                    let fallback = fallback_images.get(page_idx).and_then(|o| o.as_deref());
+                    let result = crate::import_formats::pdf_ocr_single_page_with_overrides(
+                        pdf_path.as_deref(),
+                        fallback,
+                        page_1based,
+                        &lang,
+                        &overrides,
+                    );
+                    OcrRegenJobResult::SinglePage {
+                        text_id,
+                        page_1based,
+                        quality,
+                        result,
+                    }
+                }
+                OcrRegenScope::WholeBook => {
+                    let result = crate::import_formats::pdf_ocr_regenerate_book_with_overrides(
+                        pdf_path.as_deref(),
+                        &fallback_images,
+                        &lang,
+                        &overrides,
+                    );
+                    OcrRegenJobResult::WholeBook {
+                        text_id,
+                        quality,
+                        result,
+                    }
+                }
+            };
+            let _ = tx.send(outcome);
+        });
+    }
+
+    fn poll_ocr_regen_worker(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.ocr_regen.rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                self.ocr_regen.busy = false;
+                self.ocr_regen.started_at = None;
+                self.ocr_regen.rx = None;
+                let q_fast = self.t_or("settings.ocrQualityFast", "Fast");
+                let q_bal = self.t_or("settings.ocrQualityBalanced", "Balanced");
+                let q_high = self.t_or("settings.ocrQualityHigh", "High detail");
+                let quality_label = |q: &str| match q {
+                    "fast" => q_fast.as_str(),
+                    "high" => q_high.as_str(),
+                    _ => q_bal.as_str(),
+                };
+                match outcome {
+                    OcrRegenJobResult::SinglePage {
+                        text_id,
+                        page_1based,
+                        quality,
+                        result,
+                    } => match result {
+                        Ok((mut new_page, engine)) => {
+                            let idx = page_1based.saturating_sub(1) as usize;
+                            let mut applied = false;
+                            if let Some(doc) = self.data.text_mut(&text_id) {
+                                let mut segments: Vec<String> = doc
+                                    .content
+                                    .split('\u{C}')
+                                    .map(|s| s.trim_matches('\n').to_string())
+                                    .collect();
+                                if segments.is_empty() {
+                                    segments.push(String::new());
+                                }
+                                while segments.len() <= idx {
+                                    segments.push(String::new());
+                                }
+                                if doc.pdf_ocr_pages.len() <= idx {
+                                    let existing_len = doc.pdf_ocr_pages.len();
+                                    for seg in segments.iter().take(idx + 1).skip(existing_len) {
+                                        doc.pdf_ocr_pages.push(crate::model::PdfOcrPage {
+                                            image_name: String::new(),
+                                            width: 0.0,
+                                            height: 0.0,
+                                            text: seg.clone(),
+                                            corrected_text: None,
+                                            words: Vec::new(),
+                                            lines: Vec::new(),
+                                            bounds_version: String::new(),
+                                        });
+                                    }
+                                }
+                                let preserved_img = doc.pdf_ocr_pages[idx].image_name.clone();
+                                new_page.image_name = preserved_img;
+                                new_page.corrected_text = None;
+                                segments[idx] = new_page.text.trim().to_string();
+                                doc.pdf_ocr_pages[idx] = new_page;
+                                doc.content =
+                                    segments.join(crate::import_formats::PDF_PAGE_SEPARATOR);
+                                if !engine.is_empty() {
+                                    doc.pdf_ocr_engine = engine;
+                                }
+                                doc.updated_at = crate::model::now_iso();
+                                applied = true;
+                            }
+                            if applied {
+                                if self.selected_text_id.as_deref() == Some(text_id.as_str()) {
+                                    self.reader.clear_selection_and_caches();
+                                    self.reader.pdf_page_override =
+                                        Some((text_id.clone(), page_1based));
+                                    self.reader.ocr_box_editor = None;
+                                    self.reader.pdf_selected_word_ctx = None;
+                                    self.reader.pdf_quick_edit_target = None;
+                                    self.selected_word_key = None;
+                                }
+                                self.save();
+                                self.ocr_regen.open = false;
+                                self.ocr_regen.error = None;
+                                let msg = self
+                                    .t_or(
+                                        "ocrRegen.donePage",
+                                        "Regenerated OCR for page {page} ({quality}).",
+                                    )
+                                    .replace("{page}", &page_1based.to_string())
+                                    .replace("{quality}", &quality_label(&quality));
+                                self.set_status(msg);
+                            }
+                        }
+                        Err(err) if err == "OCR cancelled." => {
+                            self.ocr_regen.error = None;
+                            let msg = self.t_or("ocrRegen.cancelled", "OCR regeneration cancelled.");
+                            self.set_status(msg);
+                        }
+                        Err(err) => {
+                            self.ocr_regen.error = Some(err.clone());
+                            self.set_status(err);
+                        }
+                    },
+                    OcrRegenJobResult::WholeBook {
+                        text_id,
+                        quality,
+                        result,
+                    } => match result {
+                        Ok((new_content, mut new_pages, engine)) => {
+                            let page_count = new_pages.len().max(1);
+                            let mut applied = false;
+                            if let Some(doc) = self.data.text_mut(&text_id) {
+                                for (i, page) in new_pages.iter_mut().enumerate() {
+                                    if page.image_name.trim().is_empty() {
+                                        if let Some(old) = doc.pdf_ocr_pages.get(i) {
+                                            page.image_name = old.image_name.clone();
+                                        }
+                                    }
+                                }
+                                doc.content = new_content;
+                                doc.pdf_ocr_pages = new_pages;
+                                if !engine.is_empty() {
+                                    doc.pdf_ocr_engine = engine;
+                                }
+                                doc.updated_at = crate::model::now_iso();
+                                applied = true;
+                            }
+                            if applied {
+                                if self.selected_text_id.as_deref() == Some(text_id.as_str()) {
+                                    self.reader.clear_selection_and_caches();
+                                    self.reader.ocr_box_editor = None;
+                                    self.reader.pdf_selected_word_ctx = None;
+                                    self.reader.pdf_quick_edit_target = None;
+                                    self.selected_word_key = None;
+                                }
+                                self.save();
+                                self.ocr_regen.open = false;
+                                self.ocr_regen.error = None;
+                                let msg = self
+                                    .t_or(
+                                        "ocrRegen.doneBook",
+                                        "Regenerated OCR for all {pages} pages ({quality}).",
+                                    )
+                                    .replace("{pages}", &page_count.to_string())
+                                    .replace("{quality}", &quality_label(&quality));
+                                self.set_status(msg);
+                            }
+                        }
+                        Err(err) if err == "OCR cancelled." => {
+                            self.ocr_regen.error = None;
+                            let msg = self.t_or("ocrRegen.cancelled", "OCR regeneration cancelled.");
+                            self.set_status(msg);
+                        }
+                        Err(err) => {
+                            self.ocr_regen.error = Some(err.clone());
+                            self.set_status(err);
+                        }
+                    },
+                }
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after_secs(0.15);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ocr_regen.busy = false;
+                self.ocr_regen.started_at = None;
+                self.ocr_regen.rx = None;
+            }
+        }
+    }
+
+    fn show_ocr_regen_window(&mut self, ctx: &egui::Context) {
+        let tokens = tokens_for(&self.data.prefs.theme);
+        let safe = self.modal_safe_rect(ctx);
+        let modal_w = (safe.width() - 32.0).clamp(260.0, 460.0);
+        let title_str = self.t_or("ocrRegen.title", "Regenerate OCR");
+        let scope_label = self.t_or("ocrRegen.scopeLabel", "Scope");
+        let scope_page_lbl = self.t_or("ocrRegen.scopeSinglePage", "Single page");
+        let scope_book_lbl = self.t_or("ocrRegen.scopeWholeBook", "Entire book");
+        let page_label = self.t_or("ocrRegen.pageLabel", "Page");
+        let quality_label = self.t_or("ocrRegen.qualityLabel", "OCR quality");
+        let q_fast_lbl = self.t_or("settings.ocrPresetFast", "Fast");
+        let q_bal_lbl = self.t_or("ocrRegen.qualityBalanced", "Balanced");
+        let q_high_lbl = self.t_or("ocrRegen.qualityHigh", "High detail");
+        let medium_lbl = self.t_or("ocrRegen.useMediumModel", "Use PP-OCRv6 Medium (high accuracy)");
+        let angle_lbl = self.t_or("settings.ocrAngleLabel", "Correct rotated text lines");
+        let layout_lbl = self.t_or(
+            "settings.ocrLayoutLabel",
+            "Advanced page layout (PP-DocLayoutV4)",
+        );
+        let hint_lbl = self.t_or(
+            "ocrRegen.hint",
+            "Re-runs OCR with the selected quality without changing your global Settings. Useful when a single page has difficult print or layout.",
+        );
+        let start_lbl = self.t_or("ocrRegen.startBtn", "Regenerate OCR");
+        let cancel_lbl = self.t_or("editBook.cancel", "Cancel");
+        let running_lbl = self.t_or("ocrRegen.running", "Running OCR… ({secs}s)");
+
+        let has_medium_pack = {
+            #[cfg(target_os = "android")]
+            {
+                crate::android_ocr::is_tier_pack_installed("v6_medium")
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                crate::desktop_ocr_models::is_pack_installed("v6_medium")
+            }
+        };
+        #[cfg(not(target_os = "android"))]
+        let has_layout_pack = crate::desktop_ocr_models::is_pack_installed("doclayout_v4");
+
+        let mut win_open = true;
+        let mut start_clicked = false;
+        let mut cancel_clicked = false;
+
+        let busy = self.ocr_regen.busy;
+        let total_pages = self.ocr_regen.total_pages.max(1);
+        let book_title = self.ocr_regen.book_title.clone();
+        let elapsed_secs = self
+            .ocr_regen
+            .started_at
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
+
+        let pill_btn = |ui: &mut egui::Ui, label: &str, active: bool, enabled: bool| -> bool {
+            let fill = if active {
+                tokens.accent.gamma_multiply(0.22)
+            } else {
+                glass_control_fill(&tokens, false, false)
+            };
+            let stroke = if active {
+                egui::Stroke::new(1.2, tokens.accent)
+            } else {
+                glass_control_stroke(&tokens, false, false)
+            };
+            let col = tokens.ink;
+            ui.add_enabled(
+                enabled,
+                egui::Button::new(egui::RichText::new(label).size(13.0).strong().color(col))
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .min_size(egui::vec2(84.0, 32.0)),
+            )
+            .clicked()
+        };
+
+        egui::Window::new(&title_str)
+            .id(egui::Id::unique("ocr-regen-modal"))
+            .open(&mut win_open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, self.modal_center_offset(ctx))
+            .default_width(modal_w)
+            .show(ctx, |ui| {
+                ui.set_width((modal_w - 20.0).max(240.0));
+                if !book_title.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("{book_title} ({total_pages})"))
+                            .strong()
+                            .color(tokens.ink),
+                    );
+                    ui.add_space(6.0);
+                }
+
+                if total_pages > 1 {
+                    ui.label(egui::RichText::new(&scope_label).small().color(tokens.muted));
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                        if pill_btn(
+                            ui,
+                            &scope_page_lbl,
+                            self.ocr_regen.scope == OcrRegenScope::SinglePage,
+                            !busy,
+                        ) {
+                            self.ocr_regen.scope = OcrRegenScope::SinglePage;
+                        }
+                        if pill_btn(
+                            ui,
+                            &format!("{scope_book_lbl} ({total_pages})"),
+                            self.ocr_regen.scope == OcrRegenScope::WholeBook,
+                            !busy,
+                        ) {
+                            self.ocr_regen.scope = OcrRegenScope::WholeBook;
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    if self.ocr_regen.scope == OcrRegenScope::SinglePage {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(&page_label)
+                                    .size(13.5)
+                                    .color(tokens.ink),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !busy && self.ocr_regen.page > 1,
+                                    egui::Button::new("-").min_size(egui::vec2(30.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                self.ocr_regen.page = self.ocr_regen.page.saturating_sub(1).max(1);
+                                self.ocr_regen.page_input = self.ocr_regen.page.to_string();
+                            }
+                            let resp = ui.add_enabled(
+                                !busy,
+                                egui::TextEdit::singleline(&mut self.ocr_regen.page_input)
+                                    .desired_width(54.0),
+                            );
+                            if resp.changed() {
+                                if let Ok(p) = self.ocr_regen.page_input.trim().parse::<u32>() {
+                                    self.ocr_regen.page = p.clamp(1, total_pages);
+                                }
+                            }
+                            if resp.lost_focus() {
+                                self.ocr_regen.page_input = self.ocr_regen.page.to_string();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !busy && self.ocr_regen.page < total_pages,
+                                    egui::Button::new("+").min_size(egui::vec2(30.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                self.ocr_regen.page = (self.ocr_regen.page + 1).min(total_pages);
+                                self.ocr_regen.page_input = self.ocr_regen.page.to_string();
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("/ {total_pages}"))
+                                    .small()
+                                    .color(tokens.muted),
+                            );
+                        });
+                        ui.add_space(6.0);
+                    }
+                }
+
+                ui.label(
+                    egui::RichText::new(&quality_label)
+                        .small()
+                        .color(tokens.muted),
+                );
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    for (code, lbl) in [
+                        ("fast", q_fast_lbl.as_str()),
+                        ("balanced", q_bal_lbl.as_str()),
+                        ("high", q_high_lbl.as_str()),
+                    ] {
+                        if pill_btn(ui, lbl, self.ocr_regen.quality == code, !busy) {
+                            self.ocr_regen.quality = code.to_string();
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+
+                if has_medium_pack {
+                    ui.add_enabled(
+                        !busy,
+                        egui::Checkbox::new(&mut self.ocr_regen.use_medium_model, &medium_lbl),
+                    );
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    ui.add_enabled(
+                        !busy,
+                        egui::Checkbox::new(&mut self.ocr_regen.correct_angle, &angle_lbl),
+                    );
+                    if has_layout_pack {
+                        ui.add_enabled(
+                            !busy,
+                            egui::Checkbox::new(&mut self.ocr_regen.use_layout, &layout_lbl),
+                        );
+                    }
+                }
+                #[cfg(target_os = "android")]
+                {
+                    let _ = (&angle_lbl, &layout_lbl);
+                }
+
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(&hint_lbl).small().color(tokens.muted));
+
+                if let Some(err) = self.ocr_regen.error.as_deref() {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(err).small().color(tokens.red));
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    if busy {
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new(
+                                running_lbl.replace("{secs}", &elapsed_secs.to_string()),
+                            )
+                            .small()
+                            .color(tokens.muted),
+                        );
+                        if ui.button(&cancel_lbl).clicked() {
+                            cancel_clicked = true;
+                        }
+                    } else {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(&start_lbl)
+                                        .strong()
+                                        .color(tokens.accent_ink),
+                                )
+                                .fill(tokens.accent),
+                            )
+                            .clicked()
+                        {
+                            start_clicked = true;
+                        }
+                        if ui.button(&cancel_lbl).clicked() {
+                            cancel_clicked = true;
+                        }
+                    }
+                });
+            });
+
+        if start_clicked {
+            self.start_ocr_regen();
+        } else if cancel_clicked {
+            if self.ocr_regen.busy {
+                crate::import_formats::cancel_active_ocr();
+            } else {
+                self.ocr_regen.open = false;
+            }
+        } else if !win_open {
+            if self.ocr_regen.busy {
+                crate::import_formats::cancel_active_ocr();
+            }
+            self.ocr_regen.open = false;
+        }
+    }
+
     fn trigger_quick_translate(&mut self) {
         if self.quick_translator.busy {
             return;
@@ -2750,7 +3410,13 @@ impl WordHunterApp {
         let safe = self.modal_safe_rect(ctx);
         let max_w = (safe.width() - 24.0).clamp(240.0, 440.0);
         let max_h = (safe.height() - 24.0).max(160.0);
-        egui::Window::new("Quick Translator")
+        let qt_title = self.t_or("topbar.quickTranslator", "Quick Translator");
+        let qt_placeholder = self.t_or("quickTranslator.placeholder", "Type a word or phrase…");
+        let qt_translating = self.t_or("translator.translating", "Translating…");
+        let qt_translate_btn = self.t_or("translator.translateBtn", "Translate");
+        let qt_copy_btn = self.t_or("translator.copy", "Copy");
+        let qt_close_btn = self.t_or("reader.close", "Close");
+        egui::Window::new(&qt_title)
             .id(egui::Id::unique("quick-translator-modal"))
             .open(&mut open)
             .collapsible(false)
@@ -2784,7 +3450,7 @@ impl WordHunterApp {
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.quick_translator.input)
                                 .id(egui::Id::unique("quick-translator-input"))
-                                .hint_text("Type a word or phrase…")
+                                .hint_text(&qt_placeholder)
                                 .desired_width(f32::INFINITY),
                         );
                         if self.quick_translator.focus_input {
@@ -2801,14 +3467,20 @@ impl WordHunterApp {
                         ui.horizontal_wrapped(|ui| {
                             if self.quick_translator.busy {
                                 ui.spinner();
-                                ui.label(egui::RichText::new("Translating…").small().color(tokens.muted));
-                            } else if ui.button("Translate").clicked() {
+                                ui.label(
+                                    egui::RichText::new(&qt_translating)
+                                        .small()
+                                        .color(tokens.muted),
+                                );
+                            } else if ui.button(&qt_translate_btn).clicked() {
                                 do_translate = true;
                             }
-                            if !self.quick_translator.output.is_empty() && ui.button("Copy").clicked() {
+                            if !self.quick_translator.output.is_empty()
+                                && ui.button(&qt_copy_btn).clicked()
+                            {
                                 do_copy = true;
                             }
-                            if ui.button("Close").clicked() {
+                            if ui.button(&qt_close_btn).clicked() {
                                 close_clicked = true;
                             }
                         });
@@ -3236,8 +3908,13 @@ impl WordHunterApp {
             self.close_quick_translator();
             return;
         }
+        if esc_key && self.ocr_regen.open && !self.ocr_regen.busy {
+            self.ocr_regen.open = false;
+            return;
+        }
         if ai_explain_key {
             let modal_blocking_ai = self.quick_translator.open
+                || self.ocr_regen.open
                 || self.update_available.is_some()
                 || self.show_onboarding
                 || self.reader.bookmarks_modal_open
@@ -4512,6 +5189,10 @@ impl eframe::App for WordHunterApp {
                     self.sidebar_open = false;
                 } else if self.quick_translator.open {
                     self.close_quick_translator();
+                } else if self.ocr_regen.open {
+                    if !self.ocr_regen.busy {
+                        self.ocr_regen.open = false;
+                    }
                 } else if self.update_available.is_some() {
                     self.update_available = None;
                 } else if self.view == View::Library && crate::views::library::try_close_modal_on_back() {
@@ -5626,10 +6307,16 @@ impl eframe::App for WordHunterApp {
                             );
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button("Retry reload").clicked() {
+                                if ui
+                                    .button(self.t_or("app.retryReload", "Retry reload"))
+                                    .clicked()
+                                {
                                     retry = true;
                                 }
-                                if ui.button("Start fresh anyway").clicked() {
+                                if ui
+                                    .button(self.t_or("app.startFreshAnyway", "Start fresh anyway"))
+                                    .clicked()
+                                {
                                     unlock = true;
                                 }
                             });
@@ -5671,7 +6358,10 @@ impl eframe::App for WordHunterApp {
                                     )
                                     .color(tokens.amber),
                                 );
-                                if ui.button("Dismiss").clicked() {
+                                if ui
+                                    .button(self.t_or("reader.aiDismiss", "Dismiss"))
+                                    .clicked()
+                                {
                                     dismiss = true;
                                 }
                             });
@@ -5966,6 +6656,7 @@ impl eframe::App for WordHunterApp {
             }
         }
 
+        self.poll_ocr_regen_worker(ui.ctx());
         if self.show_onboarding {
             self.show_onboarding_window(ui.ctx());
         }
@@ -5974,6 +6665,9 @@ impl eframe::App for WordHunterApp {
         }
         if self.quick_translator.open {
             self.show_quick_translator_window(ui.ctx());
+        }
+        if self.ocr_regen.open {
+            self.show_ocr_regen_window(ui.ctx());
         }
         #[cfg(target_os = "android")]
         {

@@ -10,7 +10,9 @@
     "unhandledPromise": "未处理的 Promise：{reason}",
     "startupFailed": "Word Hunter 无法完成启动",
     "retry": "重试",
-    "startupFailedDetail": "应用无法加载数据。详情请查看控制台。"
+    "startupFailedDetail": "应用无法加载数据。详情请查看控制台。",
+    "retryReload": "重试加载",
+    "startFreshAnyway": "仍然重新开始"
   },
   "nav": {
     "library": "书库",
@@ -62,7 +64,8 @@
     "hideTopbar": "隐藏顶部栏 (Ctrl+Shift+H)",
     "showTopbar": "显示顶部栏 (Ctrl+Shift+H)",
     "exitFocusShowTopbar": "退出专注模式并显示顶部栏 (Ctrl+Shift+H / Esc)",
-    "quickTranslator": "快捷翻译"
+    "quickTranslator": "快捷翻译",
+    "reload": "重新加载数据 (F5)"
   },
   "onboarding": {
     "languageEyebrow": "Word Hunter Pocket",
@@ -145,7 +148,10 @@
     "assignCategory": "设置分类",
     "moveUp": "上移",
     "moveDown": "下移",
-    "shortcut": {}
+    "shortcut": {},
+    "hideBook": "隐藏书籍",
+    "moreActions": "更多操作",
+    "openSource": "打开来源"
   },
   "import": {
     "eyebrow": "自定义文本",
@@ -215,7 +221,14 @@
     "ocrCoverageCovered": "内置 OCR 模型支持此语言（中文、英文、日文、拉丁文、东斯拉夫文和希腊文），可用于扫描版 PDF 和图片。",
     "ocrCoverageWarning": "{lang} 可能未被内置 OCR 模型完全覆盖。扫描版 PDF 和图片可能漏字；请添加对应的 PaddleOCR 模型（参见 src-tauri/ocr-runtime/README.md），或使用带文本层的 PDF。",
     "androidFormatsHint": "支持 UTF-8 文本 (.txt, .md)、字幕 (.srt, .vtt, .ass)、.epub、PDF（文本层和扫描版）以及带设备端 OCR 的图片 (.jpg, .jpeg, .png, .webp)。",
-    "androidOcrNote": "设备端 PP-OCRv5 在首次导入扫描 PDF 或图片时会自动下载小型语言包（约 6–10 MB，可在设置中管理）。"
+    "androidOcrNote": "设备端 PP-OCRv5 在首次导入扫描 PDF 或图片时会自动下载小型语言包（约 6–10 MB，可在设置中管理）。",
+    "chooseFiles": "选择文件…",
+    "downloadCaptions": "下载",
+    "modeWow": "导入 WordHunterWoW (.lua)",
+    "youtubeBtn": "导入 YouTube 字幕",
+    "youtubeFetching": "正在获取字幕…",
+    "youtubeListing": "正在获取字幕轨道…",
+    "youtubeTitle": "YouTube 字幕"
   },
   "reader": {
     "title": "阅读器",
@@ -390,7 +403,28 @@
     "phraseUnsaved": "已选短语（尚未保存）",
     "phraseSpeak": "朗读",
     "phraseSaveLearning": "保存（学习中）",
-    "phraseSaveTranslate": "保存并翻译"
+    "phraseSaveTranslate": "保存并翻译",
+    "aiAsking": "正在询问 AI…",
+    "aiCancelled": "已取消 AI 解释。",
+    "aiDismiss": "忽略",
+    "aiRegenerate": "重新生成",
+    "aiRejected": "已忽略 AI 解释。",
+    "bookmarkAddHere": "在此添加",
+    "bookmarkJumpToPage": "跳转到第 {page} 页",
+    "bookmarkPageNum": "第 {page} 页",
+    "bookmarksEmptyHint": "本书暂无书签。请在上方输入标签并点击“在此添加”。",
+    "closeWordPanel": "关闭单词面板",
+    "decreaseFontTip": "缩小字体 (Ctrl+-)",
+    "deleteWordBody": "要从词库中删除“{word}”吗？翻译、笔记、例句和复习进度将会丢失。",
+    "deleteWordTitle": "删除单词？",
+    "findInTextTip": "在文本中查找 (Ctrl+F)",
+    "increaseFontTip": "放大字体 (Ctrl++)",
+    "readAloud": "朗读",
+    "scrollTop": "顶部",
+    "stopReading": "停止朗读",
+    "videoMute": "静音",
+    "videoOpenYoutube": "点击在 YouTube 上打开视频",
+    "videoUnmute": "取消静音"
   },
   "vocab": {
     "eyebrow": "你的单词",
@@ -474,7 +508,10 @@
     "confirmDeleteWord": "删除这个单词及其学习进度？",
     "wordRequired": "请先输入单词。",
     "noResults": "当前筛选条件下没有结果。",
-    "wordExists": "这个单词已存在于你的词库中。"
+    "wordExists": "这个单词已存在于你的词库中。",
+    "editWordHeading": "编辑单词",
+    "reverseMissingTranslation": "暂无翻译 — 请先在下方添加再显示答案：",
+    "uploadImageBtn": "上传…"
   },
   "discover": {
     "eyebrow": "在线资源",
@@ -999,7 +1036,43 @@
     "ocrAndroidLargerModelsHeading": "可选更大模型（PP-OCRv6，50 种语言）",
     "ocrAndroidLargerModelsHint": "通用 PP-OCRv6 提升拉丁文、德语、波兰语、日语和中文识别精度；对于西里尔文、希腊语、阿拉伯语和韩语，其更强的检测器会自动配合相应文字包工作。",
     "ocrAndroidV6SmallLabel": "PP-OCRv6 Small（50 种语言）",
-    "ocrAndroidV6MediumLabel": "PP-OCRv6 Medium — 高精度（50 种语言）"
+    "ocrAndroidV6MediumLabel": "PP-OCRv6 Medium — 高精度（50 种语言）",
+    "aiInitialPrompt": "初始提示词",
+    "aiInitialPromptHint": "可选占位符：{word}、{context}、{language}、{reply_lang}。不使用占位符的普通指令也可以生效。",
+    "aiInitialPromptPlaceholder": "粘贴 AI 解释指令（可选占位符：{word}、{context}、{language}、{reply_lang}）…",
+    "aiStyleBalanced": "均衡模式",
+    "aiStyleBrief": "简短易懂",
+    "aiStyleCreated": "已创建 AI 风格：{name}",
+    "aiStyleCustom": "自定义风格",
+    "aiStyleDefaultName": "自定义风格 {n}",
+    "aiStyleDeleted": "已删除 AI 风格：{name}",
+    "aiStyleEtymology": "词源与趣闻",
+    "aiStyleGrammar": "语法详解",
+    "aiStyleName": "风格名称",
+    "aiStyleNamePlaceholder": "例如：语法重点、词源",
+    "aiStyleNew": "新建风格",
+    "aiStyleReset": "恢复默认",
+    "aiStyleResetDone": "已恢复默认提示词。",
+    "aiStyleSaved": "已保存 AI 解释风格。",
+    "aiStyleSwitched": "当前 AI 风格：{name}",
+    "aiStyleUsage": "例句与用法",
+    "aiStylesTitle": "解释风格与初始提示词",
+    "clearEverything": "清空全部数据",
+    "clearEverythingHint": "创建备份后，删除所有语言配置文件中的单词、书籍、书签和阅读进度。",
+    "clearEverythingTitle": "清空全部数据",
+    "ocrPackDeleting": "正在删除 OCR 语言包…",
+    "ocrPresetAccurate": "精准",
+    "ocrPresetAccurateAndroidDesc": "使用 PP-OCRv6 Medium 与高分辨率精细扫描。",
+    "ocrPresetAccurateDesc": "启用 PP-OCRv6 Medium、高分辨率、文本行方向校正与 PP-DocLayoutV4。",
+    "ocrPresetApplied": "已应用 OCR 预设：{preset}",
+    "ocrPresetDefault": "默认",
+    "ocrPresetDefaultDesc": "平衡速度与精度（PP-OCRv6 Small，均衡分辨率）。",
+    "ocrPresetFast": "高效",
+    "ocrPresetFastAndroidDesc": "使用轻量 PP-OCRv5 Mobile 与快速扫描分辨率。",
+    "ocrPresetFastDesc": "最轻量快速模式（PP-OCRv6 Small、快速分辨率、最少额外步骤）。",
+    "ocrPresetHint": "选择一个快捷预设，或在下方单独调整各项 OCR 选项。",
+    "ocrPresetLabel": "OCR 预设",
+    "privacyOfflineToggleHint": "开启后将禁用自动在线翻译、Edge TTS、自动朗读、AI 自动解释和更新检查。关闭即可恢复在线功能。"
   },
   "translator": {
     "swap": "交换语言",
@@ -1033,7 +1106,10 @@
     "copyDone": "已复制到剪贴板。",
     "errorPairNotConfigured": "未配置翻译语言对。",
     "noOfflinePack": "尚未安装 {from}→{to} 离线语言包。",
-    "installOfflinePack": "安装离线语言包 ({from}→{to})"
+    "installOfflinePack": "安装离线语言包 ({from}→{to})",
+    "copyTranslation": "复制译文",
+    "openGoogleTranslate": "打开 Google 翻译",
+    "translateBtn": "翻译"
   },
   "graphs": {
     "eyebrow": "统计",
@@ -1087,7 +1163,8 @@
     "tomorrow": "明天",
     "dataTableSummary": "显示数据表",
     "noEaseData": "简易度因子仅针对 SM-2 卡片记录。当前卡片使用 FSRS，追踪稳定性和难度。",
-    "currentLevelEstimate": "预估 CEFR 等级：{level}（{lang}）"
+    "currentLevelEstimate": "预估 CEFR 等级：{level}（{lang}）",
+    "openLibrary": "打开书库"
   },
   "bookActions": {
     "fullTextSuffix": "（全文）"
@@ -1259,7 +1336,14 @@
     "phaseFinalizing": "正在完成数据包",
     "httpError": "HTTP {status} 错误",
     "exportWriteTimeout": "导出在写入时超时",
-    "genericError": "传输过程中发生意外错误"
+    "genericError": "传输过程中发生意外错误",
+    "backupClearLibrary": "备份并清空书库",
+    "backupClearWords": "备份并清空词库",
+    "backupWipeEverything": "备份并清空全部",
+    "confirmClearEverything": "要删除所有语言下的全部本地单词和书籍吗？",
+    "exportProductionZip": "导出经典版 ZIP",
+    "exportProfileYaml": "导出配置文件 YAML",
+    "importProductionZip": "导入经典版 ZIP"
   },
   "toast": {
     "wordRemoved": "单词已从列表中移除。",
@@ -1380,7 +1464,10 @@
     "privacyOnlineConfirmed": "已允许在线功能；你可以随时在设置中关闭。",
     "exitedFocusMode": "已退出专注模式",
     "sharedUrlOpening": "正在“发现”中打开分享的链接…",
-    "privacyOfflineAppliedAndroid": "已应用离线隐私预设：在线翻译、自动朗读和更新检查已关闭。"
+    "privacyOfflineAppliedAndroid": "已应用离线隐私预设：在线翻译、自动朗读和更新检查已关闭。",
+    "bookUpdated": "书籍已更新。",
+    "reloaded": "数据已重新加载",
+    "wowAutoTranslated": "已自动翻译来自 WordHunterWoW 导入的 {count} 个单词。"
   },
   "languages": {
     "pl": "波兰语",
@@ -1472,5 +1559,45 @@
     "offlineChoice": "仅离线",
     "onlineChoice": "保留在线功能",
     "reviewSettings": "设置"
+  },
+  "common": {
+    "clear": "清除"
+  },
+  "flashcards": {
+    "clickToSave": "点击保存",
+    "dirForeignToNative": "外语 → 母语",
+    "dirNativeToForeign": "母语 → 外语",
+    "exitPracticeAhead": "退出提前练习",
+    "openReader": "打开阅读器",
+    "readSentence": "朗读句子",
+    "selectImage": "选择",
+    "sessionStats": "已复习：{reviewed} · 记住：{pct}%",
+    "swipeAgain": "✗ 重来 (1)",
+    "swipeGood": "✓ 良好 (4)",
+    "swipeGrade": "滑动：评分",
+    "swipeModeTooltip": "切换显示答案后的滑动操作",
+    "swipeNav": "滑动：翻页"
+  },
+  "ocrRegen": {
+    "bookNotFound": "未找到书籍。",
+    "cancelled": "已取消 OCR 重新识别。",
+    "doneBook": "已为全部 {pages} 页重新生成 OCR（{quality}）。",
+    "donePage": "已为第 {page} 页重新生成 OCR（{quality}）。",
+    "hint": "使用所选质量重新运行 OCR，不更改全局设置。适合单页排版复杂或印刷模糊的情况。",
+    "menuBtn": "重新识别 OCR…",
+    "pageLabel": "页码",
+    "qualityBalanced": "均衡",
+    "qualityHigh": "高精细",
+    "qualityLabel": "OCR 质量",
+    "running": "正在运行 OCR… ({secs}秒)",
+    "scopeLabel": "范围",
+    "scopeSinglePage": "单页",
+    "scopeWholeBook": "整本书",
+    "startBtn": "重新识别 OCR",
+    "title": "重新识别 OCR",
+    "useMediumModel": "使用 PP-OCRv6 Medium（高精度）"
+  },
+  "quickTranslator": {
+    "placeholder": "输入单词或短语…"
   }
 }

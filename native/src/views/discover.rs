@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// Upper bound for a downloaded MediaWiki article's plain text.
 const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_WIKI_INLINE_IMAGES: usize = 16;
+const MAX_WIKI_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Upper bound for a fetched custom HTML/XML/plain-text URL response.
 const MAX_CUSTOM_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum RSS/Atom items shown per feed fetch.
@@ -111,6 +113,14 @@ struct MediaWikiBook {
     cover_url: String,
 }
 
+/// One inline image downloaded alongside a Wikipedia/Wikinews article,
+/// persisted into `<data_dir>/books/<id>/images/<name>` on import.
+#[derive(Debug, Clone)]
+struct DownloadedBookImage {
+    name: String,
+    bytes: Vec<u8>,
+}
+
 /// One fetched web page or RSS/Atom feed item.
 #[derive(Debug, Clone)]
 struct WebArticleItem {
@@ -130,6 +140,7 @@ struct WebArticleItem {
     video_id: String,
     duration_secs: Option<u64>,
     cues: Vec<crate::import_formats::SubtitleCue>,
+    images: Vec<DownloadedBookImage>,
 }
 
 #[derive(Deserialize)]
@@ -192,10 +203,12 @@ enum DownloadPayload {
     MediaWiki {
         book: MediaWikiBook,
         content: String,
+        images: Vec<DownloadedBookImage>,
     },
     Web {
         item: WebArticleItem,
         content: String,
+        images: Vec<DownloadedBookImage>,
     },
 }
 
@@ -513,6 +526,766 @@ fn mediawiki_article_text_url(source: MediaWikiSource, api_lang: &str, page_id: 
         mediawiki_domain(source),
         percent_encode(page_id)
     )
+}
+
+fn mediawiki_parse_html_url_by_pageid(
+    source: MediaWikiSource,
+    api_lang: &str,
+    page_id: &str,
+) -> String {
+    let lang = if api_lang.is_empty() { "en" } else { api_lang };
+    format!(
+        "https://{lang}.{}/w/api.php?action=parse&pageid={}&prop=text&disableeditsection=1&disabletoc=1&formatversion=2&format=json&origin=*",
+        mediawiki_domain(source),
+        percent_encode(page_id)
+    )
+}
+
+fn mediawiki_parse_html_url_by_title(
+    source: MediaWikiSource,
+    api_lang: &str,
+    title: &str,
+) -> String {
+    let lang = if api_lang.is_empty() { "en" } else { api_lang };
+    format!(
+        "https://{lang}.{}/w/api.php?action=parse&page={}&redirects=1&prop=text&disableeditsection=1&disabletoc=1&formatversion=2&format=json&origin=*",
+        mediawiki_domain(source),
+        percent_encode(title)
+    )
+}
+
+/// Extract an HTML attribute value (quoted or unquoted) from inside an opening tag.
+fn wiki_attr_value(tag_inside: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag_inside.as_bytes();
+    let lower = tag_inside.to_ascii_lowercase();
+    let needle = attr_name.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while pos < lower.len() {
+        let Some(found) = lower[pos..].find(&needle) else {
+            return None;
+        };
+        let start = pos + found;
+        let before_ok = start == 0
+            || bytes[start - 1].is_ascii_whitespace()
+            || matches!(bytes[start - 1], b'/' | b'<');
+        let mut after = start + needle.len();
+        while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+            after += 1;
+        }
+        if !before_ok || after >= bytes.len() || bytes[after] != b'=' {
+            pos = start + needle.len();
+            continue;
+        }
+        after += 1;
+        while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+            after += 1;
+        }
+        if after >= bytes.len() {
+            return None;
+        }
+        let raw = if bytes[after] == b'"' || bytes[after] == b'\'' {
+            let quote = bytes[after];
+            let val_start = after + 1;
+            let val_end = tag_inside[val_start..]
+                .find(quote as char)
+                .map(|rel| val_start + rel)
+                .unwrap_or(tag_inside.len());
+            &tag_inside[val_start..val_end]
+        } else {
+            let val_start = after;
+            let val_end = tag_inside[val_start..]
+                .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                .map(|rel| val_start + rel)
+                .unwrap_or(tag_inside.len());
+            &tag_inside[val_start..val_end]
+        };
+        return Some(crate::import_formats::decode_entities(raw).trim().to_string());
+    }
+    None
+}
+
+fn wiki_class_has_any(tag_inside: &str, needles: &[&str]) -> bool {
+    let Some(cls) = wiki_attr_value(tag_inside, "class") else {
+        return false;
+    };
+    let lower = cls.to_ascii_lowercase();
+    lower.split_whitespace().any(|tok| {
+        needles
+            .iter()
+            .any(|n| tok == *n || (n.ends_with('-') && tok.starts_with(n)))
+    })
+}
+
+/// Find the end byte offset (exclusive of closing `</tag>`) of a balanced HTML
+/// element starting at `open_start` (which points at `<tag...>`).
+fn wiki_find_balanced_element<'a>(
+    html: &'a str,
+    open_start: usize,
+    tag_name: &str,
+) -> Option<(usize, &'a str)> {
+    let bytes = html.as_bytes();
+    let open_end = html[open_start..].find('>')? + open_start;
+    if bytes.get(open_end.saturating_sub(1)) == Some(&b'/') {
+        return Some((open_end + 1, &html[open_start..=open_end]));
+    }
+    let mut depth = 1usize;
+    let mut i = open_end + 1;
+    while i < bytes.len() {
+        let Some(rel_lt) = html[i..].find('<') else {
+            break;
+        };
+        let lt = i + rel_lt;
+        let Some(rel_gt) = html[lt + 1..].find('>') else {
+            break;
+        };
+        let gt = lt + 1 + rel_gt;
+        let inside = html[lt + 1..gt].trim();
+        if !inside.starts_with('!') && !inside.starts_with('?') {
+            let closing = inside.starts_with('/');
+            let name: String = inside
+                .trim_start_matches('/')
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == ':' || *c == '-' || *c == '_')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            let self_closing = inside.ends_with('/') || is_html_void_tag(&name);
+            if name == tag_name {
+                if closing {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some((gt + 1, &html[open_start..=gt]));
+                    }
+                } else if !self_closing {
+                    depth += 1;
+                }
+            }
+        }
+        i = gt + 1;
+    }
+    None
+}
+
+fn wiki_normalize_img_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let url = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else if trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        return None;
+    };
+    if !url_host_allowed(&url, MEDIAWIKI_ALLOWED_HOSTS) {
+        return None;
+    }
+    Some(url)
+}
+
+fn wiki_img_url_is_ui_icon(url: &str) -> bool {
+    let path_only = url.split(['?', '#']).next().unwrap_or(url);
+    let lower = path_only.to_ascii_lowercase();
+    const SKIP_SUBSTRS: &[&str] = &[
+        "commons-logo",
+        "wikisource-logo",
+        "wikinews-logo",
+        "wiktionary-logo",
+        "wikimedia-logo",
+        "wikidata-logo",
+        "wikibooks-logo",
+        "wikiquote-logo",
+        "wikiversity-logo",
+        "wikivoyage-logo",
+        "ambox_",
+        "red_pog",
+        "blue_pog",
+        "green_pog",
+        "yellow_pog",
+        "edit-clear",
+        "question_book",
+        "crystal_clear_",
+        "disambig",
+        "padlock",
+        "loudspeaker",
+        "speaker_icon",
+        "nuvola_",
+        "gnome-",
+        "oojs_ui_icon",
+        "semi-protection",
+        "merge-arrows",
+        "split-arrows",
+        "text_document_with_shapes",
+        "folder_hexagonal",
+        "symbol_support",
+        "symbol_question",
+        "lock-green",
+        "lock-gray",
+    ];
+    SKIP_SUBSTRS.iter().any(|s| lower.contains(s))
+}
+
+fn wiki_thumb_pixel_width(url: &str) -> Option<u32> {
+    let path_only = url.split(['?', '#']).next().unwrap_or(url);
+    let file = path_only.rsplit('/').next()?;
+    let (prefix, _) = file.split_once("px-")?;
+    let digits: String = prefix
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    digits.parse::<u32>().ok()
+}
+
+fn pick_best_wiki_img_url(img_inside: &str) -> Option<String> {
+    let w = wiki_attr_value(img_inside, "width")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let h = wiki_attr_value(img_inside, "height")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    if (w > 0 && w < 80) || (h > 0 && h < 60) {
+        return None;
+    }
+    let src_url = wiki_attr_value(img_inside, "src").and_then(|s| wiki_normalize_img_url(&s));
+    let mut best = src_url.clone();
+    let mut best_px = src_url.as_deref().and_then(wiki_thumb_pixel_width).unwrap_or(w);
+
+    if let Some(srcset) = wiki_attr_value(img_inside, "srcset") {
+        for candidate in srcset.split(',') {
+            let url_part = candidate.trim().split_whitespace().next().unwrap_or("");
+            if let Some(norm) = wiki_normalize_img_url(url_part) {
+                let px = wiki_thumb_pixel_width(&norm).unwrap_or(0);
+                // Prefer crisp 400..=960px thumbs over small 220px ones.
+                if px > best_px && px <= 960 {
+                    best_px = px;
+                    best = Some(norm);
+                }
+            }
+        }
+    }
+    let url = best?;
+    if wiki_img_url_is_ui_icon(&url) {
+        return None;
+    }
+    Some(url)
+}
+
+fn wiki_is_filename_like(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if !lower.contains(' ')
+        && (lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".png")
+            || lower.ends_with(".svg")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".gif"))
+    {
+        return true;
+    }
+    false
+}
+
+fn wiki_strip_inline_noise_to_text(html_fragment: &str) -> String {
+    let mut cleaned = String::with_capacity(html_fragment.len());
+    let bytes = html_fragment.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let Some(rel_gt) = html_fragment[i + 1..].find('>') else {
+                break;
+            };
+            let gt = i + 1 + rel_gt;
+            let inside = html_fragment[i + 1..gt].trim();
+            if inside.starts_with('!') || inside.starts_with('?') {
+                i = gt + 1;
+                continue;
+            }
+            let closing = inside.starts_with('/');
+            let name: String = inside
+                .trim_start_matches('/')
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == ':' || *c == '-' || *c == '_')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            let skip_el = !closing
+                && (matches!(name.as_str(), "script" | "style" | "noscript")
+                    || (name == "sup" && wiki_class_has_any(inside, &["reference", "noprint"]))
+                    || (name == "div" && wiki_class_has_any(inside, &["magnify", "noprint"]))
+                    || (name == "span"
+                        && wiki_class_has_any(inside, &["mw-editsection", "noprint"])));
+            if skip_el {
+                if let Some((end_pos, _)) = wiki_find_balanced_element(html_fragment, i, &name) {
+                    i = end_pos;
+                    continue;
+                }
+            }
+            if matches!(name.as_str(), "br" | "p" | "div" | "li") {
+                cleaned.push(' ');
+            }
+            i = gt + 1;
+            continue;
+        }
+        if let Some(ch) = html_fragment[i..].chars().next() {
+            cleaned.push(ch);
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+    let decoded = crate::import_formats::decode_entities(&cleaned);
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn wiki_extract_first_img_and_alt(block_html: &str) -> Option<(String, String)> {
+    let bytes = block_html.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel_lt) = block_html[i..].find('<') else {
+            break;
+        };
+        let lt = i + rel_lt;
+        let Some(rel_gt) = block_html[lt + 1..].find('>') else {
+            break;
+        };
+        let gt = lt + 1 + rel_gt;
+        let inside = block_html[lt + 1..gt].trim();
+        let lower_head: String = inside
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if lower_head == "img" {
+            if let Some(url) = pick_best_wiki_img_url(inside) {
+                let alt = wiki_attr_value(inside, "alt").unwrap_or_default();
+                let alt = if wiki_is_filename_like(&alt) {
+                    String::new()
+                } else {
+                    alt.split_whitespace().collect::<Vec<_>>().join(" ")
+                };
+                return Some((url, alt));
+            }
+        }
+        i = gt + 1;
+    }
+    None
+}
+
+fn wiki_extract_caption_from_block(block_html: &str) -> String {
+    let bytes = block_html.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel_lt) = block_html[i..].find('<') else {
+            break;
+        };
+        let lt = i + rel_lt;
+        let Some(rel_gt) = block_html[lt + 1..].find('>') else {
+            break;
+        };
+        let gt = lt + 1 + rel_gt;
+        let inside = block_html[lt + 1..gt].trim();
+        if !inside.starts_with('/') && !inside.starts_with('!') {
+            let name: String = inside
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            let is_caption = name == "figcaption"
+                || (name == "div"
+                    && wiki_class_has_any(
+                        inside,
+                        &["thumbcaption", "gallerytext", "infobox-caption"],
+                    ));
+            if is_caption {
+                if let Some((_, elem)) = wiki_find_balanced_element(block_html, lt, &name) {
+                    let cap = wiki_strip_inline_noise_to_text(elem);
+                    if !cap.is_empty() {
+                        return cap;
+                    }
+                }
+            }
+        }
+        i = gt + 1;
+    }
+    String::new()
+}
+
+fn wiki_extract_figure_image(block_html: &str) -> Option<(String, String)> {
+    let (url, alt) = wiki_extract_first_img_and_alt(block_html)?;
+    let caption = wiki_extract_caption_from_block(block_html);
+    let final_caption = if !caption.is_empty() { caption } else { alt };
+    Some((url, final_caption))
+}
+
+/// Extract the lead photo and its caption from a Wikipedia infobox `<table>`.
+fn wiki_extract_infobox_lead_image(table_html: &str) -> Option<(String, String)> {
+    let mut rows: Vec<&str> = Vec::new();
+    let bytes = table_html.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel_lt) = table_html[i..].find('<') else {
+            break;
+        };
+        let lt = i + rel_lt;
+        let Some(rel_gt) = table_html[lt + 1..].find('>') else {
+            break;
+        };
+        let gt = lt + 1 + rel_gt;
+        let inside = table_html[lt + 1..gt].trim();
+        if !inside.starts_with('/') && !inside.starts_with('!') {
+            let name: String = inside
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if name == "tr" {
+                if let Some((end_pos, row_html)) = wiki_find_balanced_element(table_html, lt, "tr")
+                {
+                    rows.push(row_html);
+                    i = end_pos;
+                    continue;
+                }
+            }
+        }
+        i = gt + 1;
+    }
+
+    for (row_idx, row_html) in rows.iter().enumerate() {
+        let lower_row = row_html.to_ascii_lowercase();
+        if lower_row.contains("positionskarte") || lower_row.contains("location_map") {
+            continue;
+        }
+        if let Some((url, alt)) = wiki_extract_first_img_and_alt(row_html) {
+            let mut caption = wiki_extract_caption_from_block(row_html);
+            if caption.is_empty() {
+                let same_row_text = wiki_strip_inline_noise_to_text(row_html);
+                if (3..=240).contains(&same_row_text.chars().count()) {
+                    caption = same_row_text;
+                }
+            }
+            if caption.is_empty() {
+                if let Some(next_row) = rows.get(row_idx + 1) {
+                    let nl = next_row.to_ascii_lowercase();
+                    if !nl.contains("<th") && !nl.contains("<img") && !nl.contains("<table") {
+                        let next_text = wiki_strip_inline_noise_to_text(next_row);
+                        if (3..=240).contains(&next_text.chars().count()) {
+                            caption = next_text;
+                        }
+                    }
+                }
+            }
+            if caption.is_empty() {
+                caption = alt;
+            }
+            return Some((url, caption));
+        }
+    }
+    None
+}
+
+fn wiki_canonical_img_key(url: &str) -> String {
+    url.split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase()
+}
+
+/// Parse MediaWiki `action=parse` HTML into clean readable paragraphs with
+/// inline `\u{E001}WIKIIMG:<idx>\u{E002}` placeholders at the exact locations
+/// of article figures, thumbnails, galleries, and the infobox lead photo.
+fn parse_wikipedia_html_with_images(raw_html: &str) -> (String, Vec<(String, String)>) {
+    let html = strip_html_comments(raw_html);
+    let mut planned: Vec<(String, String)> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut out = String::with_capacity(html.len() / 2);
+
+    let mut push_image = |url: String, caption: String, out_buf: &mut String| {
+        if planned.len() >= MAX_WIKI_INLINE_IMAGES {
+            return;
+        }
+        let key = wiki_canonical_img_key(&url);
+        if !seen_urls.insert(key) {
+            return;
+        }
+        let idx = planned.len();
+        planned.push((url, caption));
+        out_buf.push('\u{E000}');
+        out_buf.push_str(&format!("\u{E001}WIKIIMG:{idx}\u{E002}"));
+        out_buf.push('\u{E000}');
+    };
+
+    const SKIP_DIV_CLASSES: &[&str] = &[
+        "reflist",
+        "references",
+        "mw-references-wrap",
+        "navbox",
+        "vertical-navbox",
+        "sisterproject",
+        "sistersitebox",
+        "catlinks",
+        "printfooter",
+        "noprint",
+        "hatnote",
+        "shortdescription",
+        "toc",
+        "ambox",
+        "mbox-",
+        "dablink",
+        "rellink",
+        "portal",
+        "authority-control",
+        "normdaten",
+        "metadata",
+        "mw-empty-elt",
+        "magnify",
+        "sidebar",
+        "infobox",
+    ];
+
+    let bytes = html.as_bytes();
+    let mut i = 0usize;
+    let mut infobox_captured = false;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let Some(rel_gt) = html[i + 1..].find('>') else {
+                break;
+            };
+            let gt = i + 1 + rel_gt;
+            let inside = html[i + 1..gt].trim();
+            if inside.starts_with('!') || inside.starts_with('?') {
+                i = gt + 1;
+                continue;
+            }
+            let closing = inside.starts_with('/');
+            let name: String = inside
+                .trim_start_matches('/')
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == ':' || *c == '-' || *c == '_')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            let self_closing = inside.ends_with('/') || is_html_void_tag(&name);
+
+            if !closing && !self_closing {
+                if matches!(
+                    name.as_str(),
+                    "script" | "style" | "noscript" | "svg" | "template" | "form" | "nav"
+                ) {
+                    if let Some((end_pos, _)) = wiki_find_balanced_element(&html, i, &name) {
+                        i = end_pos;
+                        continue;
+                    }
+                }
+                if name == "table" {
+                    if let Some((end_pos, table_html)) = wiki_find_balanced_element(&html, i, "table")
+                    {
+                        if !infobox_captured && wiki_class_has_any(inside, &["infobox"]) {
+                            if let Some((url, caption)) = wiki_extract_infobox_lead_image(table_html)
+                            {
+                                infobox_captured = true;
+                                push_image(url, caption, &mut out);
+                            }
+                        }
+                        i = end_pos;
+                        continue;
+                    }
+                }
+                if name == "figure" {
+                    if let Some((end_pos, fig_html)) = wiki_find_balanced_element(&html, i, "figure")
+                    {
+                        if let Some((url, caption)) = wiki_extract_figure_image(fig_html) {
+                            push_image(url, caption, &mut out);
+                        }
+                        i = end_pos;
+                        continue;
+                    }
+                }
+                if name == "div" && wiki_class_has_any(inside, &["thumb"]) {
+                    if let Some((end_pos, div_html)) = wiki_find_balanced_element(&html, i, "div") {
+                        if let Some((url, caption)) = wiki_extract_figure_image(div_html) {
+                            push_image(url, caption, &mut out);
+                        }
+                        i = end_pos;
+                        continue;
+                    }
+                }
+                if name == "li" && wiki_class_has_any(inside, &["gallerybox"]) {
+                    if let Some((end_pos, li_html)) = wiki_find_balanced_element(&html, i, "li") {
+                        if let Some((url, caption)) = wiki_extract_figure_image(li_html) {
+                            push_image(url, caption, &mut out);
+                        }
+                        i = end_pos;
+                        continue;
+                    }
+                }
+                let is_clutter = (name == "div" && wiki_class_has_any(inside, SKIP_DIV_CLASSES))
+                    || (name == "ol" && wiki_class_has_any(inside, &["references"]))
+                    || (name == "ul" && wiki_class_has_any(inside, &["portal", "noprint"]))
+                    || (name == "sup" && wiki_class_has_any(inside, &["reference", "noprint"]))
+                    || (name == "span"
+                        && (wiki_class_has_any(
+                            inside,
+                            &["mw-editsection", "geo", "coordinates", "noprint"],
+                        ) || wiki_attr_value(inside, "id").as_deref() == Some("coordinates")));
+                if is_clutter {
+                    if let Some((end_pos, _)) = wiki_find_balanced_element(&html, i, &name) {
+                        i = end_pos;
+                        continue;
+                    }
+                }
+                if matches!(name.as_str(), "h2" | "h3" | "h4") {
+                    if let Some((end_pos, heading_html)) =
+                        wiki_find_balanced_element(&html, i, &name)
+                    {
+                        let heading_text = wiki_strip_inline_noise_to_text(heading_html);
+                        if !heading_text.is_empty() {
+                            out.push('\u{E000}');
+                            out.push_str(&heading_text);
+                            out.push('\u{E000}');
+                        }
+                        i = end_pos;
+                        continue;
+                    }
+                }
+            }
+
+            if is_html_block_tag(&name) {
+                out.push('\u{E000}');
+            } else if name == "br" {
+                out.push(' ');
+            }
+            i = gt + 1;
+            continue;
+        }
+        if let Some(ch) = html[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+
+    let decoded = crate::import_formats::decode_entities(&out);
+    let mut blocks: Vec<String> = Vec::new();
+    for raw_block in decoded.split('\u{E000}') {
+        let trimmed = raw_block.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("\u{E001}WIKIIMG:") && trimmed.ends_with('\u{E002}') {
+            blocks.push(trimmed.to_string());
+            continue;
+        }
+        let norm = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        if norm.is_empty() {
+            continue;
+        }
+        if blocks.last().map(String::as_str) == Some(norm.as_str()) {
+            continue;
+        }
+        blocks.push(norm);
+    }
+    (blocks.join("\n\n"), planned)
+}
+
+fn wiki_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    match image::guess_format(bytes).ok()? {
+        image::ImageFormat::Jpeg => Some("jpg"),
+        image::ImageFormat::Png => Some("png"),
+        image::ImageFormat::WebP => Some("webp"),
+        image::ImageFormat::Gif => Some("gif"),
+        _ => None,
+    }
+}
+
+fn download_wiki_images(
+    raw_content: String,
+    planned: Vec<(String, String)>,
+) -> (String, Vec<DownloadedBookImage>) {
+    if planned.is_empty() {
+        return (raw_content, Vec::new());
+    }
+    let mut downloaded: Vec<DownloadedBookImage> = Vec::new();
+    let mut replacements: Vec<(String, Option<String>)> = Vec::with_capacity(planned.len());
+
+    for (idx, (url, caption)) in planned.into_iter().enumerate() {
+        let token = format!("\u{E001}WIKIIMG:{idx}\u{E002}");
+        let fetched = discover_http_get(&url, MEDIAWIKI_ALLOWED_HOSTS).ok().and_then(|resp| {
+            let mut buf = Vec::new();
+            resp.into_reader()
+                .take((MAX_WIKI_IMAGE_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+                .ok()?;
+            if buf.is_empty() || buf.len() > MAX_WIKI_IMAGE_BYTES {
+                return None;
+            }
+            let ext = wiki_image_ext(&buf)?;
+            Some((buf, ext))
+        });
+        if let Some((bytes, ext)) = fetched {
+            let img_num = downloaded.len() + 1;
+            let name = format!("wiki-img-{img_num:02}.{ext}");
+            downloaded.push(DownloadedBookImage {
+                name: name.clone(),
+                bytes,
+            });
+            let clean_cap = caption.trim().replace('*', "·");
+            let block = if clean_cap.is_empty() {
+                format!("[IMG:{name}]")
+            } else {
+                format!("[IMG:{name}]\n\n*{clean_cap}*")
+            };
+            replacements.push((token, Some(block)));
+        } else {
+            replacements.push((token, None));
+        }
+    }
+
+    let mut out_blocks: Vec<String> = Vec::new();
+    for block in raw_content.split("\n\n") {
+        let trimmed = block.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((_, rep)) = replacements.iter().find(|(tok, _)| tok == trimmed) {
+            if let Some(img_block) = rep {
+                out_blocks.push(img_block.clone());
+            }
+            continue;
+        }
+        out_blocks.push(trimmed.to_string());
+    }
+    (out_blocks.join("\n\n"), downloaded)
+}
+
+fn fetch_mediawiki_parsed_html(parse_url: &str) -> Option<(String, Vec<DownloadedBookImage>)> {
+    let resp = discover_http_get(parse_url, MEDIAWIKI_ALLOWED_HOSTS).ok()?;
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take((MAX_TEXT_BYTES * 2) + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let body = String::from_utf8_lossy(&bytes);
+    let data: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let html = data
+        .get("parse")
+        .and_then(|p| p.get("text"))
+        .and_then(|v| v.as_str())?;
+    let (raw_content, planned) = parse_wikipedia_html_with_images(html);
+    let plain_chars: usize = raw_content
+        .split("\n\n")
+        .filter(|b| !b.starts_with("\u{E001}WIKIIMG:"))
+        .map(|b| b.chars().count())
+        .sum();
+    if plain_chars < 40 {
+        return None;
+    }
+    Some(download_wiki_images(raw_content, planned))
 }
 
 fn clean_extract_summary(extract: &str) -> String {
@@ -911,13 +1684,18 @@ fn fetch_mediawiki_by_title(
         .and_then(|v| v.as_str())
         .unwrap_or(&title)
         .to_string();
-    let extract = page
+    let plain_extract = page
         .get("extract")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
         .to_string();
-    if extract.is_empty() {
+    let parse_url = mediawiki_parse_html_url_by_title(source, &api_lang, &resolved_title);
+    let (extract, images) = match fetch_mediawiki_parsed_html(&parse_url) {
+        Some((rich, imgs)) => (rich, imgs),
+        None => (plain_extract.clone(), Vec::new()),
+    };
+    if extract.trim().is_empty() {
         return Err("Article has no extractable text.".to_string());
     }
     let cover_url = page
@@ -935,8 +1713,13 @@ fn fetch_mediawiki_by_title(
         },
         api_lang
     );
+    let summary_src = if !plain_extract.is_empty() {
+        plain_extract.as_str()
+    } else {
+        extract.as_str()
+    };
     let word_count = extract.split_whitespace().count();
-    let summary = clean_extract_summary(&extract);
+    let summary = clean_extract_summary(summary_src);
     let item = WebArticleItem {
         id: web_article_book_id(&original_url, ""),
         title: resolved_title,
@@ -952,6 +1735,7 @@ fn fetch_mediawiki_by_title(
         video_id: String::new(),
         duration_secs: None,
         cues: Vec::new(),
+        images,
     };
     Ok(CustomFetchOutcome {
         is_feed: false,
@@ -1168,6 +1952,7 @@ fn parse_rss_or_atom(xml: &str, feed_url: &str) -> Option<CustomFetchOutcome> {
                 video_id: yt_vid,
                 duration_secs: None,
                 cues: Vec::new(),
+                images: Vec::new(),
             });
         if items.len() >= MAX_FEED_ITEMS {
             break;
@@ -1540,6 +2325,7 @@ fn extract_html_article(raw_html: &str, final_url: &str) -> CustomFetchOutcome {
             video_id: String::new(),
             duration_secs: None,
             cues: Vec::new(),
+            images: Vec::new(),
         }]
     };
     CustomFetchOutcome {
@@ -1685,6 +2471,7 @@ fn youtube_video_to_item(video: crate::import_formats::YtFetchedVideo) -> WebArt
         video_id: video.video_id,
         duration_secs: video.duration_secs,
         cues: video.cues,
+        images: Vec::new(),
     }
 }
 
@@ -1709,6 +2496,7 @@ fn youtube_entry_to_item(entry: crate::import_formats::YtSearchEntry) -> WebArti
         video_id: entry.video_id,
         duration_secs: entry.duration_secs,
         cues: Vec::new(),
+        images: Vec::new(),
     }
 }
 
@@ -1826,6 +2614,7 @@ fn fetch_custom_url(
                 video_id: String::new(),
                 duration_secs: None,
                 cues: Vec::new(),
+                images: Vec::new(),
             }],
         });
     }
@@ -1837,6 +2626,27 @@ fn fetch_mediawiki_text(
     learning_language: String,
     url: String,
 ) -> Result<DownloadOutcome, String> {
+    // Prefer full parsed HTML so Wikipedia/Wikinews photos and their captions
+    // are embedded inline in reading order; fall back cleanly to plain extract.
+    let parse_url = mediawiki_parse_html_url_by_pageid(book.source, &book.api_lang, &book.mw_id);
+    if let Some((mut content, images)) = fetch_mediawiki_parsed_html(&parse_url) {
+        if content.len() as u64 > MAX_TEXT_BYTES {
+            let mut end = MAX_TEXT_BYTES as usize;
+            while end > 0 && !content.is_char_boundary(end) {
+                end -= 1;
+            }
+            content.truncate(end);
+        }
+        return Ok(DownloadOutcome {
+            payload: DownloadPayload::MediaWiki {
+                book,
+                content,
+                images,
+            },
+            learning_language,
+        });
+    }
+
     let resp = discover_http_get(&url, MEDIAWIKI_ALLOWED_HOSTS)?;
     let mut bytes = Vec::new();
     resp.into_reader()
@@ -1866,7 +2676,11 @@ fn fetch_mediawiki_text(
             String::from_utf8_lossy(&content.as_bytes()[..MAX_TEXT_BYTES as usize]).into_owned();
     }
     Ok(DownloadOutcome {
-        payload: DownloadPayload::MediaWiki { book, content },
+        payload: DownloadPayload::MediaWiki {
+            book,
+            content,
+            images: Vec::new(),
+        },
         learning_language,
     })
 }
@@ -1880,7 +2694,11 @@ fn fetch_web_article_text(
     if is_yt {
         if let Some(pre) = item.full_text.clone().filter(|s| !s.trim().is_empty()) {
             return Ok(DownloadOutcome {
-                payload: DownloadPayload::Web { item, content: pre },
+                payload: DownloadPayload::Web {
+                    item,
+                    content: pre,
+                    images: Vec::new(),
+                },
                 learning_language,
             });
         }
@@ -1906,24 +2724,37 @@ fn fetch_web_article_text(
         }
         item.cues = video.cues;
         return Ok(DownloadOutcome {
-            payload: DownloadPayload::Web { item, content },
+            payload: DownloadPayload::Web {
+                item,
+                content,
+                images: Vec::new(),
+            },
             learning_language,
         });
     }
     if let Some(pre) = item.full_text.clone().filter(|s| !s.trim().is_empty()) {
+        let images = std::mem::take(&mut item.images);
         return Ok(DownloadOutcome {
-            payload: DownloadPayload::Web { item, content: pre },
+            payload: DownloadPayload::Web {
+                item,
+                content: pre,
+                images,
+            },
             learning_language,
         });
     }
-    let fetched = if !item.url.trim().is_empty() {
+    let fetched_item = if !item.url.trim().is_empty() {
         fetch_custom_url(item.url.clone(), learning_language.clone())
             .ok()
             .and_then(|out| out.items.into_iter().next())
-            .and_then(|a| a.full_text)
     } else {
         None
     };
+    let fetched_images = fetched_item
+        .as_ref()
+        .map(|a| a.images.clone())
+        .unwrap_or_default();
+    let fetched = fetched_item.and_then(|a| a.full_text);
     let content = match fetched {
         Some(text) if text.chars().count() >= 120 => text,
         Some(text) if text.chars().count() > item.fallback_content.chars().count() => text,
@@ -1932,7 +2763,11 @@ fn fetch_web_article_text(
         _ => return Err("Could not extract readable text from this article URL.".to_string()),
     };
     Ok(DownloadOutcome {
-        payload: DownloadPayload::Web { item, content },
+        payload: DownloadPayload::Web {
+            item,
+            content,
+            images: fetched_images,
+        },
         learning_language,
     })
 }
@@ -2212,6 +3047,7 @@ fn insert_web_article(
     app: &mut WordHunterApp,
     item: &WebArticleItem,
     content: String,
+    images: &[DownloadedBookImage],
     learning_language: &str,
 ) -> Option<String> {
     let yt_vid = if !item.video_id.trim().is_empty() {
@@ -2240,6 +3076,12 @@ fn insert_web_article(
     let now = now_iso();
     app.data.ensure_profile(&profile_key, &profile_key);
     let is_yt = yt_vid.is_some();
+    if !images.is_empty() {
+        for img in images {
+            let _ = app.store.write_book_image(&book_id, &img.name, &img.bytes);
+        }
+        crate::views::reader::invalidate_book_images(&book_id);
+    }
     app.data.texts.push(TextDoc {
         id: book_id.clone(),
         title: title.clone(),
@@ -2548,7 +3390,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     if let Some(outcome) = poll_pending(app) {
         let learning_language = outcome.learning_language;
         match outcome.payload {
-            DownloadPayload::MediaWiki { book, content } => {
+            DownloadPayload::MediaWiki {
+                book,
+                content,
+                images,
+            } => {
                 bulk_sel_key = Some(bulk_selection_key_mw(&book.id));
                 let source_name = mediawiki_source_name(app, book.source);
                 let book_id =
@@ -2579,6 +3425,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         MediaWikiSource::Wikipedia => "wikipedia".to_string(),
                         MediaWikiSource::Wikinews => "wikinews".to_string(),
                     };
+                    if !images.is_empty() {
+                        for img in &images {
+                            let _ = app.store.write_book_image(&book_id, &img.name, &img.bytes);
+                        }
+                        crate::views::reader::invalidate_book_images(&book_id);
+                    }
                     app.data.ensure_profile(&profile_key, &profile_key);
                     app.data.texts.push(TextDoc {
                         id: book_id,
@@ -2616,9 +3468,15 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 }
             }
-            DownloadPayload::Web { item, content } => {
+            DownloadPayload::Web {
+                item,
+                content,
+                images,
+            } => {
                 bulk_sel_key = Some(bulk_selection_key_web(&item.id));
-                if let Some(title) = insert_web_article(app, &item, content, &learning_language) {
+                if let Some(title) =
+                    insert_web_article(app, &item, content, &images, &learning_language)
+                {
                     bulk_inserted = true;
                     if state_lock().bulk_total == 0 {
                         app.set_status(format!(
@@ -4586,7 +5444,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     }
 
     if let Some((item, content, learning_language)) = add_inline_web {
-        if let Some(title) = insert_web_article(app, &item, content, &learning_language) {
+        if let Some(title) =
+            insert_web_article(app, &item, content, &item.images, &learning_language)
+        {
             app.set_status(format!(
                 "{}: {}",
                 tr(app, "toast.textAdded", "Text added to library").trim_end_matches('.'),

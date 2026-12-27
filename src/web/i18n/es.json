@@ -10,7 +10,9 @@
     "unhandledPromise": "Promise no manejada: {reason}",
     "startupFailed": "Word Hunter no pudo completar el inicio",
     "retry": "Reintentar",
-    "startupFailedDetail": "La aplicación no pudo cargar sus datos. Detalles en la consola."
+    "startupFailedDetail": "La aplicación no pudo cargar sus datos. Detalles en la consola.",
+    "retryReload": "Reintentar carga",
+    "startFreshAnyway": "Empezar de cero igualmente"
   },
   "nav": {
     "library": "Biblioteca",
@@ -62,7 +64,8 @@
     "hideTopbar": "Ocultar barra superior (Ctrl+Shift+H)",
     "showTopbar": "Mostrar barra superior (Ctrl+Shift+H)",
     "exitFocusShowTopbar": "Salir del modo enfoque y mostrar barra superior (Ctrl+Shift+H / Esc)",
-    "quickTranslator": "Traductor rápido"
+    "quickTranslator": "Traductor rápido",
+    "reload": "Recargar datos (F5)"
   },
   "onboarding": {
     "languageEyebrow": "Word Hunter Pocket",
@@ -145,7 +148,10 @@
     "assignCategory": "Asignar categoría",
     "moveUp": "Subir",
     "moveDown": "Bajar",
-    "shortcut": {}
+    "shortcut": {},
+    "hideBook": "Ocultar libro",
+    "moreActions": "Más acciones",
+    "openSource": "Abrir fuente"
   },
   "import": {
     "eyebrow": "Tu propio texto",
@@ -215,7 +221,14 @@
     "ocrCoverageCovered": "Los modelos OCR incluidos cubren este idioma (escrituras china, inglesa, japonesa, latina, eslava oriental y griega) para PDF escaneados e imágenes.",
     "ocrCoverageWarning": "Es posible que {lang} no esté totalmente cubierto por los modelos OCR incluidos. Los PDF escaneados e imágenes pueden perder letras; añade un modelo PaddleOCR adecuado (consulta src-tauri/ocr-runtime/README.md) o usa un PDF con capa de texto.",
     "androidFormatsHint": "Se admiten texto UTF-8 (.txt, .md), subtítulos (.srt, .vtt, .ass), .epub, PDF (texto y escaneados) e imágenes (.jpg, .jpeg, .png, .webp) con OCR en el dispositivo.",
-    "androidOcrNote": "PP-OCRv5 en el dispositivo descarga automáticamente un pequeño paquete de idioma (~6–10 MB) al importar el primer PDF escaneado o imagen (gestiónalo en Ajustes)."
+    "androidOcrNote": "PP-OCRv5 en el dispositivo descarga automáticamente un pequeño paquete de idioma (~6–10 MB) al importar el primer PDF escaneado o imagen (gestiónalo en Ajustes).",
+    "chooseFiles": "Elegir archivos…",
+    "downloadCaptions": "Descargar",
+    "modeWow": "Importar WordHunterWoW (.lua)",
+    "youtubeBtn": "Importar subtítulos de YouTube",
+    "youtubeFetching": "Obteniendo subtítulos…",
+    "youtubeListing": "Obteniendo pistas de subtítulos…",
+    "youtubeTitle": "Subtítulos de YouTube"
   },
   "reader": {
     "title": "Lector",
@@ -390,7 +403,28 @@
     "phraseUnsaved": "Frase seleccionada (sin guardar)",
     "phraseSpeak": "Escuchar",
     "phraseSaveLearning": "Guardar (Aprendiendo)",
-    "phraseSaveTranslate": "Guardar y traducir"
+    "phraseSaveTranslate": "Guardar y traducir",
+    "aiAsking": "Consultando a la IA…",
+    "aiCancelled": "Explicación de IA cancelada.",
+    "aiDismiss": "Descartar",
+    "aiRegenerate": "Regenerar",
+    "aiRejected": "Explicación de IA descartada.",
+    "bookmarkAddHere": "Añadir aquí",
+    "bookmarkJumpToPage": "Ir a la página {page}",
+    "bookmarkPageNum": "Página {page}",
+    "bookmarksEmptyHint": "Aún no hay marcadores en este libro. Escribe una etiqueta arriba y pulsa Añadir aquí.",
+    "closeWordPanel": "Cerrar panel de palabra",
+    "decreaseFontTip": "Reducir tamaño de fuente (Ctrl+-)",
+    "deleteWordBody": "¿Eliminar «{word}» de tu vocabulario? Se perderán la traducción, la nota, los ejemplos y el progreso.",
+    "deleteWordTitle": "¿Eliminar palabra?",
+    "findInTextTip": "Buscar en el texto (Ctrl+F)",
+    "increaseFontTip": "Aumentar tamaño de fuente (Ctrl++)",
+    "readAloud": "Leer en voz alta",
+    "scrollTop": "Inicio",
+    "stopReading": "Detener lectura",
+    "videoMute": "Silenciar",
+    "videoOpenYoutube": "Toca para abrir el vídeo en YouTube",
+    "videoUnmute": "Activar sonido"
   },
   "vocab": {
     "eyebrow": "tus palabras",
@@ -474,7 +508,10 @@
     "confirmDeleteWord": "¿Eliminar esta palabra y su progreso de aprendizaje?",
     "wordRequired": "Escribe primero la palabra.",
     "noResults": "No hay resultados para el filtro actual.",
-    "wordExists": "Esta palabra ya existe en tu colección."
+    "wordExists": "Esta palabra ya existe en tu colección.",
+    "editWordHeading": "Editar palabra",
+    "reverseMissingTranslation": "Sin traducción aún — añade una abajo antes de mostrar:",
+    "uploadImageBtn": "Subir…"
   },
   "discover": {
     "eyebrow": "Recursos en línea",
@@ -999,7 +1036,43 @@
     "ocrAndroidLargerModelsHeading": "Modelos grandes opcionales (PP-OCRv6, 50 idiomas)",
     "ocrAndroidLargerModelsHint": "PP-OCRv6 universal mejora la precisión en latín, alemán, polaco, japonés y chino. Para cirílico, griego, árabe y coreano, su detector más potente se combina automáticamente con tu paquete de escritura.",
     "ocrAndroidV6SmallLabel": "PP-OCRv6 Small (50 idiomas)",
-    "ocrAndroidV6MediumLabel": "PP-OCRv6 Medium — Alta precisión (50 idiomas)"
+    "ocrAndroidV6MediumLabel": "PP-OCRv6 Medium — Alta precisión (50 idiomas)",
+    "aiInitialPrompt": "Prompt inicial",
+    "aiInitialPromptHint": "Marcadores opcionales: {word}, {context}, {language}, {reply_lang}. Las instrucciones simples también funcionan sin marcadores.",
+    "aiInitialPromptPlaceholder": "Pega instrucciones para la explicación de IA (marcadores opcionales: {word}, {context}, {language}, {reply_lang})…",
+    "aiStyleBalanced": "Equilibrado",
+    "aiStyleBrief": "Breve y sencillo",
+    "aiStyleCreated": "Estilo de IA creado: {name}",
+    "aiStyleCustom": "Estilo personalizado",
+    "aiStyleDefaultName": "Estilo propio {n}",
+    "aiStyleDeleted": "Estilo de IA eliminado: {name}",
+    "aiStyleEtymology": "Etimología y curiosidades",
+    "aiStyleGrammar": "Gramática",
+    "aiStyleName": "Nombre del estilo",
+    "aiStyleNamePlaceholder": "p. ej. Gramática, Etimología",
+    "aiStyleNew": "Nuevo estilo",
+    "aiStyleReset": "Restablecer predeterminado",
+    "aiStyleResetDone": "Prompt predeterminado restaurado.",
+    "aiStyleSaved": "Estilo de explicación IA guardado.",
+    "aiStyleSwitched": "Estilo de IA activo: {name}",
+    "aiStyleUsage": "Ejemplos y uso",
+    "aiStylesTitle": "Estilo de explicación y prompt inicial",
+    "clearEverything": "Borrar todo",
+    "clearEverythingHint": "Elimina todas las palabras, libros, marcadores y posiciones de lectura de todos los perfiles tras crear una copia de seguridad.",
+    "clearEverythingTitle": "Borrar todo",
+    "ocrPackDeleting": "Eliminando paquete OCR…",
+    "ocrPresetAccurate": "Preciso",
+    "ocrPresetAccurateAndroidDesc": "PP-OCRv6 Medium con escaneo de alta resolución y detalle.",
+    "ocrPresetAccurateDesc": "PP-OCRv6 Medium, alta resolución, corrección de rotación de líneas y PP-DocLayoutV4.",
+    "ocrPresetApplied": "Preajuste OCR aplicado: {preset}",
+    "ocrPresetDefault": "Predeterminado",
+    "ocrPresetDefaultDesc": "Equilibrio entre velocidad y precisión (PP-OCRv6 Small, resolución equilibrada).",
+    "ocrPresetFast": "Rápido",
+    "ocrPresetFastAndroidDesc": "PP-OCRv5 Mobile compacto con resolución de escaneo rápida.",
+    "ocrPresetFastDesc": "Modo más ligero y rápido (PP-OCRv6 Small, resolución rápida, pasos mínimos).",
+    "ocrPresetHint": "Elige un perfil rápido o personaliza las opciones de OCR abajo.",
+    "ocrPresetLabel": "Preajuste OCR",
+    "privacyOfflineToggleHint": "Al activarlo, desactiva la traducción automática en línea, Edge TTS, voz automática, autoexplicaciones de IA y comprobación de actualizaciones. Desactívalo para restaurarlos."
   },
   "help": {
     "eyebrow": "Ayuda",
@@ -1168,7 +1241,14 @@
     "phaseFinalizing": "Finalizando paquete",
     "httpError": "Error HTTP {status}",
     "exportWriteTimeout": "La exportación agotó el tiempo de escritura",
-    "genericError": "Se produjo un error inesperado durante la transferencia"
+    "genericError": "Se produjo un error inesperado durante la transferencia",
+    "backupClearLibrary": "Respaldar y limpiar biblioteca",
+    "backupClearWords": "Respaldar y limpiar palabras",
+    "backupWipeEverything": "Respaldar y borrar todo",
+    "confirmClearEverything": "¿Eliminar TODAS las palabras y libros locales en todos los idiomas?",
+    "exportProductionZip": "Exportar ZIP de producción",
+    "exportProfileYaml": "Exportar perfil YAML",
+    "importProductionZip": "Importar ZIP de producción"
   },
   "toast": {
     "wordRemoved": "Palabra eliminada",
@@ -1289,7 +1369,10 @@
     "privacyOnlineConfirmed": "Se permiten las funciones en línea; puedes desactivarlas en cualquier momento en Ajustes.",
     "exitedFocusMode": "Modo de enfoque desactivado",
     "sharedUrlOpening": "Abriendo enlace compartido en Descubrir…",
-    "privacyOfflineAppliedAndroid": "Perfil de privacidad sin conexión aplicado: traducción en línea, lectura automática y comprobación de actualizaciones desactivadas."
+    "privacyOfflineAppliedAndroid": "Perfil de privacidad sin conexión aplicado: traducción en línea, lectura automática y comprobación de actualizaciones desactivadas.",
+    "bookUpdated": "Libro actualizado.",
+    "reloaded": "Datos recargados",
+    "wowAutoTranslated": "Se tradujeron automáticamente {count} palabras importadas de WordHunterWoW."
   },
   "languages": {
     "pl": "Polaco",
@@ -1383,7 +1466,10 @@
     "copyDone": "Copiado al portapapeles.",
     "errorPairNotConfigured": "El par de idiomas de traducción no está configurado.",
     "noOfflinePack": "No hay paquete sin conexión para {from}→{to}.",
-    "installOfflinePack": "Instalar paquete sin conexión ({from}→{to})"
+    "installOfflinePack": "Instalar paquete sin conexión ({from}→{to})",
+    "copyTranslation": "Copiar traducción",
+    "openGoogleTranslate": "Abrir Traductor de Google",
+    "translateBtn": "Traducir"
   },
   "graphs": {
     "eyebrow": "Estadísticas",
@@ -1437,7 +1523,8 @@
     "tomorrow": "Mañana",
     "dataTableSummary": "Mostrar tabla de datos",
     "noEaseData": "El factor de facilidad se registra para tarjetas SM-2. Las tarjetas actuales usan FSRS, que mide estabilidad y dificultad.",
-    "currentLevelEstimate": "Nivel CEFR estimado: {level} ({lang})"
+    "currentLevelEstimate": "Nivel CEFR estimado: {level} ({lang})",
+    "openLibrary": "Abrir Biblioteca"
   },
   "bookActions": {
     "fullTextSuffix": "(texto completo)"
@@ -1472,5 +1559,45 @@
     "offlineChoice": "Seguir sin conexión",
     "onlineChoice": "Mantener funciones en línea",
     "reviewSettings": "Ajustes"
+  },
+  "common": {
+    "clear": "Limpiar"
+  },
+  "flashcards": {
+    "clickToSave": "Haz clic para guardar",
+    "dirForeignToNative": "Extranjero → Nativo",
+    "dirNativeToForeign": "Nativo → Extranjero",
+    "exitPracticeAhead": "Salir de práctica adelantada",
+    "openReader": "Abrir Lector",
+    "readSentence": "Leer frase",
+    "selectImage": "Seleccionar",
+    "sessionStats": "Repasadas: {reviewed} · Recordadas: {pct}%",
+    "swipeAgain": "✗ Otra vez (1)",
+    "swipeGood": "✓ Bien (4)",
+    "swipeGrade": "Deslizar: Calificar",
+    "swipeModeTooltip": "Cambiar la acción de deslizar al mostrar la respuesta",
+    "swipeNav": "Deslizar: Navegar"
+  },
+  "ocrRegen": {
+    "bookNotFound": "Libro no encontrado.",
+    "cancelled": "Regeneración de OCR cancelada.",
+    "doneBook": "OCR regenerado para las {pages} páginas ({quality}).",
+    "donePage": "OCR regenerado para la página {page} ({quality}).",
+    "hint": "Vuelve a ejecutar OCR con la calidad elegida sin cambiar los ajustes globales. Útil cuando una página tiene texto o diseño difícil.",
+    "menuBtn": "Regenerar OCR…",
+    "pageLabel": "Número de página",
+    "qualityBalanced": "Equilibrada",
+    "qualityHigh": "Alto detalle",
+    "qualityLabel": "Calidad OCR",
+    "running": "Ejecutando OCR… ({secs}s)",
+    "scopeLabel": "Alcance",
+    "scopeSinglePage": "Página única",
+    "scopeWholeBook": "Todo el libro",
+    "startBtn": "Regenerar OCR",
+    "title": "Regenerar OCR",
+    "useMediumModel": "Usar PP-OCRv6 Medium (alta precisión)"
+  },
+  "quickTranslator": {
+    "placeholder": "Escribe una palabra o frase…"
   }
 }

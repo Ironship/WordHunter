@@ -924,6 +924,8 @@ pub(crate) fn show_image_picker_window(
     title: &str,
     cancel_label: &str,
     upload_label: &str,
+    select_label: &str,
+    click_to_save_tip: &str,
     loading: bool,
     error: bool,
     candidates: &[String],
@@ -1018,8 +1020,8 @@ pub(crate) fn show_image_picker_window(
                                 }
                             }
                             if ui
-                                .button(format!("Select {}", index + 1))
-                                .on_hover_text("Click to save")
+                                .button(format!("{select_label} {}", index + 1))
+                                .on_hover_text(click_to_save_tip)
                                 .clicked()
                             {
                                 picked = true;
@@ -1664,22 +1666,28 @@ fn show_column(
     let mut toggle_direction = false;
     let mut toggle_swipe_mode = false;
     let direction_label = if app.data.prefs.review_reverse {
-        "Native → Foreign"
+        tr(app, "flashcards.dirNativeToForeign", "Native → Foreign")
     } else {
-        "Foreign → Native"
+        tr(app, "flashcards.dirForeignToNative", "Foreign → Native")
     };
     let reverse_tooltip = app.t("vocab.reverseTooltip");
     let grade_mode = app.data.prefs.flashcard_swipe_mode != "navigate_only";
     let swipe_label = if grade_mode {
-        "Swipe: Grade"
+        tr(app, "flashcards.swipeGrade", "Swipe: Grade")
     } else {
-        "Swipe: Nav"
+        tr(app, "flashcards.swipeNav", "Swipe: Nav")
     };
+    let shuffle_tip = tr(app, "vocab.shuffleTooltip", "Shuffle");
+    let swipe_tip = tr(
+        app,
+        "flashcards.swipeModeTooltip",
+        "Toggle swipe action when card answer is revealed",
+    );
     let draw_direction_btn = |ui: &mut egui::Ui| -> bool {
         let dir_font = egui::FontId::proportional(14.0);
         let dir_tw = ui
             .painter()
-            .layout_no_wrap(direction_label.to_string(), dir_font.clone(), tokens.ink)
+            .layout_no_wrap(direction_label.clone(), dir_font.clone(), tokens.ink)
             .size()
             .x;
         let direction_resp = ui
@@ -1702,7 +1710,7 @@ fn show_column(
         ui.painter().text(
             egui::pos2(dstart + 21.0, direction_resp.rect.center().y),
             egui::Align2::LEFT_CENTER,
-            direction_label,
+            &direction_label,
             dir_font,
             tokens.ink,
         );
@@ -1716,7 +1724,7 @@ fn show_column(
                     .fill(tokens.panel_strong)
                     .stroke(crate::app::glass_card_stroke(&tokens)),
             )
-            .on_hover_text("Shuffle");
+            .on_hover_text(&shuffle_tip);
         crate::svg_assets::paint_icon_at(
             ui.ctx(),
             ui.painter(),
@@ -1729,7 +1737,7 @@ fn show_column(
     };
     let draw_swipe_btn = |ui: &mut egui::Ui| -> bool {
         ui.add(
-            egui::Button::new(egui::RichText::new(swipe_label).small().color(tokens.ink))
+            egui::Button::new(egui::RichText::new(&swipe_label).small().color(tokens.ink))
                 .fill(if grade_mode {
                     tokens.accent.gamma_multiply(0.18)
                 } else {
@@ -1738,7 +1746,7 @@ fn show_column(
                 .stroke(crate::app::glass_card_stroke(&tokens))
                 .min_size(egui::vec2(0.0, 34.0)),
         )
-        .on_hover_text("Toggle swipe action when card answer is revealed")
+        .on_hover_text(&swipe_tip)
         .clicked()
     };
     let narrow_header = ui.available_width() < 520.0;
@@ -1800,7 +1808,14 @@ fn show_column(
                 .small()
                 .color(tokens.amber),
             );
-            if ui.small_button("Exit practice ahead").clicked() {
+            if ui
+                .small_button(tr(
+                    app,
+                    "flashcards.exitPracticeAhead",
+                    "Exit practice ahead",
+                ))
+                .clicked()
+            {
                 app.flashcards.practice_ahead = false;
                 app.flashcards.order.clear();
                 app.flashcards.current_key = None;
@@ -1850,17 +1865,29 @@ fn show_column(
                     .inner_margin(egui::Margin::same(18))
                     .show(ui, |ui| {
                         ui.label(
-                            egui::RichText::new("Session complete")
-                                .font(crate::app::heading_font(18.0, &app.data.prefs.theme))
-                                .color(tokens.green),
+                            egui::RichText::new(tr(
+                                app,
+                                "review.sessionSummaryTitle",
+                                "Session complete",
+                            ))
+                            .font(crate::app::heading_font(18.0, &app.data.prefs.theme))
+                            .color(tokens.green),
                         );
                         ui.add_space(4.0);
-                        ui.label(format!(
-                            "Reviewed: {} · Remembered: {pct}%",
-                            app.flashcards.session_reviewed
-                        ));
+                        ui.label(
+                            tr(
+                                app,
+                                "flashcards.sessionStats",
+                                "Reviewed: {reviewed} · Remembered: {pct}%",
+                            )
+                            .replace("{reviewed}", &app.flashcards.session_reviewed.to_string())
+                            .replace("{pct}", &pct.to_string()),
+                        );
                         ui.add_space(8.0);
-                        if ui.button("Done").clicked() {
+                        if ui
+                            .button(tr(app, "review.sessionSummaryDone", "Done"))
+                            .clicked()
+                        {
                             app.flashcards.session_completed = false;
                             app.flashcards.session_reviewed = 0;
                             app.flashcards.session_remembered = 0;
@@ -1949,7 +1976,10 @@ fn show_column(
                     app.flashcards.session_remembered = 0;
                     app.flashcards.session_id = app.flashcards.session_id.wrapping_add(1);
                 }
-                if ui.button("Open Reader").clicked() {
+                if ui
+                    .button(tr(app, "flashcards.openReader", "Open Reader"))
+                    .clicked()
+                {
                     app.goto(crate::app::View::Reader);
                 }
             });
@@ -2340,7 +2370,11 @@ fn show_column(
                                                             }
                                                             let enter = resp.lost_focus()
                                                                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                                            let save_btn = ui.button("Save");
+                                                            let save_btn = ui.button(tr(
+                                                                app,
+                                                                "editBook.save",
+                                                                "Save",
+                                                            ));
                                                             if save_btn.clicked() {
                                                                 card_inner_btn_clicked = true;
                                                             }
@@ -2397,9 +2431,15 @@ fn show_column(
                                                     )
                                                     .wrap(),
                                                 );
+                                                let speak_tip =
+                                                    tr(app, "reader.phraseSpeak", "Speak");
                                                 if !reverse {
-                                                    if speaker_circle_button(ui, &tokens, "Speak")
-                                                        .clicked()
+                                                    if speaker_circle_button(
+                                                        ui,
+                                                        &tokens,
+                                                        &speak_tip,
+                                                    )
+                                                    .clicked()
                                                     {
                                                         *card_inner_btn_clicked = true;
                                                         *speak_request = Some((
@@ -2442,11 +2482,16 @@ fn show_column(
                                                 )
                                                 .wrap(),
                                             );
+                                            let read_sentence_tip = tr(
+                                                app,
+                                                "flashcards.readSentence",
+                                                "Read sentence",
+                                            );
                                             if !reverse {
                                                 if speaker_circle_button(
                                                     ui,
                                                     &tokens,
-                                                    "Read sentence",
+                                                    &read_sentence_tip,
                                                 )
                                                 .clicked()
                                                 {
@@ -2550,7 +2595,9 @@ fn show_column(
                                                     )
                                                     .wrap(),
                                                 );
-                                                if speaker_circle_button(ui, &tokens, "Speak")
+                                                let speak_tip =
+                                                    tr(app, "reader.phraseSpeak", "Speak");
+                                                if speaker_circle_button(ui, &tokens, &speak_tip)
                                                     .clicked()
                                                 {
                                                     card_inner_btn_clicked = true;
@@ -2574,10 +2621,15 @@ fn show_column(
                                                         )
                                                         .wrap(),
                                                     );
+                                                    let read_sentence_tip = tr(
+                                                        app,
+                                                        "flashcards.readSentence",
+                                                        "Read sentence",
+                                                    );
                                                     if speaker_circle_button(
                                                         ui,
                                                         &tokens,
-                                                        "Read sentence",
+                                                        &read_sentence_tip,
                                                     )
                                                     .clicked()
                                                     {
@@ -2632,7 +2684,8 @@ fn show_column(
                                                 }
                                                 let enter = resp.lost_focus()
                                                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                                let save_btn = ui.button("Save");
+                                                let save_btn =
+                                                    ui.button(tr(app, "editBook.save", "Save"));
                                                 if save_btn.clicked() {
                                                     card_inner_btn_clicked = true;
                                                 }
@@ -2678,14 +2731,14 @@ fn show_column(
                         let (label, pill_color, align, pos) = if swipe_grade_active {
                             if raw_drag_dx > 0.0 {
                                 (
-                                    "✓ Good (4)",
+                                    tr(app, "flashcards.swipeGood", "✓ Good (4)"),
                                     tokens.green,
                                     egui::Align2::LEFT_TOP,
                                     egui::pos2(card_rect.min.x + 12.0, card_rect.min.y + 10.0),
                                 )
                             } else {
                                 (
-                                    "✗ Again (1)",
+                                    tr(app, "flashcards.swipeAgain", "✗ Again (1)"),
                                     tokens.red,
                                     egui::Align2::RIGHT_TOP,
                                     egui::pos2(card_rect.max.x - 12.0, card_rect.min.y + 10.0),
@@ -2693,14 +2746,14 @@ fn show_column(
                             }
                         } else if raw_drag_dx < 0.0 {
                             (
-                                "Next ›",
+                                format!("{} ›", tr(app, "vocab.reviewNext", "Next")),
                                 if can_next { tokens.accent } else { tokens.muted },
                                 egui::Align2::RIGHT_TOP,
                                 egui::pos2(card_rect.max.x - 10.0, card_rect.min.y + 8.0),
                             )
                         } else {
                             (
-                                "‹ Previous",
+                                format!("‹ {}", tr(app, "vocab.reviewPrev", "Previous")),
                                 if can_prev { tokens.accent } else { tokens.muted },
                                 egui::Align2::LEFT_TOP,
                                 egui::pos2(card_rect.min.x + 10.0, card_rect.min.y + 8.0),
@@ -2709,7 +2762,7 @@ fn show_column(
                         ui.painter().text(
                             pos,
                             align,
-                            label,
+                            &label,
                             egui::FontId::proportional(if swipe_grade_active { 14.0 } else { 12.0 }),
                             pill_color,
                         );
@@ -2870,12 +2923,14 @@ fn show_column(
                     };
                     if compact_fc {
                         let half = ((ui.available_width() - 18.0) / 2.0).max(90.0);
+                        let dict_short = tr(app, "settings.wordPanelItems.dictionary", "Dictionary");
+                        let video_short = tr(app, "settings.wordPanelItems.youglish", "YouGlish");
                         ui.horizontal_wrapped(|ui| {
                             if action_btn_with_icon_kbd(
                                 ui,
                                 &tokens,
                                 Some(crate::svg_assets::UiIcon::Book),
-                                "Dict",
+                                &dict_short,
                                 None,
                                 false,
                                 true,
@@ -2889,7 +2944,7 @@ fn show_column(
                                 ui,
                                 &tokens,
                                 Some(crate::svg_assets::UiIcon::Video),
-                                "Video",
+                                &video_short,
                                 None,
                                 false,
                                 true,
@@ -3119,21 +3174,109 @@ fn show_column(
                             }
                         };
                         if let Some((loading, error, text)) = snapshot {
+                            let asking_lbl = tr(app, "reader.aiAsking", "Asking AI…");
+                            let cancel_lbl = tr(app, "dialog.cancel", "Cancel");
+                            let regen_lbl = tr(app, "reader.aiRegenerate", "Regenerate");
+                            let reject_lbl = tr(app, "reader.aiDismiss", "Dismiss");
+                            let mut cancel_fc_ai = false;
+                            let mut reject_fc_ai = false;
                             if loading {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
-                                    ui.label("Asking AI…");
+                                    ui.label(&asking_lbl);
+                                    if ui.small_button(&cancel_lbl).clicked() {
+                                        cancel_fc_ai = true;
+                                    }
                                 });
                             }
-                            if let Some(text) = text {
+                            if let Some(text_ref) = &text {
                                 ui.add_space(4.0);
-                                crate::views::reader::render_simple_markdown(ui, &text, &tokens);
+                                crate::views::reader::render_simple_markdown(ui, text_ref, &tokens);
+                                if !loading {
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(&regen_lbl)
+                                                        .small()
+                                                        .color(tokens.ink),
+                                                )
+                                                .fill(crate::app::glass_control_fill(
+                                                    &tokens, false, false,
+                                                ))
+                                                .stroke(crate::app::glass_control_stroke(
+                                                    &tokens, false, false,
+                                                ))
+                                                .corner_radius(egui::CornerRadius::same(6))
+                                                .min_size(egui::vec2(
+                                                    0.0,
+                                                    if compact_fc { 32.0 } else { 26.0 },
+                                                )),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("Ctrl+E")
+                                            .clicked()
+                                        {
+                                            ai_explain_clicked = true;
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(&reject_lbl)
+                                                        .small()
+                                                        .color(tokens.red),
+                                                )
+                                                .fill(tokens.red.gamma_multiply(0.12))
+                                                .stroke(egui::Stroke::new(
+                                                    1.0,
+                                                    tokens.red.gamma_multiply(0.55),
+                                                ))
+                                                .corner_radius(egui::CornerRadius::same(6))
+                                                .min_size(egui::vec2(
+                                                    0.0,
+                                                    if compact_fc { 32.0 } else { 26.0 },
+                                                )),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            reject_fc_ai = true;
+                                        }
+                                    });
+                                }
                             } else if !loading {
                                 if let Some(error) = error {
                                     ui.label(
                                         egui::RichText::new(error).small().color(tokens.muted),
                                     );
                                 }
+                            }
+                            if cancel_fc_ai {
+                                let mut state = flashcard_ai_state()
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                state.receiver = None;
+                                state.loading = false;
+                                let msg = tr(app, "reader.aiCancelled", "AI explanation cancelled.");
+                                app.set_status(msg);
+                            } else if reject_fc_ai {
+                                let dismissed = {
+                                    let mut state = flashcard_ai_state()
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    state.receiver = None;
+                                    state.loading = false;
+                                    state.error = None;
+                                    state.text.take()
+                                };
+                                app.flashcards.ai_note_choice = None;
+                                if let Some(d_text) = dismissed.as_deref() {
+                                    app.dismiss_ai_explanation_from_note(&lang, &current_key, d_text);
+                                }
+                                let msg = tr(app, "reader.aiRejected", "AI explanation dismissed.");
+                                app.set_status(msg);
                             }
                         }
                     }
@@ -3229,21 +3372,12 @@ fn show_column(
                         } else {
                             word.clone()
                         };
-                        let system = format!(
-                            "You are an expert language-learning assistant. Explain the requested \
-                             word or phrase exactly as it is used in the given context, in simple \
-                             language a learner can understand. Always reply in {to_lang}. Keep the \
-                             explanation under 120 words and never repeat the prompt instructions."
-                        );
-                        let prompt = format!(
-                            "Explain the word or phrase “{word}” as it is used in the context below.\n\
-                             Word or phrase: {word}\n\
-                             Context sentence: {context}\n\
-                             Word language: {iso_lang}\n\
-                             Explanation language: {to_lang}\n\n\
-                             Explain what “{word}” means in this exact context, which part of speech \
-                             it is, any nuance or idiom it carries here, and give one short example \
-                             sentence of your own. Stay focused and learner-friendly."
+                        let (system, prompt) = crate::model::build_ai_explanation_prompts(
+                            &app.data.prefs,
+                            &word,
+                            &context,
+                            &iso_lang,
+                            &to_lang,
                         );
                         let (tx, rx) = mpsc::channel();
                         {
@@ -3564,12 +3698,16 @@ fn show_column(
                 }
             }
         }
+        let select_lbl = tr(app, "flashcards.selectImage", "Select");
+        let save_tip = tr(app, "flashcards.clickToSave", "Click to save");
         let outcome = show_image_picker_window(
             ui.ctx(),
             &mut app.flashcards.image_picker_open,
             &title,
             &cancel_label,
             &upload_label,
+            &select_lbl,
+            &save_tip,
             loading,
             error,
             &candidates,

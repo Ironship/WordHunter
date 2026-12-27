@@ -227,6 +227,7 @@ struct RowData {
     /// Publication/creation year for the "By date" sort (0 = unknown).
     year: i64,
     archived: bool,
+    can_regen_ocr: bool,
 }
 
 /// Remove a managed Android `<files>/imports/*.pdf` file once no remaining book references it.
@@ -1179,6 +1180,11 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut keep_clicked = false;
     let mut upload_clicked = false;
     let mut remove_cover_clicked = false;
+    let mut regen_ocr_clicked = false;
+    let can_regen_ocr = app
+        .data
+        .text(&edit_id)
+        .is_some_and(crate::app::can_regenerate_ocr_for_doc);
     #[cfg(target_os = "android")]
     let mut insert_image_clicked = false;
     #[cfg(target_os = "android")]
@@ -1325,6 +1331,13 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         )
                     };
                     ui.label(text_label);
+                    if can_regen_ocr
+                        && ui
+                            .button(tr(app, "ocrRegen.menuBtn", "Regenerate OCR…"))
+                            .clicked()
+                    {
+                        regen_ocr_clicked = true;
+                    }
                     let mut fmt_marker: Option<&'static str> = None;
                     if !readonly_text {
                         ui.horizontal_wrapped(|ui| {
@@ -1469,17 +1482,27 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             });
             if confirm_close {
                 ui.add_space(6.0);
-                ui.label("Discard unsaved changes?");
+                ui.label(tr(
+                    app,
+                    "unsavedChanges.message",
+                    "Discard unsaved changes?",
+                ));
                 ui.horizontal(|ui| {
-                    if ui.button("Discard").clicked() {
+                    if ui.button(tr(app, "unsavedChanges.discard", "Discard")).clicked() {
                         discard_clicked = true;
                     }
-                    if ui.button("Keep editing").clicked() {
+                    if ui
+                        .button(tr(app, "reader.pdfKeepEditing", "Keep editing"))
+                        .clicked()
+                    {
                         keep_clicked = true;
                     }
                 });
             }
         });
+    if regen_ocr_clicked {
+        app.open_ocr_regen_modal(&edit_id, None);
+    }
     // Cover upload (desktop rfd / Android async SAF via `poll_android_pickers`).
     if upload_clicked {
         #[cfg(not(target_os = "android"))]
@@ -3412,9 +3435,10 @@ fn show_import_card(
         ui.add_space(2.0);
         let books_lbl = tr(app, "import.modeBooks", "Import books / texts");
         let yt_lbl = tr(app, "import.modeYoutube", "Import YouTube subtitles");
+        let wow_lbl = tr(app, "import.modeWow", "Import WordHunterWoW (.lua)");
         let type_label = match current.as_str() {
             "youtube" => yt_lbl.as_str(),
-            "wow" => "Import WordHunterWoW (.lua)",
+            "wow" => wow_lbl.as_str(),
             _ => books_lbl.as_str(),
         };
         egui::ComboBox::from_id_salt("library-import-type")
@@ -3424,7 +3448,7 @@ fn show_import_card(
                 let options: &[(&str, &str)] = &[
                     ("files", books_lbl.as_str()),
                     ("youtube", yt_lbl.as_str()),
-                    ("wow", "Import WordHunterWoW (.lua)"),
+                    ("wow", wow_lbl.as_str()),
                 ];
                 for &(val, label) in options {
                     if ui.selectable_label(current == val, label).clicked() {
@@ -3455,17 +3479,17 @@ fn show_import_card(
             ui.add_space(8.0);
             let youtube_busy = st.youtube_loading || st.youtube_listing;
             let youtube_label = if st.youtube_listing {
-                "Fetching caption tracks…"
+                tr(app, "import.youtubeListing", "Fetching caption tracks…")
             } else if st.youtube_loading {
-                "Fetching captions…"
+                tr(app, "import.youtubeFetching", "Fetching captions…")
             } else {
-                "Import YouTube captions"
+                tr(app, "import.youtubeBtn", "Import YouTube captions")
             };
             let btn_clicked = ui
                 .add_enabled(
                     !youtube_busy,
                     egui::Button::new(
-                        egui::RichText::new(youtube_label)
+                        egui::RichText::new(&youtube_label)
                             .strong()
                             .color(tokens.accent_ink),
                     )
@@ -3489,7 +3513,12 @@ fn show_import_card(
             if ui
                 .add(
                     egui::Button::new(
-                        egui::RichText::new("Import WordHunterWoW (.lua)").color(tokens.ink),
+                        egui::RichText::new(tr(
+                            app,
+                            "import.modeWow",
+                            "Import WordHunterWoW (.lua)",
+                        ))
+                        .color(tokens.ink),
                     )
                     .fill(egui::Color32::TRANSPARENT)
                     .stroke(crate::app::glass_card_stroke(&tokens))
@@ -4382,6 +4411,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 new_count: stats.new_count,
                 year: 0,
                 archived: is_archived,
+                can_regen_ocr: false,
             });
         }
         // 2. User texts belonging to the active learning language.
@@ -4462,6 +4492,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     .parse::<i64>()
                     .unwrap_or(0),
                 archived: is_archived,
+                can_regen_ocr: crate::app::can_regenerate_ocr_for_doc(t),
             });
         }
         built.sort_by(|a, b| {
@@ -4867,6 +4898,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 st.move_id = Some(id);
                 st.move_target_lang.clear();
             }
+            CardAction::RegenerateOcr(id) => {
+                app.open_ocr_regen_modal(&id, None);
+            }
             CardAction::DeleteConfirm(id, is_builtin) => {
                 let was_selected = app.selected_text_id.as_deref() == Some(id.as_str());
                 if is_builtin {
@@ -4994,6 +5028,7 @@ enum CardAction {
     Open(String),
     Edit(String),
     Move(String),
+    RegenerateOcr(String),
     Archive(String, bool),
     DeleteArm(String),
     DeleteConfirm(String, bool),
@@ -5103,7 +5138,7 @@ fn render_books_column(
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new(tr(app, "library.import", "Import"))
+                                    egui::RichText::new(tr(app, "import.heading", "Import"))
                                         .size(12.5)
                                         .color(tokens.ink),
                                 )
@@ -5123,7 +5158,7 @@ fn render_books_column(
                                     .fill(egui::Color32::TRANSPARENT)
                                     .stroke(crate::app::glass_card_stroke(tokens)),
                             )
-                            .on_hover_text("Filters");
+                            .on_hover_text(tr(app, "library.showFilters", "Filters"));
                         crate::svg_assets::paint_icon_at(
                             ui.ctx(),
                             ui.painter(),
@@ -5226,7 +5261,7 @@ fn render_books_column(
                                                 egui::Button::new(
                                                     egui::RichText::new(tr(
                                                         app,
-                                                        "library.import",
+                                                        "import.heading",
                                                         "Import",
                                                     ))
                                                     .color(tokens.ink),
@@ -5302,7 +5337,7 @@ fn render_books_column(
                                             egui::Button::new(
                                                 egui::RichText::new(tr(
                                                     app,
-                                                    "library.import",
+                                                    "import.heading",
                                                     "Import",
                                                 ))
                                                 .color(tokens.ink),
@@ -6198,7 +6233,7 @@ fn render_book_cards_grid(
                                         .stroke(crate::app::glass_card_stroke(tokens))
                                         .min_size(egui::vec2(menu_size, 38.0)),
                                 )
-                                .on_hover_text("More actions");
+                                .on_hover_text(tr(app, "library.moreActions", "More actions"));
                             crate::svg_assets::paint_icon_at(
                                 ui.ctx(),
                                 ui.painter(),
@@ -6280,7 +6315,11 @@ fn render_book_cards_grid(
                                 };
                                 if let Some(url) = gut_url {
                                     let lower_url = url.to_ascii_lowercase();
-                                    let link_lbl = if lower_url.contains("gutenberg.org") {
+                                    let open_source_lbl = format!(
+                                        "{} ↗",
+                                        tr(app, "library.openSource", "Open source")
+                                    );
+                                    let link_lbl: &str = if lower_url.contains("gutenberg.org") {
                                         "Project Gutenberg ↗"
                                     } else if lower_url.contains("wikipedia.org") {
                                         "Wikipedia ↗"
@@ -6291,13 +6330,25 @@ fn render_book_cards_grid(
                                     {
                                         "YouTube ↗"
                                     } else {
-                                        "Open source ↗"
+                                        open_source_lbl.as_str()
                                     };
                                     if ui.button(link_lbl).clicked() {
                                         crate::views::reader::open_url(&url);
                                     }
                                 }
                                 if !row.is_builtin {
+                                    if row.can_regen_ocr
+                                        && ui
+                                            .button(tr(
+                                                app,
+                                                "ocrRegen.menuBtn",
+                                                "Regenerate OCR…",
+                                            ))
+                                            .clicked()
+                                    {
+                                        actions.push(CardAction::RegenerateOcr(row.id.clone()));
+                                        ui.close();
+                                    }
                                     if ui.button(tr(app, "editBook.title", "Edit book")).clicked() {
                                         actions.push(CardAction::Edit(row.id.clone()));
                                     }
@@ -6311,9 +6362,9 @@ fn render_book_cards_grid(
                                 if ui
                                     .button(
                                         egui::RichText::new(if row.is_builtin {
-                                            "Hide book"
+                                            tr(app, "library.hideBook", "Hide book")
                                         } else {
-                                            "Delete"
+                                            tr(app, "vocab.btnDelete", "Delete")
                                         })
                                         .color(tokens.red),
                                     )

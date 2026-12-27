@@ -539,9 +539,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("Open Library")
-                                                .strong()
-                                                .color(tokens.accent_ink),
+                                            egui::RichText::new(app.t_or(
+                                                "graphs.openLibrary",
+                                                "Open Library",
+                                            ))
+                                            .strong()
+                                            .color(tokens.accent_ink),
                                         )
                                         .fill(tokens.accent),
                                     )
@@ -963,9 +966,21 @@ fn ai_summary_section(
 
     if loading {
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spinner();
-            ui.label(egui::RichText::new("Thinking…").small().color(tokens.muted));
+            ui.label(
+                egui::RichText::new(app.t_or("reader.aiAsking", "Asking AI…"))
+                    .small()
+                    .color(tokens.muted),
+            );
+            if ui
+                .small_button(app.t_or("editBook.cancel", "Cancel"))
+                .clicked()
+            {
+                let mut state = ai_summary_state().lock().unwrap_or_else(|e| e.into_inner());
+                state.loading = false;
+                state.receiver = None;
+            }
         });
     }
     if let Some(error) = &error {
@@ -974,6 +989,8 @@ fn ai_summary_section(
     }
     if let Some(text) = &text {
         ui.add_space(6.0);
+        let mut regen_clicked = false;
+        let mut dismiss_clicked = false;
         egui::Frame::new()
             .fill(tokens.panel_strong)
             .stroke(egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line))
@@ -981,7 +998,34 @@ fn ai_summary_section(
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 crate::views::reader::render_simple_markdown(ui, text, tokens);
+                if !loading {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if configured
+                            && ui
+                                .small_button(app.t_or("reader.aiRegenerate", "Regenerate"))
+                                .clicked()
+                        {
+                            regen_clicked = true;
+                        }
+                        if ui
+                            .small_button(app.t_or("reader.aiDismiss", "Dismiss"))
+                            .clicked()
+                        {
+                            dismiss_clicked = true;
+                        }
+                    });
+                }
             });
+        if dismiss_clicked {
+            let mut state = ai_summary_state().lock().unwrap_or_else(|e| e.into_inner());
+            state.text = None;
+            state.error = None;
+        } else if regen_clicked {
+            app.global_ai_explain_requested = true;
+            ui.ctx().request_repaint();
+        }
     }
 }
 

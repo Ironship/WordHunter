@@ -1016,6 +1016,17 @@ pub struct AiExplanationProfile {
     pub effort: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AiExplanationStyle {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Prefs {
     /// glass | familiar | alt | classic-auto | classic-light | classic-dark | pixel
@@ -1147,6 +1158,12 @@ pub struct Prefs {
     /// Active profile ID inside `ai_profiles`.
     #[serde(default)]
     pub ai_active_profile_id: String,
+    /// Saved AI explanation prompt styles (built-in presets + custom user styles).
+    #[serde(default)]
+    pub ai_explanation_styles: Vec<AiExplanationStyle>,
+    /// Active style ID inside `ai_explanation_styles`.
+    #[serde(default = "default_ai_explanation_style_id")]
+    pub ai_active_style_id: String,
     /// Word auto-translation provider: "google" (default), "deepl", or
     /// "lmstudio" (mirrors production `translationProvider`).
     #[serde(default = "default_translation_provider")]
@@ -1654,6 +1671,102 @@ pub fn default_ai_explanation_effort() -> String {
     "minimal".to_string()
 }
 
+pub fn default_ai_explanation_style_id() -> String {
+    "balanced".to_string()
+}
+
+pub const BUILTIN_AI_STYLE_IDS: [&str; 5] =
+    ["balanced", "grammar", "etymology", "usage", "brief"];
+
+pub fn default_ai_explanation_style_prompt(id: &str) -> Option<&'static str> {
+    match id {
+        "balanced" => Some(
+            "Explain what \"{word}\" means in this exact context, which part of speech it is, \
+             any nuance or idiom it carries here, and give one short example sentence of your own. \
+             Keep the explanation under 120 words and learner-friendly.",
+        ),
+        "grammar" => Some(
+            "Focus on the grammar of \"{word}\" in this exact context: part of speech, base form \
+             (lemma), grammatical form (case, gender, number, tense, mood, conjugation or \
+             declension), why this form is used here, and its role in word order. Add one short \
+             contrasting grammatical example. Keep it clear and under 140 words.",
+        ),
+        "etymology" => Some(
+            "Briefly state what \"{word}\" means in this context, then focus on its etymology, \
+             word roots, literal breakdown of parts or compounds, interesting cognates in related \
+             languages, and a memorable cultural fact or mnemonic that helps remember it. Keep it \
+             engaging and under 140 words.",
+        ),
+        "usage" => Some(
+            "Briefly state what \"{word}\" means here, then focus on practical usage: register \
+             (formal, everyday, or colloquial), common collocations or fixed expressions, close \
+             synonyms or false friends to watch out for, and 2-3 short natural example sentences \
+             with translations. Keep it concise (under 150 words).",
+        ),
+        "brief" => Some(
+            "Give a very brief, plain-language explanation (2-3 short sentences, under 60 words) \
+             of what \"{word}\" means in this sentence and one quick usage tip so I can keep \
+             reading without interruption.",
+        ),
+        _ => None,
+    }
+}
+
+pub fn default_ai_explanation_styles() -> Vec<AiExplanationStyle> {
+    BUILTIN_AI_STYLE_IDS
+        .iter()
+        .map(|&id| AiExplanationStyle {
+            id: id.to_string(),
+            name: String::new(),
+            prompt: default_ai_explanation_style_prompt(id)
+                .unwrap_or_default()
+                .to_string(),
+            builtin: true,
+        })
+        .collect()
+}
+
+pub fn active_ai_style_signature(prefs: &Prefs) -> (String, String) {
+    let style = prefs.active_ai_explanation_style();
+    (style.id, style.prompt)
+}
+
+/// Build `(system, user)` prompt strings for AI word explanations using the
+/// active explanation style (built-in preset or user-edited/custom prompt).
+pub fn build_ai_explanation_prompts(
+    prefs: &Prefs,
+    word: &str,
+    context: &str,
+    word_lang: &str,
+    reply_lang: &str,
+) -> (String, String) {
+    let style = prefs.active_ai_explanation_style();
+    let raw_template = if style.prompt.trim().is_empty() {
+        default_ai_explanation_style_prompt("balanced").unwrap_or("")
+    } else {
+        style.prompt.trim()
+    };
+    let resolved = raw_template
+        .replace("{word}", word)
+        .replace("{context}", context)
+        .replace("{language}", word_lang)
+        .replace("{word_lang}", word_lang)
+        .replace("{reply_lang}", reply_lang);
+    let system = format!(
+        "You are an expert language-learning assistant. Explain the requested word or phrase \
+         as it is used in the given context in clear language a learner can understand. \
+         Always reply in {reply_lang}. Never repeat the prompt instructions.\n\n\
+         Style instructions:\n{resolved}"
+    );
+    let user = format!(
+        "Word or phrase: {word}\n\
+         Context sentence: {context}\n\
+         Word language: {word_lang}\n\
+         Explanation language: {reply_lang}"
+    );
+    (system, user)
+}
+
 fn default_color_new() -> String {
     "#ff6b6b".to_string()
 }
@@ -1789,6 +1902,8 @@ impl Default for Prefs {
             ai_api_key: String::new(),
             ai_profiles: Vec::new(),
             ai_active_profile_id: String::new(),
+            ai_explanation_styles: default_ai_explanation_styles(),
+            ai_active_style_id: default_ai_explanation_style_id(),
             translation_provider: default_translation_provider(),
             deepl_api_key: String::new(),
             lmstudio_endpoint: default_lmstudio_endpoint(),
@@ -2134,6 +2249,154 @@ impl Prefs {
             .find(|p| normalize_ai_endpoint_key(&p.endpoint) == key)
             .map(|p| p.id.clone())
     }
+
+    /// Ensure all built-in AI explanation styles exist (preserving user edits
+    /// and custom styles) and return the active style's index.
+    pub fn ensure_ai_explanation_styles(&mut self) -> usize {
+        for &id in &BUILTIN_AI_STYLE_IDS {
+            if !self.ai_explanation_styles.iter().any(|s| s.id == id) {
+                self.ai_explanation_styles.push(AiExplanationStyle {
+                    id: id.to_string(),
+                    name: String::new(),
+                    prompt: default_ai_explanation_style_prompt(id)
+                        .unwrap_or_default()
+                        .to_string(),
+                    builtin: true,
+                });
+            }
+        }
+        for s in &mut self.ai_explanation_styles {
+            if BUILTIN_AI_STYLE_IDS.contains(&s.id.as_str()) {
+                s.builtin = true;
+            }
+        }
+        // Keep built-in presets in canonical order at the front, followed by custom styles.
+        let mut ordered: Vec<AiExplanationStyle> = Vec::with_capacity(self.ai_explanation_styles.len());
+        for &id in &BUILTIN_AI_STYLE_IDS {
+            if let Some(pos) = self.ai_explanation_styles.iter().position(|s| s.id == id) {
+                ordered.push(self.ai_explanation_styles.remove(pos));
+            }
+        }
+        ordered.append(&mut self.ai_explanation_styles);
+        self.ai_explanation_styles = ordered;
+
+        if let Some(idx) = self
+            .ai_explanation_styles
+            .iter()
+            .position(|s| s.id == self.ai_active_style_id)
+        {
+            return idx;
+        }
+        self.ai_active_style_id = self.ai_explanation_styles[0].id.clone();
+        0
+    }
+
+    pub fn active_ai_explanation_style(&self) -> AiExplanationStyle {
+        if let Some(s) = self
+            .ai_explanation_styles
+            .iter()
+            .find(|s| s.id == self.ai_active_style_id)
+        {
+            return s.clone();
+        }
+        if let Some(prompt) = default_ai_explanation_style_prompt(&self.ai_active_style_id) {
+            return AiExplanationStyle {
+                id: self.ai_active_style_id.clone(),
+                name: String::new(),
+                prompt: prompt.to_string(),
+                builtin: true,
+            };
+        }
+        AiExplanationStyle {
+            id: default_ai_explanation_style_id(),
+            name: String::new(),
+            prompt: default_ai_explanation_style_prompt("balanced")
+                .unwrap_or_default()
+                .to_string(),
+            builtin: true,
+        }
+    }
+
+    pub fn next_ai_style_id(&self) -> String {
+        let mut n = 1usize;
+        loop {
+            let candidate = format!("ai-style-{n}");
+            if !self.ai_explanation_styles.iter().any(|s| s.id == candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    pub fn unique_ai_style_name(&self, base: &str) -> String {
+        let trimmed = base.trim();
+        let root = if trimmed.is_empty() { "Style" } else { trimmed };
+        let exists = |name: &str| {
+            self.ai_explanation_styles
+                .iter()
+                .any(|s| s.name.trim().eq_ignore_ascii_case(name))
+        };
+        if !exists(root) {
+            return root.to_string();
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{root} {n}");
+            if !exists(&candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    pub fn add_ai_explanation_style(&mut self, name: String, prompt: String) -> usize {
+        self.ensure_ai_explanation_styles();
+        let id = self.next_ai_style_id();
+        let unique_name = self.unique_ai_style_name(&name);
+        self.ai_explanation_styles.push(AiExplanationStyle {
+            id: id.clone(),
+            name: unique_name,
+            prompt,
+            builtin: false,
+        });
+        self.ai_active_style_id = id;
+        self.ai_explanation_styles.len() - 1
+    }
+
+    pub fn select_ai_explanation_style(&mut self, id: &str) -> bool {
+        if self.ai_explanation_styles.iter().any(|s| s.id == id) {
+            self.ai_active_style_id = id.to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn delete_ai_explanation_style(&mut self, id: &str) -> bool {
+        let Some(idx) = self.ai_explanation_styles.iter().position(|s| s.id == id) else {
+            return false;
+        };
+        if self.ai_explanation_styles[idx].builtin || self.ai_explanation_styles.len() <= 1 {
+            return false;
+        }
+        self.ai_explanation_styles.remove(idx);
+        let next_idx = idx.min(self.ai_explanation_styles.len() - 1);
+        self.ai_active_style_id = self.ai_explanation_styles[next_idx].id.clone();
+        true
+    }
+
+    pub fn reset_ai_explanation_style_to_default(&mut self, id: &str) -> bool {
+        let Some(default_prompt) = default_ai_explanation_style_prompt(id) else {
+            return false;
+        };
+        if let Some(style) = self.ai_explanation_styles.iter_mut().find(|s| s.id == id) {
+            style.name.clear();
+            style.prompt = default_prompt.to_string();
+            style.builtin = true;
+            return true;
+        }
+        false
+    }
 }
 
 fn split_ai_endpoint_parts(endpoint: &str) -> (String, String, Option<u16>, String) {
@@ -2275,6 +2538,52 @@ pub fn apply_ai_note(note: &str, marker: &str, text: &str, replace: bool) -> Str
     } else {
         format!("{note}\n\n{block}")
     }
+}
+
+/// Remove a previously persisted AI explanation block (`<marker>:\n<text>`)
+/// from `note`, preserving any surrounding user note text. Returns `Some`
+/// when a matching block was found and removed.
+pub fn remove_ai_note_block(note: &str, text: &str) -> Option<String> {
+    let norm_text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let norm_text = norm_text.trim();
+    if norm_text.is_empty() {
+        return None;
+    }
+    let norm_note = note.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = norm_note.lines().collect();
+    let text_lines = norm_text.lines().count();
+    for i in 0..lines.len() {
+        if !lines[i].ends_with(':') {
+            continue;
+        }
+        if i + 1 + text_lines > lines.len() {
+            continue;
+        }
+        if lines[i + 1..=i + text_lines].join("\n") == norm_text {
+            let mut before: Vec<&str> = lines[..i].to_vec();
+            while before.last().is_some_and(|l| l.trim().is_empty()) {
+                before.pop();
+            }
+            let after: Vec<&str> = lines[i + 1 + text_lines..].to_vec();
+            let mut start = 0usize;
+            while start < after.len() && after[start].trim().is_empty() {
+                start += 1;
+            }
+            let after = &after[start..];
+            let mut out = String::new();
+            if !before.is_empty() {
+                out.push_str(&before.join("\n"));
+            }
+            if !after.is_empty() {
+                if !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+                out.push_str(&after.join("\n"));
+            }
+            return Some(out);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

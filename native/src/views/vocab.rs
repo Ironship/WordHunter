@@ -1160,7 +1160,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                     .fill(filter_fill)
                                     .stroke(filter_stroke),
                             )
-                            .on_hover_text("Filters");
+                            .on_hover_text(tr_fallback(
+                                app,
+                                "library.showFilters",
+                                "Filters",
+                            ));
                         crate::svg_assets::paint_icon_at(
                             ui.ctx(),
                             ui.painter(),
@@ -1337,10 +1341,14 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
                                     ui.label(
-                                        egui::RichText::new("Export")
-                                            .small()
-                                            .strong()
-                                            .color(tokens.muted),
+                                        egui::RichText::new(tr_fallback(
+                                            app,
+                                            "vocab.exportVisible",
+                                            "Export",
+                                        ))
+                                        .small()
+                                        .strong()
+                                        .color(tokens.muted),
                                     );
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -1352,7 +1360,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             crate::svg_assets::UiIcon::FileText,
                                             32.0,
                                         )
-                                        .on_hover_text("Export visible words to TXT")
+                                        .on_hover_text(tr_fallback(
+                                            app,
+                                            "vocab.exportTxt",
+                                            "Export visible words to TXT",
+                                        ))
                                         .clicked()
                                         {
                                             export_txt_clicked = true;
@@ -1365,7 +1377,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             crate::svg_assets::UiIcon::Cards,
                                             32.0,
                                         )
-                                        .on_hover_text("Export visible words to Anki (TSV)")
+                                        .on_hover_text(tr_fallback(
+                                            app,
+                                            "vocab.exportAnki",
+                                            "Export visible words to Anki (TSV)",
+                                        ))
                                         .clicked()
                                         {
                                             export_anki_clicked = true;
@@ -1780,7 +1796,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                         {
                                             clicked_key = Some(row.key.clone());
                                         }
-                                        if icon_button(ui, tokens.panel, tokens.line, calm_fg, crate::svg_assets::UiIcon::Speaker, btn_sz).on_hover_text("Speak").clicked() {
+                                        if icon_button(ui, tokens.panel, tokens.line, calm_fg, crate::svg_assets::UiIcon::Speaker, btn_sz).on_hover_text(tr_fallback(app, "reader.phraseSpeak", "Speak")).clicked() {
                                             speak_request = Some((row.headword.clone(), iso_lang.clone()));
                                         }
                                         if icon_button(ui, tokens.panel, tokens.line, calm_fg, crate::svg_assets::UiIcon::Video, btn_sz).on_hover_text("YouGlish").clicked() {
@@ -1790,7 +1806,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 youglish_lang_name(&base_lang)
                                             ));
                                         }
-                                        if icon_button(ui, tokens.panel, tokens.line, calm_fg, crate::svg_assets::UiIcon::Book, btn_sz).on_hover_text("Dictionary").clicked() {
+                                        if icon_button(ui, tokens.panel, tokens.line, calm_fg, crate::svg_assets::UiIcon::Book, btn_sz).on_hover_text(tr_fallback(app, "settings.wordPanelItems.dictionary", "Dictionary")).clicked() {
                                             if offline_tx_dict {
                                                 quick_translate_word = Some(row.word.clone());
                                             } else {
@@ -2125,7 +2141,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 crate::svg_assets::UiIcon::Edit,
                                                 cols.btn,
                                             )
-                                            .on_hover_text("Edit")
+                                            .on_hover_text(tr_fallback(
+                                                app,
+                                                "settings.wordPanelItems.edit",
+                                                "Edit",
+                                            ))
                                             .clicked()
                                             {
                                                 clicked_key = Some(row.key.clone());
@@ -2138,7 +2158,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 crate::svg_assets::UiIcon::Speaker,
                                                 cols.btn,
                                             )
-                                            .on_hover_text("Speak")
+                                            .on_hover_text(tr_fallback(
+                                                app,
+                                                "reader.phraseSpeak",
+                                                "Speak",
+                                            ))
                                             .clicked()
                                             {
                                                 speak_request =
@@ -2256,7 +2280,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                                 crate::svg_assets::UiIcon::Book,
                                                 cols.btn,
                                             )
-                                            .on_hover_text("Dictionary")
+                                            .on_hover_text(tr_fallback(
+                                                app,
+                                                "settings.wordPanelItems.dictionary",
+                                                "Dictionary",
+                                            ))
                                             .clicked()
                                             {
                                                 if offline_tx_dict {
@@ -2743,7 +2771,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     {
                         open_img_picker = true;
                     }
-                    if ui.button("Upload…").clicked() {
+                    if ui
+                        .button(tr_fallback(app, "vocab.uploadImageBtn", "Upload…"))
+                        .clicked()
+                    {
                         #[cfg(not(target_os = "android"))]
                         if let Some(path) = rfd::FileDialog::new()
                             .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
@@ -2771,7 +2802,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         if ui.button(app.t("vocab.addWordConfirm")).clicked() {
                             add_save_clicked = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui
+                            .button(tr_fallback(app, "editBook.cancel", "Cancel"))
+                            .clicked()
+                        {
                             add_cancel_clicked = true;
                         }
                     });
@@ -2810,7 +2844,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new("Delete").color(egui::Color32::WHITE),
+                                        egui::RichText::new(tr_fallback(
+                                            app,
+                                            "vocab.btnDelete",
+                                            "Delete",
+                                        ))
+                                        .color(egui::Color32::WHITE),
                                     )
                                     .fill(tokens.red),
                                 )
@@ -2818,7 +2857,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             {
                                 delete_clicked = true;
                             }
-                            if ui.button("Cancel").clicked() {
+                            if ui
+                                .button(tr_fallback(app, "editBook.cancel", "Cancel"))
+                                .clicked()
+                            {
                                 state.editor_confirm_delete = false;
                             }
                         });
@@ -2855,18 +2897,28 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("Discard unsaved changes?")
-                                .small()
-                                .color(tokens.amber),
+                            egui::RichText::new(tr_fallback(
+                                app,
+                                "unsavedChanges.message",
+                                "Discard unsaved changes?",
+                            ))
+                            .small()
+                            .color(tokens.amber),
                         );
-                        if ui.small_button("Discard").clicked() {
+                        if ui
+                            .small_button(tr_fallback(app, "unsavedChanges.discard", "Discard"))
+                            .clicked()
+                        {
                             state.editor_open = false;
                             state.adding = false;
                             state.editor_confirm_close = false;
                             state.last_synced_key = None;
                             state.clear_editor();
                         }
-                        if ui.small_button("Keep").clicked() {
+                        if ui
+                            .small_button(tr_fallback(app, "reader.pdfKeepEditing", "Keep"))
+                            .clicked()
+                        {
                             state.editor_confirm_close = false;
                         }
                     });
@@ -2907,6 +2959,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             &tr_fallback(app, "vocab.addImage", "Add image"),
             &tr_fallback(app, "editBook.cancel", "Cancel"),
             &tr_fallback(app, "vocab.uploadOwnImage", "Upload own image"),
+            &tr_fallback(app, "flashcards.selectImage", "Select"),
+            &tr_fallback(app, "flashcards.clickToSave", "Click to save"),
             state.img_picker_loading,
             state.img_picker_error,
             &state.img_picker_candidates,

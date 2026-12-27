@@ -809,9 +809,13 @@ fn show_panels_inner(
                             .add_enabled(
                                 can_translate,
                                 egui::Button::new(
-                                    egui::RichText::new("Translate")
-                                        .strong()
-                                        .color(tokens.accent_ink),
+                                    egui::RichText::new(tr(
+                                        app,
+                                        "translator.translateBtn",
+                                        "Translate",
+                                    ))
+                                    .strong()
+                                    .color(tokens.accent_ink),
                                 )
                                 .fill(tokens.accent)
                                 .min_size(egui::vec2(130.0, 34.0)),
@@ -875,7 +879,14 @@ fn show_panels_inner(
                         }
                         if loading {
                             ui.spinner();
-                            ui.label(egui::RichText::new("Translating…").color(tokens.muted));
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    app,
+                                    "translator.translating",
+                                    "Translating…",
+                                ))
+                                .color(tokens.muted),
+                            );
                         }
                         let current_provider = app.data.prefs.translation_provider.clone();
                         let offline_label = app
@@ -975,10 +986,19 @@ fn show_panels_inner(
                         let target_locale = app.data.prefs.locale.clone();
                         let src_name = locale_display_name(&from_lang);
                         let tgt_name = locale_display_name(&to_lang);
-                        let system = format!(
-                            "You are an expert language-learning assistant. Explain the provided text, \
-                             grammar, idioms, and nuances clearly. Always reply in {target_locale}. Keep it concise."
-                        );
+                        let style = app.data.prefs.active_ai_explanation_style();
+                        let style_hint = style.prompt.trim();
+                        let system = if style_hint.is_empty() {
+                            format!(
+                                "You are an expert language-learning assistant. Explain the provided text, \
+                                 grammar, idioms, and nuances clearly. Always reply in {target_locale}. Keep it concise."
+                            )
+                        } else {
+                            format!(
+                                "You are an expert language-learning assistant. Follow these style instructions: \
+                                 {style_hint}\n\nAlways reply in {target_locale}. Keep it concise."
+                            )
+                        };
                         let prompt = format!(
                             "Explain and analyze this {src_name} text for a learner translating into {tgt_name}:\n\n{trimmed}"
                         );
@@ -1001,9 +1021,25 @@ fn show_panels_inner(
 
                     if ai_loading {
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.spinner();
-                            ui.label(egui::RichText::new("Asking AI…").small().color(tokens.muted));
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    app,
+                                    "reader.aiAsking",
+                                    "Asking AI…",
+                                ))
+                                .small()
+                                .color(tokens.muted),
+                            );
+                            if ui
+                                .small_button(tr(app, "editBook.cancel", "Cancel"))
+                                .clicked()
+                            {
+                                let mut st = state_lock();
+                                st.ai_loading = false;
+                                st.ai_receiver = None;
+                            }
                         });
                     }
                     if let Some(err) = ai_error {
@@ -1012,6 +1048,8 @@ fn show_panels_inner(
                     }
                     if let Some(text) = ai_text {
                         ui.add_space(6.0);
+                        let mut regen_ai = false;
+                        let mut dismiss_ai = false;
                         egui::Frame::new()
                             .fill(tokens.panel_strong)
                             .stroke(egui::Stroke::new(if tokens.glass { 1.25 } else { 1.0 }, tokens.line))
@@ -1019,7 +1057,42 @@ fn show_panels_inner(
                             .inner_margin(egui::Margin::same(12))
                             .show(ui, |ui| {
                                 crate::views::reader::render_simple_markdown(ui, &text, tokens);
+                                if !ai_loading {
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if ai_configured
+                                            && ui
+                                                .small_button(tr(
+                                                    app,
+                                                    "reader.aiRegenerate",
+                                                    "Regenerate",
+                                                ))
+                                                .clicked()
+                                        {
+                                            regen_ai = true;
+                                        }
+                                        if ui
+                                            .small_button(tr(
+                                                app,
+                                                "reader.aiDismiss",
+                                                "Dismiss",
+                                            ))
+                                            .clicked()
+                                        {
+                                            dismiss_ai = true;
+                                        }
+                                    });
+                                }
                             });
+                        if dismiss_ai {
+                            let mut st = state_lock();
+                            st.ai_text = None;
+                            st.ai_error = None;
+                        } else if regen_ai {
+                            app.global_ai_explain_requested = true;
+                            ui.ctx().request_repaint();
+                        }
                     }
 
                     ui.add_space(8.0);
@@ -1027,7 +1100,12 @@ fn show_panels_inner(
                         if ui
                             .add_enabled(
                                 !output_text.trim().is_empty(),
-                                egui::Button::new("Copy translation").fill(tokens.panel_strong),
+                                egui::Button::new(tr(
+                                    app,
+                                    "translator.copyTranslation",
+                                    "Copy translation",
+                                ))
+                                .fill(tokens.panel_strong),
                             )
                             .clicked()
                         {
@@ -1069,8 +1147,12 @@ fn show_panels_inner(
                         if ui
                             .add_enabled(
                                 !trimmed.is_empty(),
-                                egui::Button::new("Open Google Translate")
-                                    .fill(tokens.panel_strong),
+                                egui::Button::new(tr(
+                                    app,
+                                    "translator.openGoogleTranslate",
+                                    "Open Google Translate",
+                                ))
+                                .fill(tokens.panel_strong),
                             )
                             .clicked()
                         {

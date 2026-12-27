@@ -2132,6 +2132,8 @@ fn hash_prefs(prefs: &crate::model::Prefs) -> u64 {
     prefs.ai_api_key.hash(&mut h);
     prefs.ai_profiles.hash(&mut h);
     prefs.ai_active_profile_id.hash(&mut h);
+    prefs.ai_explanation_styles.hash(&mut h);
+    prefs.ai_active_style_id.hash(&mut h);
     prefs.translation_provider.hash(&mut h);
     prefs.deepl_api_key.hash(&mut h);
     prefs.lmstudio_endpoint.hash(&mut h);
@@ -3075,6 +3077,50 @@ fn parse_records_dir_full(
                     true
                 }
                 None => false,
+            },
+            "aiExplanationStyles" => match value {
+                Value::Sequence(seq) => {
+                    let mut styles = Vec::new();
+                    let mut seen_ids = std::collections::HashSet::new();
+                    for item in seq {
+                        let Some(map) = item.as_mapping() else {
+                            continue;
+                        };
+                        let get_str = |key: &str| {
+                            map.get(Value::from(key))
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                                .unwrap_or_default()
+                        };
+                        let id = get_str("id").trim().to_string();
+                        if id.is_empty() || !seen_ids.insert(id.clone()) {
+                            continue;
+                        }
+                        let builtin = map
+                            .get(Value::from("builtin"))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or_else(|| {
+                                crate::model::BUILTIN_AI_STYLE_IDS.contains(&id.as_str())
+                            });
+                        styles.push(crate::model::AiExplanationStyle {
+                            id,
+                            name: get_str("name").trim().to_string(),
+                            prompt: get_str("prompt"),
+                            builtin,
+                        });
+                    }
+                    data.prefs.ai_explanation_styles = styles;
+                    data.prefs.ensure_ai_explanation_styles();
+                    true
+                }
+                _ => false,
+            },
+            "aiActiveStyleId" => match value.as_str() {
+                Some(s) if !s.trim().is_empty() => {
+                    data.prefs.ai_active_style_id = s.trim().to_string();
+                    true
+                }
+                _ => false,
             },
             "translationProvider" => match nonempty_str(value) {
                 Some(s) if ["offline", "deepl", "google", "lmstudio"].contains(&s.as_str()) => {
@@ -4947,6 +4993,27 @@ fn pref_export_records(prefs: &crate::model::Prefs) -> Vec<(&'static str, Value)
         (
             "aiActiveProfileId",
             prefs.ai_active_profile_id.clone().into(),
+        ),
+        (
+            "aiExplanationStyles",
+            Value::Sequence(
+                prefs
+                    .ai_explanation_styles
+                    .iter()
+                    .map(|s| {
+                        let mut m = Mapping::new();
+                        m.insert("id".into(), s.id.clone().into());
+                        m.insert("name".into(), s.name.clone().into());
+                        m.insert("prompt".into(), s.prompt.clone().into());
+                        m.insert("builtin".into(), s.builtin.into());
+                        Value::Mapping(m)
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "aiActiveStyleId",
+            prefs.ai_active_style_id.clone().into(),
         ),
         (
             "translationProvider",

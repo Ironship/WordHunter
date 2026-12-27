@@ -10,7 +10,9 @@
     "unhandledPromise": "未処理のPromise: {reason}",
     "startupFailed": "Word Hunter を起動できませんでした",
     "retry": "再試行",
-    "startupFailedDetail": "アプリがデータを読み込めませんでした。詳細はコンソールを確認してください。"
+    "startupFailedDetail": "アプリがデータを読み込めませんでした。詳細はコンソールを確認してください。",
+    "retryReload": "再読み込みを再試行",
+    "startFreshAnyway": "このまま新しく開始"
   },
   "nav": {
     "library": "ライブラリ",
@@ -62,7 +64,8 @@
     "hideTopbar": "上部バーを隠す (Ctrl+Shift+H)",
     "showTopbar": "上部バーを表示 (Ctrl+Shift+H)",
     "exitFocusShowTopbar": "フォーカスモードを終了して上部バーを表示 (Ctrl+Shift+H / Esc)",
-    "quickTranslator": "クイック翻訳"
+    "quickTranslator": "クイック翻訳",
+    "reload": "データを再読み込み (F5)"
   },
   "onboarding": {
     "languageEyebrow": "Word Hunter Pocket",
@@ -145,7 +148,10 @@
     "assignCategory": "カテゴリを設定",
     "moveUp": "上へ移動",
     "moveDown": "下へ移動",
-    "shortcut": {}
+    "shortcut": {},
+    "hideBook": "本を非表示",
+    "moreActions": "その他の操作",
+    "openSource": "ソースを開く"
   },
   "import": {
     "eyebrow": "カスタムテキスト",
@@ -215,7 +221,14 @@
     "ocrCoverageCovered": "同梱の OCR モデルはこの言語に対応しています（中国語・英語・日本語・ラテン文字・東スラヴ語・ギリシャ文字）。スキャンした PDF と画像に使えます。",
     "ocrCoverageWarning": "{lang} は同梱の OCR モデルで完全には対応していない可能性があります。スキャンした PDF や画像で文字が欠けることがあります。対応する PaddleOCR モデルを追加する（src-tauri/ocr-runtime/README.md 参照）か、テキストレイヤー付きの PDF を使用してください。",
     "androidFormatsHint": "UTF-8 テキスト (.txt, .md)、字幕 (.srt, .vtt, .ass)、.epub、PDF（テキスト層＆スキャン）、画像 (.jpg, .jpeg, .png, .webp) の端末内 OCR に対応しています。",
-    "androidOcrNote": "端末内 PP-OCRv5 は初回のスキャン PDF または画像インポート時に軽量な言語パック（約6–10 MB）を自動ダウンロードします（設定で管理可能）。"
+    "androidOcrNote": "端末内 PP-OCRv5 は初回のスキャン PDF または画像インポート時に軽量な言語パック（約6–10 MB）を自動ダウンロードします（設定で管理可能）。",
+    "chooseFiles": "ファイルを選択…",
+    "downloadCaptions": "ダウンロード",
+    "modeWow": "WordHunterWoW (.lua) をインポート",
+    "youtubeBtn": "YouTube字幕をインポート",
+    "youtubeFetching": "字幕を取得中…",
+    "youtubeListing": "字幕トラックを取得中…",
+    "youtubeTitle": "YouTube字幕"
   },
   "reader": {
     "title": "リーダー",
@@ -390,7 +403,28 @@
     "phraseUnsaved": "選択中のフレーズ（未保存）",
     "phraseSpeak": "読み上げ",
     "phraseSaveLearning": "保存（学習中）",
-    "phraseSaveTranslate": "保存して翻訳"
+    "phraseSaveTranslate": "保存して翻訳",
+    "aiAsking": "AIに問い合わせ中…",
+    "aiCancelled": "AI解説をキャンセルしました。",
+    "aiDismiss": "閉じる",
+    "aiRegenerate": "再生成",
+    "aiRejected": "AI解説を破棄しました。",
+    "bookmarkAddHere": "ここに追加",
+    "bookmarkJumpToPage": "ページ{page}へ移動",
+    "bookmarkPageNum": "ページ {page}",
+    "bookmarksEmptyHint": "この本にはまだブックマークがありません。上にラベルを入力して「ここに追加」を押してください。",
+    "closeWordPanel": "単語パネルを閉じる",
+    "decreaseFontTip": "文字を小さくする (Ctrl+-)",
+    "deleteWordBody": "「{word}」を単語帳から削除しますか？翻訳、メモ、例文、復習記録が失われます。",
+    "deleteWordTitle": "単語を削除しますか？",
+    "findInTextTip": "テキスト内を検索 (Ctrl+F)",
+    "increaseFontTip": "文字を大きくする (Ctrl++)",
+    "readAloud": "音読する",
+    "scrollTop": "先頭へ",
+    "stopReading": "読み上げを停止",
+    "videoMute": "ミュート",
+    "videoOpenYoutube": "タップしてYouTubeで動画を開く",
+    "videoUnmute": "ミュート解除"
   },
   "vocab": {
     "eyebrow": "あなたの単語",
@@ -474,7 +508,10 @@
     "confirmDeleteWord": "この単語と学習の進捗を削除しますか？",
     "wordRequired": "先に単語を入力してください。",
     "noResults": "現在のフィルターに一致する結果はありません。",
-    "wordExists": "この単語はすでにコレクションに存在します。"
+    "wordExists": "この単語はすでにコレクションに存在します。",
+    "editWordHeading": "単語を編集",
+    "reverseMissingTranslation": "まだ翻訳がありません — 表示する前に下で追加してください：",
+    "uploadImageBtn": "アップロード…"
   },
   "discover": {
     "eyebrow": "オンラインリソース",
@@ -999,7 +1036,43 @@
     "ocrAndroidLargerModelsHeading": "オプションの大規模モデル（PP-OCRv6・50言語）",
     "ocrAndroidLargerModelsHint": "汎用 PP-OCRv6 はラテン文字・ドイツ語・ポーランド語・日本語・中国語の精度を向上させます。キリル・ギリシャ・アラビア・韓国語では高性能な検出器が各文字パックと自動で連携します。",
     "ocrAndroidV6SmallLabel": "PP-OCRv6 Small（50言語）",
-    "ocrAndroidV6MediumLabel": "PP-OCRv6 Medium — 高精度（50言語）"
+    "ocrAndroidV6MediumLabel": "PP-OCRv6 Medium — 高精度（50言語）",
+    "aiInitialPrompt": "初期プロンプト",
+    "aiInitialPromptHint": "任意のプレースホルダー: {word}, {context}, {language}, {reply_lang}。プレースホルダーなしの指示文も使えます。",
+    "aiInitialPromptPlaceholder": "AI解説への指示文を貼り付け（任意のプレースホルダー: {word}, {context}, {language}, {reply_lang}）…",
+    "aiStyleBalanced": "バランス型",
+    "aiStyleBrief": "簡潔でわかりやすく",
+    "aiStyleCreated": "AIスタイルを作成しました: {name}",
+    "aiStyleCustom": "カスタムスタイル",
+    "aiStyleDefaultName": "カスタムスタイル {n}",
+    "aiStyleDeleted": "AIスタイルを削除しました: {name}",
+    "aiStyleEtymology": "語源と豆知識",
+    "aiStyleGrammar": "文法重視",
+    "aiStyleName": "スタイル名",
+    "aiStyleNamePlaceholder": "例: 文法重視、語源",
+    "aiStyleNew": "新しいスタイル",
+    "aiStyleReset": "初期値に戻す",
+    "aiStyleResetDone": "初期プロンプトを復元しました。",
+    "aiStyleSaved": "AI解説スタイルを保存しました。",
+    "aiStyleSwitched": "現在のAIスタイル: {name}",
+    "aiStyleUsage": "例文と用法",
+    "aiStylesTitle": "解説スタイルと初期プロンプト",
+    "clearEverything": "すべて消去",
+    "clearEverythingHint": "バックアップ作成後、すべての言語プロファイルから単語・本・ブックマーク・読書位置を削除します。",
+    "clearEverythingTitle": "すべて消去",
+    "ocrPackDeleting": "OCRパックを削除中…",
+    "ocrPresetAccurate": "高精度",
+    "ocrPresetAccurateAndroidDesc": "PP-OCRv6 Medium と高解像度スキャンを使用します。",
+    "ocrPresetAccurateDesc": "PP-OCRv6 Medium、高解像度、行の傾き補正、PP-DocLayoutV4を有効にします。",
+    "ocrPresetApplied": "OCRプリセットを適用しました: {preset}",
+    "ocrPresetDefault": "標準",
+    "ocrPresetDefaultDesc": "速度と精度のバランス重視（PP-OCRv6 Small・標準解像度）。",
+    "ocrPresetFast": "高速",
+    "ocrPresetFastAndroidDesc": "軽量な PP-OCRv5 Mobile と高速スキャン解像度を使用します。",
+    "ocrPresetFastDesc": "最も軽量で高速なモード（PP-OCRv6 Small・高速解像度・追加処理なし）。",
+    "ocrPresetHint": "クイックプリセットを選ぶか、下の各OCR設定を個別に調整できます。",
+    "ocrPresetLabel": "OCRプリセット",
+    "privacyOfflineToggleHint": "オンにすると、自動オンライン翻訳・Edge TTS・自動読み上げ・AI自動解説・更新確認を無効にします。オフでオンライン機能を復元します。"
   },
   "translator": {
     "sizeMb": "~{size}MB",
@@ -1033,7 +1106,10 @@
     "copyDone": "クリップボードにコピーしました。",
     "errorPairNotConfigured": "翻訳の言語ペアが設定されていません。",
     "noOfflinePack": "{from}→{to} のオフラインパックがありません。",
-    "installOfflinePack": "オフラインパックをインストール ({from}→{to})"
+    "installOfflinePack": "オフラインパックをインストール ({from}→{to})",
+    "copyTranslation": "翻訳をコピー",
+    "openGoogleTranslate": "Google翻訳を開く",
+    "translateBtn": "翻訳"
   },
   "help": {
     "eyebrow": "ヘルプ",
@@ -1202,7 +1278,14 @@
     "phaseFinalizing": "パッケージを仕上げ中",
     "httpError": "HTTP {status} エラー",
     "exportWriteTimeout": "書き込み中にエクスポートがタイムアウトしました",
-    "genericError": "転送中に予期しないエラーが発生しました"
+    "genericError": "転送中に予期しないエラーが発生しました",
+    "backupClearLibrary": "バックアップしてライブラリを消去",
+    "backupClearWords": "バックアップして単語を消去",
+    "backupWipeEverything": "バックアップしてすべて消去",
+    "confirmClearEverything": "すべての言語のローカル単語と本をすべて削除しますか？",
+    "exportProductionZip": "プロダクションZIPを書き出し",
+    "exportProfileYaml": "プロフィールをYAMLで書き出し",
+    "importProductionZip": "プロダクションZIPを取り込み"
   },
   "toast": {
     "wordRemoved": "単語をリストから削除しました。",
@@ -1323,7 +1406,10 @@
     "privacyOnlineConfirmed": "オンライン機能を許可しました。設定でいつでもオフにできます。",
     "exitedFocusMode": "集中モードを終了しました",
     "sharedUrlOpening": "共有リンクを「探す」で開いています…",
-    "privacyOfflineAppliedAndroid": "オフラインプライバシー設定を適用しました：オンライン翻訳、自動読み上げ、更新確認をオフにしました。"
+    "privacyOfflineAppliedAndroid": "オフラインプライバシー設定を適用しました：オンライン翻訳、自動読み上げ、更新確認をオフにしました。",
+    "bookUpdated": "本を更新しました。",
+    "reloaded": "データを再読み込みしました",
+    "wowAutoTranslated": "WordHunterWoWから取り込んだ{count}語を自動翻訳しました。"
   },
   "languages": {
     "pl": "ポーランド語",
@@ -1437,7 +1523,8 @@
     "tomorrow": "明日",
     "dataTableSummary": "データ表を表示",
     "noEaseData": "難易度係数はSM-2カード用に記録されます。現在のカードは安定性と難易度を追跡するFSRSを使用しています。",
-    "currentLevelEstimate": "推定CEFRレベル: {level}（{lang}）"
+    "currentLevelEstimate": "推定CEFRレベル: {level}（{lang}）",
+    "openLibrary": "ライブラリを開く"
   },
   "bookActions": {
     "fullTextSuffix": "（全文）"
@@ -1472,5 +1559,45 @@
     "offlineChoice": "オフラインのみ",
     "onlineChoice": "オンライン機能を残す",
     "reviewSettings": "設定"
+  },
+  "common": {
+    "clear": "クリア"
+  },
+  "flashcards": {
+    "clickToSave": "クリックして保存",
+    "dirForeignToNative": "外国語 → 母語",
+    "dirNativeToForeign": "母語 → 外国語",
+    "exitPracticeAhead": "先取り学習を終了",
+    "openReader": "リーダーを開く",
+    "readSentence": "文を読み上げ",
+    "selectImage": "選択",
+    "sessionStats": "復習: {reviewed} · 正答率: {pct}%",
+    "swipeAgain": "✗ もう一度 (1)",
+    "swipeGood": "✓ 良い (4)",
+    "swipeGrade": "スワイプ: 評価",
+    "swipeModeTooltip": "答えを表示した後のスワイプ操作を切り替え",
+    "swipeNav": "スワイプ: 移動"
+  },
+  "ocrRegen": {
+    "bookNotFound": "本が見つかりません。",
+    "cancelled": "OCR再認識をキャンセルしました。",
+    "doneBook": "全{pages}ページのOCRを再生成しました（{quality}）。",
+    "donePage": "ページ{page}のOCRを再生成しました（{quality}）。",
+    "hint": "全体設定を変更せず、選択した品質でOCRを再実行します。読み取りにくい特定ページに便利です。",
+    "menuBtn": "OCRを再生成…",
+    "pageLabel": "ページ番号",
+    "qualityBalanced": "バランス",
+    "qualityHigh": "高精細",
+    "qualityLabel": "OCR品質",
+    "running": "OCR実行中… ({secs}秒)",
+    "scopeLabel": "対象範囲",
+    "scopeSinglePage": "単一ページ",
+    "scopeWholeBook": "本全体",
+    "startBtn": "OCRを再生成",
+    "title": "OCRを再生成",
+    "useMediumModel": "PP-OCRv6 Medium を使用（高精度）"
+  },
+  "quickTranslator": {
+    "placeholder": "単語またはフレーズを入力…"
   }
 }

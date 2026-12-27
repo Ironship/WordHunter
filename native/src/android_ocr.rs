@@ -834,13 +834,23 @@ pub fn pdf_ocr_import_android(
     path: &Path,
     lang: &str,
 ) -> Result<(String, Vec<PdfOcrPage>, String), String> {
+    pdf_ocr_import_android_with_options(path, lang, None, None)
+}
+
+/// OCR a scanned PDF on Android with optional per-job quality and model-tier overrides.
+pub fn pdf_ocr_import_android_with_options(
+    path: &Path,
+    lang: &str,
+    quality_override: Option<&str>,
+    model_tier_override: Option<&str>,
+) -> Result<(String, Vec<PdfOcrPage>, String), String> {
     #[cfg(target_os = "android")]
     {
-        engine::pdf_ocr_import(path, lang)
+        engine::pdf_ocr_import(path, lang, quality_override, model_tier_override)
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (path, lang);
+        let _ = (path, lang, quality_override, model_tier_override);
         Err("Android on-device OCR is only available on Android.".to_string())
     }
 }
@@ -850,13 +860,58 @@ pub fn image_ocr_import_android(
     path: &Path,
     lang: &str,
 ) -> Result<(String, Vec<PdfOcrPage>, String), String> {
+    image_ocr_import_android_with_options(path, lang, None, None)
+}
+
+/// OCR a single image on Android with optional per-job quality and model-tier overrides.
+pub fn image_ocr_import_android_with_options(
+    path: &Path,
+    lang: &str,
+    quality_override: Option<&str>,
+    model_tier_override: Option<&str>,
+) -> Result<(String, Vec<PdfOcrPage>, String), String> {
     #[cfg(target_os = "android")]
     {
-        engine::image_ocr_import(path, lang)
+        engine::image_ocr_import(path, lang, quality_override, model_tier_override)
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (path, lang);
+        let _ = (path, lang, quality_override, model_tier_override);
+        Err("Android on-device OCR is only available on Android.".to_string())
+    }
+}
+
+/// OCR a single PDF page (or cached fallback page image) on Android with optional
+/// per-job quality and model-tier overrides.
+pub fn pdf_ocr_single_page_android_with_options(
+    pdf_path: Option<&Path>,
+    fallback_image_path: Option<&Path>,
+    page_1based: u32,
+    lang: &str,
+    quality_override: Option<&str>,
+    model_tier_override: Option<&str>,
+) -> Result<(PdfOcrPage, String), String> {
+    #[cfg(target_os = "android")]
+    {
+        engine::pdf_ocr_single_page(
+            pdf_path,
+            fallback_image_path,
+            page_1based,
+            lang,
+            quality_override,
+            model_tier_override,
+        )
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (
+            pdf_path,
+            fallback_image_path,
+            page_1based,
+            lang,
+            quality_override,
+            model_tier_override,
+        );
         Err("Android on-device OCR is only available on Android.".to_string())
     }
 }
@@ -1094,14 +1149,30 @@ mod engine {
         })
     }
 
+    fn effective_runtime_config(
+        quality_override: Option<&str>,
+        model_tier_override: Option<&str>,
+    ) -> OcrRuntimeConfig {
+        let mut cfg = current_runtime_config();
+        if let Some(q) = quality_override {
+            cfg.quality = crate::model::normalize_ocr_quality(q).to_string();
+        }
+        if let Some(tier) = model_tier_override {
+            cfg.model_tier = crate::model::normalize_ocr_model_tier(tier).to_string();
+        }
+        cfg
+    }
+
     pub(super) fn pdf_ocr_import(
         path: &Path,
         lang: &str,
+        quality_override: Option<&str>,
+        model_tier_override: Option<&str>,
     ) -> Result<(String, Vec<PdfOcrPage>, String), String> {
         if crate::import_formats::is_ocr_cancelled() {
             return Err("OCR cancelled.".to_string());
         }
-        let cfg = current_runtime_config();
+        let cfg = effective_runtime_config(quality_override, model_tier_override);
         let preset = quality_preset(&cfg.quality);
         let model = resolve_active_model(lang, &cfg)?;
         let path_str = path
@@ -1138,11 +1209,13 @@ mod engine {
     pub(super) fn image_ocr_import(
         path: &Path,
         lang: &str,
+        quality_override: Option<&str>,
+        model_tier_override: Option<&str>,
     ) -> Result<(String, Vec<PdfOcrPage>, String), String> {
         if crate::import_formats::is_ocr_cancelled() {
             return Err("OCR cancelled.".to_string());
         }
-        let cfg = current_runtime_config();
+        let cfg = effective_runtime_config(quality_override, model_tier_override);
         let preset = quality_preset(&cfg.quality);
         let model = resolve_active_model(lang, &cfg)?;
         let meta = fs::metadata(path).map_err(|e| format!("Could not open image file: {e}"))?;
@@ -1158,6 +1231,47 @@ mod engine {
             return Err("OCR did not find readable text in this image".to_string());
         }
         Ok((page.text.clone(), vec![page], model.engine_name.to_string()))
+    }
+
+    pub(super) fn pdf_ocr_single_page(
+        pdf_path: Option<&Path>,
+        fallback_image_path: Option<&Path>,
+        page_1based: u32,
+        lang: &str,
+        quality_override: Option<&str>,
+        model_tier_override: Option<&str>,
+    ) -> Result<(PdfOcrPage, String), String> {
+        if crate::import_formats::is_ocr_cancelled() {
+            return Err("OCR cancelled.".to_string());
+        }
+        let cfg = effective_runtime_config(quality_override, model_tier_override);
+        let preset = quality_preset(&cfg.quality);
+        let model = resolve_active_model(lang, &cfg)?;
+        let bytes = if let Some(pdf) = pdf_path.filter(|p| p.is_file()) {
+            let path_str = pdf
+                .to_str()
+                .ok_or_else(|| "Invalid PDF file path.".to_string())?;
+            crate::android_jni::render_pdf_page_png_android(path_str, page_1based.max(1), preset.pdf_dpi)?
+        } else if let Some(img) = fallback_image_path.filter(|p| p.is_file()) {
+            let meta = fs::metadata(img).map_err(|e| format!("Could not open image file: {e}"))?;
+            if meta.len() > MAX_IMAGE_FILE_BYTES {
+                return Err("Image file exceeds the 64 MB OCR size limit.".to_string());
+            }
+            fs::read(img).map_err(|e| format!("Could not read image file: {e}"))?
+        } else {
+            return Err(
+                "Source PDF file and cached page image are unavailable for OCR regeneration."
+                    .to_string(),
+            );
+        };
+        if crate::import_formats::is_ocr_cancelled() {
+            return Err("OCR cancelled.".to_string());
+        }
+        let page = ocr_image_bytes(&bytes, &model, preset)?;
+        if page.text.trim().is_empty() {
+            return Err("OCR did not find readable text on this page".to_string());
+        }
+        Ok((page, model.engine_name.to_string()))
     }
 
     fn load_dict(path: &Path) -> Result<Vec<String>, String> {
