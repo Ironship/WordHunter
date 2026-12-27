@@ -851,6 +851,17 @@ fn decode_entity(entity: &str) -> Option<String> {
 /// before it) and show the matching page image.
 pub const PDF_PAGE_SEPARATOR: &str = "\n\u{C}\n";
 
+/// Strip embedded form-feed characters (`\u{C}`) from a single page's text so
+/// joining pages with [`PDF_PAGE_SEPARATOR`] always preserves a strict 1-to-1
+/// page-to-segment count.
+pub(crate) fn sanitize_pdf_page_text(text: &str) -> String {
+    if text.contains('\u{C}') {
+        text.replace('\u{C}', "\n")
+    } else {
+        text.to_string()
+    }
+}
+
 /// Extract the embedded text layer of a PDF with pdf-extract, per page.
 /// Scanned/image PDFs have no text layer and fail with
 /// [`NO_TEXT_LAYER_ERROR`]; use [`pdf_text_or_ocr`] to fall back to OCR on
@@ -872,7 +883,8 @@ pub fn pdf_text(path: &Path) -> Result<String, String> {
     let cleaned: Vec<String> = pages
         .iter()
         .map(|page| {
-            page.lines()
+            sanitize_pdf_page_text(page)
+                .lines()
                 .map(str::trim_end)
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -1161,13 +1173,15 @@ impl pdf_extract::OutputDev for TlPositionedOutput {
             &plain_text,
         );
         let lines = tl_lines_from_words(&words);
-        let text = tl_clean_plain_page_text(&plain_text).unwrap_or_else(|| {
-            lines
-                .iter()
-                .map(|line| line.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        });
+        let text = sanitize_pdf_page_text(&tl_clean_plain_page_text(&plain_text).unwrap_or_else(
+            || {
+                lines
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
+        ));
         let to_box = |b: &TlBox| OcrWordBox {
             text: b.text.clone(),
             x: f64::from(b.x),
@@ -1849,7 +1863,10 @@ fn run_tesseract_pdf_import(
     lang: &str,
     dpi: u32,
 ) -> Result<(String, Vec<PdfOcrPage>, String), String> {
-    let pages = tesseract_pdf_pages_with_dpi(path, lang, dpi)?;
+    let mut pages = tesseract_pdf_pages_with_dpi(path, lang, dpi)?;
+    for page in &mut pages {
+        page.text = sanitize_pdf_page_text(&page.text);
+    }
     let text = pages
         .iter()
         .map(|page| page.text.clone())
@@ -1931,6 +1948,8 @@ fn pdf_ocr_import_with_cfg(
     path: &Path,
     lang: &str,
     cfg: &DesktopOcrRuntimeConfig,
+    force_ocr: bool,
+    cached_page_images: &[Option<PathBuf>],
 ) -> Result<(String, Vec<PdfOcrPage>, String), String> {
     let prefer_tesseract = cfg.engine == "tesseract";
     let tess_dpi = pdf_ocr_dpi_for_quality(&cfg.quality);
@@ -1945,8 +1964,19 @@ fn pdf_ocr_import_with_cfg(
     }
 
     if let Some(runner) = find_paddle_runner() {
-        match run_paddle_runner_with_cfg(&runner, path, 0, lang, cfg) {
-            Ok(pages) => {
+        match run_paddle_runner_with_cfg(
+            &runner,
+            path,
+            0,
+            lang,
+            cfg,
+            force_ocr,
+            cached_page_images,
+        ) {
+            Ok(mut pages) => {
+                for page in &mut pages {
+                    page.text = sanitize_pdf_page_text(&page.text);
+                }
                 let text = pages
                     .iter()
                     .map(|page| page.text.clone())
@@ -1991,8 +2021,11 @@ fn image_ocr_import_with_cfg(
     }
 
     if let Some(runner) = find_paddle_runner() {
-        match run_paddle_runner_with_cfg(&runner, path, 1, lang, cfg) {
-            Ok(pages) => {
+        match run_paddle_runner_with_cfg(&runner, path, 1, lang, cfg, false, &[]) {
+            Ok(mut pages) => {
+                for page in &mut pages {
+                    page.text = sanitize_pdf_page_text(&page.text);
+                }
                 let text = pages
                     .iter()
                     .map(|page| page.text.clone())
@@ -2030,7 +2063,7 @@ pub fn pdf_ocr_import(
     reset_ocr_cancel();
     let _guard = OcrCancelGuard;
     let cfg = desktop_ocr_config();
-    pdf_ocr_import_with_cfg(path, lang, &cfg)
+    pdf_ocr_import_with_cfg(path, lang, &cfg, false, &[])
 }
 
 #[cfg(not(target_os = "android"))]
@@ -2097,6 +2130,9 @@ fn pdf_ocr_single_page_desktop_inner(
         let png_path = tmp.path().join("page.png");
         std::fs::write(&png_path, &png_bytes)
             .map_err(|e| format!("Could not write temporary page image: {e}"))?;
+        if let Some(cached) = fallback_image_path {
+            refresh_cached_page_image_if_mismatched(cached, &png_path);
+        }
         let (_text, mut pages, engine) = image_ocr_import_with_cfg(&png_path, lang, cfg)?;
         let page = pages
             .drain(..)
@@ -2137,7 +2173,9 @@ pub fn pdf_ocr_regenerate_book_with_overrides(
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
     }) {
-        return pdf_ocr_import_with_cfg(pdf, lang, &cfg);
+        // Explicit OCR regeneration must bypass any broken embedded PDF text layer
+        // (`--force-ocr`) and refresh cached page images whose aspect ratio changed.
+        return pdf_ocr_import_with_cfg(pdf, lang, &cfg, true, fallback_page_images);
     }
     if fallback_page_images
         .iter()
@@ -2198,7 +2236,7 @@ pub fn pdf_ocr_regenerate_book_with_overrides(
         }
         let full_text = out_pages
             .iter()
-            .map(|p| p.text.as_str())
+            .map(|p| sanitize_pdf_page_text(&p.text))
             .collect::<Vec<_>>()
             .join(PDF_PAGE_SEPARATOR);
         if full_text.trim().is_empty() {
@@ -2354,7 +2392,7 @@ pub fn pdf_ocr_regenerate_book_with_overrides(
         }
         let full_text = out_pages
             .iter()
-            .map(|p| p.text.as_str())
+            .map(|p| sanitize_pdf_page_text(&p.text))
             .collect::<Vec<_>>()
             .join(PDF_PAGE_SEPARATOR);
         if full_text.trim().is_empty() {
@@ -3117,6 +3155,30 @@ fn paddle_models_dir(runner: &Path) -> Option<PathBuf> {
     models.is_dir().then_some(models)
 }
 
+/// Overwrite a cached book page PNG when its aspect ratio differs from the
+/// newly rendered PDFium page image (e.g. legacy padded/cropped renders), so
+/// offline overlay coordinates stay aligned with the displayed image.
+#[cfg(not(target_os = "android"))]
+fn refresh_cached_page_image_if_mismatched(cached_path: &Path, fresh_png_path: &Path) {
+    if !cached_path.is_file() || !fresh_png_path.is_file() {
+        return;
+    }
+    let Ok((old_w, old_h)) = image::image_dimensions(cached_path) else {
+        return;
+    };
+    let Ok((new_w, new_h)) = image::image_dimensions(fresh_png_path) else {
+        return;
+    };
+    if old_w == 0 || old_h == 0 || new_w == 0 || new_h == 0 {
+        return;
+    }
+    let old_ratio = f64::from(old_w) / f64::from(old_h);
+    let new_ratio = f64::from(new_w) / f64::from(new_h);
+    if ((old_ratio - new_ratio).abs() / new_ratio.max(0.001)) > 0.02 {
+        let _ = std::fs::copy(fresh_png_path, cached_path);
+    }
+}
+
 /// Run the PaddleOCR runner over `input` (`max_pages` 0 = all pages, the
 /// runner's convention) and return the joined page texts, possibly empty.
 /// Tries `--device auto` first and retries on the CPU like production does
@@ -3128,6 +3190,8 @@ fn run_paddle_runner_with_cfg(
     max_pages: u64,
     lang: &str,
     cfg: &DesktopOcrRuntimeConfig,
+    force_ocr: bool,
+    cached_page_images: &[Option<PathBuf>],
 ) -> Result<Vec<PdfOcrPage>, String> {
     let tmp = TempDir::new("paddleocr")?;
     let capped_pages = if max_pages == 0 {
@@ -3135,7 +3199,16 @@ fn run_paddle_runner_with_cfg(
     } else {
         max_pages.min(MAX_OCR_PAGES as u64)
     };
-    run_paddle_runner_inner(runner, input, capped_pages, lang, tmp.path(), cfg)
+    run_paddle_runner_inner(
+        runner,
+        input,
+        capped_pages,
+        lang,
+        tmp.path(),
+        cfg,
+        force_ocr,
+        cached_page_images,
+    )
 }
 
 #[cfg(not(target_os = "android"))]
@@ -3211,6 +3284,7 @@ pub(crate) fn probe_paddle_gpu_status() -> Result<(String, String), String> {
 }
 
 #[cfg(not(target_os = "android"))]
+#[allow(clippy::too_many_arguments)]
 fn run_paddle_runner_inner(
     runner: &Path,
     input: &Path,
@@ -3218,6 +3292,8 @@ fn run_paddle_runner_inner(
     lang: &str,
     tmp: &Path,
     cfg: &DesktopOcrRuntimeConfig,
+    force_ocr: bool,
+    cached_page_images: &[Option<PathBuf>],
 ) -> Result<Vec<PdfOcrPage>, String> {
     let pages_dir = tmp.join("pages");
     std::fs::create_dir_all(&pages_dir).map_err(|e| e.to_string())?;
@@ -3247,7 +3323,13 @@ fn run_paddle_runner_inner(
         }
         _ => vec!["auto", "cpu"],
     };
+    // Whole-book OCR on 100+ page scans with Medium + Layout can take >5 minutes
+    // (especially on CPU fallback); match Tauri's 60-minute budget for multi-page
+    // PDFs while keeping single-page calls bounded to 3 minutes. Cancellation is
+    // polled every 50 ms via `OCR_CANCEL_REQUESTED`.
+    let timeout_secs = if max_pages == 1 { 180 } else { 3600 };
 
+    let mut try_force_ocr = force_ocr;
     let mut accelerated_error = None;
     for (attempt_idx, &device) in devices.iter().enumerate() {
         if attempt_idx > 0 {
@@ -3257,53 +3339,66 @@ fn run_paddle_runner_inner(
             let _ = std::fs::remove_dir_all(&pages_dir);
             std::fs::create_dir_all(&pages_dir).map_err(|e| e.to_string())?;
         }
-        let mut command = Command::new(runner);
-        command
-            .arg("--input")
-            .arg(input)
-            .arg("--output-dir")
-            .arg(&pages_dir)
-            .arg("--json")
-            .arg(&json_path)
-            .arg("--lang")
-            .arg(&runner_lang)
-            .arg("--max-pages")
-            .arg(max_pages.to_string())
-            .arg("--render-width")
-            .arg(render_width.to_string())
-            .arg("--ocr-max-side")
-            .arg(ocr_max_side.to_string())
-            .arg("--model-tier")
-            .arg(model_tier)
-            .arg("--device")
-            .arg(device);
-        if let Some(models_dir) = &models_dir {
-            command.arg("--models-dir").arg(models_dir);
-        }
-        if let Some(extra_dir) = &extra_models_dir {
-            command.arg("--extra-models-dir").arg(extra_dir);
-        }
-        if cfg.angle {
-            command.arg("--angle");
-        }
-        if !cfg.layout {
-            command.arg("--no-layout");
-        }
-        if let Some(parent) = runner.parent() {
-            command.current_dir(parent);
-        }
-        let output = match run_command_with_timeout(
-            &mut command,
-            "PaddleOCR runner",
-            300,
-            16 * 1024 * 1024,
-            Some(&OCR_CANCEL_REQUESTED),
-        ) {
-            Ok(output) => output,
-            Err((true, _)) => {
-                return Err(format!("PaddleOCR runner not found: {}", runner.display()));
+        let output = loop {
+            let mut command = Command::new(runner);
+            command
+                .arg("--input")
+                .arg(input)
+                .arg("--output-dir")
+                .arg(&pages_dir)
+                .arg("--json")
+                .arg(&json_path)
+                .arg("--lang")
+                .arg(&runner_lang)
+                .arg("--max-pages")
+                .arg(max_pages.to_string())
+                .arg("--render-width")
+                .arg(render_width.to_string())
+                .arg("--ocr-max-side")
+                .arg(ocr_max_side.to_string())
+                .arg("--model-tier")
+                .arg(model_tier)
+                .arg("--device")
+                .arg(device);
+            if let Some(models_dir) = &models_dir {
+                command.arg("--models-dir").arg(models_dir);
             }
-            Err((false, msg)) => return Err(msg),
+            if let Some(extra_dir) = &extra_models_dir {
+                command.arg("--extra-models-dir").arg(extra_dir);
+            }
+            if cfg.angle {
+                command.arg("--angle");
+            }
+            if !cfg.layout {
+                command.arg("--no-layout");
+            }
+            if try_force_ocr {
+                command.arg("--force-ocr");
+            }
+            if let Some(parent) = runner.parent() {
+                command.current_dir(parent);
+            }
+            let out = match run_command_with_timeout(
+                &mut command,
+                "PaddleOCR runner",
+                timeout_secs,
+                16 * 1024 * 1024,
+                Some(&OCR_CANCEL_REQUESTED),
+            ) {
+                Ok(output) => output,
+                Err((true, _)) => {
+                    return Err(format!("PaddleOCR runner not found: {}", runner.display()));
+                }
+                Err((false, msg)) => return Err(msg),
+            };
+            if try_force_ocr
+                && out.status != 0
+                && String::from_utf8_lossy(&out.stderr).contains("unknown argument: --force-ocr")
+            {
+                try_force_ocr = false;
+                continue;
+            }
+            break out;
         };
         if output.status != 0 {
             let error = if cfg.device == "gpu" {
@@ -3328,7 +3423,16 @@ fn run_paddle_runner_inner(
                 None => error,
             });
         }
-        return paddle_runner_pages(&json_path);
+        let pages = paddle_runner_pages(&json_path)?;
+        if !cached_page_images.is_empty() {
+            for (idx, cached_opt) in cached_page_images.iter().enumerate() {
+                if let Some(cached_path) = cached_opt.as_deref() {
+                    let fresh_path = pages_dir.join(format!("pdf-page-{:04}.png", idx + 1));
+                    refresh_cached_page_image_if_mismatched(cached_path, &fresh_path);
+                }
+            }
+        }
+        return Ok(pages);
     }
     Err(accelerated_error.unwrap_or_else(|| OCR_TOOLS_NOT_FOUND.to_string()))
 }
@@ -3427,7 +3531,7 @@ fn paddle_page_text(page: &serde_json::Value) -> String {
         .map(str::trim)
         .filter(|text| !text.is_empty())
     {
-        return text.to_string();
+        return sanitize_pdf_page_text(text);
     }
     let words = page
         .get("words")
@@ -3439,20 +3543,23 @@ fn paddle_page_text(page: &serde_json::Value) -> String {
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>();
     if !words.is_empty() {
-        return words.join(" ");
+        return sanitize_pdf_page_text(&words.join(" "));
     }
-    page.get("lines")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            item.as_str()
-                .or_else(|| item.get("text").and_then(serde_json::Value::as_str))
-        })
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    sanitize_pdf_page_text(
+        &page
+            .get("lines")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                item.as_str()
+                    .or_else(|| item.get("text").and_then(serde_json::Value::as_str))
+            })
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 // ---------------------------------------------------------------------------

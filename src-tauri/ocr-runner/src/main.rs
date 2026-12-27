@@ -40,6 +40,7 @@ struct Args {
     threads: usize,
     angle: bool,
     no_layout: bool,
+    force_ocr: bool,
     device: DeviceMode,
     gpu_status: bool,
     render_page: Option<usize>,
@@ -316,7 +317,7 @@ fn process_pdf(
             .save_with_format(&image_path, ImageFormat::Png)
             .with_context(|| format!("failed to save page image {}", image_path.display()))?;
 
-        let (lines, words, text, bounds_version) =
+        let (lines, words, text, bounds_version) = if !args.force_ocr {
             match extract_pdf_text_layer(&page, page_image.width(), page_image.height())? {
                 Some((lines, words, text)) => (lines, words, text, Some(TEXT_LAYER_BOUNDS_VERSION)),
                 None => {
@@ -325,7 +326,13 @@ fn process_pdf(
                         .with_context(|| format!("OCR failed on PDF page {page_number}"))?;
                     (lines, words, text, Some(OCR_CTC_BOUNDS_VERSION))
                 }
-            };
+            }
+        } else {
+            let ocr = ensure_ocr(&mut ocr, models_dir, args)?;
+            let (lines, words, text) = run_page_ocr(ocr, &page_image)
+                .with_context(|| format!("OCR failed on PDF page {page_number}"))?;
+            (lines, words, text, Some(OCR_CTC_BOUNDS_VERSION))
+        };
         pages.push(OcrPage {
             page: page_number,
             image_name,
@@ -433,6 +440,7 @@ fn parse_args() -> Result<Args> {
     let mut threads = 2usize;
     let mut angle = false;
     let mut no_layout = false;
+    let mut force_ocr = false;
     let mut device = DeviceMode::Auto;
     let mut gpu_status = false;
     let mut render_page = None;
@@ -459,6 +467,7 @@ fn parse_args() -> Result<Args> {
             "--threads" => threads = parse_next(&mut args, "--threads")?,
             "--angle" => angle = true,
             "--no-layout" => no_layout = true,
+            "--force-ocr" => force_ocr = true,
             "--device" => device = DeviceMode::parse(&next_value(&mut args, "--device")?)?,
             "--gpu-status" => gpu_status = true,
             "--render-page" => render_page = Some(parse_next(&mut args, "--render-page")?),
@@ -510,6 +519,7 @@ fn parse_args() -> Result<Args> {
         threads,
         angle,
         no_layout,
+        force_ocr,
         device,
         gpu_status,
         render_page,
@@ -520,7 +530,7 @@ fn parse_args() -> Result<Args> {
 
 fn print_usage() {
     println!(
-        "wordhunter-paddleocr --input input.pdf|image.jpg --output-dir pages --json ocr.json [--lang pl] [--max-pages 0] [--device auto|cpu|directml|webgpu|coreml] [--models-dir DIR] [--extra-models-dir DIR] [--model-tier auto|small|medium] [--angle] [--no-layout] (0 = all PDF pages)\nwordhunter-paddleocr --render-page 1 [--dpi 150] --input input.pdf --out-png page.png\nwordhunter-paddleocr --gpu-status [--models-dir DIR] [--extra-models-dir DIR]"
+        "wordhunter-paddleocr --input input.pdf|image.jpg --output-dir pages --json ocr.json [--lang pl] [--max-pages 0] [--device auto|cpu|directml|webgpu|coreml] [--models-dir DIR] [--extra-models-dir DIR] [--model-tier auto|small|medium] [--angle] [--no-layout] [--force-ocr] (0 = all PDF pages)\nwordhunter-paddleocr --render-page 1 [--dpi 150] --input input.pdf --out-png page.png\nwordhunter-paddleocr --gpu-status [--models-dir DIR] [--extra-models-dir DIR]"
     );
 }
 
@@ -1961,7 +1971,9 @@ fn extract_pdf_text_layer(
         &plain_text,
     );
 
-    if !native_text_layer_is_useful(&words) {
+    if !native_text_layer_is_useful(&words)
+        || native_text_layer_looks_corrupted(&plain_text, &words, image_width)
+    {
         return Ok(None);
     }
 
@@ -2440,7 +2452,19 @@ fn normalize_pdf_text_for_lookup(text: &str) -> String {
 }
 
 fn clean_native_plain_page_text(text: &str) -> Option<String> {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    // Strip embedded form-feeds (\u{000C}) and broken C0/C1 control characters
+    // so page text can never split into extra segments when joined with
+    // Word Hunter's form-feed page separator.
+    let normalized: String = text
+        .replace("\r\n", "\n")
+        .chars()
+        .filter_map(|ch| match ch {
+            '\r' | '\u{000C}' | '\u{2028}' | '\u{2029}' => Some('\n'),
+            '\n' | '\t' => Some(ch),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
     let cleaned = normalized
         .lines()
         .map(str::trim)
@@ -2448,6 +2472,59 @@ fn clean_native_plain_page_text(text: &str) -> Option<String> {
         .collect::<Vec<_>>()
         .join("\n");
     (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn native_text_layer_looks_corrupted(
+    plain_text: &str,
+    words: &[OcrWord],
+    image_width: u32,
+) -> bool {
+    let mut corrupt_chars = 0usize;
+    let mut non_ws_chars = 0usize;
+    for ch in plain_text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        non_ws_chars += 1;
+        // Legacy broken OCR/ToUnicode text layers emit replacement chars (\u{FFFD})
+        // or C0/C1 control bytes (excluding \u{0002} soft-hyphen used by some PDFs).
+        if ch == '\u{FFFD}'
+            || matches!(
+                ch,
+                '\u{0001}'
+                    | '\u{0003}'..='\u{0008}'
+                    | '\u{000B}'
+                    | '\u{000E}'..='\u{001F}'
+                    | '\u{007F}'..='\u{009F}'
+            )
+        {
+            corrupt_chars += 1;
+        }
+    }
+    if corrupt_chars >= 3 || (non_ws_chars >= 20 && corrupt_chars * 100 >= non_ws_chars * 2) {
+        return true;
+    }
+
+    // Broken scanned-PDF invisible layers frequently fuse words across table
+    // columns into single absurdly wide body-text boxes (e.g. >55% of page width
+    // at normal body-font height). Large display headings are excluded via height.
+    if image_width > 0 {
+        let max_w = image_width as f32;
+        let body_max_h = max_w * 0.04;
+        let mut wide_fused = 0usize;
+        for w in words {
+            if w.height < body_max_h && w.width > max_w * 0.72 {
+                return true;
+            }
+            if w.height < body_max_h && w.width > max_w * 0.55 {
+                wide_fused += 1;
+                if wide_fused >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn word_text_can_merge(left: &str, right: &str) -> bool {
@@ -2529,7 +2606,7 @@ fn run_page_ocr(
         let Some(raw_text) = region.text.as_deref() else {
             continue;
         };
-        let text = raw_text.trim().to_string();
+        let text = raw_text.replace('\u{000C}', " ").trim().to_string();
         if text.is_empty() {
             continue;
         }

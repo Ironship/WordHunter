@@ -1197,7 +1197,7 @@ mod engine {
 
         let full_text = pages
             .iter()
-            .map(|page| page.text.as_str())
+            .map(|page| crate::import_formats::sanitize_pdf_page_text(&page.text))
             .collect::<Vec<_>>()
             .join(crate::import_formats::PDF_PAGE_SEPARATOR);
         if full_text.trim().is_empty() {

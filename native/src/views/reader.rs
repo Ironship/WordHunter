@@ -4303,6 +4303,7 @@ fn persist_pdf_ocr_page_edit(
         return false;
     };
     let page_idx = page_1based.saturating_sub(1) as usize;
+    let segment = crate::import_formats::sanitize_pdf_page_text(&segment);
     let new_content = {
         let mut segments: Vec<&str> = doc.content.split('\u{C}').collect();
         if segments.is_empty() {
@@ -6824,9 +6825,20 @@ fn show_pdf_ocr_viewer(
         let tw = t.resolution_vec2().x;
         tw > 0.0 && tw < stage_w * zoom * ppp * 0.85
     });
-    let prefer_crisp_pdf = (stored_tex.is_none() || *pdf_zoom > 1.05 || stored_too_small)
-        && !source_path.trim().is_empty()
-        && std::path::Path::new(source_path).is_file();
+    let stored_aspect_mismatch = stored_tex.as_ref().zip(overlay).is_some_and(|(t, ov)| {
+        let sz = t.resolution_vec2();
+        if sz.x > 0.0 && sz.y > 0.0 && ov.page_width > 0.0 && ov.page_height > 0.0 {
+            let tex_ratio = f64::from(sz.x) / f64::from(sz.y);
+            let ov_ratio = ov.page_width / ov.page_height;
+            ((tex_ratio - ov_ratio).abs() / ov_ratio.max(0.001)) > 0.025
+        } else {
+            false
+        }
+    });
+    let prefer_crisp_pdf =
+        (stored_tex.is_none() || *pdf_zoom > 1.05 || stored_too_small || stored_aspect_mismatch)
+            && !source_path.trim().is_empty()
+            && std::path::Path::new(source_path).is_file();
     let pdf_key: Option<PdfPageKey> = if !source_path.trim().is_empty() {
         std::fs::metadata(source_path)
             .ok()
@@ -7599,7 +7611,8 @@ fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             };
             if let (Some(text_id), Some(new_segment)) = (&text_id, &new_segment) {
                 if let Some(doc) = app.data.text_mut(text_id) {
-                    let new_segment_for_ocr = new_segment.clone();
+                    let new_segment_for_ocr =
+                        crate::import_formats::sanitize_pdf_page_text(new_segment);
                     let new_content = {
                         let mut segments: Vec<&str> = doc.content.split('\u{C}').collect();
                         if segments.is_empty() {
@@ -7607,7 +7620,7 @@ fn show_ocr_correction_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                         let index =
                             (page.saturating_sub(1) as usize).min(segments.len().saturating_sub(1));
-                        segments[index] = new_segment;
+                        segments[index] = &new_segment_for_ocr;
                         segments.join("\u{C}")
                     };
                     doc.content = new_content;

@@ -806,6 +806,37 @@ impl Store {
             data.prefs.ai_explanations_enabled = !data.prefs.ai_endpoint.trim().is_empty();
             data.prefs.ai_explanations_enabled_migrated = true;
         }
+        // Self-heal any OCR books whose per-page text contained literal form-feed
+        // (\u{C}) characters from broken PDF text layers, keeping `content`
+        // strictly 1-to-1 aligned with `pdf_ocr_pages`.
+        for doc in &mut data.texts {
+            if !doc.pdf_ocr_pages.is_empty() {
+                let mut had_ff = false;
+                for page in &mut doc.pdf_ocr_pages {
+                    if page.text.contains('\u{C}') {
+                        page.text = page.text.replace('\u{C}', "\n");
+                        had_ff = true;
+                    }
+                    if let Some(corr) = page.corrected_text.as_mut() {
+                        if corr.contains('\u{C}') {
+                            *corr = corr.replace('\u{C}', "\n");
+                            had_ff = true;
+                        }
+                    }
+                }
+                if had_ff || doc.content.split('\u{C}').count() != doc.pdf_ocr_pages.len() {
+                    let joined = doc
+                        .pdf_ocr_pages
+                        .iter()
+                        .map(PdfOcrPage::effective_text)
+                        .collect::<Vec<_>>()
+                        .join("\n\u{C}\n");
+                    if !joined.trim().is_empty() {
+                        doc.content = joined;
+                    }
+                }
+            }
+        }
         Ok(data)
     }
 
@@ -6317,9 +6348,9 @@ fn parse_pdf_ocr_pages(data: &Value) -> Vec<PdfOcrPage> {
             image_name: ystr(page, "imageName"),
             width: yget(page, "width").and_then(yf64).unwrap_or(0.0),
             height: yget(page, "height").and_then(yf64).unwrap_or(0.0),
-            text: first_nonempty(page, &["text", "content"]),
+            text: first_nonempty(page, &["text", "content"]).replace('\u{C}', "\n"),
             corrected_text: match yget(page, "correctedText") {
-                Some(Value::String(text)) => Some(text.clone()),
+                Some(Value::String(text)) => Some(text.replace('\u{C}', "\n")),
                 _ => None,
             },
             words: parse_ocr_boxes(page, "words"),

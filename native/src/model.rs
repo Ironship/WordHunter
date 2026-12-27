@@ -382,29 +382,40 @@ pub struct PdfOcrPage {
 impl PdfOcrPage {
     /// Production `effectivePdfPageText`: corrected text when present,
     /// else the OCR text, else joined lines, else joined words.
+    /// Embedded form-feed characters (`\u{C}`) are replaced with newlines so
+    /// page text can never split into extra segments when joined with
+    /// `PDF_PAGE_SEPARATOR`.
     pub fn effective_text(&self) -> String {
-        if let Some(corrected) = &self.corrected_text {
-            return corrected.trim().to_string();
+        let raw = if let Some(corrected) = &self.corrected_text {
+            corrected.trim().to_string()
+        } else {
+            let text = self.text.trim();
+            if !text.is_empty() {
+                text.to_string()
+            } else {
+                let lines: Vec<&str> = self
+                    .lines
+                    .iter()
+                    .map(|line| line.text.trim())
+                    .filter(|text| !text.is_empty())
+                    .collect();
+                if !lines.is_empty() {
+                    lines.join("\n")
+                } else {
+                    self.words
+                        .iter()
+                        .map(|word| word.text.trim())
+                        .filter(|text| !text.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }
+            }
+        };
+        if raw.contains('\u{C}') {
+            raw.replace('\u{C}', "\n")
+        } else {
+            raw
         }
-        let text = self.text.trim();
-        if !text.is_empty() {
-            return text.to_string();
-        }
-        let lines: Vec<&str> = self
-            .lines
-            .iter()
-            .map(|line| line.text.trim())
-            .filter(|text| !text.is_empty())
-            .collect();
-        if !lines.is_empty() {
-            return lines.join("\n");
-        }
-        self.words
-            .iter()
-            .map(|word| word.text.trim())
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
     }
 
     /// Production `getPdfOcrPageWords`: the stored words, or word

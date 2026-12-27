@@ -2769,7 +2769,12 @@ impl WordHunterApp {
             return;
         }
         let seg_count = doc.content.split('\u{C}').count();
-        let total_pages = doc.pdf_ocr_pages.len().max(seg_count).max(1) as u32;
+        let total_pages = if !doc.pdf_ocr_pages.is_empty() {
+            doc.pdf_ocr_pages.len()
+        } else {
+            seg_count
+        }
+        .max(1) as u32;
         let page = preferred_page.unwrap_or(1).clamp(1, total_pages);
         let default_scope = if preferred_page.is_some() || total_pages == 1 {
             OcrRegenScope::SinglePage
@@ -2959,6 +2964,8 @@ impl WordHunterApp {
                                 }
                                 let preserved_img = doc.pdf_ocr_pages[idx].image_name.clone();
                                 new_page.image_name = preserved_img;
+                                new_page.text =
+                                    crate::import_formats::sanitize_pdf_page_text(&new_page.text);
                                 new_page.corrected_text = None;
                                 segments[idx] = new_page.text.trim().to_string();
                                 doc.pdf_ocr_pages[idx] = new_page;
@@ -2971,6 +2978,7 @@ impl WordHunterApp {
                                 applied = true;
                             }
                             if applied {
+                                crate::views::reader::invalidate_book_images(&text_id);
                                 if self.selected_text_id.as_deref() == Some(text_id.as_str()) {
                                     self.reader.clear_selection_and_caches();
                                     self.reader.pdf_page_override =
@@ -3013,6 +3021,8 @@ impl WordHunterApp {
                             let mut applied = false;
                             if let Some(doc) = self.data.text_mut(&text_id) {
                                 for (i, page) in new_pages.iter_mut().enumerate() {
+                                    page.text =
+                                        crate::import_formats::sanitize_pdf_page_text(&page.text);
                                     if page.image_name.trim().is_empty() {
                                         if let Some(old) = doc.pdf_ocr_pages.get(i) {
                                             page.image_name = old.image_name.clone();
@@ -3028,6 +3038,7 @@ impl WordHunterApp {
                                 applied = true;
                             }
                             if applied {
+                                crate::views::reader::invalidate_book_images(&text_id);
                                 if self.selected_text_id.as_deref() == Some(text_id.as_str()) {
                                     self.reader.clear_selection_and_caches();
                                     self.reader.ocr_box_editor = None;
