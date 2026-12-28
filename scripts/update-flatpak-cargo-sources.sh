@@ -72,9 +72,9 @@ main_sources="$tmpdir/cargo-sources-main.json"
 ocr_sources="$tmpdir/cargo-sources-ocr-runner.json"
 merged_sources="$tmpdir/cargo-sources.json"
 
-ensure_lockfile src-tauri/ocr-runner/Cargo.toml src-tauri/ocr-runner/Cargo.lock
-generate_sources src-tauri/Cargo.lock "$main_sources"
-generate_sources src-tauri/ocr-runner/Cargo.lock "$ocr_sources"
+ensure_lockfile ocr-runner/Cargo.toml ocr-runner/Cargo.lock
+generate_sources native/Cargo.lock "$main_sources"
+generate_sources ocr-runner/Cargo.lock "$ocr_sources"
 
 python3 - "$main_sources" "$ocr_sources" "$merged_sources" <<'PY'
 import json

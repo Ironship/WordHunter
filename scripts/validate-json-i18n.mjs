@@ -31,9 +31,9 @@ for (const file of repositoryJsonFiles()) {
   }
 }
 
-const localeDir = path.join("src", "web", "i18n");
+const localeDir = path.join("assets", "i18n");
 const localeFiles = readdirSync(localeDir).filter((name) => name.endsWith(".json")).sort();
-assert.ok(localeFiles.includes("en.json"), "src/web/i18n/en.json is required as the i18n baseline");
+assert.ok(localeFiles.includes("en.json"), "assets/i18n/en.json is required as the i18n baseline");
 
 for (const file of localeFiles) {
   const relativePath = path.join(localeDir, file);

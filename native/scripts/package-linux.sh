@@ -57,9 +57,9 @@ METAINFO_FILE="$WORK_DIR/com.wordhunter.app.metainfo.xml"
 sed 's|<binary>word-hunter-rustified</binary>|<binary>wordhunter-native</binary>|' \
   "$REPO_ROOT/packaging/linux/com.wordhunter.app.metainfo.xml" > "$METAINFO_FILE"
 
-OCR_RUNTIME_SRC="$REPO_ROOT/src-tauri/ocr-runtime"
+OCR_RUNTIME_SRC="$REPO_ROOT/ocr-runtime"
 if [[ ! -d "$OCR_RUNTIME_SRC" ]]; then
-  echo "Bundled OCR runtime directory not found: $OCR_RUNTIME_SRC (run src-tauri/ocr-runtime/prepare-runtime.sh first)" >&2
+  echo "Bundled OCR runtime directory not found: $OCR_RUNTIME_SRC (run ocr-runtime/prepare-runtime.sh first)" >&2
   exit 1
 fi
 for req in \
@@ -68,7 +68,7 @@ for req in \
   "$OCR_RUNTIME_SRC/bin/libwebgpu_dawn.so" \
   "$OCR_RUNTIME_SRC/models/pp-ocrv6_small_det.onnx"; do
   if [[ ! -s "$req" ]]; then
-    echo "Bundled Linux OCR runtime is missing required file: $req (run src-tauri/ocr-runtime/prepare-runtime.sh first)" >&2
+    echo "Bundled Linux OCR runtime is missing required file: $req (run ocr-runtime/prepare-runtime.sh first)" >&2
     exit 1
   fi
 done

@@ -14,7 +14,7 @@ License: AGPL-3+
  On Debian systems, the complete text of the GNU Affero General Public License
  version 3 can be found in /usr/share/common-licenses/AGPL-3.
 
-Files: src-tauri/ocr-runtime/*
+Files: ocr-runtime/*
 Copyright: respective ONNX Runtime, WebGPU Dawn, PDFium, and PaddleOCR contributors
 License: bundled-third-party
  These components are redistributed under their respective free-software

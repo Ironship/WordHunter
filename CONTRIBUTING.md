@@ -16,48 +16,36 @@ durable data handling, predictable UI behaviour and clear release notes.
 
 ## Development setup
 
-Requirements: Rust 1.88+, Node.js 22+, and the Tauri 2 prerequisites for your
-platform.
+Requirements: Rust 1.88+ (with `aarch64-linux-android` + NDK 27 for Android builds)
+and Node.js 22+ (for repository JSON/i18n and release helper scripts).
 
 ```bash
-npm ci --ignore-scripts --no-audit --no-fund
-npm run check:frontend      # stylelint + html-validate + tsc/esbuild build
-npm run test:frontend       # existing frontend tests (767 cases)
-cargo test --locked --manifest-path src-tauri/Cargo.toml
+node scripts/validate-json-i18n.mjs
+cargo check --manifest-path native/Cargo.toml --all-targets
+cargo clippy --manifest-path native/Cargo.toml --bin wordhunter-native
+cargo test --locked --manifest-path ocr-runner/Cargo.toml
 ```
 
-`./scripts/validate.sh` runs the full repository gate, including formatting,
-clippy, license-report drift and JSON/i18n validation. On Windows, use Git Bash
-or run the commands individually.
+`./scripts/validate.sh` runs the full repository validation gate. On Windows,
+use Git Bash or run the commands individually.
 
 ## Where things live
 
-See `docs/architecture.md` for the frontend/backend map and `docs/support-matrix.md`
-for platform coverage. In short:
-
-- Frontend: `src/web` (TypeScript, vanilla CSS, 10 locale JSON files).
-- Backend: `src-tauri/src` (Tauri commands, loopback HTTP router, YAML store,
-  OCR runner, translators).
-- Release packaging: `scripts/release.mjs`, `scripts/build.bat`,
-  `packaging/`, `snap/`, `.github/workflows/`.
+- Native desktop & Android app (Rust/egui): `native/` (`native/src/views/`,
+  `native/android-picker/`).
+- Shared embedded assets: `assets/` (`assets/i18n/`, `assets/books/`,
+  `assets/flags/`).
+- Native OCR sidecar & runtime scripts: `ocr-runner/`, `ocr-runtime/`.
+- Vendored offline-translator crates: `vendor/` (`ctranslate2*`).
+- Release & store packaging: `native/scripts/`, `scripts/`, `packaging/`,
+  `snap/`, `flatpak/`, `.github/workflows/`.
 
 ## Changing UI copy or adding a theme
 
-- Add new translation keys to **all 10** files in `src/web/i18n/`. Every
-  non-English value must actually be translated (the i18n coverage test rejects
-  copied English outside its allowlist) and placeholders must match.
-- Update static fallbacks in `src/web/index.html` when the English value
-  changes for a `data-i18n` element.
-- Add new styles outside the size-pinned stylesheets unless you deliberately
-  update the audit pins; `pixel-theme.css` and `fixes.css` exist for that.
-- New themes need palette tokens, a distinct icon, labels in every locale, and
-  a Settings option; see "Adding a theme" in `docs/architecture.md`.
-
-## Performance changes
-
-Run `npm run bench` after `npm run build:frontend` and include before/after
-numbers from `docs/performance.md` when touching state normalization, review
-queue building, graph aggregation or theme boot.
+- Add new translation keys to **all 10** files in `assets/i18n/`. Every
+  non-English value must actually be translated and placeholders must match.
+- New themes need palette tokens in `native/src/app.rs`, an icon in
+  `native/src/svg_assets.rs`, labels in every locale, and a Settings option.
 
 ## Pull requests
 

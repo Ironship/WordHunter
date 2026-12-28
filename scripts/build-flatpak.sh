@@ -17,12 +17,7 @@ if [[ ! "$jobs" =~ ^[1-9][0-9]*$ ]]; then
 fi
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "Node.js is required to build the frontend and validate the completed Flatpak bundle." >&2
-  exit 1
-fi
-
-if ! command -v npm >/dev/null 2>&1; then
-  echo "npm is required to restore and build the frontend." >&2
+  echo "Node.js is required to validate the completed Flatpak bundle." >&2
   exit 1
 fi
 
@@ -38,20 +33,6 @@ prepare_repo() {
   ostree --repo="$repo_dir" config set core.min-free-space-percent 0
 }
 
-install_kde_gtk_theme() {
-  local desktop="${XDG_CURRENT_DESKTOP:-} ${DESKTOP_SESSION:-}"
-  if [[ "${KDE_FULL_SESSION:-}" != "true" && "$desktop" != *KDE* && "$desktop" != *plasma* ]]; then
-    return
-  fi
-
-  if flatpak info --user org.gtk.Gtk3theme.Breeze >/dev/null 2>&1 || flatpak info org.gtk.Gtk3theme.Breeze >/dev/null 2>&1; then
-    return
-  fi
-
-  echo "KDE session detected; installing the Breeze GTK Flatpak theme for better GTK/WebKit styling."
-  flatpak --user install -y flathub org.gtk.Gtk3theme.Breeze//3.22
-}
-
 if command -v flatpak-builder >/dev/null 2>&1; then
   builder=(flatpak-builder)
 elif flatpak info --user org.flatpak.Builder >/dev/null 2>&1 || flatpak info org.flatpak.Builder >/dev/null 2>&1; then
@@ -62,13 +43,7 @@ else
   exit 1
 fi
 
-if [[ ! -f node_modules/typescript/bin/tsc || ! -f node_modules/esbuild/lib/main.js ]]; then
-  npm ci --ignore-scripts --no-audit --no-fund
-fi
-npm run build:frontend
-
 mkdir -p "$(dirname "$bundle")" "$repo_dir"
-install_kde_gtk_theme
 prepare_repo
 
 "${builder[@]}" \

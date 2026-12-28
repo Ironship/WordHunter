@@ -28,7 +28,7 @@
     <category>Languages</category>
   </categories>
   <provides>
-    <binary>word-hunter-rustified</binary>
+    <binary>wordhunter-native</binary>
   </provides>
   <screenshots>
     <screenshot type="default">

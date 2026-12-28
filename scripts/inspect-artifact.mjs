@@ -600,24 +600,15 @@ export function readZipEntryText(archive, name) {
 }
 
 function androidExpectations() {
-  const config = JSON.parse(
-    readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"),
-  );
-  // The Android package name is the mobile identifier (tauri.android.conf.json
-  // overrides the desktop one — see the Word.Hunter.Pocket artifact naming),
-  // while versionCode/versionName still derive from the shared app version.
-  let androidConfig = null;
-  try {
-    androidConfig = JSON.parse(
-      readFileSync(new URL("../src-tauri/tauri.android.conf.json", import.meta.url), "utf8"),
-    );
-  } catch {
-    // Fall through to the desktop identifier when the android overlay is absent.
-  }
+  const toml = readFileSync(new URL("../native/Cargo.toml", import.meta.url), "utf8");
+  const versionMatch = /^version\s*=\s*"([^"]+)"/m.exec(toml);
+  const pkgMatch = /^\[package\.metadata\.android\][\s\S]*?^package\s*=\s*"([^"]+)"/m.exec(toml);
+  if (!versionMatch) fail("native/Cargo.toml does not declare package version");
+  const version = versionMatch[1];
   return {
-    packageName: androidConfig?.identifier ?? config.identifier,
-    versionName: config.version,
-    versionCode: androidVersionCodeFor(config.version),
+    packageName: pkgMatch ? pkgMatch[1] : "com.wordhunter.native",
+    versionName: version,
+    versionCode: androidVersionCodeFor(version),
   };
 }
 
@@ -867,7 +858,7 @@ export function inspectLinuxTree(root, description = root, options = {}) {
   const format = options.format ?? "appimage";
   if (!new Set(["appimage", "deb"]).has(format)) fail(`Unknown Linux package tree format: ${format}`);
   const names = walkFiles(root);
-  const main = requireSuffix(names, "usr/bin/word-hunter-rustified");
+  const main = requireSuffix(names, "usr/bin/wordhunter-native");
   const ocrRunner = requireLinuxResource(names, "ocr-runtime/bin/wordhunter-paddleocr");
   const pdfium = requireLinuxResource(names, "ocr-runtime/bin/libpdfium.so");
   const webGpuDawn = requireLinuxResource(names, "ocr-runtime/bin/libwebgpu_dawn.so");
@@ -913,7 +904,7 @@ export function inspectLinuxTree(root, description = root, options = {}) {
     /^\[Desktop Entry\]$/m,
     /^Type=Application$/m,
     /^Name=Word Hunter$/m,
-    /^Exec=word-hunter-rustified$/m,
+    /^Exec=wordhunter-native$/m,
     /^Icon=com\.wordhunter\.app$/m,
     /^Terminal=false$/m,
     /^Categories=Education;Languages;$/m,
@@ -1085,7 +1076,7 @@ export function inspectFlatpak(path) {
       .map((line) => line.match(/\s(\/files\/\S+)$/)?.[1])
       .filter(Boolean);
     const required = [
-      "/files/bin/word-hunter-rustified",
+      "/files/bin/wordhunter-native",
       "/files/bin/ocr-runtime/bin/wordhunter-paddleocr",
       "/files/bin/ocr-runtime/bin/libpdfium.so",
       "/files/lib/libwebgpu_dawn.so",
@@ -1103,7 +1094,7 @@ export function inspectFlatpak(path) {
       fail(`${path} must contain all three PaddleOCR ONNX models`);
     }
     for (const name of [
-      "/files/bin/word-hunter-rustified",
+      "/files/bin/wordhunter-native",
       "/files/bin/ocr-runtime/bin/wordhunter-paddleocr",
     ]) {
       const bytes = run("ostree", ["cat", `--repo=${repo}`, ref, name], { binary: true });

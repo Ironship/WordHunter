@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Version-sinks drift guard (non-security, storage/packaging hygiene).
 #
-# The canonical app version lives in the Rust crate (src-tauri/Cargo.toml);
+# The canonical app version lives in the Rust crate (native/Cargo.toml);
 # release bumps update it first and then push it into every other manifest.
 # This check hard-fails when one of the strictly-synced sinks drifts, so a
 # half-finished bump cannot ship a Flatpak/AppStream build that reports a
@@ -26,31 +26,23 @@ pass() { printf 'OK   %s\n' "$1"; }
 warn() { printf 'WARN %s\n' "$1" >&2; }
 fail() { printf 'FAIL %s\n' "$1" >&2; failures=$((failures + 1)); }
 
-cargo_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' src-tauri/Cargo.toml | head -n1)"
+cargo_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' native/Cargo.toml | head -n1)"
 if [[ -z "$cargo_version" ]]; then
-  echo "could not read version from src-tauri/Cargo.toml" >&2
+  echo "could not read version from native/Cargo.toml" >&2
   exit 2
 fi
 if [[ -n "${1:-}" && "$1" != "$cargo_version" ]]; then
-  fail "src-tauri/Cargo.toml version $cargo_version != expected $1"
+  fail "native/Cargo.toml version $cargo_version != expected $1"
 fi
 
-# --- src-tauri/tauri.conf.json (Tauri bundle identity) ---
-conf_version="$(node -e 'process.stdout.write(String(require("./src-tauri/tauri.conf.json").version))')"
-if [[ "$conf_version" == "$cargo_version" ]]; then
-  pass "src-tauri/tauri.conf.json ($conf_version)"
-else
-  fail "src-tauri/tauri.conf.json version $conf_version != Cargo.toml $cargo_version"
-fi
-
-# --- src-tauri/Cargo.lock (the app crate's pinned version) ---
+# --- native/Cargo.lock (the app crate's pinned version) ---
 lock_version="$(
   node -e '
     const fs = require("fs");
-    const text = fs.readFileSync("src-tauri/Cargo.lock", "utf8");
-    for (const block of text.split("\n[[package]]").slice(1)) {
+    const text = fs.readFileSync("native/Cargo.lock", "utf8");
+    for (const block of text.split(/\r?\n\[\[package\]\]/).slice(1)) {
       const name = block.match(/name = "([^"]+)"/);
-      if (name && name[1] === "word-hunter") {
+      if (name && name[1] === "wordhunter-native") {
         const version = block.match(/version = "([^"]+)"/);
         if (version) process.stdout.write(version[1]);
         break;
@@ -59,15 +51,15 @@ lock_version="$(
   '
 )"
 if [[ -z "$lock_version" ]]; then
-  fail "src-tauri/Cargo.lock has no word-hunter package entry"
+  fail "native/Cargo.lock has no wordhunter-native package entry"
 elif [[ "$lock_version" == "$cargo_version" ]]; then
-  pass "src-tauri/Cargo.lock word-hunter ($lock_version)"
+  pass "native/Cargo.lock wordhunter-native ($lock_version)"
 else
-  fail "src-tauri/Cargo.lock word-hunter version $lock_version != Cargo.toml $cargo_version"
+  fail "native/Cargo.lock wordhunter-native version $lock_version != Cargo.toml $cargo_version"
 fi
 
 # --- i18n locales (help.version shown in the app) ---
-for locale in src/web/i18n/*.json; do
+for locale in assets/i18n/*.json; do
   locale_version="$(
     node -e 'const d = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(String((d.help || {}).version || ""))' "$locale"
   )"
@@ -118,7 +110,7 @@ else
   fail "docs/releases/$cargo_version.md is missing; it is the GitHub release body"
 fi
 if [[ "$cargo_version" != *-* ]]; then
-  version_code="$(node -p 'require("./src-tauri/tauri.android.conf.json").bundle.android.versionCode')"
+  version_code="$(node --input-type=module -e 'import { androidVersionCodeFor } from "./scripts/inspect-artifact.mjs"; process.stdout.write(String(androidVersionCodeFor(process.argv[1])));' "$cargo_version")"
   if [[ -f "fastlane/metadata/android/en-US/changelogs/$version_code.txt" ]]; then
     pass "fastlane changelog $version_code.txt"
   else

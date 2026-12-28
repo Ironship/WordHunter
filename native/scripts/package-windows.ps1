@@ -38,9 +38,9 @@ New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
 Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir "wordhunter-native.exe") -Force
 
-$ocrRuntimeSrc = Join-Path $repoRoot "src-tauri\ocr-runtime"
+$ocrRuntimeSrc = Join-Path $repoRoot "ocr-runtime"
 if (-not (Test-Path -LiteralPath $ocrRuntimeSrc)) {
-    throw "Bundled OCR runtime directory not found: $ocrRuntimeSrc (run src-tauri/ocr-runtime/prepare-runtime.ps1 first)"
+    throw "Bundled OCR runtime directory not found: $ocrRuntimeSrc (run ocr-runtime/prepare-runtime.ps1 first)"
 }
 $ocrRuntimeStage = Join-Path $stageDir "ocr-runtime"
 Copy-Item -LiteralPath $ocrRuntimeSrc -Destination $ocrRuntimeStage -Recurse -Force
@@ -54,7 +54,7 @@ $requiredOcrFiles = @(
 foreach ($rel in $requiredOcrFiles) {
     $full = Join-Path $stageDir ($rel.Replace('/', '\'))
     if (-not (Test-Path -LiteralPath $full) -or (Get-Item -LiteralPath $full).Length -le 0) {
-        throw "Bundled Windows OCR runtime is missing required file: $rel (run src-tauri/ocr-runtime/prepare-runtime.ps1 first)"
+        throw "Bundled Windows OCR runtime is missing required file: $rel (run ocr-runtime/prepare-runtime.ps1 first)"
     }
 }
 Write-Host "Bundled and verified ocr-runtime from $ocrRuntimeSrc"

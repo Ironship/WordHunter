@@ -58,9 +58,9 @@ cp "$ICNS_PATH" "$APP_DIR/Contents/Resources/AppIcon.icns"
 cp "$REPO_ROOT/LICENSE" "$APP_DIR/Contents/Resources/LICENSE"
 cp "$REPO_ROOT/THIRD-PARTY-NOTICES.md" "$APP_DIR/Contents/Resources/THIRD-PARTY-NOTICES.md"
 
-OCR_RUNTIME_SRC="$REPO_ROOT/src-tauri/ocr-runtime"
+OCR_RUNTIME_SRC="$REPO_ROOT/ocr-runtime"
 if [[ ! -d "$OCR_RUNTIME_SRC" ]]; then
-  echo "Bundled OCR runtime directory not found: $OCR_RUNTIME_SRC (run src-tauri/ocr-runtime/prepare-runtime.sh first)" >&2
+  echo "Bundled OCR runtime directory not found: $OCR_RUNTIME_SRC (run ocr-runtime/prepare-runtime.sh first)" >&2
   exit 1
 fi
 OCR_RUNTIME_DST="$APP_DIR/Contents/Resources/ocr-runtime"
@@ -71,7 +71,7 @@ for req in \
   "$OCR_RUNTIME_DST/bin/libpdfium.dylib" \
   "$OCR_RUNTIME_DST/models/pp-ocrv6_small_det.onnx"; do
   if [[ ! -s "$req" ]]; then
-    echo "Bundled macOS OCR runtime is missing required file: $req (run src-tauri/ocr-runtime/prepare-runtime.sh first)" >&2
+    echo "Bundled macOS OCR runtime is missing required file: $req (run ocr-runtime/prepare-runtime.sh first)" >&2
     exit 1
   fi
 done

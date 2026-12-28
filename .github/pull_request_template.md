@@ -5,9 +5,10 @@
 
 ## Testing
 
-- [ ] `npm run check:frontend`
-- [ ] `npm run test:frontend`
-- [ ] `cargo test --locked --manifest-path src-tauri/Cargo.toml`
+- [ ] `node scripts/validate-json-i18n.mjs`
+- [ ] `cargo check --manifest-path native/Cargo.toml --all-targets`
+- [ ] `cargo check --manifest-path native/Cargo.toml --lib --target aarch64-linux-android`
+- [ ] `cargo test --locked --manifest-path ocr-runner/Cargo.toml`
 - [ ] Manual verification (platforms/views/themes):
 
 > Per `AGENTS.md`, do not add or modify unit tests unless the maintainer

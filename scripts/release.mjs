@@ -4,7 +4,7 @@
 //   node scripts/release.mjs prepare <version> [--notes <notes.json>] [--date YYYY-MM-DD]
 //       Before tagging. Moves every version sink that must match the tagged
 //       build (see scripts/check-version-sinks.sh) from the version in
-//       src-tauri/Cargo.toml to <version>. Store recipes, README download
+//       native/Cargo.toml to <version>. Store recipes, README download
 //       links and tests are never touched here.
 //
 //   node scripts/release.mjs pin-stores <stable-version> [--digests <digests.json>]
@@ -27,7 +27,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const { androidVersionFor } = await import(pathToFileURL(join(root, "scripts", "android-version.mjs")).href);
+const { androidVersionCodeFor } = await import(pathToFileURL(join(root, "scripts", "inspect-artifact.mjs")).href);
 
 const REPO = "Ironship/WordHunter";
 const tag = (version) => `WordHunter${version}`;
@@ -64,9 +64,9 @@ function prepare(next) {
   // Everything is validated before the first write, so a bad argument or
   // notes file leaves the tree untouched and the command can be re-run.
   const isRc = Boolean(parseVersion(next)[4]);
-  const current = /^version = "([^"]+)"/m.exec(read("src-tauri/Cargo.toml"))[1];
-  const versionCode = androidVersionFor(next).code;
-  const currentCode = JSON.parse(read("src-tauri/tauri.android.conf.json")).bundle.android.versionCode;
+  const current = /^version = "([^"]+)"/m.exec(read("native/Cargo.toml"))[1];
+  const versionCode = androidVersionCodeFor(next);
+  const currentCode = androidVersionCodeFor(current);
   if (!(versionCode > currentCode)) {
     throw new Error(`${next} (versionCode ${versionCode}) does not follow ${current} (versionCode ${currentCode})`);
   }
@@ -87,7 +87,7 @@ function prepare(next) {
     }
   }
   if (notes.fastlane !== undefined && typeof notes.fastlane !== "string") throw new Error('notes "fastlane" must be a string');
-  const locales = readdirSync(join(root, "src", "web", "i18n")).filter((file) => file.endsWith(".json"));
+  const locales = readdirSync(join(root, "assets", "i18n")).filter((file) => file.endsWith(".json"));
   if (notes.whatsNew) {
     const expected = locales.map((file) => file.replace(/\.json$/, "")).sort().join(",");
     const provided = Object.keys(notes.whatsNew).sort().join(",");
@@ -97,20 +97,18 @@ function prepare(next) {
     throw new Error(`write docs/releases/${next}.md from docs/releases/TEMPLATE.md first`);
   }
 
-  // Manifests. Only the word-hunter entry of Cargo.lock moves: third-party
+  // Manifests. Only the wordhunter-native entry of Cargo.lock moves: third-party
   // crates can share the old version string.
-  replaceOnce("src-tauri/Cargo.toml", new RegExp(`^version = "${escapeRegExp(current)}"`, "m"), `version = "${next}"`);
+  replaceOnce("native/Cargo.toml", new RegExp(`^version = "${escapeRegExp(current)}"`, "m"), `version = "${next}"`);
   replaceOnce(
-    "src-tauri/Cargo.lock",
-    new RegExp(`(\\[\\[package\\]\\]\\r?\\nname = "word-hunter"\\r?\\nversion = )"${escapeRegExp(current)}"`),
+    "native/Cargo.lock",
+    new RegExp(`(\\[\\[package\\]\\]\\r?\\nname = "wordhunter-native"\\r?\\nversion = )"${escapeRegExp(current)}"`),
     `$1"${next}"`,
   );
-  replaceOnce("src-tauri/tauri.conf.json", new RegExp(`"version": "${escapeRegExp(current)}"`), `"version": "${next}"`);
-  replaceOnce("src-tauri/tauri.android.conf.json", /"versionCode": \d+/, `"versionCode": ${versionCode}`);
 
   // Locales: help.version and the version-prefixed release summary.
   for (const file of locales) {
-    const path = `src/web/i18n/${file}`;
+    const path = `assets/i18n/${file}`;
     const document = JSON.parse(read(path));
     const locale = file.replace(/\.json$/, "");
     document.help.version = next;
@@ -121,7 +119,10 @@ function prepare(next) {
   }
 
   // Shipped legal files.
-  replaceOnce("THIRD-PARTY-LICENSES.html", new RegExp(`word-hunter ${escapeRegExp(current)}<`), `word-hunter ${next}<`);
+  const licensePattern = new RegExp(`(word-hunter|wordhunter-native) ${escapeRegExp(current)}<`);
+  if (licensePattern.test(read("THIRD-PARTY-LICENSES.html"))) {
+    replaceOnce("THIRD-PARTY-LICENSES.html", licensePattern, `$1 ${next}<`);
+  }
   replaceOnce("THIRD-PARTY-NOTICES.md", /distributed by Word Hunter \S+?\.(?=\s)/, `distributed by Word Hunter ${next}.`);
   replaceOnce("THIRD-PARTY-NOTICES.md", /tree\/WordHunter\S+/, `tree/${tag(next)}`);
 
@@ -264,6 +265,7 @@ async function pinStores(version) {
   let pkgbuild = read("packaging/aur/PKGBUILD")
     .replace(/^pkgver=.+$/m, `pkgver=${version}`)
     .replace(/^pkgrel=.+$/m, "pkgrel=1")
+    .replace(/<binary>word-hunter-rustified<\/binary>/g, "<binary>wordhunter-native</binary>")
     .replace(/sha256sums_x86_64=\('[^']*'\)/, `sha256sums_x86_64=('${appImage.sha256}')`);
   if (metainfoSha256 && /^sha256sums=\('/m.test(pkgbuild)) {
     pkgbuild = pkgbuild.replace(/^sha256sums=\('[^']*'\)/m, `sha256sums=('${metainfoSha256}')`);
@@ -285,6 +287,7 @@ async function pinStores(version) {
   const sri = `sha256-${Buffer.from(appImage.sha256, "hex").toString("base64")}`;
   let nix = read("packaging/nix/package.nix")
     .replace(/version = "[^"]+";/, `version = "${version}";`)
+    .replace(/<binary>word-hunter-rustified<\/binary>/g, "<binary>wordhunter-native</binary>")
     .replace(/(src = fetchurl \{[\s\S]*?hash = )"sha256-[^"]+";/, `$1"${sri}";`);
   if (metainfoSha256 && /metainfo = fetchurl \{/.test(nix)) {
     const metainfoSri = `sha256-${Buffer.from(metainfoSha256, "hex").toString("base64")}`;

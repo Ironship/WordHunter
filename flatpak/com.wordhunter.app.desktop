@@ -2,7 +2,7 @@
 Type=Application
 Name=Word Hunter
 Comment=Local-first reader, vocabulary trainer, and offline translator
-Exec=word-hunter-rustified
+Exec=wordhunter-native
 Icon=com.wordhunter.app
 Terminal=false
 Categories=Education;Languages;

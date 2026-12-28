@@ -1417,16 +1417,16 @@ pub fn locale_display_name(code: &str) -> &str {
     }
 }
 
-const EN_JSON: &str = include_str!("../../src/web/i18n/en.json");
-const PL_JSON: &str = include_str!("../../src/web/i18n/pl.json");
-const DE_JSON: &str = include_str!("../../src/web/i18n/de.json");
-const ES_JSON: &str = include_str!("../../src/web/i18n/es.json");
-const FR_JSON: &str = include_str!("../../src/web/i18n/fr.json");
-const IT_JSON: &str = include_str!("../../src/web/i18n/it.json");
-const UK_JSON: &str = include_str!("../../src/web/i18n/uk.json");
-const RU_JSON: &str = include_str!("../../src/web/i18n/ru.json");
-const JA_JSON: &str = include_str!("../../src/web/i18n/ja.json");
-const ZH_JSON: &str = include_str!("../../src/web/i18n/zh.json");
+const EN_JSON: &str = include_str!("../../assets/i18n/en.json");
+const PL_JSON: &str = include_str!("../../assets/i18n/pl.json");
+const DE_JSON: &str = include_str!("../../assets/i18n/de.json");
+const ES_JSON: &str = include_str!("../../assets/i18n/es.json");
+const FR_JSON: &str = include_str!("../../assets/i18n/fr.json");
+const IT_JSON: &str = include_str!("../../assets/i18n/it.json");
+const UK_JSON: &str = include_str!("../../assets/i18n/uk.json");
+const RU_JSON: &str = include_str!("../../assets/i18n/ru.json");
+const JA_JSON: &str = include_str!("../../assets/i18n/ja.json");
+const ZH_JSON: &str = include_str!("../../assets/i18n/zh.json");
 
 fn locale_json(locale: &str) -> Option<&'static str> {
     match locale {

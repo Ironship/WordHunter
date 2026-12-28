@@ -5,19 +5,19 @@ use eframe::egui;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-const FLAG_EN: &[u8] = include_bytes!("../../src/web/flags/en.svg");
-const FLAG_DE: &[u8] = include_bytes!("../../src/web/flags/de.svg");
-const FLAG_ES: &[u8] = include_bytes!("../../src/web/flags/es.svg");
-const FLAG_FR: &[u8] = include_bytes!("../../src/web/flags/fr.svg");
-const FLAG_IT: &[u8] = include_bytes!("../../src/web/flags/it.svg");
-const FLAG_PL: &[u8] = include_bytes!("../../src/web/flags/pl.svg");
-const FLAG_UK: &[u8] = include_bytes!("../../src/web/flags/uk.svg");
-const FLAG_RU: &[u8] = include_bytes!("../../src/web/flags/ru.svg");
-const FLAG_JA: &[u8] = include_bytes!("../../src/web/flags/ja.svg");
-const FLAG_ZH: &[u8] = include_bytes!("../../src/web/flags/zh.svg");
-const FLAG_LA: &[u8] = include_bytes!("../../src/web/flags/la.svg");
-const FLAG_GRC: &[u8] = include_bytes!("../../src/web/flags/grc.svg");
-const FLAG_OTHER: &[u8] = include_bytes!("../../src/web/flags/other.svg");
+const FLAG_EN: &[u8] = include_bytes!("../../assets/flags/en.svg");
+const FLAG_DE: &[u8] = include_bytes!("../../assets/flags/de.svg");
+const FLAG_ES: &[u8] = include_bytes!("../../assets/flags/es.svg");
+const FLAG_FR: &[u8] = include_bytes!("../../assets/flags/fr.svg");
+const FLAG_IT: &[u8] = include_bytes!("../../assets/flags/it.svg");
+const FLAG_PL: &[u8] = include_bytes!("../../assets/flags/pl.svg");
+const FLAG_UK: &[u8] = include_bytes!("../../assets/flags/uk.svg");
+const FLAG_RU: &[u8] = include_bytes!("../../assets/flags/ru.svg");
+const FLAG_JA: &[u8] = include_bytes!("../../assets/flags/ja.svg");
+const FLAG_ZH: &[u8] = include_bytes!("../../assets/flags/zh.svg");
+const FLAG_LA: &[u8] = include_bytes!("../../assets/flags/la.svg");
+const FLAG_GRC: &[u8] = include_bytes!("../../assets/flags/grc.svg");
+const FLAG_OTHER: &[u8] = include_bytes!("../../assets/flags/other.svg");
 
 fn flag_svg_bytes(code: &str) -> (&'static str, &'static [u8]) {
     let lower = code.trim().to_ascii_lowercase();

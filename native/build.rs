@@ -6,11 +6,7 @@ use zip::{CompressionMethod, DateTime, ZipWriter};
 
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let books_root = manifest_dir
-        .join("..")
-        .join("src")
-        .join("web")
-        .join("books");
+    let books_root = manifest_dir.join("..").join("assets").join("books");
     let index_path = books_root.join("index.json");
     let starter_dir = books_root.join("starter");
 
@@ -27,14 +23,14 @@ fn main() {
         .compression_level(Some(6))
         .last_modified_time(DateTime::default());
 
-    let index_bytes = fs::read(&index_path).expect("failed to read src/web/books/index.json");
+    let index_bytes = fs::read(&index_path).expect("failed to read assets/books/index.json");
     writer
         .start_file("index.json", options)
         .expect("start index.json");
     writer.write_all(&index_bytes).expect("write index.json");
 
     let mut entries: Vec<(String, PathBuf)> = fs::read_dir(&starter_dir)
-        .expect("failed to read src/web/books/starter")
+        .expect("failed to read assets/books/starter")
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.is_file())

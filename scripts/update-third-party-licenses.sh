@@ -27,14 +27,14 @@ tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
 cargo about generate --locked \
-  --manifest-path src-tauri/Cargo.toml \
-  --config src-tauri/about.toml \
-  src-tauri/about.hbs \
+  --manifest-path native/Cargo.toml \
+  --config packaging/about.toml \
+  packaging/about.hbs \
   --output-file "$tmp_dir/main.html"
 cargo about generate --locked \
-  --manifest-path src-tauri/ocr-runner/Cargo.toml \
-  --config src-tauri/about.toml \
-  src-tauri/about.hbs \
+  --manifest-path ocr-runner/Cargo.toml \
+  --config packaging/about.toml \
+  packaging/about.hbs \
   --output-file "$tmp_dir/ocr.html"
 
 compare_report() {

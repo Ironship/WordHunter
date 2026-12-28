@@ -1,21 +1,18 @@
-# Rust/Tauri build files
+# Rust build files
 .flatpak-builder/
-src-tauri/target/
 native/target/
 native/wordhunter-native-data/
-src-tauri/ocr-runner/target/
-src-tauri/ocr-runtime/.cache/
-src-tauri/ocr-runtime/bin/*
-!src-tauri/ocr-runtime/bin/.gitkeep
-src-tauri/ocr-runtime/models/*
-!src-tauri/ocr-runtime/models/.gitkeep
-src-tauri/gen/*
-!src-tauri/gen/android/
+ocr-runner/target/
+ocr-runtime/.cache/
+ocr-runtime/bin/*
+!ocr-runtime/bin/.gitkeep
+ocr-runtime/models/*
+!ocr-runtime/models/.gitkeep
 *.spec
 
 # Build output / compiled executables
-node_modules/
-dist/
+outputs/
+build/
 
 # Local planning / development scratch
 dev/

@@ -3121,20 +3121,13 @@ fn find_paddle_runner() -> Option<PathBuf> {
     candidates.push(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
-            .join("src-tauri")
             .join("ocr-runtime")
             .join("bin")
             .join(name),
     );
     if let Ok(cwd) = std::env::current_dir() {
         for ancestor in cwd.ancestors() {
-            candidates.push(
-                ancestor
-                    .join("src-tauri")
-                    .join("ocr-runtime")
-                    .join("bin")
-                    .join(name),
-            );
+            candidates.push(ancestor.join("ocr-runtime").join("bin").join(name));
         }
     }
     candidates.into_iter().find(|path| path.is_file())
