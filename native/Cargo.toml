@@ -1,7 +1,7 @@
 [package]
 name = "wordhunter-native"
 # Canonical application version (updated by scripts/release.mjs).
-version = "1.3.5"
+version = "1.3.6"
 description = "Word Hunter native desktop and Android app"
 authors = ["Ironship"]
 edition = "2021"
