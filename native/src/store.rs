@@ -104,7 +104,6 @@ struct LiveMirrorCache {
     entries: HashMap<String, BaselineRecord>,
     /// Last fingerprint of local-only overlay metadata (builtin_positions + text_source_paths).
     local_meta_fp: u64,
-    cleaned_up: bool,
 }
 
 enum DirtyOp {
@@ -326,6 +325,7 @@ fn diagnostics_lock() -> std::sync::MutexGuard<'static, StoreDiagnostics> {
 /// Directory holding downloaded Argos/CTranslate2 translation packs
 /// (shared with classic Tauri at `<data_dir>/argos-packages`).
 /// Honors `WORDHUNTER_NATIVE_DATA` so isolated runs never touch live packs.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub fn argos_packages_dir() -> Result<PathBuf, String> {
     let base = if let Ok(v) = std::env::var("WORDHUNTER_NATIVE_DATA") {
         let trimmed = v.trim();
@@ -667,6 +667,7 @@ pub fn flush_global_writer_bounded(timeout: std::time::Duration) {
     }
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub fn flush_global_writer() {
     flush_global_writer_bounded(std::time::Duration::from_secs(10));
 }
@@ -696,6 +697,7 @@ impl Store {
         self.records_dir.as_deref()
     }
 
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub fn graphics_renderer(&self) -> String {
         self.local_meta
             .lock()
@@ -704,6 +706,7 @@ impl Store {
             .clone()
     }
 
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub fn set_graphics_renderer(&self, mode: &str) -> Result<(), String> {
         let mut meta = self.local_meta.lock().unwrap_or_else(|e| e.into_inner());
         meta.graphics_renderer = match mode.trim().to_ascii_lowercase().as_str() {
@@ -919,7 +922,6 @@ impl Store {
                 device_id,
                 entries: HashMap::new(),
                 local_meta_fp: 0,
-                cleaned_up: true,
             }
         });
         if cache.root != root {
@@ -1215,26 +1217,6 @@ impl Store {
         (ops, local_meta_update)
     }
 
-    /// Read a persisted book image bytes from native data dir (or live mirror).
-    pub fn read_book_image(&self, book_id: &str, img_name: &str) -> Result<Vec<u8>, String> {
-        if let Some(native_data_dir) = self.path.parent() {
-            if let Some(p) = book_image_path(native_data_dir, book_id, img_name) {
-                if p.is_file() {
-                    return std::fs::read(&p).map_err(|e| e.to_string());
-                }
-            }
-        }
-        if let Some(records_dir) = &self.records_dir {
-            let live_data_dir = live_data_dir_from_records_dir(records_dir);
-            if let Some(p) = book_image_path(&live_data_dir, book_id, img_name) {
-                if p.is_file() {
-                    return std::fs::read(&p).map_err(|e| e.to_string());
-                }
-            }
-        }
-        Err("Book image not found.".to_string())
-    }
-
     pub fn device_id(&self) -> String {
         self.local_meta
             .lock()
@@ -1243,6 +1225,7 @@ impl Store {
             .clone()
     }
 
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub fn clone_for_relocate(&self) -> Self {
         let meta = self
             .local_meta
@@ -1414,6 +1397,7 @@ fn fnv1a_64_hex(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn copy_dir_recursive_safe(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     let entries = std::fs::read_dir(src).map_err(|e| e.to_string())?;
@@ -1778,6 +1762,7 @@ fn ui_state_path(store_path: &Path, records_dir: Option<&Path>) -> PathBuf {
 }
 
 impl Store {
+    #[cfg(target_os = "android")]
     pub fn ui_state_file_path(&self) -> PathBuf {
         ui_state_path(&self.path, self.records_dir.as_deref())
     }
@@ -1806,12 +1791,6 @@ impl Store {
         #[cfg(target_os = "android")]
         crate::android_jni::update_pause_ui_snapshot(self, state);
     }
-}
-
-trait StoreExtPlaceholder {}
-#[allow(dead_code)]
-fn _unused_store_placeholder() {
-    let _ = std::marker::PhantomData::<()>;
 }
 
 impl Default for Store {
@@ -2363,6 +2342,7 @@ const RECORD_DIRS: [&str; 6] = ["profiles", "vocab", "texts", "prefs", "hidden",
 /// same; real stores, for instance, may have no `hidden/` folder), while a
 /// missing root layout is an error. Individual malformed files are skipped.
 /// The import replaces the whole `AppData` (no merging with current state).
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub fn import_production(dir: &Path) -> Result<(AppData, ImportReport), String> {
     parse_records_dir_full(dir, false, EXPORT_DEVICE_ID).map(|(data, report, _)| (data, report))
 }
@@ -2402,7 +2382,6 @@ fn parse_records_dir_full(
         device_id: device_id.to_string(),
         entries: HashMap::new(),
         local_meta_fp: 0,
-        cleaned_up: true,
     };
     let mut profile_prefs: BTreeMap<String, (String, String, String)> = BTreeMap::new();
 
@@ -4127,6 +4106,7 @@ pub fn export_production_words_zip(zip_path: &Path, data: &AppData) -> Result<us
 }
 
 /// Write Tauri's `<config_dir>/WordHunter-data-dir.txt` relocation pointer.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub fn write_custom_data_dir_override(dir: &Path) -> Result<(), String> {
     if !dir.is_absolute() {
         return Err("Data folder path must be absolute.".to_string());
@@ -5378,174 +5358,6 @@ fn tombstone_envelope(key: &str, kind: &str, millis: u128) -> Value {
     tombstone_envelope_with_causal(key, kind, millis, EXPORT_DEVICE_ID, causal)
 }
 
-fn payload_sha256(kind: &str, payload: &Value) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(kind.as_bytes());
-    hasher.update(b"\0");
-    if let Ok(yaml) = serde_yaml_ng::to_string(payload) {
-        hasher.update(yaml.as_bytes());
-    }
-    hasher.finalize().into()
-}
-
-/// The full desired record payloads for `data` (no envelope timestamps):
-/// key -> (kind, payload).
-fn desired_live_payloads(data: &AppData) -> BTreeMap<String, (String, Value)> {
-    let mut desired: BTreeMap<String, (String, Value)> = BTreeMap::new();
-    for (lang, profile) in &data.profiles {
-        for (map_key, entry) in &profile.vocab {
-            let key = format!("vocab:{lang}:{map_key}");
-            desired.insert(
-                key,
-                ("vocab".to_string(), vocab_export_payload(map_key, entry)),
-            );
-        }
-        let key = format!("profile:{lang}");
-        desired.insert(
-            key,
-            (
-                "profile".to_string(),
-                profile_export_payload(
-                    profile,
-                    &data.prefs.dictionary_url,
-                    &data.prefs.dictionary_mode,
-                ),
-            ),
-        );
-    }
-    for (name, value) in pref_export_records(&data.prefs) {
-        let key = format!("pref:{name}");
-        desired.insert(key, ("pref".to_string(), value));
-    }
-    for text in &data.texts {
-        let (key, kind) = if text.kind == "book" {
-            (format!("book:{}:{}", text.language, text.id), "book")
-        } else {
-            (format!("text:{}", text.id), "text")
-        };
-        desired.insert(
-            key,
-            (
-                kind.to_string(),
-                text_export_payload_preserving(text, None, None),
-            ),
-        );
-    }
-    desired
-}
-
-/// One record found in an existing file, without the importer's tombstone/
-/// alias filtering (the writer needs to see tombstones and duplicates).
-struct RawRecordInfo {
-    key: String,
-    kind: String,
-    live: bool,
-    /// Envelope format/schemaVersion newer than production writes today;
-    /// such files are left completely alone.
-    foreign: bool,
-    /// SHA-256 of `(kind, "\0", data_yaml)` for live records.
-    data_hash: Option<[u8; 32]>,
-}
-
-struct ExistingRecordFile {
-    path: PathBuf,
-    records: Vec<RawRecordInfo>,
-}
-
-fn raw_records_from_value(value: &Value, bare_payload_ok: bool) -> Vec<RawRecordInfo> {
-    let key = ystr(value, "key");
-    if !key.trim().is_empty() {
-        let kind = {
-            let kind = ystr(value, "kind");
-            if kind.trim().is_empty() {
-                key.split(':').next().unwrap_or("record").to_string()
-            } else {
-                kind
-            }
-        };
-        let foreign = yget(value, "format").and_then(yi64).is_some_and(|f| f > 1)
-            || yget(value, "schemaVersion")
-                .and_then(yi64)
-                .is_some_and(|s| s > 2);
-        // Same tombstone predicate as `parse_envelope`.
-        let deleted = match yget(value, "deletedAt") {
-            Some(v) if matches!(v, Value::Number(_)) => true,
-            Some(v) if !matches!(v, Value::Null) => yvalue_str(v).is_none_or(|s| !s.is_empty()),
-            _ => false,
-        };
-        let data = yget(value, "data");
-        let alias_stub = data.is_some_and(|d| yget(d, "_wordHunterCanonicalAlias").is_some());
-        let data_missing = matches!(data, None | Some(Value::Null));
-        let live = !deleted && !alias_stub && !data_missing && !foreign;
-        let data_hash = if live {
-            data.map(|d| payload_sha256(&kind, d))
-        } else {
-            None
-        };
-        return vec![RawRecordInfo {
-            key,
-            kind,
-            live,
-            foreign,
-            data_hash,
-        }];
-    }
-    if let Some(Value::Sequence(items)) = yget(value, "records") {
-        let mut out = Vec::new();
-        for item in items {
-            out.extend(raw_records_from_value(item, bare_payload_ok));
-        }
-        return out;
-    }
-    if bare_payload_ok && yget(value, "id").is_some() {
-        let id = ystr(value, "id");
-        let lang = first_nonempty(value, &["lang", "language"]);
-        if !id.trim().is_empty() {
-            let key = if lang.is_empty() {
-                format!("book::{id}")
-            } else {
-                format!("book:{lang}:{id}")
-            };
-            return vec![RawRecordInfo {
-                key,
-                kind: "book".to_string(),
-                live: true,
-                foreign: false,
-                data_hash: None,
-            }];
-        }
-    }
-    Vec::new()
-}
-
-/// Scan every candidate record file under the resolved root (same
-/// discovery as the importer), keeping the file path per record so stale
-/// non-canonical copies can be cleaned up after rewriting.
-fn scan_existing_records(root: &Path) -> Vec<ExistingRecordFile> {
-    let mut candidates: Vec<(PathBuf, u8, bool)> = Vec::new();
-    for name in RECORD_DIRS {
-        let dir = root.join(name);
-        if dir.is_dir() {
-            collect_candidates(&dir, name == "books", &mut candidates);
-        }
-    }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = Vec::new();
-    for (path, _priority, is_book_file) in candidates {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(value) = serde_yaml_ng::from_str::<Value>(&text) else {
-            continue;
-        };
-        let records = raw_records_from_value(&value, is_book_file);
-        if !records.is_empty() {
-            out.push(ExistingRecordFile { path, records });
-        }
-    }
-    out
-}
-
 /// Production refuses to overwrite a newer unsupported record
 /// (`reject_future_record_at_path`); mirror that guard for canonical paths.
 fn reject_future_record(path: &Path) -> Result<(), String> {
@@ -5566,91 +5378,6 @@ fn reject_future_record(path: &Path) -> Result<(), String> {
             "refusing to overwrite newer unsupported record {}",
             path.display()
         ));
-    }
-    Ok(())
-}
-
-fn remove_record_file_and_backup(path: &Path) -> Result<(), String> {
-    // For a `.bak` candidate, `with_extension("bak")` is the path itself;
-    // the second removal then just hits NotFound, handled below.
-    for candidate in [path.to_path_buf(), path.with_extension("bak")] {
-        match std::fs::remove_file(&candidate) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "could not remove stale record {}: {e}",
-                    candidate.display()
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Remove/filter pre-existing files for keys that were (re)written at
-/// their canonical path or tombstoned, so no stale copy (legacy name,
-/// other extension, nested book wrapper) can resurrect them. Files whose
-/// records are all already tombstones, foreign-format records, and
-/// unparseable files are left untouched.
-fn cleanup_existing_files(
-    root: &Path,
-    existing: &[ExistingRecordFile],
-    desired_keys: &BTreeSet<String>,
-    tombstone_keys: &BTreeSet<String>,
-) -> Result<(), String> {
-    for file in existing {
-        if file.records.iter().any(|r| r.foreign) {
-            continue;
-        }
-        let covered = |key: &str| desired_keys.contains(key) || tombstone_keys.contains(key);
-        if file.records.len() == 1 {
-            let record = &file.records[0];
-            if file.path == canonical_record_path(root, &record.kind, &record.key) {
-                continue;
-            }
-            if covered(&record.key) {
-                remove_record_file_and_backup(&file.path)?;
-            }
-            continue;
-        }
-        // Multi-record file: a transfer-style book wrapper. Drop the
-        // records now covered canonically; keep already-tombstoned ones.
-        let Ok(text) = std::fs::read_to_string(&file.path) else {
-            continue;
-        };
-        let Ok(value) = serde_yaml_ng::from_str::<Value>(&text) else {
-            continue;
-        };
-        let Some(Value::Sequence(items)) = yget(&value, "records") else {
-            continue;
-        };
-        let mut kept: Vec<Value> = Vec::new();
-        for item in items {
-            let item_keys: Vec<String> = raw_records_from_value(item, true)
-                .into_iter()
-                .map(|r| r.key)
-                .collect();
-            if item_keys.iter().any(|k| covered(k)) {
-                continue;
-            }
-            kept.push(item.clone());
-        }
-        if kept.len() == items.len() {
-            continue;
-        }
-        if kept.is_empty() {
-            remove_record_file_and_backup(&file.path)?;
-        } else if let Value::Mapping(mut wrapper) = value {
-            for (k, v) in wrapper.iter_mut() {
-                if matches!(k, Value::String(s) if s == "records") {
-                    *v = Value::Sequence(kept.clone());
-                }
-            }
-            let text = serde_yaml_ng::to_string(&Value::Mapping(wrapper))
-                .map_err(|e| format!("could not serialize {}: {e}", file.path.display()))?;
-            write_file_atomic(&file.path, &text)?;
-        }
     }
     Ok(())
 }

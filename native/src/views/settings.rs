@@ -712,6 +712,7 @@ fn tr(app: &WordHunterApp, key: &str, fallback: &str) -> String {
 }
 
 /// Armed flag for the two-step "import production data" confirmation.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn import_armed() -> &'static Mutex<bool> {
     static ARMED: OnceLock<Mutex<bool>> = OnceLock::new();
     ARMED.get_or_init(|| Mutex::new(false))
@@ -729,6 +730,7 @@ fn production_dir_draft() -> &'static Mutex<Option<String>> {
 /// %APPDATA%, macOS ~/Library/Application Support, Linux $XDG_DATA_HOME or
 /// ~/.local/share. A production install with a custom data folder shows up
 /// as a different path — the field is editable for that case.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn default_production_dir() -> std::path::PathBuf {
     crate::store::default_production_dir()
 }

@@ -356,35 +356,6 @@ pub fn vocabulary_word_key(value: &str, lang: &str) -> String {
     case_fold_vocabulary_word(normalized)
 }
 
-/// The vocabulary key before 1.1.2: only French l' and Italian un'/l' were
-/// split off, and neither ʼ nor Greek grave accents were folded. The store
-/// uses it to tell which words a deletion made before then was about.
-pub fn legacy_vocabulary_word_key(value: &str, lang: &str) -> String {
-    let language = lang.split(['-', '_']).next().unwrap_or("").to_lowercase();
-    let compatible: String = value.nfkc().collect();
-    let locale_adjusted = if matches!(language.as_str(), "tr" | "az") {
-        compatible.replace('I', "ı").replace('İ', "i")
-    } else {
-        compatible
-    }
-    .replace(['‘', '’'], "'");
-    let prefixes: &[&str] = match language.as_str() {
-        "fr" => &["l'"],
-        "it" => &["un'", "l'"],
-        _ => &[],
-    };
-    let lowered = locale_adjusted.to_lowercase();
-    for prefix in prefixes {
-        if let Some(remainder) = lowered.strip_prefix(prefix) {
-            let word = normalize_word_folding(remainder, false);
-            if !word.is_empty() {
-                return case_fold_vocabulary_word(word);
-            }
-        }
-    }
-    case_fold_vocabulary_word(normalize_word_folding(&locale_adjusted, false))
-}
-
 pub fn normalize_search_variants(value: &str) -> Vec<String> {
     let raw = normalize_word(value);
     let german: String = raw

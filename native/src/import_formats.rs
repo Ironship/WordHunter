@@ -4906,6 +4906,7 @@ fn is_safe_yt_caption_url(url: &str) -> bool {
         || host.ends_with(".ytimg.com")
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn is_safe_yt_track_lang(lang: &str) -> bool {
     !lang.is_empty()
         && lang.len() <= 24

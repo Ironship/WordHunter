@@ -768,10 +768,6 @@ impl Profile {
     }
 }
 
-/// Production bookmark palette (`src/web/js/reader/bookmarks.ts`
-/// `BOOKMARK_COLORS`): stored verbatim as names. There is no "none" —
-/// every bookmark carries one of these colors.
-pub const BOOKMARK_COLORS: [&str; 5] = ["amber", "red", "green", "blue", "purple"];
 /// Production default bookmark color (`cleanColor` fallback / dialog
 /// pre-check / `addReaderBookmark` default parameter).
 pub const DEFAULT_BOOKMARK_COLOR: &str = "amber";
@@ -790,17 +786,6 @@ pub fn clean_bookmark_color(color: &str) -> &'static str {
         "purple" => "purple",
         _ => "amber",
     }
-}
-
-/// Next palette color after `current` (the reader menu's color-dot
-/// cycle); unknown values are treated as amber first.
-pub fn next_bookmark_color(current: &str) -> String {
-    let current = clean_bookmark_color(current);
-    let index = BOOKMARK_COLORS
-        .iter()
-        .position(|&color| color == current)
-        .unwrap_or(0);
-    BOOKMARK_COLORS[(index + 1) % BOOKMARK_COLORS.len()].to_string()
 }
 
 /// Production `cleanLabel` cleaning (trim, collapse whitespace, cap at
@@ -2681,18 +2666,6 @@ impl AppData {
                 .builtin_positions
                 .insert(id.to_string(), position_chars);
         }
-    }
-
-    /// Language code of a user text or built-in book without decompressing text.
-    pub fn text_language_hint(&self, id: &str) -> Option<String> {
-        if let Some(doc) = self.text(id) {
-            return Some(if doc.language.trim().is_empty() {
-                self.current_lang()
-            } else {
-                doc.language.clone()
-            });
-        }
-        crate::starter_books::find(id).map(|meta| meta.lang.clone())
     }
 }
 

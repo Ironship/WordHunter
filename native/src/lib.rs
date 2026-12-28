@@ -1701,7 +1701,6 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         "Word Hunter",
         options,
         Box::new(|cc| {
-            #[cfg(feature = "glow")]
             if let Some(gl) = cc.gl.as_ref() {
                 use eframe::glow::HasContext as _;
                 let vendor = unsafe { gl.get_parameter_string(eframe::glow::VENDOR) };
