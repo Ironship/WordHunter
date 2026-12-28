@@ -511,7 +511,8 @@
     "wordExists": "This word already exists in your collection.",
     "editWordHeading": "Edit word",
     "reverseMissingTranslation": "No translation yet — add one below before revealing:",
-    "uploadImageBtn": "Upload…"
+    "uploadImageBtn": "Upload…",
+    "wordSaved": "Word updated."
   },
   "discover": {
     "eyebrow": "Online resources",

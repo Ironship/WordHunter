@@ -511,7 +511,8 @@
     "wordExists": "Ce mot existe déjà dans votre collection.",
     "editWordHeading": "Modifier le mot",
     "reverseMissingTranslation": "Pas encore de traduction — ajoutez-en une ci-dessous avant de révéler :",
-    "uploadImageBtn": "Importer…"
+    "uploadImageBtn": "Importer…",
+    "wordSaved": "Mot mis à jour."
   },
   "discover": {
     "eyebrow": "Ressources en ligne",

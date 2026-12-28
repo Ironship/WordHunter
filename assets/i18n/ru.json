@@ -511,7 +511,8 @@
     "wordExists": "Это слово уже есть в вашей коллекции.",
     "editWordHeading": "Редактировать слово",
     "reverseMissingTranslation": "Пока нет перевода — добавьте ниже перед показом:",
-    "uploadImageBtn": "Загрузить…"
+    "uploadImageBtn": "Загрузить…",
+    "wordSaved": "Слово обновлено."
   },
   "discover": {
     "eyebrow": "Онлайн ресурсы",

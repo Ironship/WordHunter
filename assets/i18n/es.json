@@ -511,7 +511,8 @@
     "wordExists": "Esta palabra ya existe en tu colección.",
     "editWordHeading": "Editar palabra",
     "reverseMissingTranslation": "Sin traducción aún — añade una abajo antes de mostrar:",
-    "uploadImageBtn": "Subir…"
+    "uploadImageBtn": "Subir…",
+    "wordSaved": "Palabra actualizada."
   },
   "discover": {
     "eyebrow": "Recursos en línea",

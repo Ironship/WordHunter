@@ -58,11 +58,10 @@ ocr-runtime\
   models\*.onnx
 ```
 
-The desktop app executable can also import GNU runtime DLLs depending on the
-Windows Rust target used for the release build. `scripts\build.bat` copies those
-DLLs next to `Word.Hunter.portable.exe` and stages them next to the Tauri binary
-before the NSIS installer is bundled. When those DLLs are required, the build
-also passes a generated Tauri config so NSIS installs them beside the main EXE.
+The desktop app executable can also import runtime DLLs depending on the
+Windows Rust target used for the release build. `native\scripts\package-windows.ps1`
+copies required runtime DLLs alongside `wordhunter-native.exe` for both the
+portable ZIP and the NSIS installer.
 
 The runner must render PDF pages to images, run PaddleOCR locally, and write a
 JSON manifest. Word Hunter calls it with:

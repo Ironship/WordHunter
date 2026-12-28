@@ -511,7 +511,8 @@
     "wordExists": "这个单词已存在于你的词库中。",
     "editWordHeading": "编辑单词",
     "reverseMissingTranslation": "暂无翻译 — 请先在下方添加再显示答案：",
-    "uploadImageBtn": "上传…"
+    "uploadImageBtn": "上传…",
+    "wordSaved": "已更新词条。"
   },
   "discover": {
     "eyebrow": "在线资源",

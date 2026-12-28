@@ -3109,13 +3109,8 @@ pub(super) fn show_pdf_ocr_viewer(
     } else {
         None
     };
-    let tb_order = if reader_modal_open {
-        egui::Order::Middle
-    } else {
-        egui::Order::Foreground
-    };
     egui::Area::new(egui::Id::unique("pdf-ocr-floating-toolbar"))
-        .order(tb_order)
+        .order(egui::Order::Middle)
         .interactable(!reader_modal_open)
         .fixed_pos(egui::pos2(
             (viewport_rect.right() - effective_toolbar_w - 8.0).max(viewport_rect.left() + 8.0),

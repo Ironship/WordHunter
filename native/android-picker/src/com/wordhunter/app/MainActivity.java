@@ -1165,8 +1165,8 @@ public class MainActivity extends NativeActivity {
             ImeBridgeView view = new ImeBridgeView(this);
             view.setWillNotDraw(true);
             view.setAlpha(0f);
-            view.setFocusable(true);
-            view.setFocusableInTouchMode(true);
+            view.setFocusable(false);
+            view.setFocusableInTouchMode(false);
             view.setClickable(false);
             view.setLongClickable(false);
             view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -1192,6 +1192,10 @@ public class MainActivity extends NativeActivity {
                         imePurpose = purpose;
                         if (changed || restart) {
                             imeBridgeView.resetComposingState();
+                        }
+                        if (!imeBridgeView.isFocusable()) {
+                            imeBridgeView.setFocusable(true);
+                            imeBridgeView.setFocusableInTouchMode(true);
                         }
                         if (!imeBridgeView.hasFocus()) {
                             imeBridgeView.requestFocus();
@@ -1230,6 +1234,8 @@ public class MainActivity extends NativeActivity {
                             }
                         }
                         imeBridgeView.clearFocus();
+                        imeBridgeView.setFocusable(false);
+                        imeBridgeView.setFocusableInTouchMode(false);
                     }
                 } catch (Throwable t) {
                     Log.w("WHJNI", "setImeFocus failed", t);

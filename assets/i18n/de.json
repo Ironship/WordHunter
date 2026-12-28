@@ -511,7 +511,8 @@
     "wordExists": "Dieses Wort existiert bereits in der Sammlung.",
     "editWordHeading": "Wort bearbeiten",
     "reverseMissingTranslation": "Noch keine Übersetzung — unten hinzufügen, bevor du aufdeckst:",
-    "uploadImageBtn": "Hochladen…"
+    "uploadImageBtn": "Hochladen…",
+    "wordSaved": "Wort aktualisiert."
   },
   "discover": {
     "eyebrow": "Online-Ressourcen",

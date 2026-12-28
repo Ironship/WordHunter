@@ -4280,6 +4280,9 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         || app.sidebar_open
         || app.reader.pocket_options_open
         || app.reader.ocr_box_editor.is_some();
+    let mut pocket_restore_layer: Option<egui::LayerId> = None;
+    let mut pocket_bar_layer: Option<egui::LayerId> = None;
+    let mut pocket_sheet_layer: Option<egui::LayerId> = None;
     let desktop_panel = app.reader.show_word_panel && !compact_reader;
     if !compact_reader {
         app.reader.pocket_sheet_rect = None;
@@ -4296,7 +4299,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let show_pocket_bar = !ime_open && !app.reader.pocket_chrome_hidden;
         if app.reader.pocket_chrome_hidden {
             let restore_tip = reader_tr(app, "reader.showBars", "Show reader bars");
-            egui::Area::new(egui::Id::unique("pocket-restore-chrome-pill"))
+            let restore_area = egui::Area::new(egui::Id::unique("pocket-restore-chrome-pill"))
                 .order(egui::Order::Middle)
                 .interactable(!reader_modal_open)
                 .fixed_pos(egui::pos2(
@@ -4331,11 +4334,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         app.reader.pocket_chrome_hidden = false;
                     }
                 });
+            pocket_restore_layer = Some(restore_area.response.layer_id);
         }
         if show_pocket_bar {
         // Pocket calm deep-navy bottom bar (android-pocket.css:675):
         // Menu | Highlight eye | Play/Stop | Prev | Next | Bookmarks.
-        egui::Area::new(egui::Id::unique("pocket-reader-bar"))
+        let bar_area = egui::Area::new(egui::Id::unique("pocket-reader-bar"))
             .order(egui::Order::Middle)
             .interactable(!reader_modal_open)
             .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(0.0, -bottom_inset))
@@ -4539,6 +4543,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     ),
                 );
             });
+        pocket_bar_layer = Some(bar_area.response.layer_id);
         }
         // Pocket free-height draggable word-panel bottom sheet (26%–88% of viewport).
         if (app.selected_word_key.is_some() || app.reader.transient_range.is_some())
@@ -4799,7 +4804,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         );
                     }
                 });
-            let _ = sheet_area;
+            pocket_sheet_layer = Some(sheet_area.response.layer_id);
             app.reader.pocket_sheet_rect = Some(egui::Rect::from_min_size(
                 egui::pos2(base_sheet_x, sheet_bottom_y - live_h),
                 egui::vec2(sheet_w, live_h),
@@ -9217,7 +9222,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                                             let pill_area = egui::Area::new(egui::Id::unique(
                                                 "reader-drag-copy-pill",
                                             ))
-                                            .order(egui::Order::Foreground)
+                                            .order(egui::Order::Middle)
                                             .fixed_pos(egui::pos2(px, py))
                                             .movable(false)
                                             .show(ui.ctx(), |ui| {
@@ -10431,6 +10436,21 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             app.reader.ocr_correction_original = sentence_text;
             app.reader.ocr_correction_focus_pending = true;
             app.reader.ocr_correction_open = true;
+        }
+    }
+
+    // Raise Pocket chrome & word sheet above page-level Middle overlays (such as
+    // pdf-ocr-floating-toolbar and reader-drag-copy-pill) when no modal/sheet is
+    // open; options sheet and modals below still stack strictly on top.
+    if !reader_modal_open {
+        if let Some(layer) = pocket_restore_layer {
+            ui.ctx().move_to_top(layer);
+        }
+        if let Some(layer) = pocket_bar_layer {
+            ui.ctx().move_to_top(layer);
+        }
+        if let Some(layer) = pocket_sheet_layer {
+            ui.ctx().move_to_top(layer);
         }
     }
 

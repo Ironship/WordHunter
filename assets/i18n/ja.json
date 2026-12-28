@@ -511,7 +511,8 @@
     "wordExists": "この単語はすでにコレクションに存在します。",
     "editWordHeading": "単語を編集",
     "reverseMissingTranslation": "まだ翻訳がありません — 表示する前に下で追加してください：",
-    "uploadImageBtn": "アップロード…"
+    "uploadImageBtn": "アップロード…",
+    "wordSaved": "単語を更新しました。"
   },
   "discover": {
     "eyebrow": "オンラインリソース",
