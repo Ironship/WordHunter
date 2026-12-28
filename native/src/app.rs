@@ -564,6 +564,7 @@ pub(crate) fn paint_glass_sheen(
 static OS_GLASS_BLUR_SUPPORTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) fn set_os_glass_blur_supported(supported: bool) {
     OS_GLASS_BLUR_SUPPORTED.store(supported, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1222,6 +1223,8 @@ pub struct WordHunterApp {
     pub(crate) ime_scroll_needed: bool,
     #[cfg(target_os = "android")]
     android_last_ime: Option<(egui::Id, egui::output::IMEOutput)>,
+    #[cfg(target_os = "android")]
+    android_ime_bridge_state: Option<(u64, i32)>,
     #[cfg(target_os = "android")]
     android_last_ime_bot: f32,
     #[cfg(target_os = "android")]
@@ -2307,6 +2310,8 @@ impl WordHunterApp {
             #[cfg(target_os = "android")]
             android_last_ime: None,
             #[cfg(target_os = "android")]
+            android_ime_bridge_state: None,
+            #[cfg(target_os = "android")]
             android_last_ime_bot: 0.0,
             #[cfg(target_os = "android")]
             android_ime_opened_at: None,
@@ -2621,7 +2626,7 @@ impl WordHunterApp {
         let mut cancelled = false;
         let safe = self.modal_safe_rect(ctx);
         let modal_w = (safe.width() - 32.0).clamp(240.0, 380.0);
-        egui::Window::new(self.t("reader.aiNoteChoiceTitle"))
+        if let Some(resp) = egui::Window::new(self.t("reader.aiNoteChoiceTitle"))
             .id(egui::Id::unique("ai-note-choice-modal"))
             .collapsible(false)
             .resizable(false)
@@ -2642,7 +2647,10 @@ impl WordHunterApp {
                         choice = Some(false);
                     }
                 });
-            });
+            })
+        {
+            bring_modal_to_front(ctx, resp.response.layer_id);
+        }
         match choice {
             Some(replace) => {
                 self.apply_ai_note_choice(&lang, &key, &text, replace);
@@ -3163,7 +3171,7 @@ impl WordHunterApp {
             .clicked()
         };
 
-        egui::Window::new(&title_str)
+        if let Some(resp) = egui::Window::new(&title_str)
             .id(egui::Id::unique("ocr-regen-modal"))
             .open(&mut win_open)
             .collapsible(false)
@@ -3340,7 +3348,10 @@ impl WordHunterApp {
                         }
                     }
                 });
-            });
+            })
+        {
+            bring_modal_to_front(ctx, resp.response.layer_id);
+        }
 
         if start_clicked {
             self.start_ocr_regen();
@@ -3431,7 +3442,7 @@ impl WordHunterApp {
         let qt_translate_btn = self.t_or("translator.translateBtn", "Translate");
         let qt_copy_btn = self.t_or("translator.copy", "Copy");
         let qt_close_btn = self.t_or("reader.close", "Close");
-        egui::Window::new(&qt_title)
+        if let Some(resp) = egui::Window::new(&qt_title)
             .id(egui::Id::unique("quick-translator-modal"))
             .open(&mut open)
             .collapsible(false)
@@ -3522,7 +3533,10 @@ impl WordHunterApp {
                                 });
                         }
                     });
-            });
+            })
+        {
+            bring_modal_to_front(ctx, resp.response.layer_id);
+        }
         if !open || close_clicked {
             self.close_quick_translator();
             return;
@@ -3553,7 +3567,7 @@ impl WordHunterApp {
         let mut open = false;
         let safe = self.modal_safe_rect(ctx);
         let update_modal_w = (safe.width() - 32.0).clamp(240.0, 340.0);
-        egui::Window::new(self.t("update.title"))
+        if let Some(resp) = egui::Window::new(self.t("update.title"))
             .id(egui::Id::unique("update-available-modal"))
             .collapsible(false)
             .resizable(false)
@@ -3587,7 +3601,10 @@ impl WordHunterApp {
                         open = true;
                     }
                 });
-            });
+            })
+        {
+            bring_modal_to_front(ctx, resp.response.layer_id);
+        }
         if later {
             self.update_available = None;
         }
@@ -3625,7 +3642,7 @@ impl WordHunterApp {
         }
         let safe = self.modal_safe_rect(ctx);
         let max_w = (safe.width() - 28.0).clamp(240.0, 340.0);
-        egui::Window::new(self.t("onboarding.languageHeading"))
+        if let Some(resp) = egui::Window::new(self.t("onboarding.languageHeading"))
             .id(egui::Id::unique("onboarding-language-modal"))
             .collapsible(false)
             .resizable(false)
@@ -3701,7 +3718,10 @@ impl WordHunterApp {
                 {
                     confirmed = true;
                 }
-            });
+            })
+        {
+            bring_modal_to_front(ctx, resp.response.layer_id);
+        }
         if confirmed {
             self.data.prefs.locale = self.onboarding_locale_draft.clone();
             self.reload_locale();
@@ -3715,6 +3735,29 @@ impl WordHunterApp {
         }
     }
 
+    /// Returns `true` when any modal window is currently open across the app
+    /// or the active view, so floating chrome/sheets drop behind modals and
+    /// stop stealing clicks.
+    pub fn any_modal_open(&self) -> bool {
+        self.show_onboarding
+            || self.update_available.is_some()
+            || self.quick_translator.open
+            || self.ocr_regen.open
+            || (self.view == View::Reader
+                && (self.reader.bookmarks_modal_open
+                    || self.reader.edit_modal_open
+                    || self.reader.delete_confirm_open
+                    || self.reader.ocr_correction_open
+                    || self.reader.ocr_box_editor.is_some()
+                    || self.reader.image_picker_open
+                    || self.reader.ai_note_choice.is_some()))
+            || (self.view == View::Flashcards
+                && (self.flashcards.image_picker_open
+                    || self.flashcards.ai_note_choice.is_some()))
+            || (self.view == View::Library && crate::views::library::has_open_modal())
+            || (self.view == View::Vocabulary && crate::views::vocab::has_open_modal())
+    }
+
     pub fn current_lang(&self) -> String {
         self.data.current_lang()
     }
@@ -3725,19 +3768,6 @@ impl WordHunterApp {
 
     pub fn is_session_added(&self, lang: &str, key: &str) -> bool {
         !self.initial_vocab_keys.contains(&(lang.to_string(), key.to_string()))
-    }
-
-    pub fn session_added_count(&self, lang: &str) -> usize {
-        self.data
-            .profiles
-            .get(lang)
-            .map(|p| {
-                p.vocab
-                    .keys()
-                    .filter(|k| self.is_session_added(lang, k))
-                    .count()
-            })
-            .unwrap_or(0)
     }
 
     /// Switch active learning profile while persisting/restoring per-profile
@@ -4933,6 +4963,14 @@ pub(crate) fn paint_search_slash_badge(ui: &egui::Ui, rect: egui::Rect, tokens: 
     );
 }
 
+/// Raise an active modal `egui::Window` to the top of `Order::Middle` so it
+/// is never trapped beneath Pocket sheets, floating chrome, or drawers.
+/// `ComboBox` and menu popups render on `Order::Foreground`, so raising an
+/// `Order::Middle` window never occludes its own dropdowns.
+pub(crate) fn bring_modal_to_front(ctx: &egui::Context, layer_id: egui::LayerId) {
+    ctx.move_to_top(layer_id);
+}
+
 /// Scroll the enclosing `ScrollArea` so a focused text input stays visible
 /// above the Android soft keyboard when the IME opens or focus changes.
 pub(crate) fn scroll_focused_into_view(ui: &egui::Ui, scroll_needed: bool) {
@@ -5148,13 +5186,112 @@ impl eframe::App for WordHunterApp {
             self.android_last_ime_bot = cur_ime_bot;
             self.android_last_focused = cur_focused;
 
-            // Drain any multi-character / IME / Gboard-clipboard / diacritic text
-            // intercepted by MainActivity.dispatchKeyEvent and inject as Event::Paste.
-            if let Some(ime_text) = crate::android_jni::drain_pending_ime_text() {
-                let normalized = ime_text.replace("\r\n", "\n");
-                if !normalized.is_empty() {
-                    ctx.input_mut(|i| i.events.push(egui::Event::Paste(normalized)));
-                }
+            // Drain structured IME operations from MainActivity's ImeBridgeInputConnection
+            // (diacritics, glide typing, composing preedit, CJK, backspace, enter, paste).
+            let ime_ops = crate::android_jni::drain_pending_ime_events();
+            if !ime_ops.is_empty() {
+                use crate::android_jni::{AndroidImeKey, AndroidImeOp};
+                let push_key = |events: &mut Vec<egui::Event>, key: egui::Key, mods: egui::Modifiers| {
+                    events.push(egui::Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: mods,
+                    });
+                };
+                ctx.input_mut(|i| {
+                    for op in ime_ops {
+                        match op {
+                            AndroidImeOp::Preedit(text) => {
+                                i.events.push(egui::Event::Ime(egui::ImeEvent::Preedit {
+                                    text,
+                                    active_range_chars: None,
+                                }));
+                            }
+                            AndroidImeOp::Commit(text) => {
+                                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                                if normalized.is_empty() {
+                                    i.events.push(egui::Event::Ime(egui::ImeEvent::Commit(
+                                        String::new(),
+                                    )));
+                                } else if normalized == "\n" {
+                                    push_key(&mut i.events, egui::Key::Enter, egui::Modifiers::NONE);
+                                } else if !normalized.contains('\n') {
+                                    i.events.push(egui::Event::Ime(egui::ImeEvent::Commit(
+                                        normalized,
+                                    )));
+                                } else {
+                                    for (idx, part) in normalized.split('\n').enumerate() {
+                                        if idx > 0 {
+                                            push_key(
+                                                &mut i.events,
+                                                egui::Key::Enter,
+                                                egui::Modifiers::NONE,
+                                            );
+                                        }
+                                        if !part.is_empty() {
+                                            i.events.push(egui::Event::Ime(
+                                                egui::ImeEvent::Commit(part.to_string()),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            AndroidImeOp::DeleteSurrounding { before, after } => {
+                                i.events.push(egui::Event::Ime(
+                                    egui::ImeEvent::DeleteSurrounding {
+                                        before_chars: before,
+                                        after_chars: after,
+                                    },
+                                ));
+                            }
+                            AndroidImeOp::Paste(text) => {
+                                let normalized = text.replace("\r\n", "\n");
+                                if !normalized.is_empty() {
+                                    i.events.push(egui::Event::Paste(normalized));
+                                }
+                            }
+                            AndroidImeOp::Key(k) => match k {
+                                AndroidImeKey::Backspace => {
+                                    push_key(&mut i.events, egui::Key::Backspace, egui::Modifiers::NONE)
+                                }
+                                AndroidImeKey::Delete => {
+                                    push_key(&mut i.events, egui::Key::Delete, egui::Modifiers::NONE)
+                                }
+                                AndroidImeKey::Enter => {
+                                    push_key(&mut i.events, egui::Key::Enter, egui::Modifiers::NONE)
+                                }
+                                AndroidImeKey::Tab => {
+                                    push_key(&mut i.events, egui::Key::Tab, egui::Modifiers::NONE)
+                                }
+                                AndroidImeKey::Left => {
+                                    push_key(&mut i.events, egui::Key::ArrowLeft, egui::Modifiers::NONE)
+                                }
+                                AndroidImeKey::Right => {
+                                    push_key(&mut i.events, egui::Key::ArrowRight, egui::Modifiers::NONE)
+                                }
+                                AndroidImeKey::Up => {
+                                    push_key(&mut i.events, egui::Key::ArrowUp, egui::Modifiers::NONE)
+                                }
+                                AndroidImeKey::Down => {
+                                    push_key(&mut i.events, egui::Key::ArrowDown, egui::Modifiers::NONE)
+                                }
+                                AndroidImeKey::Home => {
+                                    push_key(&mut i.events, egui::Key::Home, egui::Modifiers::NONE)
+                                }
+                                AndroidImeKey::End => {
+                                    push_key(&mut i.events, egui::Key::End, egui::Modifiers::NONE)
+                                }
+                                AndroidImeKey::SelectAll => {
+                                    push_key(&mut i.events, egui::Key::A, egui::Modifiers::COMMAND)
+                                }
+                                AndroidImeKey::Copy => i.events.push(egui::Event::Copy),
+                                AndroidImeKey::Cut => i.events.push(egui::Event::Cut),
+                            },
+                        }
+                    }
+                });
             }
 
             // Handle text or URLs shared from other Android apps via ACTION_SEND.
@@ -5288,6 +5425,14 @@ impl eframe::App for WordHunterApp {
             (self.view == View::Reader) && (compact || self.data.prefs.reader_focus_mode);
 
         let (safe_top, safe_bot, safe_left, safe_right, ime_bot) = self.safe_insets;
+        let modal_open_before = self.any_modal_open();
+        let overlay_sig_before = (
+            modal_open_before,
+            self.sidebar_open,
+            self.reader.pocket_options_open,
+            self.selected_word_key.is_some(),
+            self.reader.transient_range.is_some(),
+        );
 
         // ---- Left sidebar (desktop animated column + Breeze edge chevron; Pocket drawer when compact) ----
         let sidebar_target_open = !compact && !effective_sidebar_collapsed && !focus_reader;
@@ -5392,7 +5537,12 @@ impl eframe::App for WordHunterApp {
                 self.t("nav.hideSidebar")
             };
             let handle_area = egui::Area::new(egui::Id::unique("desktop-sidebar-toggle"))
-                .order(egui::Order::Foreground)
+                .order(if modal_open_before {
+                    egui::Order::Middle
+                } else {
+                    egui::Order::Foreground
+                })
+                .interactable(!modal_open_before)
                 .fixed_pos(egui::pos2(
                     screen.min.x + sidebar_visible_w.max(safe_left),
                     screen.min.y + safe_top + 24.0,
@@ -5494,7 +5644,12 @@ impl eframe::App for WordHunterApp {
             let min_x = (main_left + 26.0).min(max_x);
             let handle_x = (main_left + (main_w - tb_tab_w) * 0.5).clamp(min_x, max_x);
             let tb_handle_area = egui::Area::new(egui::Id::unique("desktop-topbar-toggle"))
-                .order(egui::Order::Foreground)
+                .order(if modal_open_before {
+                    egui::Order::Middle
+                } else {
+                    egui::Order::Foreground
+                })
+                .interactable(!modal_open_before)
                 .fixed_pos(egui::pos2(handle_x, screen.min.y + safe_top))
                 .movable(false)
                 .constrain(false)
@@ -5611,8 +5766,12 @@ impl eframe::App for WordHunterApp {
                 let overlay = egui::Area::new(egui::Id::unique("pocket-drawer-overlay"))
                     .fixed_pos(screen.min)
                     .constrain(false)
-                    .order(egui::Order::Foreground)
-                    .interactable(self.sidebar_open)
+                    .order(if modal_open_before {
+                        egui::Order::Middle
+                    } else {
+                        egui::Order::Foreground
+                    })
+                    .interactable(self.sidebar_open && !modal_open_before)
                     .movable(false)
                     .show(&ctx, |ui| {
                         ui.set_clip_rect(screen);
@@ -5849,6 +6008,9 @@ impl eframe::App for WordHunterApp {
                                 let normalized = clip.replace("\r\n", "\n");
                                 if !normalized.is_empty() {
                                     ctx.input_mut(|i| i.events.push(egui::Event::Paste(normalized)));
+                                    if let Some((fid, purpose)) = self.android_ime_bridge_state {
+                                        crate::android_jni::set_ime_focus(fid, true, purpose, true);
+                                    }
                                 }
                             }
                             None => {
@@ -5865,10 +6027,16 @@ impl eframe::App for WordHunterApp {
                                 modifiers: egui::Modifiers::COMMAND,
                             });
                         });
+                        if let Some((fid, purpose)) = self.android_ime_bridge_state {
+                            crate::android_jni::set_ime_focus(fid, true, purpose, true);
+                        }
                     } else if copy_clicked {
                         ctx.input_mut(|i| i.events.push(egui::Event::Copy));
                     } else if cut_clicked {
                         ctx.input_mut(|i| i.events.push(egui::Event::Cut));
+                        if let Some((fid, purpose)) = self.android_ime_bridge_state {
+                            crate::android_jni::set_ime_focus(fid, true, purpose, true);
+                        }
                     }
                 }
             } else {
@@ -6684,26 +6852,34 @@ impl eframe::App for WordHunterApp {
         if self.ocr_regen.open {
             self.show_ocr_regen_window(ui.ctx());
         }
+        let overlay_sig_after = (
+            self.any_modal_open(),
+            self.sidebar_open,
+            self.reader.pocket_options_open,
+            self.selected_word_key.is_some(),
+            self.reader.transient_range.is_some(),
+        );
+        if overlay_sig_after != overlay_sig_before {
+            ctx.request_repaint();
+        }
         #[cfg(target_os = "android")]
         {
             if let Some(prev) = restore_surrender_focus {
                 ctx.options_mut(|o| o.input_options.surrender_focus_on = prev);
             }
-            // Keep PlatformOutput.ime alive while the same text widget stays focused even
-            // if IME resize temporarily clips it below the viewport before ScrollArea scrolls.
+            // Keep our Android IME bridge synced with the focused TextEdit while
+            // suppressing egui-winit's own PlatformOutput.ime handling (which calls
+            // InputMethodManager.showSoftInput on decorView and breaks diacritics).
             let prev_had_ime = self.android_last_ime.is_some();
             let focused_after = ctx.memory(|m| m.focused());
             let cur_ime = ctx.output(|o| o.ime.clone());
-            match (focused_after, cur_ime) {
+            match (focused_after, cur_ime.clone()) {
                 (Some(fid), Some(ime_out)) => {
                     self.android_last_ime = Some((fid, ime_out));
                 }
                 (Some(fid), None) => {
-                    if let Some((cached_id, cached_ime)) = &self.android_last_ime {
-                        if *cached_id == fid {
-                            let preserved = cached_ime.clone();
-                            ctx.output_mut(|o| o.ime = Some(preserved));
-                        } else {
+                    if let Some((cached_id, _)) = &self.android_last_ime {
+                        if *cached_id != fid {
                             self.android_last_ime = None;
                         }
                     }
@@ -6711,6 +6887,38 @@ impl eframe::App for WordHunterApp {
                 (None, _) => {
                     self.android_last_ime = None;
                 }
+            }
+            ctx.output_mut(|o| o.ime = None);
+            let desired_bridge = self.android_last_ime.as_ref().map(|(fid, ime_out)| {
+                let purpose = match ime_out.purpose {
+                    egui::IMEPurpose::Password => 1,
+                    _ => 0,
+                };
+                (fid.value(), purpose)
+            });
+            let interrupt = cur_ime
+                .as_ref()
+                .is_some_and(|ime_out| ime_out.should_interrupt_composition);
+            let retap_reopen = self.safe_insets.4 <= 0.5
+                && desired_bridge.is_some()
+                && desired_bridge == self.android_ime_bridge_state
+                && ctx.input(|i| i.pointer.any_released());
+            if desired_bridge != self.android_ime_bridge_state
+                || (desired_bridge.is_some() && (interrupt || retap_reopen))
+            {
+                match desired_bridge {
+                    Some((fid, purpose)) => {
+                        let restart = interrupt
+                            || self.android_ime_bridge_state.is_some_and(|(pf, pp)| {
+                                pf != fid || pp != purpose
+                            });
+                        crate::android_jni::set_ime_focus(fid, true, purpose, restart);
+                    }
+                    None => {
+                        crate::android_jni::set_ime_focus(0, false, 0, false);
+                    }
+                }
+                self.android_ime_bridge_state = desired_bridge;
             }
             if prev_had_ime != self.android_last_ime.is_some() {
                 ctx.request_repaint();

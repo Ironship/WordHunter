@@ -25,11 +25,19 @@ import android.os.ParcelFileDescriptor;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
+import android.text.InputType;
 import android.util.Log;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.util.ArrayList;
@@ -94,7 +102,12 @@ public class MainActivity extends NativeActivity {
     private volatile boolean backRequested = false;
     private volatile boolean pauseFlushPending = false;
     private Object backCallback = null;
-    private final ConcurrentLinkedQueue<String> pendingImeText = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<String> pendingImeOps = new ConcurrentLinkedQueue<>();
+    private ImeBridgeView imeBridgeView = null;
+    private volatile boolean imeActive = false;
+    private volatile long imeFieldId = 0L;
+    private volatile int imePurpose = 0;
+    private int dispatchDeadKeyAccent = 0;
 
     private final ExecutorService chimeExecutor = Executors.newSingleThreadExecutor();
     private final AtomicInteger chimeGen = new AtomicInteger(0);
@@ -222,6 +235,7 @@ public class MainActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        ensureImeBridgeView();
         installWindowInsetsListener();
         installBackCallback();
         ttsStopReceiver = new BroadcastReceiver() {
@@ -456,6 +470,9 @@ public class MainActivity extends NativeActivity {
     @Override
     protected void onPause() {
         pauseFlushPending = true;
+        if (imeBridgeView != null) {
+            imeBridgeView.resetComposingState();
+        }
         try { nativeFlushOnPause(); } catch (UnsatisfiedLinkError ignored) {}
         super.onPause();
     }
@@ -1099,23 +1116,434 @@ public class MainActivity extends NativeActivity {
         return ttsReady;
     }
 
-    private void enqueueImeText(String text) {
-        if (text == null || text.isEmpty()) return;
-        pendingImeText.add(text);
+    private static String escapeImePayload(String s) {
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\') {
+                sb.append("\\\\");
+            } else if (c == '\n') {
+                sb.append("\\n");
+            } else if (c == '\r') {
+                sb.append("\\r");
+            } else if (c == '\t') {
+                sb.append("\\t");
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    private void enqueueImeRaw(String line) {
+        if (line == null || line.isEmpty()) return;
+        pendingImeOps.add(line);
         try { nativeRequestRepaint(); } catch (UnsatisfiedLinkError ignored) {}
     }
 
-    public String drainPendingImeText() {
-        String first = pendingImeText.poll();
+    private void enqueueImeEscaped(String tag, String payload) {
+        enqueueImeRaw(tag + "\t" + escapeImePayload(payload));
+    }
+
+    public String drainPendingImeOps() {
+        String first = pendingImeOps.poll();
         if (first == null) return "";
-        String next = pendingImeText.poll();
+        String next = pendingImeOps.poll();
         if (next == null) return first;
         StringBuilder sb = new StringBuilder(first);
-        sb.append(next);
-        while ((next = pendingImeText.poll()) != null) {
-            sb.append(next);
+        sb.append('\n').append(next);
+        while ((next = pendingImeOps.poll()) != null) {
+            sb.append('\n').append(next);
         }
         return sb.toString();
+    }
+
+    private void ensureImeBridgeView() {
+        if (imeBridgeView != null) return;
+        try {
+            ImeBridgeView view = new ImeBridgeView(this);
+            view.setWillNotDraw(true);
+            view.setAlpha(0f);
+            view.setFocusable(true);
+            view.setFocusableInTouchMode(true);
+            view.setClickable(false);
+            view.setLongClickable(false);
+            view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            addContentView(view, new ViewGroup.LayoutParams(1, 1));
+            imeBridgeView = view;
+        } catch (Throwable t) {
+            Log.w("WHJNI", "ensureImeBridgeView failed", t);
+        }
+    }
+
+    public void setImeFocus(final long fieldId, final boolean active, final int purpose, final boolean restart) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ensureImeBridgeView();
+                    if (imeBridgeView == null) return;
+                    InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                    if (active) {
+                        boolean changed = !imeActive || imeFieldId != fieldId || imePurpose != purpose;
+                        imeActive = true;
+                        imeFieldId = fieldId;
+                        imePurpose = purpose;
+                        if (changed || restart) {
+                            imeBridgeView.resetComposingState();
+                        }
+                        if (!imeBridgeView.hasFocus()) {
+                            imeBridgeView.requestFocus();
+                        }
+                        final boolean shouldRestart = changed || restart;
+                        imeBridgeView.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (!imeActive || imeBridgeView == null) return;
+                                try {
+                                    if (!imeBridgeView.hasFocus()) {
+                                        imeBridgeView.requestFocus();
+                                    }
+                                    InputMethodManager m = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                                    if (m != null) {
+                                        if (shouldRestart) {
+                                            m.restartInput(imeBridgeView);
+                                        }
+                                        m.showSoftInput(imeBridgeView, 0);
+                                    }
+                                } catch (Throwable t) {
+                                    Log.w("WHJNI", "showSoftInput failed", t);
+                                }
+                            }
+                        });
+                    } else {
+                        imeActive = false;
+                        imeFieldId = 0L;
+                        imeBridgeView.resetComposingState();
+                        if (imm != null) {
+                            View target = imeBridgeView.getWindowToken() != null
+                                ? imeBridgeView
+                                : getWindow().getDecorView();
+                            if (target != null && target.getWindowToken() != null) {
+                                imm.hideSoftInputFromWindow(target.getWindowToken(), 0);
+                            }
+                        }
+                        imeBridgeView.clearFocus();
+                    }
+                } catch (Throwable t) {
+                    Log.w("WHJNI", "setImeFocus failed", t);
+                }
+            }
+        });
+    }
+
+    /**
+     * Hidden 1x1 focusable View that provides a real InputConnection to Android IMEs
+     * (Gboard, Samsung Keyboard, SwiftKey, etc.) so diacritics, glide typing, CJK,
+     * and composing text bypass NativeActivity's ASCII-only AKeyEvent path.
+     */
+    private final class ImeBridgeView extends View {
+        private ImeBridgeInputConnection activeConnection = null;
+
+        ImeBridgeView(Context context) {
+            super(context);
+        }
+
+        void resetComposingState() {
+            ImeBridgeInputConnection ic = activeConnection;
+            if (ic != null) {
+                ic.resetComposingState();
+            }
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            return false;
+        }
+
+        @Override
+        public boolean onHoverEvent(MotionEvent event) {
+            return false;
+        }
+
+        @Override
+        public boolean onGenericMotionEvent(MotionEvent event) {
+            return false;
+        }
+
+        @Override
+        public boolean onCheckIsTextEditor() {
+            return imeActive;
+        }
+
+        @Override
+        public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+            if (!imeActive) {
+                return null;
+            }
+            if (imePurpose == 1) {
+                outAttrs.inputType = InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            } else {
+                outAttrs.inputType = InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+            }
+            outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                | EditorInfo.IME_FLAG_NO_FULLSCREEN
+                | EditorInfo.IME_ACTION_NONE;
+            outAttrs.initialSelStart = -1;
+            outAttrs.initialSelEnd = -1;
+            ImeBridgeInputConnection ic = new ImeBridgeInputConnection(this);
+            activeConnection = ic;
+            return ic;
+        }
+    }
+
+    private final class ImeBridgeInputConnection extends BaseInputConnection {
+        private String activeComposing = "";
+        private int deadKeyAccent = 0;
+
+        ImeBridgeInputConnection(View targetView) {
+            super(targetView, false);
+        }
+
+        void resetComposingState() {
+            activeComposing = "";
+            deadKeyAccent = 0;
+        }
+
+        private void flushComposingAsCommit() {
+            if (!activeComposing.isEmpty()) {
+                String toCommit = activeComposing;
+                activeComposing = "";
+                enqueueImeEscaped("C", toCommit);
+            }
+        }
+
+        @Override
+        public boolean setComposingText(CharSequence text, int newCursorPosition) {
+            String s = text != null ? text.toString() : "";
+            activeComposing = s;
+            enqueueImeEscaped("P", s);
+            return true;
+        }
+
+        @Override
+        public boolean setComposingRegion(int start, int end) {
+            return true;
+        }
+
+        @Override
+        public boolean commitText(CharSequence text, int newCursorPosition) {
+            String s = text != null ? text.toString() : "";
+            activeComposing = "";
+            enqueueImeEscaped("C", s);
+            return true;
+        }
+
+        @Override
+        public boolean finishComposingText() {
+            flushComposingAsCommit();
+            return true;
+        }
+
+        @Override
+        public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+            int before = Math.max(0, beforeLength);
+            int after = Math.max(0, afterLength);
+            if (before == 0 && after == 0) return true;
+            if (activeComposing.isEmpty() && before == 1 && after == 0) {
+                enqueueImeRaw("K\tBACKSPACE");
+            } else if (activeComposing.isEmpty() && before == 0 && after == 1) {
+                enqueueImeRaw("K\tDELETE");
+            } else {
+                enqueueImeRaw("D\t" + before + "\t" + after);
+            }
+            return true;
+        }
+
+        @Override
+        public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
+            return deleteSurroundingText(beforeLength, afterLength);
+        }
+
+        @Override
+        public boolean performEditorAction(int actionCode) {
+            flushComposingAsCommit();
+            switch (actionCode) {
+                case EditorInfo.IME_ACTION_DONE:
+                case EditorInfo.IME_ACTION_GO:
+                case EditorInfo.IME_ACTION_SEARCH:
+                case EditorInfo.IME_ACTION_SEND:
+                case EditorInfo.IME_ACTION_NEXT:
+                case EditorInfo.IME_ACTION_UNSPECIFIED:
+                    enqueueImeRaw("K\tENTER");
+                    return true;
+                default:
+                    return true;
+            }
+        }
+
+        @Override
+        public boolean performContextMenuAction(int id) {
+            if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
+                String clip = readClipboardOnUiThread();
+                if (!clip.isEmpty()) {
+                    flushComposingAsCommit();
+                    enqueueImeEscaped("V", clip);
+                }
+                return true;
+            }
+            if (id == android.R.id.selectAll) {
+                flushComposingAsCommit();
+                enqueueImeRaw("K\tSELECT_ALL");
+                return true;
+            }
+            if (id == android.R.id.copy) {
+                flushComposingAsCommit();
+                enqueueImeRaw("K\tCOPY");
+                return true;
+            }
+            if (id == android.R.id.cut) {
+                flushComposingAsCommit();
+                enqueueImeRaw("K\tCUT");
+                return true;
+            }
+            return super.performContextMenuAction(id);
+        }
+
+        @Override
+        @SuppressWarnings("deprecation")
+        public boolean sendKeyEvent(KeyEvent event) {
+            if (event == null) return false;
+            int action = event.getAction();
+            int keyCode = event.getKeyCode();
+
+            if (action == KeyEvent.ACTION_MULTIPLE && keyCode == KeyEvent.KEYCODE_UNKNOWN) {
+                String chars = event.getCharacters();
+                if (chars != null && !chars.isEmpty()) {
+                    flushComposingAsCommit();
+                    enqueueImeEscaped("C", chars);
+                }
+                return true;
+            }
+
+            boolean isHandledNavOrEdit = keyCode == KeyEvent.KEYCODE_DEL
+                || keyCode == KeyEvent.KEYCODE_FORWARD_DEL
+                || keyCode == KeyEvent.KEYCODE_ENTER
+                || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
+                || keyCode == KeyEvent.KEYCODE_TAB
+                || keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                || keyCode == KeyEvent.KEYCODE_DPAD_UP
+                || keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+                || keyCode == KeyEvent.KEYCODE_MOVE_HOME
+                || keyCode == KeyEvent.KEYCODE_MOVE_END
+                || keyCode == KeyEvent.KEYCODE_PASTE;
+
+            if (isHandledNavOrEdit) {
+                if (action == KeyEvent.ACTION_DOWN) {
+                    switch (keyCode) {
+                        case KeyEvent.KEYCODE_DEL:
+                            if (!activeComposing.isEmpty()) {
+                                int cut = activeComposing.offsetByCodePoints(activeComposing.length(), -1);
+                                activeComposing = activeComposing.substring(0, cut);
+                                if (activeComposing.isEmpty()) {
+                                    enqueueImeEscaped("C", "");
+                                } else {
+                                    enqueueImeEscaped("P", activeComposing);
+                                }
+                            } else {
+                                enqueueImeRaw("K\tBACKSPACE");
+                            }
+                            break;
+                        case KeyEvent.KEYCODE_FORWARD_DEL:
+                            flushComposingAsCommit();
+                            enqueueImeRaw("K\tDELETE");
+                            break;
+                        case KeyEvent.KEYCODE_ENTER:
+                        case KeyEvent.KEYCODE_NUMPAD_ENTER:
+                            flushComposingAsCommit();
+                            enqueueImeRaw("K\tENTER");
+                            break;
+                        case KeyEvent.KEYCODE_TAB:
+                            flushComposingAsCommit();
+                            enqueueImeRaw("K\tTAB");
+                            break;
+                        case KeyEvent.KEYCODE_DPAD_LEFT:
+                            flushComposingAsCommit();
+                            enqueueImeRaw("K\tLEFT");
+                            break;
+                        case KeyEvent.KEYCODE_DPAD_RIGHT:
+                            flushComposingAsCommit();
+                            enqueueImeRaw("K\tRIGHT");
+                            break;
+                        case KeyEvent.KEYCODE_DPAD_UP:
+                            flushComposingAsCommit();
+                            enqueueImeRaw("K\tUP");
+                            break;
+                        case KeyEvent.KEYCODE_DPAD_DOWN:
+                            flushComposingAsCommit();
+                            enqueueImeRaw("K\tDOWN");
+                            break;
+                        case KeyEvent.KEYCODE_MOVE_HOME:
+                            flushComposingAsCommit();
+                            enqueueImeRaw("K\tHOME");
+                            break;
+                        case KeyEvent.KEYCODE_MOVE_END:
+                            flushComposingAsCommit();
+                            enqueueImeRaw("K\tEND");
+                            break;
+                        case KeyEvent.KEYCODE_PASTE: {
+                            String clip = readClipboardOnUiThread();
+                            if (!clip.isEmpty()) {
+                                flushComposingAsCommit();
+                                enqueueImeEscaped("V", clip);
+                            }
+                            break;
+                        }
+                        default:
+                            break;
+                    }
+                }
+                return true;
+            }
+
+            if (!event.isCtrlPressed() && !event.isMetaPressed()) {
+                int uni = event.getUnicodeChar();
+                if ((uni & KeyCharacterMap.COMBINING_ACCENT) != 0) {
+                    if (action == KeyEvent.ACTION_DOWN) {
+                        deadKeyAccent = uni & KeyCharacterMap.COMBINING_ACCENT_MASK;
+                    }
+                    return true;
+                }
+                if (uni > 0 && !Character.isISOControl(uni)) {
+                    if (action == KeyEvent.ACTION_DOWN) {
+                        int cp = uni;
+                        if (deadKeyAccent != 0) {
+                            int combined = KeyCharacterMap.getDeadChar(deadKeyAccent, uni);
+                            deadKeyAccent = 0;
+                            if (combined > 0) {
+                                cp = combined;
+                            }
+                        }
+                        flushComposingAsCommit();
+                        enqueueImeEscaped("C", new String(Character.toChars(cp)));
+                    }
+                    return true;
+                }
+            }
+
+            return super.sendKeyEvent(event);
+        }
+
+        @Override
+        public void closeConnection() {
+            resetComposingState();
+            super.closeConnection();
+        }
     }
 
     private String readClipboardOnUiThread() {
@@ -1182,19 +1610,31 @@ public class MainActivity extends NativeActivity {
             if (action == KeyEvent.ACTION_MULTIPLE && keyCode == KeyEvent.KEYCODE_UNKNOWN) {
                 String chars = event.getCharacters();
                 if (chars != null && !chars.isEmpty()) {
-                    enqueueImeText(chars);
+                    enqueueImeEscaped("C", chars);
                     return true;
                 }
             } else if (action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_PASTE) {
                 String clip = readClipboardOnUiThread();
                 if (!clip.isEmpty()) {
-                    enqueueImeText(clip);
+                    enqueueImeEscaped("V", clip);
                 }
                 return true;
             } else if (action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_UNKNOWN) {
                 int uni = event.getUnicodeChar();
+                if ((uni & KeyCharacterMap.COMBINING_ACCENT) != 0) {
+                    dispatchDeadKeyAccent = uni & KeyCharacterMap.COMBINING_ACCENT_MASK;
+                    return true;
+                }
                 if (uni > 0 && !Character.isISOControl(uni)) {
-                    enqueueImeText(new String(Character.toChars(uni)));
+                    int cp = uni;
+                    if (dispatchDeadKeyAccent != 0) {
+                        int combined = KeyCharacterMap.getDeadChar(dispatchDeadKeyAccent, uni);
+                        dispatchDeadKeyAccent = 0;
+                        if (combined > 0) {
+                            cp = combined;
+                        }
+                    }
+                    enqueueImeEscaped("C", new String(Character.toChars(cp)));
                     return true;
                 }
             }

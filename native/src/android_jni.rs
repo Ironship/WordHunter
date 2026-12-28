@@ -1951,15 +1951,138 @@ fn call_activity_string_method(method: &jni::strings::JNIStr) -> Option<String> 
     .flatten()
 }
 
-/// Drain any queued multi-character / IME / paste strings intercepted by
-/// `MainActivity.dispatchKeyEvent`. Returns `None` when empty.
-pub fn drain_pending_ime_text() -> Option<String> {
-    #[cfg(target_os = "android")]
-    {
-        return call_activity_string_method(jni::jni_str!("drainPendingImeText"));
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AndroidImeKey {
+    Backspace,
+    Delete,
+    Enter,
+    Tab,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    SelectAll,
+    Copy,
+    Cut,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AndroidImeOp {
+    Preedit(String),
+    Commit(String),
+    DeleteSurrounding { before: usize, after: usize },
+    Key(AndroidImeKey),
+    Paste(String),
+}
+
+#[cfg(target_os = "android")]
+fn unescape_ime_payload(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
     }
-    #[cfg(not(target_os = "android"))]
-    None
+    out
+}
+
+/// Sync Android's hidden `ImeBridgeView` focus and soft-keyboard visibility.
+/// `purpose`: `0` = standard text, `1` = password (no suggestions).
+#[cfg(target_os = "android")]
+pub fn set_ime_focus(field_id: u64, active: bool, purpose: i32, restart: bool) {
+    let _ = with_env(|env| -> Result<(), jni::errors::Error> {
+        use jni::objects::JObject;
+        use jni::JValue;
+        let Some(activity_raw) = activity_jobject_raw() else {
+            return Ok(());
+        };
+        let activity = unsafe { JObject::from_raw(env, activity_raw) };
+        env.call_method(
+            &activity,
+            jni::jni_str!("setImeFocus"),
+            jni::jni_sig!("(JZIZ)V"),
+            &[
+                JValue::Long(field_id as i64),
+                JValue::Bool(active),
+                JValue::Int(purpose),
+                JValue::Bool(restart),
+            ],
+        )?
+        .v()?;
+        Ok(())
+    });
+}
+
+/// Drain queued IME operations from `MainActivity.ImeBridgeInputConnection`
+/// (preedit, commit, surrounding deletion, editing keys, clipboard paste).
+#[cfg(target_os = "android")]
+pub fn drain_pending_ime_events() -> Vec<AndroidImeOp> {
+    let Some(raw) = call_activity_string_method(jni::jni_str!("drainPendingImeOps")) else {
+        return Vec::new();
+    };
+    let mut ops = Vec::new();
+    for line in raw.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((tag, rest)) = line.split_once('\t') else {
+            continue;
+        };
+        match tag {
+            "P" => ops.push(AndroidImeOp::Preedit(unescape_ime_payload(rest))),
+            "C" => ops.push(AndroidImeOp::Commit(unescape_ime_payload(rest))),
+            "V" => ops.push(AndroidImeOp::Paste(unescape_ime_payload(rest))),
+            "D" => {
+                if let Some((b_s, a_s)) = rest.split_once('\t') {
+                    let before = b_s.parse::<usize>().unwrap_or(0);
+                    let after = a_s.parse::<usize>().unwrap_or(0);
+                    if before > 0 || after > 0 {
+                        ops.push(AndroidImeOp::DeleteSurrounding { before, after });
+                    }
+                }
+            }
+            "K" => {
+                let key = match rest {
+                    "BACKSPACE" => Some(AndroidImeKey::Backspace),
+                    "DELETE" => Some(AndroidImeKey::Delete),
+                    "ENTER" => Some(AndroidImeKey::Enter),
+                    "TAB" => Some(AndroidImeKey::Tab),
+                    "LEFT" => Some(AndroidImeKey::Left),
+                    "RIGHT" => Some(AndroidImeKey::Right),
+                    "UP" => Some(AndroidImeKey::Up),
+                    "DOWN" => Some(AndroidImeKey::Down),
+                    "HOME" => Some(AndroidImeKey::Home),
+                    "END" => Some(AndroidImeKey::End),
+                    "SELECT_ALL" => Some(AndroidImeKey::SelectAll),
+                    "COPY" => Some(AndroidImeKey::Copy),
+                    "CUT" => Some(AndroidImeKey::Cut),
+                    _ => None,
+                };
+                if let Some(k) = key {
+                    ops.push(AndroidImeOp::Key(k));
+                }
+            }
+            _ => {}
+        }
+    }
+    ops
 }
 
 /// Consume plain text or URL received via Android `ACTION_SEND` share intent.

@@ -987,10 +987,11 @@ fn show_youtube_picker(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut picked: Option<usize> = None;
     let mut download_clicked = false;
     let mut cancel_clicked = false;
-    egui::Window::new(tr(app, "import.youtubeTitle", "YouTube captions"))
+    if let Some(resp) = egui::Window::new(tr(app, "import.youtubeTitle", "YouTube captions"))
         .open(&mut new_open)
         .collapsible(false)
         .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, app.modal_center_offset(ui.ctx()))
         .default_width(420.0)
         .show(ui.ctx(), |ui| {
             let screen = ui.ctx().content_rect();
@@ -1042,7 +1043,10 @@ fn show_youtube_picker(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
             });
                 });
-        });
+        })
+    {
+        crate::app::bring_modal_to_front(ui.ctx(), resp.response.layer_id);
+    }
     if let Some(i) = picked {
         state_lock().youtube_picker_selected = i;
     }
@@ -1077,6 +1081,16 @@ fn show_youtube_picker(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         st.youtube_picker_open = false;
         st.youtube_picker_info = None;
     }
+}
+
+pub fn has_open_modal() -> bool {
+    let st = state_lock();
+    st.edit_open
+        || st.move_open
+        || st.categories_modal_open
+        || st.youtube_picker_open
+        || st.pending_ocr_confirm.is_some()
+        || st.mobile_import_open
 }
 
 /// Join the edit-dialog drafts into the dirty-check snapshot
@@ -1195,7 +1209,7 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let safe = app.modal_safe_rect(ui.ctx());
     let modal_w = (safe.width() - 32.0).clamp(240.0, 480.0);
     let modal_h = (safe.height() - 96.0).max(160.0);
-    egui::Window::new(tr(app, "editBook.title", "Edit book"))
+    if let Some(resp) = egui::Window::new(tr(app, "editBook.title", "Edit book"))
         .id(egui::Id::unique("library-edit-book-modal"))
         .open(&mut new_open)
         .collapsible(false)
@@ -1499,7 +1513,12 @@ fn show_edit_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
             }
-        });
+        })
+    {
+        if !app.ocr_regen.open {
+            crate::app::bring_modal_to_front(ui.ctx(), resp.response.layer_id);
+        }
+    }
     if regen_ocr_clicked {
         app.open_ocr_regen_modal(&edit_id, None);
     }
@@ -2499,7 +2518,6 @@ type FileImportResult = Result<
 /// by extension dispatch, exactly like production's file import.
 struct BgFileImportOutcome {
     title: String,
-    lang: String,
     extension: String,
     source_path: String,
     result: FileImportResult,
@@ -2775,7 +2793,6 @@ fn start_bg_heavy_import(
         };
         let _ = tx.send(BgFileImportOutcome {
             title: resolved_title,
-            lang: lang_bg,
             extension: ext_bg,
             source_path,
             result,
@@ -2856,10 +2873,11 @@ fn show_move_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let mut do_move = false;
     let mut do_cancel = false;
     let move_modal_w = (ui.ctx().content_rect().width() - 40.0).clamp(260.0, 316.0);
-    egui::Window::new(tr(app, "moveBook.title", "Move Book"))
+    if let Some(resp) = egui::Window::new(tr(app, "moveBook.title", "Move Book"))
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, app.modal_center_offset(ui.ctx()))
         .default_width(move_modal_w + 24.0)
         .show(ui.ctx(), |ui| {
             ui.set_width(move_modal_w);
@@ -2925,7 +2943,10 @@ fn show_move_book_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                     }
                 });
             });
-        });
+        })
+    {
+        crate::app::bring_modal_to_front(ui.ctx(), resp.response.layer_id);
+    }
     {
         let mut st = state_lock();
         st.move_target_lang = target_lang.clone();
@@ -3014,7 +3035,7 @@ fn show_manage_categories_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
     let safe = app.modal_safe_rect(ui.ctx());
     let modal_w = (safe.width() - 32.0).clamp(240.0, 440.0);
     let max_list_h = (safe.height() - 180.0).clamp(110.0, 380.0);
-    egui::Window::new(tr(app, "library.manageCategories", "Manage categories"))
+    if let Some(resp) = egui::Window::new(tr(app, "library.manageCategories", "Manage categories"))
         .id(egui::Id::unique("library-manage-categories-window"))
         .open(&mut keep_open)
         .collapsible(false)
@@ -3280,7 +3301,10 @@ fn show_manage_categories_window(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         }
                     });
             }
-        });
+        })
+    {
+        crate::app::bring_modal_to_front(ui.ctx(), resp.response.layer_id);
+    }
 
     let mut changed = false;
     if add_submit {
@@ -4119,10 +4143,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let mut start_now = false;
         let mut cancel_now = false;
         let ocr_modal_w = (ui.ctx().content_rect().width() - 40.0).clamp(260.0, 380.0);
-        egui::Window::new(tr(app, "import.ocrWholeBookTitle", "Import PDF / Image?"))
+        if let Some(resp) = egui::Window::new(tr(app, "import.ocrWholeBookTitle", "Import PDF / Image?"))
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .anchor(egui::Align2::CENTER_CENTER, app.modal_center_offset(ui.ctx()))
             .default_width(ocr_modal_w + 20.0)
             .show(ui.ctx(), |ui| {
                 ui.set_width(ocr_modal_w);
@@ -4150,7 +4174,10 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         cancel_now = true;
                     }
                 });
-            });
+            })
+        {
+            crate::app::bring_modal_to_front(ui.ctx(), resp.response.layer_id);
+        }
         if start_now {
             state_lock().pending_ocr_confirm = None;
             start_bg_heavy_import(app, path, title, lang, ext);
@@ -4605,6 +4632,11 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                             crate::app::scroll_focused_into_view(ui, app.ime_scroll_needed);
                         });
                 });
+            if let Some(ref wr) = win_resp {
+                if !state_lock().youtube_picker_open && state_lock().pending_ocr_confirm.is_none() {
+                    crate::app::bring_modal_to_front(ui.ctx(), wr.response.layer_id);
+                }
+            }
             if swipe_allowed {
                 let swiped_right = app.gestures.completed().is_some_and(|c| {
                     c.delta.y.abs() <= 80.0

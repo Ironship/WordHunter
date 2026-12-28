@@ -692,6 +692,11 @@ fn vocab_columns(avail: f32) -> VocabCols {
 }
 
 /// Close any open Vocabulary modal on Android Back / desktop Escape.
+pub fn has_open_modal() -> bool {
+    let state = lock_state();
+    state.editor_open || state.img_picker_open
+}
+
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn try_close_modal_on_back() -> bool {
     let mut state = lock_state();
@@ -2640,7 +2645,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
         let safe = app.modal_safe_rect(ui.ctx());
         let modal_w = (safe.width() - 32.0).clamp(240.0, 420.0);
         let modal_h = (safe.height() - 72.0).max(160.0);
-        egui::Window::new(win_title)
+        if let Some(resp) = egui::Window::new(win_title)
             .id(egui::Id::unique("vocab-editor-modal"))
             .open(&mut modal_open)
             .collapsible(false)
@@ -2740,7 +2745,7 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                         .id(egui::Id::unique("vocab-editor-translation"))
                         .desired_width(ui.available_width()),
                 );
-                ui.label("Note");
+                ui.label(tr_fallback(app, "reader.noteLabel", "Note"));
                 ui.add(
                     egui::TextEdit::multiline(&mut state.editor_note)
                         .id(egui::Id::unique("vocab-editor-note"))
@@ -2925,7 +2930,12 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
                 }
                 crate::app::scroll_focused_into_view(ui, app.ime_scroll_needed);
                     });
-            });
+            })
+        {
+            if !state.img_picker_open {
+                crate::app::bring_modal_to_front(ui.ctx(), resp.response.layer_id);
+            }
+        }
     }
     if open_img_picker && !state.editor_word.trim().is_empty() {
         if app.data.prefs.offline_only {
@@ -3133,7 +3143,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             tokenizer::vocabulary_word_key(&new_word, &iso_lang)
         };
         if !new_word.is_empty() && new_key.is_empty() {
-            app.set_status("Enter a valid word.");
+            let msg = app.t("vocab.wordRequired");
+            app.set_status(msg);
             return;
         }
         let article = state.editor_article.trim().to_string();
@@ -3177,7 +3188,8 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             }
         }
         if rename_conflict {
-            app.set_status("Another word with that spelling already exists.");
+            let msg = app.t("vocab.wordExists");
+            app.set_status(msg);
             return;
         }
         app.save();
@@ -3214,13 +3226,5 @@ pub fn show(app: &mut WordHunterApp, ui: &mut egui::Ui) {
             "{word_display}: {}",
             status_label(app, VocabStatus::Ignored)
         ));
-    }
-}
-
-fn empty_or_dash(value: &str) -> &str {
-    if value.is_empty() {
-        "—"
-    } else {
-        value
     }
 }

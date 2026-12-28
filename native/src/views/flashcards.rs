@@ -970,7 +970,7 @@ pub(crate) fn show_image_picker_window(
     let safe_h = (screen.height() - inset_top - inset_bot).max(200.0);
     let center_y_off = (inset_top - inset_bot) * 0.5;
     let picker_w = (screen.width() - 48.0).clamp(240.0, 520.0);
-    egui::Window::new(title.to_string())
+    if let Some(resp) = egui::Window::new(title.to_string())
         .id(egui::Id::unique("wh-image-picker-modal"))
         .open(open)
         .collapsible(false)
@@ -1045,7 +1045,10 @@ pub(crate) fn show_image_picker_window(
                 });
             });
             });
-        });
+        })
+    {
+        crate::app::bring_modal_to_front(ctx, resp.response.layer_id);
+    }
     outcome
 }
 
