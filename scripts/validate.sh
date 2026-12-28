@@ -37,6 +37,7 @@ elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
   run git diff --check HEAD^..HEAD
 fi
 run node scripts/validate-json-i18n.mjs
+run ./scripts/update-flatpak-cargo-sources.sh --check
 run ./scripts/check-version-sinks.sh
 if [[ "${WORDHUNTER_VALIDATE_LICENSES:-1}" != "0" ]]; then
   run ./scripts/update-third-party-licenses.sh --check
